@@ -541,3 +541,37 @@ def test_grasp_any_with_task_grasps_first_reachable(armd):
     with open_arm(armd) as arm:
         assert arm.grasp_any("cup", task="cup").holding is True
         assert armd.action_bodies[-1][1]["task"] == "cup"
+
+
+def test_arm_methods_forward_optional_tag(armd):
+    armd.devplat = True
+    armd.detections = [_cup()]
+    with open_arm(armd) as arm:
+        arm.save_pose("bin_a", positions=[0.1, 0, 0, 0, 0, 1.5707963, 0])
+
+        arm.move_to((0.25, 0.0, 0.2))
+        assert "tag" not in armd.action_bodies[-1][1]
+        arm.move_to((0.25, 0.0, 0.2), tag="Step 1: move")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 1: move"
+
+        arm.move_relative(dz=0.02, tag="Step 2: rel")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 2: rel"
+
+        arm.gripper_open(tag="Step 3: open")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 3: open"
+
+        arm.gripper_close(tag="Step 4: close")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 4: close"
+
+        arm.gripper_move(0.4, tag="Step 5: grip")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 5: grip"
+
+        det = arm.detect("cup")[0]
+        arm.grasp(det, tag="Step 6: grasp")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 6: grasp"
+
+        arm.move_to_pose("bin_a", speed_scale=0.3, tag="Step 7: pose")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 7: pose"
+
+        arm.place(pose="bin_a", speed_scale=0.3, tag="Step 8: place")
+        assert armd.action_bodies[-1][1]["tag"] == "Step 8: place"

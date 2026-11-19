@@ -365,6 +365,7 @@ class Arm:
         speed: Optional[float] = None,
         timeout: Optional[float] = None,
         auto_yaw: Optional[bool] = None,
+        tag: Optional[str] = None,
     ) -> ActionResult:
         """Straight-line move of the gripper to ``xyz`` (metres, arm base frame: x forward, y left, z up).
 
@@ -386,7 +387,7 @@ class Arm:
             if auto_yaw is False:
                 auto_yaw = None
         return self._motion(
-            lambda: self.session.move_pose(xyz, rpy=rpy, linear_speed=speed, timeout=timeout, auto_yaw=auto_yaw),
+            lambda: self.session.move_pose(xyz, rpy=rpy, linear_speed=speed, timeout=timeout, auto_yaw=auto_yaw, tag=tag),
             f"target {_fmt(xyz)}",
             timeout,
         )
@@ -402,11 +403,12 @@ class Arm:
         dyaw: Optional[float] = None,
         speed: Optional[float] = None,
         timeout: Optional[float] = None,
+        tag: Optional[str] = None,
     ) -> ActionResult:
         """Move by ``(dx, dy, dz)`` metres in ``frame`` (``base``, ``tool`` or ``camera``); rotations in radians."""
         return self._motion(
             lambda: self.session.move_relative(
-                frame, (dx, dy, dz), dyaw=dyaw, dpitch=dpitch, droll=droll, linear_speed=speed, timeout=timeout
+                frame, (dx, dy, dz), dyaw=dyaw, dpitch=dpitch, droll=droll, linear_speed=speed, timeout=timeout, tag=tag
             ),
             f"offset {_fmt((dx, dy, dz))} ({frame} frame)",
             timeout,
@@ -421,16 +423,16 @@ class Arm:
 
         return self._run(go, ArmSession._timeout_for(duration, None))
 
-    def gripper_open(self) -> ActionResult:
-        return self._motion(lambda: self.session.gripper("open"), "gripper open")
+    def gripper_open(self, tag: Optional[str] = None) -> ActionResult:
+        return self._motion(lambda: self.session.gripper("open", tag=tag), "gripper open")
 
-    def gripper_close(self, grasp: bool = True) -> ActionResult:
+    def gripper_close(self, grasp: bool = True, tag: Optional[str] = None) -> ActionResult:
         """Close the gripper; the result's ``holding`` tells whether something is held."""
-        return self._motion(lambda: self.session.gripper("close", grasp=grasp), "gripper close")
+        return self._motion(lambda: self.session.gripper("close", grasp=grasp, tag=tag), "gripper close")
 
-    def gripper_move(self, fraction: float) -> ActionResult:
+    def gripper_move(self, fraction: float, tag: Optional[str] = None) -> ActionResult:
         """Open the gripper to ``fraction`` (0 closed .. 1 open)."""
-        return self._motion(lambda: self.session.gripper("move", fraction=fraction), "gripper move")
+        return self._motion(lambda: self.session.gripper("move", fraction=fraction, tag=tag), "gripper move")
 
     def gripper_zero_check(
         self,
@@ -490,6 +492,7 @@ class Arm:
         box: Optional[Sequence[float]] = None,
         timeout: Optional[float] = None,
         task: Optional[str] = None,
+        tag: Optional[str] = None,
     ) -> ActionResult:
         """Pick up a detected object: ``arm.grasp(detection)`` or ``arm.grasp("cup", box=(x0, y0, x1, y1))``.
 
@@ -515,7 +518,7 @@ class Arm:
         if task is not None:
             self.schema.require_grasp_tasks()
         return self._motion(
-            lambda: self.session.grasp(label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task),
+            lambda: self.session.grasp(label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, tag=tag),
             f"grasp of '{label}'",
             timeout,
         )
@@ -597,6 +600,7 @@ class Arm:
         retreat: bool = True,
         speed_scale: float = 1.0,
         timeout: Optional[float] = None,
+        tag: Optional[str] = None,
     ) -> ActionResult:
         """Put the held object down: lift, move above the target, descend, open the gripper, retreat.
 
@@ -616,6 +620,7 @@ class Arm:
                 retreat=retreat,
                 speed_scale=speed_scale,
                 timeout=timeout,
+                tag=tag,
             ),
             what,
             timeout,
@@ -645,10 +650,16 @@ class Arm:
     def delete_pose(self, name: str) -> None:
         self._run(lambda: self.session.delete_pose(name))
 
-    def move_to_pose(self, name: str, speed_scale: float = 1.0, timeout: Optional[float] = None) -> ActionResult:
+    def move_to_pose(
+        self,
+        name: str,
+        speed_scale: float = 1.0,
+        timeout: Optional[float] = None,
+        tag: Optional[str] = None,
+    ) -> ActionResult:
         """Joint-space move to a saved pose; ``speed_scale`` 0.1..1.0."""
         return self._motion(
-            lambda: self.session.move_to_pose(name, speed_scale=speed_scale, timeout=timeout), f"pose '{name}'", timeout
+            lambda: self.session.move_to_pose(name, speed_scale=speed_scale, timeout=timeout, tag=tag), f"pose '{name}'", timeout
         )
 
     # ---- vision --------------------------------------------------------------
