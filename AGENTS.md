@@ -156,7 +156,8 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 `rebot-mcp` exposes `get_state`, `snapshot`, `snapshot_annotated`, `detect`, `move_to`,
 `move_relative`, `gripper`, `home`, `park`, `stop`, `e_stop`, `enable`, `take_control`,
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`, `set_keepout`,
-`recover`, `collision_guard_status`, `set_collision_guard` and `describe_safety`. `get_state.collision` shows a collision
+`recover`, `collision_guard_status`, `set_collision_guard`, `describe_safety`, `sandbox_catalog`,
+`sandbox_status`, `upload_sandbox_pack` and `activate_sandbox`. `get_state.collision` shows a collision
 stop in progress. Use them to find positions and test steps; put the final behaviour in a script so
 it runs without the assistant. Tools needing a newer armd return `UNSUPPORTED`.
 

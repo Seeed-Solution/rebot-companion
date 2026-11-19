@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+import sys
 import threading
+from typing import Any
 
 import pytest
 from http_mock import MockTransport, Request, Response
 
 pytest.importorskip("mcp")
 
+import anyio  # noqa: E402
 from mcp import Client  # noqa: E402
 from test_snapshot import FakeCamera, load_messages  # noqa: E402
 from websockets.sync.server import serve  # noqa: E402
@@ -44,6 +48,10 @@ TOOLS = {
     "collision_guard_status",
     "set_collision_guard",
     "describe_safety",
+    "sandbox_catalog",
+    "sandbox_status",
+    "upload_sandbox_pack",
+    "activate_sandbox",
 }
 
 
@@ -496,3 +504,739 @@ async def test_move_to_5dof_omitted_orientation_auto_yaw():
     assert kwargs.get("rpy")[0] == pytest.approx(0.15)
     assert kwargs.get("rpy")[1] == pytest.approx(-0.25)
     assert kwargs.get("rpy")[2] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, tmp_path):
+    from rebot_companion.onnx_policy import ONNX_POLICY_FORMAT, build_linear_onnx_bytes
+    from rebot_companion.scenes.spec import scaffold_pack
+
+    inline_scene = {
+        "id": "custom_cell",
+        "name": "Agent Custom Cell",
+        "version": "1.0.0",
+        "world_xml": "world.xml",
+        "robots": ["b601dm"],
+        "default_tool": "suction",
+        "objects": [{"name": "pcb", "class_name": "pcb"}],
+        "keepout_boxes": [{"name": "wall", "min": [0.2, -0.02, 0.0], "max": [0.3, 0.02, 0.05]}],
+    }
+    inline_xml = (
+        '<mujoco model="custom_cell"><worldbody>'
+        '<body name="pcb"><geom name="pcb" type="box" size="0.02 0.02 0.01"/></body>'
+        "</worldbody></mujoco>"
+    )
+
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    outside_root = tmp_path / "outside"
+    outside_root.mkdir()
+    dir_scene = scaffold_pack(allowed_root / "dir_scene", kind="scene", pack_id="dir_scene")
+    dir_tool = scaffold_pack(allowed_root / "dir_tool", kind="tool", pack_id="custom_tool")
+    outside_scene = scaffold_pack(outside_root / "outside_scene", kind="scene", pack_id="outside_scene")
+
+    pol_manifest = {
+        "format": ONNX_POLICY_FORMAT,
+        "id": "pol_real_id",
+        "name": "Friendly Display Name",
+        "robot": "b601dm",
+        "fps": 30,
+        "action_dim": 7,
+        "unit_mode": "rad",
+        "model_file": "model.onnx",
+        "inputs": {"state": {"name": "observation.state", "shape": [1, 7]}},
+        "outputs": {"action": {"name": "action", "shape": [1, 7]}},
+    }
+    pol_other = {**pol_manifest, "id": "pol_other", "name": "Other Policy"}
+    onnx_bytes = build_linear_onnx_bytes(
+        "observation.state",
+        "action",
+        [[0.0] * 7 for _ in range(7)],
+        [0.0] * 7,
+    )
+    onnx_other = build_linear_onnx_bytes(
+        "observation.state",
+        "action",
+        [[0.25 if i == j else 0.0 for j in range(7)] for i in range(7)],
+        [0.1] * 7,
+    )
+    assert onnx_bytes != onnx_other
+
+    # Default Controller (no configured pack roots) denies pack_dir
+    async with Client(build_server(make_ctrl(start=False))) as c_no_root:
+        denied = await c_no_root.call_tool(
+            "upload_sandbox_pack", {"kind": "scene", "pack_dir": str(dir_scene)}
+        )
+        assert denied.is_error is True
+        assert body(denied)["code"] == "PERMISSION_DENIED"
+
+    async with Client(build_server(make_ctrl(start=False, sandbox_pack_roots=(allowed_root,)))) as c:
+        cat0 = body(await c.call_tool("sandbox_catalog", {}))
+        assert cat0["mode"] == "none"
+        assert "scenes" in cat0["builtin_local"]
+
+        # Upload scene with data-URI and base64-looking sidecar text; stored bytes match verbatim
+        up1 = body(
+            await c.call_tool(
+                "upload_sandbox_pack",
+                {
+                    "kind": "scene",
+                    "files": {
+                        "scene.json": json.dumps(inline_scene),
+                        "world.xml": inline_xml,
+                        "notes.txt": "note data:text/plain;base64,ZmFrZQ== keep verbatim",
+                        "token.txt": "YWJjZGVm",
+                    },
+                },
+            )
+        )
+        assert up1["id"] == "custom_cell"
+        assert armd.sandbox_stored_files["scenes"]["custom_cell"]["notes.txt"] == (
+            b"note data:text/plain;base64,ZmFrZQ== keep verbatim"
+        )
+        assert armd.sandbox_stored_files["scenes"]["custom_cell"]["token.txt"] == b"YWJjZGVm"
+
+        # Upload tool via allowed pack_dir
+        up_tool = body(
+            await c.call_tool("upload_sandbox_pack", {"kind": "tool", "pack_dir": str(dir_tool)})
+        )
+        assert up_tool["id"] == "custom_tool"
+        assert "custom_tool" in armd.sandbox_tools
+
+        # Outside pack_dir is denied even though manifest is valid
+        denied_out = await c.call_tool(
+            "upload_sandbox_pack", {"kind": "scene", "pack_dir": str(outside_scene)}
+        )
+        assert denied_out.is_error is True
+        assert body(denied_out)["code"] == "PERMISSION_DENIED"
+        assert "outside_scene" not in armd.sandbox_scenes
+
+        # Policy upload with distinct id vs display name does NOT overwrite other policies
+        up_pol_other = body(
+            await c.call_tool(
+                "upload_sandbox_pack",
+                {
+                    "kind": "policy",
+                    "files": {
+                        "policy.json": json.dumps(pol_other),
+                        "model.onnx": "base64:" + base64.b64encode(onnx_other).decode("ascii"),
+                    },
+                },
+            )
+        )
+        assert up_pol_other["id"] == "pol_other"
+
+        up_pol = body(
+            await c.call_tool(
+                "upload_sandbox_pack",
+                {
+                    "kind": "policy",
+                    "files": {
+                        "policy.json": json.dumps(pol_manifest),
+                        "model.onnx": "base64:" + base64.b64encode(onnx_bytes).decode("ascii"),
+                        "sidecar.txt": "YWJjZGVm",
+                    },
+                },
+            )
+        )
+        assert up_pol["id"] == "pol_real_id"
+        assert "Friendly Display Name" not in armd.sandbox_policies
+        assert armd.sandbox_stored_files["policies"]["pol_real_id"]["sidecar.txt"] == b"YWJjZGVm"
+        assert armd.sandbox_stored_files["policies"]["pol_other"]["model.onnx"] == onnx_other
+
+        # Activating policy with missing manifest id + explicit pack_id normalizes stored policy.json
+        pol_noid = {k: v for k, v in pol_manifest.items() if k != "id"}
+        up_noid = body(
+            await c.call_tool(
+                "upload_sandbox_pack",
+                {
+                    "kind": "policy",
+                    "pack_id": "pol_override_id",
+                    "files": {
+                        "policy.json": json.dumps(pol_noid),
+                        "model.onnx": "base64:" + base64.b64encode(onnx_other).decode("ascii"),
+                    },
+                },
+            )
+        )
+        assert up_noid["id"] == "pol_override_id"
+        await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "custom_cell", "policy": "pol_override_id"})
+        bundle_over = armd.client.get_sandbox_bundle()
+        assert bundle_over["policy_model_url"] == "/api/v1/sandbox/policies/pol_override_id/files/model.onnx"
+        assert armd.transport("GET", armd.url + bundle_over["policy_model_url"], None, {}, 5.0).body == onnx_other
+
+        await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "custom_cell", "policy": "pol_real_id"})
+        bundle_real = armd.client.get_sandbox_bundle()
+        assert bundle_real["policy_model_url"] == "/api/v1/sandbox/policies/pol_real_id/files/model.onnx"
+        assert armd.transport("GET", armd.url + bundle_real["policy_model_url"], None, {}, 5.0).body == onnx_bytes
+
+        # pack_dir ignores .hidden and __pycache__ when counting 64-file quota
+        cache_dir = scaffold_pack(allowed_root / "cache_ok", kind="scene", pack_id="cache_ok")
+        for idx in range(60):
+            (cache_dir / f"extra_{idx}.txt").write_text("ok", encoding="utf-8")
+        (cache_dir / "__pycache__").mkdir()
+        for idx in range(10):
+            (cache_dir / "__pycache__" / f"c_{idx}.pyc").write_bytes(b"pyc")
+            (cache_dir / f".dot_{idx}").write_text("hidden", encoding="utf-8")
+        up_cache = body(
+            await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(cache_dir)})
+        )
+        assert up_cache["id"] == "cache_ok"
+
+        up2 = body(
+            await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(dir_scene)})
+        )
+        assert up2["id"] == "dir_scene"
+
+        cat1 = body(await c.call_tool("sandbox_catalog", {}))
+        assert {s["id"] for s in cat1["scenes"]} >= {"custom_cell", "dir_scene"}
+
+        act = body(
+            await c.call_tool(
+                "activate_sandbox",
+                {
+                    "mode": "wasm",
+                    "scene": "custom_cell",
+                    "tool": "custom_tool",
+                    "policy": "pol_real_id",
+                    "seed": 7,
+                    "auto_start_policy": False,
+                },
+            )
+        )
+        assert act["mode"] == "wasm"
+        assert act["active_scene"] == "custom_cell"
+        assert act["active_tool"] == "custom_tool"
+        assert act["active_policy"] == "pol_real_id"
+        assert act["auto_start_policy"] is False
+
+        # Omitting auto_start_policy preserves False
+        act_keep = body(
+            await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "dir_scene", "seed": 9})
+        )
+        assert act_keep["auto_start_policy"] is False
+        assert armd.sandbox_auto_start_policy is False
+
+        st = body(await c.call_tool("sandbox_status", {}))
+        assert st["mode"] == "wasm"
+        assert st["active_scene"] == "dir_scene"
+        assert st["seed"] == 9
+
+        # Clearing active_policy succeeds when server honors null clear
+        act_clr = body(await c.call_tool("activate_sandbox", {"mode": "wasm", "policy": ""}))
+        assert act_clr["active_policy"] is None
+        assert armd.sandbox_active_policy is None
+
+        # Wire contract guard: when daemon lacks sandbox_policy_clear, client fails UNSUPPORTED
+        # WITHOUT mutating mode/scene/policy on armd
+        armd.sandbox_active_policy = "pol_real_id"
+        armd.sandbox_honors_policy_null_clear = False
+        un_clr = await c.call_tool(
+            "activate_sandbox", {"mode": "sim", "scene": "custom_cell", "policy": ""}
+        )
+        assert un_clr.is_error is True
+        assert body(un_clr)["code"] == "UNSUPPORTED"
+        assert armd.sandbox_mode == "wasm"
+        assert armd.sandbox_active_scene == "dir_scene"
+        assert armd.sandbox_active_policy == "pol_real_id"
+        armd.sandbox_honors_policy_null_clear = True
+
+        # Unknown scene / tool / policy returns SANDBOX_NOT_FOUND without mutating active state
+        for bad_act in (
+            {"mode": "sim", "scene": "no_such_scene"},
+            {"mode": "sim", "tool": "no_such_tool"},
+            {"mode": "sim", "policy": "no_such_policy"},
+        ):
+            missing_res = await c.call_tool("activate_sandbox", bad_act)
+            assert missing_res.is_error is True
+            assert body(missing_res)["code"] == "SANDBOX_NOT_FOUND"
+            assert armd.sandbox_mode == "wasm"
+            assert armd.sandbox_active_scene == "dir_scene"
+            assert armd.sandbox_active_tool == "custom_tool"
+            assert armd.sandbox_active_policy == "pol_real_id"
+
+        # Invalid seed & dotted id fail locally without hitting armd
+        for bad_seed in (-1, 2**64, True, "2", 1.0):
+            res = await c.call_tool("activate_sandbox", {"mode": "wasm", "seed": bad_seed})
+            assert res.is_error is True
+            assert armd.sandbox_seed == 9
+        res_bad_id = await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "bad.id"})
+        assert res_bad_id.is_error is True
+        assert body(res_bad_id)["code"] == "INVALID_ARGUMENT"
+
+        # Negative upload validation checks: compare full stored contents after EVERY rejected call
+        many_dir = scaffold_pack(allowed_root / "many_files", kind="scene", pack_id="many_files")
+        for idx in range(64):
+            (many_dir / f"extra_{idx}.txt").write_text("x", encoding="utf-8")
+
+        sym_dir = scaffold_pack(allowed_root / "sym_escape", kind="scene", pack_id="sym_escape")
+        outside_file = outside_root / "outside.txt"
+        outside_file.write_text("secret", encoding="utf-8")
+        (sym_dir / "leak.txt").symlink_to(outside_file)
+
+        valid_files = {"scene.json": json.dumps(inline_scene), "world.xml": inline_xml}
+        wire_oversize = base64.b64encode(b"\x01" * (13 * 1024 * 1024)).decode("ascii")
+        bad_calls = [
+            {"kind": "scene"},
+            {"kind": "scene", "pack_dir": str(dir_scene), "files": {"scene.json": "{}"}},
+            {"kind": "scene", "files": {**valid_files, "../evil.xml": "<mujoco/>"}},
+            {"kind": "scene", "files": {**valid_files, "world.xml\n": inline_xml}},
+            {"kind": "scene", "files": {**valid_files, "a/b/c/d/e/f/g/h/i.txt": "deep"}},
+            {"kind": "scene", "files": {**valid_files, "sub": "f", "sub/child.txt": "d"}},
+            {"kind": "scene", "files": {"scene.json": "[]", "world.xml": inline_xml}},
+            {"kind": "scene", "files": {"scene.json": json.dumps(inline_scene), "world.xml": "<mujoco><broken"}},
+            {"kind": "scene", "files": {"scene.json": json.dumps(inline_scene), "world.xml": "<mujoco><b/></mujoco>"}},
+            {
+                "kind": "scene",
+                "files": {
+                    "scene.json": json.dumps(inline_scene),
+                    "world.xml": "<mujoco><wrapper><worldbody/></wrapper></mujoco>",
+                },
+            },
+            {
+                "kind": "scene",
+                "files": {
+                    "scene.json": json.dumps(inline_scene),
+                    "world.xml": '<!DOCTYPE foo><mujoco><worldbody/></mujoco>',
+                },
+            },
+            {
+                "kind": "scene",
+                "files": {
+                    "scene.json": json.dumps(inline_scene),
+                    "world.xml": "<\x00!DOCTYPE foo><mujoco><worldbody/></mujoco>",
+                },
+            },
+            {
+                "kind": "tool",
+                "files": {
+                    "tool.json": json.dumps({"id": "bad_tool_xml", "name": "Bad Tool"}),
+                    "tool.xml": "<\x00!DOCTYPE foo><mujoco><worldbody/></mujoco>",
+                },
+            },
+            {
+                "kind": "scene",
+                "files": {
+                    "scene.json": json.dumps({**inline_scene, "world_xml": "./world.xml"}),
+                    "world.xml": inline_xml,
+                },
+            },
+            {"kind": "scene", "pack_id": "conflicting_id", "files": valid_files},
+            {"kind": "policy", "pack_id": "conflict_pol", "files": {
+                "policy.json": json.dumps(pol_manifest),
+                "model.onnx": "base64:" + base64.b64encode(onnx_bytes).decode("ascii"),
+            }},
+            {"kind": "scene", "files": {**valid_files, "big.bin": "base64:" + "A" * (23 * 1024 * 1024)}},
+            {"kind": "scene", "files": {**valid_files, "emoji.txt": "\U0001f600" * (5 * 1024 * 1024)}},
+            {"kind": "scene", "files": {**valid_files, "wire_big.bin": f"base64:{wire_oversize}"}},
+            {"kind": "scene", "pack_id": "bad.id", "pack_dir": str(dir_scene)},
+            {"kind": "scene", "pack_dir": str(many_dir)},
+            {"kind": "scene", "pack_dir": str(sym_dir)},
+        ]
+        if hasattr(os, "mkfifo"):
+            fifo_dir = scaffold_pack(allowed_root / "fifo_pack", kind="scene", pack_id="fifo_pack")
+            os.mkfifo(fifo_dir / "pipe.fifo")
+            bad_calls.append({"kind": "scene", "pack_dir": str(fifo_dir)})
+        for args in bad_calls:
+            store_key = {"scene": "scenes", "tool": "tools", "policy": "policies"}[args["kind"]]
+            meta_store = getattr(armd, f"sandbox_{store_key}")
+            snap_meta = {k: dict(v) for k, v in meta_store.items()}
+            snap_bytes = {k: dict(v) for k, v in armd.sandbox_stored_files[store_key].items()}
+            res = await c.call_tool("upload_sandbox_pack", args)
+            assert res.is_error is True
+            assert body(res)["code"] == "INVALID_ARGUMENT"
+            assert meta_store == snap_meta
+            assert armd.sandbox_stored_files[store_key] == snap_bytes
+
+        # Dotted ID rejected consistently at scaffold/manifest level too
+        from rebot_companion.scenes.spec import SceneManifest
+
+        with pytest.raises(ValueError):
+            scaffold_pack(allowed_root / "dotted_dir", kind="scene", pack_id="bad.id")
+        with pytest.raises(ValueError):
+            SceneManifest.from_dict({"id": "bad.id", "name": "Dotted"})
+
+        # Post-resolve intermediate symlink swap cannot read outside allowed root
+        from rebot_companion.mcp_server import ToolFail, _read_pack_dir_bounded
+
+        mid_link = allowed_root / "mid_link"
+        mid_link.symlink_to(outside_scene)
+        with pytest.raises(ToolFail) as sym_exc:
+            _read_pack_dir_bounded(allowed_root, ("mid_link",))
+        assert sym_exc.value.code == "INVALID_ARGUMENT"
+
+        # Unsupported endpoint returns UNSUPPORTED cleanly
+        armd.sandbox_supported = False
+        un = await c.call_tool("sandbox_catalog", {})
+        assert un.is_error is True
+        assert body(un)["code"] == "UNSUPPORTED"
+
+
+@pytest.mark.asyncio
+async def test_mcp_sandbox_upload_concurrency_cancel_and_stop_isolation(armd, make_ctrl):
+    entered_count = 0
+    count_lock = threading.Lock()
+    both_entered = threading.Event()
+    release_uploads = threading.Event()
+    stop_hold = threading.Event()
+    calls: list[str] = []
+    base_transport = armd.transport
+
+    def blocking_transport(method, url, body_bytes, headers, timeout):
+        nonlocal entered_count
+        calls.append(f"{method} {url}")
+        if method == "POST" and url.endswith("/api/v1/sandbox/scenes"):
+            with count_lock:
+                entered_count += 1
+                if entered_count >= 2:
+                    both_entered.set()
+            assert release_uploads.wait(timeout=5.0), "upload worker timed out waiting for test release"
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    from rebot.client import ArmdClient
+
+    blocked_client = ArmdClient(armd.url, transport=blocking_transport)
+    valid_inline = {
+        "kind": "scene",
+        "files": {
+            "scene.json": json.dumps({"id": "c1", "name": "C1", "world_xml": "world.xml"}),
+            "world.xml": '<mujoco><worldbody><body name="b"/></worldbody></mujoco>',
+        },
+    }
+
+    ctrl = Controller(
+        blocked_client,
+        make_ctrl(start=False).grabber,
+        DetectionClient(armd.url, transport=lambda *a, **k: Response(200, json={"detections": []})),
+        client_id="rebot-mcp",
+    )
+    ctrl.start()
+    try:
+        async with Client(build_server(ctrl)) as c:
+            results: dict[str, Any] = {}
+
+            async def do_upload(key: str):
+                results[key] = await c.call_tool("upload_sandbox_pack", valid_inline)
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(do_upload, "u1")
+                tg.start_soon(do_upload, "u2")
+                assert await anyio.to_thread.run_sync(lambda: both_entered.wait(timeout=5.0))
+
+                # 3rd concurrent upload fails immediately with BUSY and does NOT perform HTTP observation lookup
+                obs_before = sum(1 for item in calls if item.endswith("/api/v1/observation"))
+                r3 = await c.call_tool("upload_sandbox_pack", valid_inline)
+                assert r3.is_error is True
+                assert body(r3)["code"] == "BUSY"
+                obs_after = sum(1 for item in calls if item.endswith("/api/v1/observation"))
+                assert obs_after == obs_before
+
+                # Emergency stop is NOT starved behind blocked uploads OR 4 blocked ordinary stops
+                with armd.lock:
+                    armd.ack_delays["/api/v1/motion/stop"] = 0.0
+                orig_stop = ctrl.stop
+                stop_entered_count = 0
+                stop_count_lock = threading.Lock()
+                stops_all_blocked = threading.Event()
+
+                def blocked_stop():
+                    nonlocal stop_entered_count
+                    with stop_count_lock:
+                        stop_entered_count += 1
+                        if stop_entered_count >= 4:
+                            stops_all_blocked.set()
+                    assert stop_hold.wait(timeout=5.0), "stop worker timed out"
+                    return orig_stop()
+
+                ctrl.stop = blocked_stop  # type: ignore[method-assign]
+                async with anyio.create_task_group() as stop_tg:
+                    for _ in range(4):
+                        stop_tg.start_soon(c.call_tool, "stop", {})
+                    assert await anyio.to_thread.run_sync(lambda: stops_all_blocked.wait(timeout=5.0))
+                    epoch_before = armd.epoch
+                    estop_res = await c.call_tool("e_stop", {})
+                    assert estop_res.is_error is not True
+                    assert armd.state == "EStop"
+                    assert armd.epoch > epoch_before
+                    stop_hold.set()
+                ctrl.stop = orig_stop  # type: ignore[method-assign]
+
+                release_uploads.set()
+
+            assert results["u1"].is_error is not True
+            assert results["u2"].is_error is not True
+    finally:
+        ctrl.shutdown()
+
+    # Cancelling an in-flight upload keeps capacity reserved until its worker exits
+    cancel_call_seq = 0
+    cancel_seq_lock = threading.Lock()
+    cancel_entered = threading.Event()
+    cancel_release = threading.Event()
+    cancel_done = threading.Event()
+    second_entered = threading.Event()
+    second_release = threading.Event()
+
+    def cancel_transport(method, url, body_bytes, headers, timeout):
+        nonlocal cancel_call_seq
+        if method == "POST" and url.endswith("/api/v1/sandbox/scenes"):
+            with cancel_seq_lock:
+                cancel_call_seq += 1
+                seq = cancel_call_seq
+            if seq == 1:
+                cancel_entered.set()
+                try:
+                    assert cancel_release.wait(timeout=5.0), "cancel upload worker timed out"
+                finally:
+                    cancel_done.set()
+            elif seq == 2:
+                second_entered.set()
+                assert second_release.wait(timeout=5.0), "second upload worker timed out"
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    ctrl2 = Controller(
+        ArmdClient(armd.url, transport=cancel_transport),
+        make_ctrl(start=False).grabber,
+        DetectionClient(armd.url, transport=lambda *a, **k: Response(200, json={"detections": []})),
+        client_id="rebot-mcp",
+    )
+    async with Client(build_server(ctrl2)) as c2:
+        t1 = asyncio.create_task(c2.call_tool("upload_sandbox_pack", valid_inline))
+        assert await anyio.to_thread.run_sync(lambda: cancel_entered.wait(timeout=5.0))
+        t1.cancel()
+        with pytest.raises((asyncio.CancelledError, anyio.get_cancelled_exc_class())):
+            await t1
+        # Slot held by cancelled-but-still-running worker -> only 1 slot left (2nd enters, 3rd BUSY)
+        t2 = asyncio.create_task(c2.call_tool("upload_sandbox_pack", valid_inline))
+        assert await anyio.to_thread.run_sync(lambda: second_entered.wait(timeout=5.0))
+        r_busy = await c2.call_tool("upload_sandbox_pack", valid_inline)
+        assert r_busy.is_error is True
+        assert body(r_busy)["code"] == "BUSY"
+        cancel_release.set()
+        second_release.set()
+        assert await anyio.to_thread.run_sync(lambda: cancel_done.wait(timeout=5.0))
+        assert (await t2).is_error is not True
+
+    # Cancelled delayed activate_sandbox holds worker serialization so a newer activation isn't overwritten
+    scene_meta = {"name": "Scene", "world_xml": "world.xml", "robots": ["b601dm"]}
+    scene_xml = '<mujoco><worldbody><body name="b"/></worldbody></mujoco>'
+    armd.client.upload_sandbox_pack(
+        "scene",
+        {"scene.json": json.dumps({**scene_meta, "id": "scene_old"}), "world.xml": scene_xml},
+    )
+    armd.client.upload_sandbox_pack(
+        "scene",
+        {"scene.json": json.dumps({**scene_meta, "id": "scene_new"}), "world.xml": scene_xml},
+    )
+    act_entered = threading.Event()
+    act_release = threading.Event()
+    act_done = threading.Event()
+    act_lock = threading.Lock()
+    act_calls: list[str | None] = []
+
+    def act_transport(method, url, body_bytes, headers, timeout):
+        if method == "POST" and url.endswith("/api/v1/sandbox/activate"):
+            payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+            sc = payload.get("scene")
+            with act_lock:
+                act_calls.append(sc)
+                seq = len(act_calls)
+            if seq == 1:
+                act_entered.set()
+                try:
+                    assert act_release.wait(timeout=5.0), "cancelled activate worker timed out"
+                finally:
+                    act_done.set()
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    ctrl3 = Controller(
+        ArmdClient(armd.url, transport=act_transport),
+        make_ctrl(start=False).grabber,
+        DetectionClient(armd.url, transport=lambda *a, **k: Response(200, json={"detections": []})),
+        client_id="rebot-mcp",
+    )
+    async with Client(build_server(ctrl3)) as c3:
+        a1 = asyncio.create_task(c3.call_tool("activate_sandbox", {"mode": "wasm", "scene": "scene_old"}))
+        assert await anyio.to_thread.run_sync(lambda: act_entered.wait(timeout=5.0))
+        a1.cancel()
+        with pytest.raises((asyncio.CancelledError, anyio.get_cancelled_exc_class())):
+            await a1
+        a2 = asyncio.create_task(c3.call_tool("activate_sandbox", {"mode": "sim", "scene": "scene_new"}))
+        await asyncio.sleep(0.05)
+        assert act_calls == ["scene_old"]
+        act_release.set()
+        assert await anyio.to_thread.run_sync(lambda: act_done.wait(timeout=5.0))
+        r2 = await a2
+        assert r2.is_error is not True
+        assert act_calls == ["scene_old", "scene_new"]
+        assert armd.sandbox_mode == "sim"
+        assert armd.sandbox_active_scene == "scene_new"
+
+
+@pytest.mark.asyncio
+async def test_mcp_policy_upload_skips_ort_session_and_closed_session_preserves_error(armd, make_ctrl, monkeypatch):
+    from types import SimpleNamespace
+
+    from rebot.client import ArmConnectionError
+
+    def _boom_ort(*_a, **_kw):
+        raise AssertionError("onnxruntime.InferenceSession must not execute inside MCP process")
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=_boom_ort))
+    ctrl = make_ctrl(start=False)
+    pol_files = {
+        "policy.json": json.dumps(
+            {
+                "format": "rebot-onnx-policy/v1",
+                "id": "pol_no_ort",
+                "name": "pol_no_ort",
+                "version": "1.0.0",
+                "robot": "b601dm",
+                "model_file": "model.onnx",
+                "control_hz": 20,
+                "inputs": {"state": {"name": "observation.state", "shape": [1, 7], "dtype": "float32"}},
+                "outputs": {"action": {"name": "action", "shape": [1, 7], "dtype": "float32"}},
+            }
+        ),
+        "model.onnx": "base64:" + base64.b64encode(b"not-a-real-onnx-graph").decode("ascii"),
+    }
+    async with Client(build_server(ctrl)) as c:
+        res_ok = await c.call_tool("upload_sandbox_pack", {"kind": "policy", "files": pol_files})
+        assert res_ok.is_error is not True
+        assert armd.sandbox_stored_files["policies"]["pol_no_ort"]["model.onnx"] == b"not-a-real-onnx-graph"
+
+        # Closed ArmSession must not mask INVALID_ARGUMENT / PERMISSION_DENIED with ArmConnectionError
+        class _ClosedSession:
+            def latest_observation(self):
+                raise ArmConnectionError("session closed")
+
+        ctrl.session = _ClosedSession()  # type: ignore[assignment]
+        err_invalid = await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "bad.id"})
+        assert err_invalid.is_error is True
+        payload_inv = body(err_invalid)
+        assert payload_inv["code"] == "INVALID_ARGUMENT"
+        assert payload_inv.get("safety_state") is None
+
+        err_perm = await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": "/tmp/not-allowed"})
+        assert err_perm.is_error is True
+        payload_perm = body(err_perm)
+        assert payload_perm["code"] == "PERMISSION_DENIED"
+        assert payload_perm.get("safety_state") is None
+
+
+def test_mcp_cli_blank_root_and_client_sandbox_error_mapping():
+    from rebot._http import HttpResponse
+    from rebot.client import ArmdClient
+    from rebot.errors import ArmCommandRejected, UnsupportedError
+    from rebot_companion.mcp_server import main as mcp_main
+
+    with pytest.raises(SystemExit):
+        mcp_main(["--sandbox-pack-root", ""])
+
+    schema_caps = {"version": 9, "sandbox_policy_clear": True}
+    responses = iter([
+        Response(404, json={"error": "Not Found"}),  # /catalog JSON 404 -> UnsupportedError!
+        Response(404),  # /activate plain 404 -> UnsupportedError
+        Response(404, json={"error": "Not Found"}),  # /activate generic "Not Found" JSON 404 -> UnsupportedError!
+        Response(404, json={"code": "SCENE_NOT_FOUND"}),  # /activate code-only 404 preserves explicit code!
+        Response(404, json={"error": "Scene pack 'missing' not found"}),  # /activate JSON 404 -> SANDBOX_NOT_FOUND
+        Response(503, json={"code": "SIM_NOT_CONFIGURED", "error": "ARMD_SIM_URL not set"}),
+        Response(404, json={"error": "rebot-sim error: no such route", "sim_url": "http://127.0.0.1:9900"}),
+        Response(405, json={"error": "rebot-sim error: method disabled", "sim_url": "http://127.0.0.1:9900"}),
+        Response(429, json={"error": "err_429"}),
+        Response(413, json={"error": "err_413"}),
+        Response(422, json={"error": "err_422"}),
+        Response(504, json={"error": "err_504"}),
+        Response(302),
+        HttpResponse(200, b"<html>not json</html>"),
+        Response(200, json=[1, 2, 3]),
+        Response(200, json={"mode": "wasm", "active_policy": None}),
+        Response(200, json={"mode": "wasm", "active_policy": "retained_pol"}),
+        Response(200, json={"mode": "wasm"}),  # omits active_policy
+        Response(200, json={"mode": "wasm", "active_scene": "default"}),
+        Response(200, json={"id": "pol1"}),
+    ])
+    captured: list[tuple[str, str, bytes | None, float | None]] = []
+
+    def transport(method, url, body_bytes, headers, timeout):
+        if url.endswith("/api/v1/observation/schema"):
+            return Response(200, json={"dof": 7, "limits": [], "capabilities": schema_caps})
+        captured.append((method, url, body_bytes, timeout))
+        return next(responses)
+
+    client = ArmdClient("http://127.0.0.1:8765", transport=transport)
+
+    # JSON 404 on /catalog (no pack lookup) -> UnsupportedError
+    with pytest.raises(UnsupportedError):
+        client.get_sandbox_catalog()
+
+    # Plain 404 & generic "Not Found" JSON 404 on /activate -> UnsupportedError
+    for _ in range(2):
+        with pytest.raises(UnsupportedError):
+            client.activate_sandbox("wasm", scene="missing")
+
+    # Code-only 404 preserves explicit code
+    with pytest.raises(ArmCommandRejected) as code_only_exc:
+        client.activate_sandbox("wasm", scene="missing")
+    assert code_only_exc.value.code == "SCENE_NOT_FOUND"
+
+    # JSON error 404 on /activate -> SANDBOX_NOT_FOUND
+    with pytest.raises(ArmCommandRejected) as not_found_exc:
+        client.activate_sandbox("wasm", scene="missing")
+    assert not_found_exc.value.code == "SANDBOX_NOT_FOUND"
+
+    # SIM_NOT_CONFIGURED and upstream sim_url 404/405 are preserved accurately
+    with pytest.raises(ArmCommandRejected) as sim_cfg_exc:
+        client.activate_sandbox("sim", scene="default")
+    assert sim_cfg_exc.value.code == "SIM_NOT_CONFIGURED"
+
+    for _ in range(2):
+        with pytest.raises(ArmCommandRejected) as up_exc:
+            client.activate_sandbox("sim", scene="default")
+        assert up_exc.value.code == "SIM_UPSTREAM_ERROR"
+
+    for expected_code in ("SANDBOX_BUSY", "SANDBOX_TOO_LARGE", "INVALID_SANDBOX_PACK", "SIM_TIMEOUT"):
+        with pytest.raises(ArmCommandRejected) as exc_info:
+            client.get_sandbox_state()
+        assert exc_info.value.code == expected_code
+        assert captured[-1][3] == 15.0  # timeout covers armd's 10s sim wait
+
+    # Non-2xx redirect, malformed JSON, and non-dict 2xx JSON -> INVALID_RESPONSE (never silent {})
+    for _ in range(3):
+        with pytest.raises(ArmCommandRejected) as inv_exc:
+            client.upload_sandbox_pack("scene", {"scene.json": "{}"})
+        assert inv_exc.value.code == "INVALID_RESPONSE"
+
+    # policy="" when capability absent -> fails BEFORE POST (no mutation!)
+    schema_caps = {"version": 9}
+    post_count_before = len(captured)
+    with pytest.raises(UnsupportedError):
+        client.activate_sandbox("sim", scene="other", policy="")
+    assert len(captured) == post_count_before
+
+    # policy="" sends explicit null and succeeds when server clears active_policy
+    schema_caps = {"version": 9, "sandbox_policy_clear": True}
+    client.activate_sandbox("wasm", policy="")
+    sent_payload = json.loads(captured[-1][2].decode("utf-8"))
+    assert "policy" in sent_payload and sent_payload["policy"] is None
+    assert "auto_start_policy" not in sent_payload
+
+    # When armd retains policy OR omits active_policy -> UnsupportedError
+    for _ in range(2):
+        with pytest.raises(UnsupportedError):
+            client.activate_sandbox("wasm", policy="")
+
+    # Out-of-range seed -> ValueError locally
+    with pytest.raises(ValueError):
+        client.activate_sandbox("wasm", seed=2**64)
+
+    # Normal activation without auto_start_policy omits auto_start_policy
+    client.activate_sandbox("wasm", scene="default")
+    sent_default = json.loads(captured[-1][2].decode("utf-8"))
+    assert "auto_start_policy" not in sent_default
+
+    # SDK upload_sandbox_pack wraps strings in explicit base64 wire objects
+    client.upload_sandbox_pack("policy", {"policy.json": "{}", "sidecar.txt": "YWJjZGVm"})
+    sent_up = json.loads(captured[-1][2].decode("utf-8"))
+    assert sent_up["files"]["sidecar.txt"]["encoding"] == "base64"
+    assert base64.b64decode(sent_up["files"]["sidecar.txt"]["data"]) == b"YWJjZGVm"

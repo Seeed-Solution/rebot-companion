@@ -41,6 +41,9 @@ High-level actions follow the contract in rebot-armd
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import pathlib
 import threading
@@ -52,6 +55,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from rebot import Arm
+from rebot._http import HttpResponse
 from rebot.client import ArmdClient
 
 DOF = 7
@@ -138,6 +142,25 @@ class FakeArmd:
         self.collision_next_actions = 0  # trip halfway through each of the next N actions (resume after 0.2 s)
         self.trigger_bodies: list = []
         self.ack_delays: dict[str, float] = {}  # command path -> seconds the ack is held (persisted commands)
+        # sandbox (/api/v1/sandbox/*)
+        self.sandbox_supported = True
+        self.sandbox_mode = "none"
+        self.sandbox_active_scene = "default"
+        self.sandbox_active_tool = "default"
+        self.sandbox_active_policy: str | None = None
+        self.sandbox_auto_start_policy = False
+        self.sandbox_honors_policy_null_clear = True
+        self.sandbox_seed = 42
+        self.sandbox_reset_seq = 0
+        self.sandbox_io_seq = 0
+        self.sandbox_scenes: dict[str, dict] = {}
+        self.sandbox_tools: dict[str, dict] = {}
+        self.sandbox_policies: dict[str, dict] = {}
+        self.sandbox_stored_files: dict[str, dict[str, dict[str, bytes]]] = {
+            "scenes": {},
+            "tools": {},
+            "policies": {},
+        }
         self._stop = threading.Event()
         self._next_conn = 1
 
@@ -237,6 +260,8 @@ class FakeArmd:
             caps.update(speed_cap=False, residual_torques=True, tick_stats=False)
         if self.grasp_tasks_cap:
             caps["grasp_tasks"] = True
+        if self.sandbox_supported and self.sandbox_honors_policy_null_clear:
+            caps["sandbox_policy_clear"] = True
         return caps
 
     def trigger_fault(self, reason: str) -> None:
@@ -896,9 +921,218 @@ class FakeArmd:
             if method == "POST" and path == "/api/v1/safety/e_stop":
                 self.do_estop()
                 return Response(200, json={"safety_state": self.state, "epoch_id": self.epoch})
+            if path.startswith("/api/v1/sandbox/"):
+                return self._handle_sandbox_rest(method, path, request.content)
             if method == "POST":
                 code = "LEASE_ACTIVE" if self.lease else "LEASE_REQUIRED"
                 return Response(409, json={"error": code, "code": code, "message": "Use the WebSocket lease"})
+        return Response(404)
+
+    def _handle_sandbox_rest(self, method: str, path: str, content: bytes) -> Response:
+        if not self.sandbox_supported:
+            return Response(404)
+        if method == "GET" and path == "/api/v1/sandbox/catalog":
+            return Response(
+                200,
+                json={
+                    "mode": self.sandbox_mode,
+                    "active_scene": self.sandbox_active_scene,
+                    "active_tool": self.sandbox_active_tool,
+                    "active_policy": self.sandbox_active_policy,
+                    "wasm_runtime_ready": True,
+                    "builtin_scenes": ["default", "coffee_kiosk", "pcb_suction"],
+                    "builtin_tools": ["default", "wide_cup_gripper", "suction", "screwdriver"],
+                    "scenes": list(self.sandbox_scenes.values()),
+                    "tools": list(self.sandbox_tools.values()),
+                    "policies": list(self.sandbox_policies.values()),
+                },
+            )
+        if method == "GET" and path == "/api/v1/sandbox/state":
+            return Response(
+                200,
+                json={
+                    "mode": self.sandbox_mode,
+                    "active_scene": self.sandbox_active_scene,
+                    "active_tool": self.sandbox_active_tool,
+                    "active_policy": self.sandbox_active_policy,
+                    "seed": self.sandbox_seed,
+                    "reset_seq": self.sandbox_reset_seq,
+                    "io_seq": self.sandbox_io_seq,
+                    "desired_io": {},
+                    "telemetry": None,
+                    "updated_at_ms": 1,
+                },
+            )
+        if method == "GET" and path == "/api/v1/sandbox/bundle":
+            pol_meta = (
+                self.sandbox_policies.get(self.sandbox_active_policy)
+                if self.sandbox_active_policy
+                else None
+            )
+            pol_url = (
+                f"/api/v1/sandbox/policies/{pol_meta['id']}/files/{pol_meta.get('model_file', 'model.onnx')}"
+                if pol_meta
+                else None
+            )
+            return Response(
+                200,
+                json={
+                    "mode": self.sandbox_mode,
+                    "active_scene": self.sandbox_active_scene,
+                    "active_tool": self.sandbox_active_tool,
+                    "active_policy": self.sandbox_active_policy,
+                    "auto_start_policy": self.sandbox_auto_start_policy,
+                    "seed": self.sandbox_seed,
+                    "reset_seq": self.sandbox_reset_seq,
+                    "io_seq": self.sandbox_io_seq,
+                    "composed_xml": "<mujoco/>",
+                    "scene_manifest": self.sandbox_scenes.get(self.sandbox_active_scene),
+                    "tool_manifest": self.sandbox_tools.get(self.sandbox_active_tool),
+                    "policy_manifest": pol_meta,
+                    "policy_model_url": pol_url,
+                    "desired_io": {},
+                },
+            )
+        if method == "GET":
+            parts = path.removeprefix("/api/v1/sandbox/").split("/", 3)
+            if len(parts) == 4 and parts[0] in ("scenes", "tools", "policies") and parts[2] == "files":
+                kind_key, pack_key, rel_key = parts[0], parts[1], parts[3]
+                fmap = self.sandbox_stored_files[kind_key].get(pack_key)
+                if fmap is not None and rel_key in fmap:
+                    return HttpResponse(200, fmap[rel_key])
+                return Response(404, json={"error": f"File {rel_key!r} not found in {kind_key}/{pack_key}"})
+        if method == "POST" and path in ("/api/v1/sandbox/scenes", "/api/v1/sandbox/tools", "/api/v1/sandbox/policies"):
+            body = json.loads(content) if content else {}
+            files = body.get("files") if isinstance(body, dict) else None
+            if not isinstance(files, dict) or not files:
+                return Response(400, json={"error": "files map is required"})
+            kind = path.rsplit("/", 1)[-1]
+            manifest_file = {"scenes": "scene.json", "tools": "tool.json", "policies": "policy.json"}[kind]
+            marked_base64_only = kind != "policies"
+            decoded_map: dict[str, bytes] = {}
+            for rel, val in files.items():
+                if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel or ".." in rel.split("/"):
+                    return Response(400, json={"error": f"Invalid path {rel}"})
+                if isinstance(val, dict):
+                    enc = str(val.get("encoding") or "utf8").lower()
+                    data_str = str(val.get("data") or "")
+                    if enc == "base64":
+                        try:
+                            decoded_map[rel] = base64.b64decode(data_str.strip(), validate=True)
+                        except (binascii.Error, ValueError) as exc:
+                            return Response(400, json={"error": f"Invalid base64 on {rel}: {exc}"})
+                    else:
+                        decoded_map[rel] = data_str.encode("utf-8")
+                elif isinstance(val, str):
+                    if marked_base64_only:
+                        if val.startswith("base64:") or ";base64," in val:
+                            b64 = val[len("base64:") :] if val.startswith("base64:") else val.split(";base64,", 1)[1]
+                            try:
+                                decoded_map[rel] = base64.b64decode(b64.strip(), validate=True)
+                            except (binascii.Error, ValueError) as exc:
+                                return Response(400, json={"error": f"Invalid base64 on {rel}: {exc}"})
+                        else:
+                            decoded_map[rel] = val.encode("utf-8")
+                    else:
+                        try:
+                            decoded_map[rel] = base64.b64decode(val.strip(), validate=True)
+                        except (binascii.Error, ValueError):
+                            decoded_map[rel] = val.encode("utf-8")
+                else:
+                    return Response(400, json={"error": f"Unsupported file format on {rel}"})
+
+            if manifest_file not in decoded_map:
+                return Response(400, json={"error": f"Missing {manifest_file}"})
+            try:
+                meta = json.loads(decoded_map[manifest_file].decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return Response(400, json={"error": f"invalid {manifest_file}"})
+            if not isinstance(meta, dict):
+                return Response(400, json={"error": f"invalid {manifest_file}"})
+            if kind == "policies":
+                pid = str(body.get("id") or meta.get("id") or meta.get("name") or "").strip()
+            else:
+                pid = str(body.get("id") or meta.get("id") or "").strip()
+            if not pid:
+                return Response(400, json={"error": "missing pack id"})
+            reserved = {
+                "scenes": {"default", "coffee_kiosk", "pcb_suction"},
+                "tools": {"default", "wide_cup_gripper", "suction", "screwdriver"},
+                "policies": set(),
+            }[kind]
+            if pid in reserved:
+                return Response(400, json={"error": f"Cannot overwrite reserved builtin {kind[:-1]} '{pid}'"})
+            disk_id = str(meta.get("id") or (meta.get("name") if kind == "policies" else "") or pid).strip()
+            entry = {
+                **meta,
+                "id": disk_id,
+                "name": meta.get("name") or pid,
+                "builtin": False,
+                "files": sorted(decoded_map),
+            }
+            store = {
+                "scenes": self.sandbox_scenes,
+                "tools": self.sandbox_tools,
+                "policies": self.sandbox_policies,
+            }[kind]
+            store[pid] = entry
+            self.sandbox_stored_files[kind][pid] = decoded_map
+            digest = hashlib.sha256(
+                b"".join(k.encode("utf-8") + b"\x00" + decoded_map[k] for k in sorted(decoded_map))
+            ).hexdigest()
+            return Response(
+                200,
+                json={"id": pid, "sha256": digest, "manifest": {**meta, "id": pid}, "files": sorted(decoded_map)},
+            )
+        if method == "POST" and path == "/api/v1/sandbox/activate":
+            body = json.loads(content) if content else {}
+            mode = body.get("mode")
+            if mode not in ("none", "wasm", "sim"):
+                return Response(400, json={"error": f"invalid mode {mode!r}"})
+            scene_id = str(body["scene"]) if body.get("scene") is not None else self.sandbox_active_scene
+            if (
+                scene_id not in ("default", "coffee_kiosk", "pcb_suction")
+                and scene_id not in self.sandbox_scenes
+            ):
+                return Response(404, json={"error": f"Scene pack '{scene_id}' not found"})
+            tool_id = str(body["tool"]) if body.get("tool") is not None else self.sandbox_active_tool
+            if (
+                tool_id not in ("default", "wide_cup_gripper", "suction", "screwdriver")
+                and tool_id not in self.sandbox_tools
+            ):
+                return Response(404, json={"error": f"Tool pack '{tool_id}' not found"})
+
+            if "policy" in body:
+                raw_pol = body["policy"]
+                if raw_pol is None:
+                    next_policy = None if self.sandbox_honors_policy_null_clear else self.sandbox_active_policy
+                else:
+                    pol_id = str(raw_pol)
+                    if pol_id not in self.sandbox_policies:
+                        return Response(404, json={"error": f"Policy pack '{pol_id}' not found"})
+                    next_policy = pol_id
+            else:
+                next_policy = self.sandbox_active_policy
+
+            self.sandbox_mode = mode
+            self.sandbox_active_scene = scene_id
+            self.sandbox_active_tool = tool_id
+            self.sandbox_active_policy = next_policy
+            if body.get("seed") is not None:
+                self.sandbox_seed = int(body["seed"])
+            if body.get("auto_start_policy") is not None:
+                self.sandbox_auto_start_policy = bool(body["auto_start_policy"])
+            return Response(
+                200,
+                json={
+                    "ok": True,
+                    "mode": self.sandbox_mode,
+                    "active_scene": self.sandbox_active_scene,
+                    "active_tool": self.sandbox_active_tool,
+                    "active_policy": self.sandbox_active_policy,
+                    "auto_start_policy": self.sandbox_auto_start_policy,
+                },
+            )
         return Response(404)
 
     def stop(self) -> None:

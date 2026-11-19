@@ -26,24 +26,36 @@ Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import errno
 import functools
 import json
 import logging
 import math
+import os
 import re
+import stat
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import anyio
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import CallToolResult, TextContent
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from scipy.spatial.transform import Rotation
 
 from rebot.client import (
+    SANDBOX_MAX_FILES,
+    SANDBOX_MAX_TOTAL_BYTES,
+    SANDBOX_MAX_WIRE_BYTES,
+    SANDBOX_PACK_ID_RE,
     ActionFailed,
     ActionResult,
     ArmCommandRejected,
@@ -55,6 +67,8 @@ from rebot.client import (
     LeaseError,
     MotionTimeout,
     ObservationSchema,
+    check_sandbox_path_tree_conflicts,
+    validate_sandbox_rel_path,
 )
 from rebot.detection import (
     DEFAULT_TRIGGER_PIPELINES,
@@ -65,6 +79,12 @@ from rebot.detection import (
 from rebot.errors import UnsupportedError
 
 from . import calibration, kinematics, units
+from .onnx_policy import validate_policy_dir
+from .scenes.spec import (
+    list_builtin_packs,
+    validate_scene_dir,
+    validate_tool_dir,
+)
 from .snapshot import (
     CameraUnavailable,
     SnapshotError,
@@ -130,7 +150,9 @@ set_keepout change the device's saved configuration, so use them only when the u
 recover clears only faults armd marks recoverable; a COLLISION fault is never cleared by recover.
 The collision guard (collision_guard_status, set_collision_guard) is off by default and its thresholds
 are uncalibrated placeholders. set_collision_guard changes the device's saved configuration, so use it
-only when the user asks."""
+only when the user asks.
+Virtual sandbox tools (sandbox_catalog, sandbox_status, upload_sandbox_pack, activate_sandbox) list, upload,
+and activate simulation scene/tool/policy packs on armd without moving a physical arm."""
 
 
 def build_instructions(allow_clear_fault: bool, allow_preempt: bool) -> str:
@@ -305,12 +327,16 @@ class Controller:
         detector: DetectionClient,
         client_id: str = "rebot-mcp",
         auto_lease: bool = True,
+        sandbox_pack_roots: tuple[Path | str, ...] = (),
     ) -> None:
         self.client = client
         self.grabber = grabber
         self.detector = detector
         self.client_id = client_id
         self.auto_lease = auto_lease
+        self._sandbox_pack_roots: tuple[Path, ...] = tuple(
+            Path(r).expanduser().resolve() for r in sandbox_pack_roots if str(r).strip()
+        )
         self.session: ArmSession | None = None
         self.released = False  # release_control was called: no automatic re-acquire
         self._lock = threading.RLock()
@@ -506,11 +532,20 @@ class Controller:
                 return obs
         return self.client.get_observation()
 
+    def cached_safety_state(self) -> str | None:
+        s = self.session
+        if s is None:
+            return None
+        try:
+            obs = s.latest_observation()
+        except ArmConnectionError:
+            return None
+        return obs.safety_state if obs is not None else None
+
     def safety_state(self) -> str | None:
         try:
-            s = self.session
-            obs = s.latest_observation() if s is not None else None
-            return obs.safety_state if obs is not None else self.client.get_observation().safety_state
+            cached = self.cached_safety_state()
+            return cached if cached is not None else self.client.get_observation().safety_state
         except Exception:
             return None
 
@@ -908,6 +943,407 @@ class Controller:
             out["timeout"] = True
         return out
 
+    # ---- sandbox tools (lease-free) ----------------------------------------
+
+    def sandbox_catalog(self) -> dict:
+        out = dict(self.client.get_sandbox_catalog())
+        out["builtin_local"] = list_builtin_packs()
+        return out
+
+    def sandbox_status(self) -> dict:
+        return self.client.get_sandbox_state()
+
+    def upload_sandbox_pack(
+        self,
+        kind: str,
+        pack_dir: str | None = None,
+        pack_id: str | None = None,
+        files: dict[str, str] | None = None,
+    ) -> dict:
+        if kind not in ("scene", "tool", "policy"):
+            raise ToolFail("INVALID_ARGUMENT", f"unsupported pack kind {kind!r}; expected scene, tool, or policy")
+        has_dir = pack_dir is not None and bool(str(pack_dir).strip())
+        has_files = files is not None
+        if has_dir == has_files:
+            raise ToolFail("INVALID_ARGUMENT", "provide exactly one of pack_dir or files")
+        resolved_override = _validate_pack_id_opt(pack_id)
+        if has_dir:
+            if not self._sandbox_pack_roots:
+                raise ToolFail(
+                    "PERMISSION_DENIED",
+                    "pack_dir uploads require configuring --sandbox-pack-root "
+                    "(or REBOT_MCP_PACK_ROOTS); use inline files= instead",
+                )
+            try:
+                root = Path(str(pack_dir)).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ToolFail("INVALID_ARGUMENT", f"invalid pack_dir: {exc}") from None
+            matched_root: Path | None = None
+            for allowed in self._sandbox_pack_roots:
+                if root == allowed or allowed in root.parents:
+                    matched_root = allowed
+                    break
+            if matched_root is None:
+                raise ToolFail(
+                    "PERMISSION_DENIED",
+                    f"pack_dir {root} is outside configured sandbox pack roots",
+                )
+            rel_parts = root.relative_to(matched_root).parts
+            decoded = _read_pack_dir_bounded(matched_root, rel_parts)
+        else:
+            decoded = _decode_inline_pack_files(files or {})
+        wire_files, effective_override = _validate_and_encode_pack(kind, decoded, resolved_override)
+        return self.client.upload_sandbox_pack(kind, wire_files, pack_id=effective_override)
+
+    def activate_sandbox(
+        self,
+        mode: str,
+        scene: str | None = None,
+        tool: str | None = None,
+        policy: str | None = None,
+        seed: int | None = None,
+        auto_start_policy: bool | None = None,
+    ) -> dict:
+        if mode not in ("none", "wasm", "sim"):
+            raise ToolFail("INVALID_ARGUMENT", f"unsupported sandbox mode {mode!r}; expected none, wasm, or sim")
+        if seed is not None:
+            if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > _SANDBOX_MAX_U64:
+                raise ToolFail("INVALID_ARGUMENT", f"seed must be an unsigned 64-bit integer, got {seed!r}")
+        policy_arg = "" if policy == "" else _validate_pack_id_opt(policy)
+        return self.client.activate_sandbox(
+            mode,
+            scene=_validate_pack_id_opt(scene),
+            tool=_validate_pack_id_opt(tool),
+            policy=policy_arg,
+            seed=seed,
+            auto_start_policy=auto_start_policy,
+        )
+
+
+_SANDBOX_MAX_FILES = SANDBOX_MAX_FILES
+_SANDBOX_MAX_VISITED_ENTRIES = 512
+_SANDBOX_MAX_TOTAL_BYTES = SANDBOX_MAX_TOTAL_BYTES
+_SANDBOX_MAX_WIRE_BYTES = SANDBOX_MAX_WIRE_BYTES
+_SANDBOX_MAX_DATA_URI_HEADER = 256
+_SANDBOX_MAX_U64 = (1 << 64) - 1
+_ARMD_PACK_ID_RE = SANDBOX_PACK_ID_RE
+
+
+def _validate_rel_path(rel_raw: Any) -> str:
+    try:
+        return validate_sandbox_rel_path(rel_raw)
+    except ValueError as exc:
+        raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+
+
+def _check_path_tree_conflicts(paths: Iterable[str]) -> None:
+    try:
+        check_sandbox_path_tree_conflicts(paths)
+    except ValueError as exc:
+        raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+
+
+def _read_pack_dir_bounded(allowed_root: Path, rel_parts: tuple[str, ...]) -> dict[str, bytes]:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    out: dict[str, bytes] = {}
+    total_bytes = 0
+    visited_entries = 0
+
+    def walk_fd(dir_fd: int, prefix: str) -> None:
+        nonlocal total_bytes, visited_entries
+        entries: list[str] = []
+        try:
+            with os.scandir(dir_fd) as it:
+                for de in it:
+                    visited_entries += 1
+                    if visited_entries > _SANDBOX_MAX_VISITED_ENTRIES:
+                        raise ToolFail(
+                            "INVALID_ARGUMENT",
+                            f"pack_dir exceeds {_SANDBOX_MAX_VISITED_ENTRIES} scanned entries",
+                        )
+                    if de.name.startswith(".") or de.name == "__pycache__":
+                        continue
+                    entries.append(de.name)
+        except OSError as exc:
+            raise ToolFail("INVALID_ARGUMENT", f"cannot list pack directory: {exc}") from None
+
+        for entry in sorted(entries):
+            rel = f"{prefix}/{entry}" if prefix else entry
+            _validate_rel_path(rel)
+            try:
+                st = os.lstat(entry, dir_fd=dir_fd)
+            except OSError as exc:
+                raise ToolFail("INVALID_ARGUMENT", f"cannot stat {rel!r}: {exc}") from None
+            if stat.S_ISLNK(st.st_mode):
+                raise ToolFail("INVALID_ARGUMENT", f"pack_dir contains disallowed symlink {rel!r}")
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    sub_fd = os.open(entry, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ToolFail("INVALID_ARGUMENT", f"pack_dir contains disallowed symlink {rel!r}") from None
+                    raise ToolFail("INVALID_ARGUMENT", f"cannot open directory {rel!r}: {exc}") from None
+                try:
+                    walk_fd(sub_fd, rel)
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if len(out) >= _SANDBOX_MAX_FILES:
+                    raise ToolFail("INVALID_ARGUMENT", f"pack_dir exceeds {_SANDBOX_MAX_FILES} file limit")
+                remaining = _SANDBOX_MAX_TOTAL_BYTES - total_bytes
+                try:
+                    ffd = os.open(entry, file_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ToolFail("INVALID_ARGUMENT", f"pack_dir contains disallowed symlink {rel!r}") from None
+                    raise ToolFail("INVALID_ARGUMENT", f"cannot open file {rel!r}: {exc}") from None
+                try:
+                    fst = os.fstat(ffd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise ToolFail("INVALID_ARGUMENT", f"non-regular file {rel!r}")
+                    if fst.st_size > remaining:
+                        raise ToolFail(
+                            "INVALID_ARGUMENT",
+                            f"pack_dir exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit",
+                        )
+                    chunks: list[bytes] = []
+                    read_total = 0
+                    while True:
+                        chunk = os.read(ffd, min(65536, remaining - read_total + 1))
+                        if not chunk:
+                            break
+                        read_total += len(chunk)
+                        if read_total > remaining:
+                            raise ToolFail(
+                                "INVALID_ARGUMENT",
+                                f"pack_dir exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit",
+                            )
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                finally:
+                    os.close(ffd)
+                total_bytes += len(data)
+                out[rel] = data
+            else:
+                raise ToolFail("INVALID_ARGUMENT", f"pack_dir contains disallowed special file {rel!r}")
+
+    try:
+        cur_fd = os.open(allowed_root, dir_flags)
+    except OSError as exc:
+        raise ToolFail("INVALID_ARGUMENT", f"cannot open allowed root {allowed_root}: {exc}") from None
+    try:
+        for idx, part in enumerate(rel_parts):
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                traversed = "/".join(rel_parts[: idx + 1])
+                if exc.errno == errno.ELOOP:
+                    raise ToolFail(
+                        "INVALID_ARGUMENT", f"pack_dir traverses disallowed symlink {traversed!r}"
+                    ) from None
+                raise ToolFail("INVALID_ARGUMENT", f"cannot open pack_dir {traversed!r}: {exc}") from None
+            os.close(cur_fd)
+            cur_fd = next_fd
+        walk_fd(cur_fd, "")
+    finally:
+        os.close(cur_fd)
+
+    if not out:
+        raise ToolFail("INVALID_ARGUMENT", f"pack_dir contains no eligible files: {allowed_root.joinpath(*rel_parts)}")
+    return out
+
+
+def _validate_pack_id_opt(raw_id: str | None) -> str | None:
+    if raw_id is None:
+        return None
+    if not isinstance(raw_id, str) or not raw_id or not _ARMD_PACK_ID_RE.fullmatch(raw_id):
+        raise ToolFail("INVALID_ARGUMENT", f"invalid pack id {raw_id!r}; expected {_ARMD_PACK_ID_RE.pattern}")
+    return raw_id
+
+
+def _validate_sandbox_dir(kind: str, root: Path) -> str:
+    if kind == "scene":
+        return validate_scene_dir(root).id
+    if kind == "tool":
+        return validate_tool_dir(root).id
+    if kind == "policy":
+        return validate_policy_dir(root, check_runtime=False).name
+    raise ValueError(f"Unsupported pack kind {kind!r}")
+
+
+def _decode_inline_file_bytes(rel_path: str, raw_value: Any, remaining_bytes: int) -> bytes:
+    if not isinstance(raw_value, str):
+        raise ToolFail("INVALID_ARGUMENT", f"files[{rel_path!r}] must be a string")
+    max_b64_compact = ((remaining_bytes + 2) // 3) * 4 if remaining_bytes > 0 else 0
+    max_b64_raw = max_b64_compact + (remaining_bytes // 24) + 256
+    b64_offset: int | None = None
+    if raw_value.startswith("base64:"):
+        b64_offset = len("base64:")
+    elif raw_value.startswith("data:"):
+        marker_idx = raw_value.find(";base64,", 0, _SANDBOX_MAX_DATA_URI_HEADER + 8)
+        if marker_idx >= 0:
+            b64_offset = marker_idx + len(";base64,")
+        elif ";base64," in raw_value[:4096]:
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"files[{rel_path!r}] data URI header exceeds {_SANDBOX_MAX_DATA_URI_HEADER} chars",
+            )
+    if b64_offset is None:
+        if len(raw_value) > remaining_bytes:
+            raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+        if raw_value.isascii():
+            return raw_value.encode("ascii")
+        buf = bytearray()
+        chunk_chars = 65536
+        for start in range(0, len(raw_value), chunk_chars):
+            encoded_chunk = raw_value[start : start + chunk_chars].encode("utf-8")
+            if len(buf) + len(encoded_chunk) > remaining_bytes:
+                raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+            buf.extend(encoded_chunk)
+        return bytes(buf)
+
+    if len(raw_value) - b64_offset > max_b64_raw:
+        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+    compact = raw_value[b64_offset:].strip()
+    if len(compact) > max_b64_compact:
+        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+    try:
+        decoded_bytes = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ToolFail("INVALID_ARGUMENT", f"files[{rel_path!r}] has invalid base64 payload: {exc}") from None
+    if len(decoded_bytes) > remaining_bytes:
+        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+    return decoded_bytes
+
+
+def _decode_inline_pack_files(files: dict[str, Any]) -> dict[str, bytes]:
+    if not isinstance(files, dict) or not (1 <= len(files) <= _SANDBOX_MAX_FILES):
+        raise ToolFail("INVALID_ARGUMENT", f"files must be a non-empty map with at most {_SANDBOX_MAX_FILES} entries")
+    remaining = _SANDBOX_MAX_TOTAL_BYTES
+    decoded: dict[str, bytes] = {}
+    for rel_raw, raw_val in files.items():
+        rel = _validate_rel_path(rel_raw)
+        if rel in decoded:
+            raise ToolFail("INVALID_ARGUMENT", f"duplicate file path {rel!r}")
+        raw_bytes = _decode_inline_file_bytes(rel, raw_val, remaining)
+        remaining -= len(raw_bytes)
+        decoded[rel] = raw_bytes
+    return decoded
+
+
+def _validate_and_encode_pack(
+    kind: str, decoded: dict[str, bytes], pack_id: str | None
+) -> tuple[dict[str, dict[str, str]], str | None]:
+    _check_path_tree_conflicts(decoded.keys())
+    manifest_name = {"scene": "scene.json", "tool": "tool.json", "policy": "policy.json"}[kind]
+    if manifest_name not in decoded:
+        raise ToolFail("INVALID_ARGUMENT", f"Missing {manifest_name}")
+    try:
+        meta = json.loads(decoded[manifest_name].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, OverflowError, MemoryError) as exc:
+        raise ToolFail("INVALID_ARGUMENT", f"invalid {manifest_name}: {exc}") from None
+    if not isinstance(meta, dict):
+        raise ToolFail("INVALID_ARGUMENT", f"{manifest_name} must be a JSON object")
+
+    raw_manifest_id = meta.get("id")
+    if raw_manifest_id is not None:
+        if not isinstance(raw_manifest_id, str) or (
+            raw_manifest_id != "" and not _ARMD_PACK_ID_RE.fullmatch(raw_manifest_id)
+        ):
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"invalid {kind} pack id {raw_manifest_id!r}; expected {_ARMD_PACK_ID_RE.pattern}",
+            )
+        manifest_id = raw_manifest_id
+    else:
+        manifest_id = ""
+
+    if pack_id is not None:
+        if manifest_id and manifest_id != pack_id:
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"pack_id {pack_id!r} conflicts with {manifest_name} id {manifest_id!r}",
+            )
+        if not manifest_id:
+            meta = {**meta, "id": pack_id}
+            decoded[manifest_name] = json.dumps(meta).encode("utf-8")
+        eff_id = pack_id
+    elif kind == "policy":
+        raw_name = meta.get("name")
+        if manifest_id:
+            eff_id = manifest_id
+        elif isinstance(raw_name, str) and _ARMD_PACK_ID_RE.fullmatch(raw_name):
+            eff_id = raw_name
+            meta = {**meta, "id": eff_id}
+            decoded[manifest_name] = json.dumps(meta).encode("utf-8")
+        else:
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"invalid policy pack id {raw_name!r}; expected {_ARMD_PACK_ID_RE.pattern}",
+            )
+    else:
+        if not manifest_id:
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"invalid {kind} pack id {manifest_id!r}; expected {_ARMD_PACK_ID_RE.pattern}",
+            )
+        eff_id = manifest_id
+
+    if kind == "scene":
+        world_key = meta.get("world_xml", "world.xml")
+        if not isinstance(world_key, str) or world_key not in decoded:
+            raise ToolFail("INVALID_ARGUMENT", f"missing referenced world_xml file {world_key!r}")
+    elif kind == "tool":
+        tool_key = meta.get("tool_xml", "tool.xml")
+        if not isinstance(tool_key, str) or tool_key not in decoded:
+            raise ToolFail("INVALID_ARGUMENT", f"missing referenced tool_xml file {tool_key!r}")
+    elif kind == "policy":
+        model_key = meta.get("model_file", "model.onnx")
+        if not isinstance(model_key, str) or model_key not in decoded:
+            raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
+
+    est_wire_bytes = 24 + (len(pack_id) + 12 if pack_id else 0)
+    for rel_path, content_bytes in decoded.items():
+        est_wire_bytes += len(rel_path) + 48 + ((len(content_bytes) + 2) // 3) * 4
+    if est_wire_bytes > _SANDBOX_MAX_WIRE_BYTES:
+        raise ToolFail("INVALID_ARGUMENT", f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir).resolve()
+        for rel_path, content_bytes in decoded.items():
+            dest = (root / rel_path).resolve()
+            if root not in dest.parents:
+                raise ToolFail("INVALID_ARGUMENT", f"path {rel_path!r} escapes pack root")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content_bytes)
+        try:
+            _validate_sandbox_dir(kind, root)
+        except (
+            FileNotFoundError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            UnicodeDecodeError,
+            ET.ParseError,
+            RecursionError,
+            OverflowError,
+            MemoryError,
+        ) as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+
+    wire_files: dict[str, dict[str, str]] = {
+        rel_path: {"encoding": "base64", "data": base64.b64encode(content_bytes).decode("ascii")}
+        for rel_path, content_bytes in sorted(decoded.items())
+    }
+    wire_payload: dict[str, Any] = {"files": wire_files}
+    if pack_id:
+        wire_payload["id"] = pack_id
+    if len(json.dumps(wire_payload).encode("utf-8")) > _SANDBOX_MAX_WIRE_BYTES:
+        raise ToolFail("INVALID_ARGUMENT", f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit")
+    return wire_files, pack_id
+
 
 # --------------------------------------------------------------------------- MCP wiring
 
@@ -915,6 +1351,10 @@ class Controller:
 def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preempt: bool = False) -> MCPServer:
     server = MCPServer("rebot", instructions=build_instructions(allow_clear_fault, allow_preempt))
     motion_lock = anyio.Lock()
+    activate_lock = threading.Lock()
+    stop_limiter = anyio.CapacityLimiter(4)
+    estop_limiter = anyio.CapacityLimiter(2)
+    upload_slots = threading.Semaphore(2)
 
     async def run(fn: Callable[..., Any], *args: Any) -> Any:
         return await anyio.to_thread.run_sync(fn, *args, abandon_on_cancel=True)
@@ -927,7 +1367,7 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
                 return await run(fn, *args)
             except anyio.get_cancelled_exc_class():
                 with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(ctrl.stop_quiet)
+                    await anyio.to_thread.run_sync(ctrl.stop_quiet, limiter=stop_limiter)
                 raise
 
     def tool(description: str, **kw: Any):
@@ -941,7 +1381,10 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
                     if fail is None:
                         raise
                     apply_policy(fail, allow_clear_fault, allow_preempt)
-                    state = await anyio.to_thread.run_sync(ctrl.safety_state)
+                    if fail.code in ("BUSY", "INVALID_ARGUMENT", "PERMISSION_DENIED"):
+                        state = ctrl.cached_safety_state()
+                    else:
+                        state = await anyio.to_thread.run_sync(ctrl.safety_state)
                     text = json.dumps(fail.payload(state))
                     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
@@ -1051,14 +1494,14 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
 
     @tool("Stop the current motion and hold position (torque stays on). Works while another tool runs.")
     async def stop() -> dict:
-        return await run(ctrl.stop)
+        return await anyio.to_thread.run_sync(ctrl.stop, abandon_on_cancel=True, limiter=stop_limiter)
 
     @tool(
         "Emergency stop. Needs no lease; latches EStop until "
         + ("clear_fault." if allow_clear_fault else "a person clears it in the web cockpit.")
     )
     async def e_stop() -> dict:
-        return await run(ctrl.e_stop)
+        return await anyio.to_thread.run_sync(ctrl.e_stop, abandon_on_cancel=True, limiter=estop_limiter)
 
     @tool("Turn torque on (arm holds its pose). Rejected while E-stopped or faulted.")
     async def enable() -> dict:
@@ -1181,6 +1624,84 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
     async def release_control() -> dict:
         return await run(ctrl.release)
 
+    @tool(
+        "List available simulation scenes, tools, ONNX policies, and current active mode on armd "
+        "(plus built-in local packs). No lease needed."
+    )
+    async def sandbox_catalog() -> dict:
+        return await run(ctrl.sandbox_catalog)
+
+    @tool(
+        "Read current sandbox mode, active scene/tool/policy IDs, task stages, I/O, and policy status from armd. "
+        "No lease needed."
+    )
+    async def sandbox_status() -> dict:
+        return await run(ctrl.sandbox_status)
+
+    @tool(
+        "Validate and upload a simulation scene, tool, or ONNX policy pack to armd's sandbox store. "
+        "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR files "
+        "(map of relative path to UTF-8 text or 'base64:...' string). Validates manifest and XML/model "
+        "file presence. No lease needed."
+    )
+    async def upload_sandbox_pack(
+        kind: Literal["scene", "tool", "policy"],
+        pack_dir: str | None = None,
+        pack_id: str | None = None,
+        files: dict[str, str] | None = None,
+    ) -> dict:
+        if not upload_slots.acquire(blocking=False):
+            raise ToolFail("BUSY", "too many concurrent sandbox uploads")
+        state_lock = threading.Lock()
+        started = False
+        aborted_before_start = False
+
+        def _run_upload_sync() -> dict:
+            nonlocal started
+            with state_lock:
+                if aborted_before_start:
+                    raise RuntimeError("upload cancelled before worker start")
+                started = True
+            try:
+                return ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files)
+            finally:
+                upload_slots.release()
+
+        try:
+            return await anyio.to_thread.run_sync(_run_upload_sync, abandon_on_cancel=True)
+        except BaseException:
+            with state_lock:
+                if not started:
+                    aborted_before_start = True
+                    upload_slots.release()
+            raise
+
+    @tool(
+        "Activate a sandbox simulation pack on armd (mode: 'wasm' for browser sandbox, 'sim' for rebot-sim, "
+        "'none' to disable) with scene, tool, and optional policy IDs. Does not move the physical arm."
+    )
+    async def activate_sandbox(
+        mode: Literal["none", "wasm", "sim"],
+        scene: str | None = None,
+        tool: str | None = None,
+        policy: str | None = None,
+        seed: Annotated[StrictInt, Field(ge=0, le=_SANDBOX_MAX_U64)] | None = None,
+        auto_start_policy: bool | None = None,
+    ) -> dict:
+        cancelled = threading.Event()
+
+        def _run_activate_sync() -> dict:
+            with activate_lock:
+                if cancelled.is_set():
+                    raise RuntimeError("activation cancelled before worker start")
+                return ctrl.activate_sandbox(mode, scene, tool, policy, seed, auto_start_policy)
+
+        try:
+            return await anyio.to_thread.run_sync(_run_activate_sync, abandon_on_cancel=True)
+        except BaseException:
+            cancelled.set()
+            raise
+
     return server
 
 
@@ -1191,6 +1712,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--client-id", default="rebot-mcp", help="lease label shown to other clients")
     p.add_argument("--no-auto-lease", action="store_true", help="do not acquire the lease until take_control")
     p.add_argument("--decoder", default="auto", choices=("auto", "pyav", "ffmpeg"))
+    p.add_argument(
+        "--sandbox-pack-root",
+        action="append",
+        default=[],
+        help="allowed host root directory for pack_dir uploads; repeatable (also reads REBOT_MCP_PACK_ROOTS)",
+    )
     p.add_argument(
         "--allow-clear-fault",
         action="store_true",
@@ -1205,12 +1732,21 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=args.log_level.upper(), format="%(asctime)s %(name)s %(message)s")
 
+    cli_roots = []
+    for raw_root in args.sandbox_pack_root:
+        if not str(raw_root).strip():
+            p.error("--sandbox-pack-root cannot be empty or whitespace")
+        cli_roots.append(str(raw_root))
+    env_roots = [r for r in os.environ.get("REBOT_MCP_PACK_ROOTS", "").split(os.pathsep) if r.strip()]
+    pack_roots = tuple(Path(r).expanduser().resolve() for r in (*cli_roots, *env_roots))
+
     ctrl = Controller(
         ArmdClient(args.armd),
         VideoGrabber(args.camera_ws, backend=args.decoder),
         DetectionClient(args.armd),
         client_id=args.client_id,
         auto_lease=not args.no_auto_lease,
+        sandbox_pack_roots=pack_roots,
     )
     ctrl.start()
     server = build_server(ctrl, allow_clear_fault=args.allow_clear_fault, allow_preempt=args.allow_preempt)
