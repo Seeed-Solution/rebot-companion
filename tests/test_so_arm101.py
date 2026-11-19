@@ -579,7 +579,7 @@ def test_mcp_server_move_to_2_dof_orientation():
     real_arm.session = session
     real_arm._motion = lambda fn, *args: fn()
     real_arm.move_to([0.2, 0.0, 0.1], auto_yaw=True)
-    session.move_pose.assert_called_with([0.2, 0.0, 0.1], rpy=None, linear_speed=None, timeout=None, auto_yaw=True)
+    session.move_pose.assert_called_with([0.2, 0.0, 0.1], rpy=None, linear_speed=None, timeout=None, auto_yaw=True, tag=None)
 
 
 # ==============================================================================
