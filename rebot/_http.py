@@ -1,14 +1,16 @@
 """Small JSON-over-HTTP helper using a minimal HTTP/1.1 client over standard library socket.
 
-Zero third-party packages, zero urllib.request / http.client / email imports.
+Zero third-party packages; ``http://`` uses raw sockets and ``https://`` lazily uses
+``http.client.HTTPSConnection`` with ``ssl.create_default_context()``.
 Every client takes an optional ``transport``: a callable
 ``(method, url, body: bytes | None, headers: dict, timeout: float) -> HttpResponse``.
-Tests pass an in-process fake; the default sends real requests over raw sockets.
+Tests pass an in-process fake; the default sends real requests over sockets / TLS.
 ``timeout`` bounds the whole request (connect, send and the full response), not each read.
 """
 
 from __future__ import annotations
 
+import io
 import json as _json
 import socket
 import threading
@@ -93,25 +95,69 @@ Transport = Callable[[str, str, Optional[bytes], Dict[str, str], float], HttpRes
 
 
 class _DeadlineSocket:
-    """``recv``/``sendall`` on ``sock`` bounded by one monotonic ``deadline`` for the whole request."""
+    """Socket wrapper bounding every I/O operation by one monotonic ``deadline``."""
 
-    def __init__(self, sock: socket.socket, deadline: float) -> None:
+    def __init__(self, sock: Any, deadline: float) -> None:
         self.sock = sock
         self.deadline = deadline
 
-    def _arm(self) -> None:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise socket.timeout("request deadline passed")
+    def _arm(self) -> float:
+        remaining = _remaining(self.deadline)
         self.sock.settimeout(remaining)
+        return remaining
+
+    def settimeout(self, t: Optional[float]) -> None:
+        remaining = _remaining(self.deadline)
+        self.sock.settimeout(remaining if t is None else min(float(t), remaining))
 
     def recv(self, n: int) -> bytes:
         self._arm()
         return self.sock.recv(n)
 
-    def sendall(self, data: bytes) -> None:
+    def recv_into(self, buf: Any, nbytes: int = 0) -> int:
         self._arm()
-        self.sock.sendall(data)
+        return self.sock.recv_into(buf, nbytes)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._arm()
+        return self.sock.send(data, flags) if flags else self.sock.send(data)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        if flags:
+            self._arm()
+            self.sock.sendall(data, flags)
+            return
+        mv = memoryview(data)
+        total = len(mv)
+        sent = 0
+        while sent < total:
+            self._arm()
+            n = self.sock.send(mv[sent : sent + 65536])
+            if n == 0:
+                raise OSError("socket connection broken during sendall")
+            sent += n
+
+    def makefile(self, mode: str = "rb", buffering: int = -1, **kwargs: Any) -> Any:
+        if kwargs or set(mode) - set("rwb") or ("r" not in mode and "w" not in mode):
+            return self.sock.makefile(mode, buffering, **kwargs)
+        rawmode = ("r" if "r" in mode else "") + ("w" if "w" in mode else "")
+        raw = socket.SocketIO(self, rawmode)  # type: ignore[arg-type]
+        self.sock._io_refs += 1
+        if buffering == 0:
+            return raw
+        if buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if "r" in rawmode and "w" in rawmode:
+            return io.BufferedRWPair(raw, raw, buffering)
+        if "r" in rawmode:
+            return io.BufferedReader(raw, buffering)
+        return io.BufferedWriter(raw, buffering)
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.sock, name)
 
 
 def _remaining(deadline: float) -> float:
@@ -223,13 +269,96 @@ def _read_chunked(sock: _DeadlineSocket, initial: bytes) -> bytes:
     return bytes(body)
 
 
+def _https_request(
+    method: str,
+    url: str,
+    parts: Any,
+    body: Optional[bytes],
+    headers: Dict[str, str],
+    timeout: float,
+) -> HttpResponse:
+    import http.client
+    import ssl
+
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 443
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+    req_headers = dict(headers)
+    req_headers.setdefault("Connection", "close")
+    if body is not None and "Content-Length" not in req_headers:
+        req_headers["Content-Length"] = str(len(body))
+
+    deadline = time.monotonic() + timeout
+    ctx = ssl.create_default_context()
+    base_cls = http.client.HTTPSConnection
+    if getattr(base_cls, "__module__", None) == "http.client":
+
+        class _DeadlineHTTPSConnection(base_cls):  # type: ignore[valid-type, misc]
+            def connect(self) -> None:
+                raw = _connect(self.host, self.port, deadline)
+                try:
+                    raw.settimeout(_remaining(deadline))
+                    server_hostname = self._tunnel_host if self._tunnel_host else self.host
+                    ssl_sock = self._context.wrap_socket(raw, server_hostname=server_hostname)
+                    _remaining(deadline)
+                except BaseException:
+                    raw.close()
+                    raise
+                self.sock = _DeadlineSocket(ssl_sock, deadline)
+
+        conn = _DeadlineHTTPSConnection(host, port=port, timeout=_remaining(deadline), context=ctx)
+    else:
+        conn = base_cls(host, port=port, timeout=_remaining(deadline), context=ctx)
+    try:
+        _remaining(deadline)
+        conn.request(method.upper(), path, body=body, headers=req_headers)
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            sock.settimeout(_remaining(deadline))
+        else:
+            _remaining(deadline)
+        resp = conn.getresponse()
+        if getattr(resp, "fp", None) is not None:
+            chunks: list[bytes] = []
+            while True:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.settimeout(_remaining(deadline))
+                else:
+                    _remaining(deadline)
+                chunk = resp.read(8192)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                _remaining(deadline)
+            resp_body = b"".join(chunks)
+        else:
+            _remaining(deadline)
+            resp_body = resp.read()
+            _remaining(deadline)
+        res_headers = {k: v for k, v in resp.getheaders()}
+        return HttpResponse(resp.status, resp_body, res_headers)
+    except (socket.timeout, TimeoutError) as exc:
+        raise HttpTimeout(f"{method} {url} timed out after {timeout:g}s") from exc
+    except (ssl.SSLError, http.client.HTTPException, OSError) as exc:
+        if time.monotonic() >= deadline:
+            raise HttpTimeout(f"{method} {url} timed out after {timeout:g}s") from exc
+        raise HttpError(f"cannot reach {url}: {exc}") from exc
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def socket_transport(
     method: str, url: str, body: Optional[bytes], headers: Dict[str, str], timeout: float
 ) -> HttpResponse:
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     if scheme == "https":
-        raise HttpError(f"rebot supports http:// only; armd and the reCamera services have no TLS: {url}")
+        return _https_request(method, url, parts, body, headers, timeout)
     if scheme != "http":
         raise HttpError(f"unsupported URL scheme: {scheme}")
 
@@ -333,12 +462,15 @@ def request(
     params: Optional[Dict[str, Any]] = None,
     timeout: float = 5.0,
     transport: Optional[Transport] = None,
+    headers: Optional[Dict[str, str]] = None,
 ) -> HttpResponse:
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
-    headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
     body = None
     if json is not None:
         body = _json.dumps(json).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    return (transport or default_transport)(method, url, body, headers, timeout)
+        req_headers["Content-Type"] = "application/json"
+    return (transport or default_transport)(method, url, body, req_headers, timeout)

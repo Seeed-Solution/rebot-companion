@@ -468,6 +468,7 @@ def test_mcp_server_6_plus_0_has_no_gripper():
         }
     )
     client.get_schema.return_value = schema
+    client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     obs = ArmStatus(
         timestamp=1.0,
         positions=[0.0] * 6,
@@ -504,6 +505,7 @@ def test_mcp_server_move_to_2_dof_orientation():
         }
     )
     client.get_schema.return_value = schema
+    client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     obs = ArmStatus(
         timestamp=1.0,
         positions=[0.0] * 6,
@@ -849,6 +851,7 @@ def test_mcp_server_auto_yaw_unsupported_when_explicitly_false():
         ],
     })
     mock_client.get_schema.return_value = mock_schema
+    mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
 
     ctrl = Controller(mock_client, grabber=MagicMock(), detector=MagicMock())
     mock_session = MagicMock()

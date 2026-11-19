@@ -878,6 +878,7 @@ def test_mcp_server_auto_yaw_on_orient_dof_2():
         ],
     })
     mock_client.get_schema.return_value = mock_schema
+    mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
 
     ctrl = Controller(mock_client, grabber=MagicMock(), detector=MagicMock())
     mock_session = MagicMock()
@@ -2124,6 +2125,7 @@ def test_sine_policy_joint6_rejected_and_unit_enforcement():
 def test_mcp_format_tcp_and_move_to_quat_and_partial_orientation():
     from rebot_companion.mcp_server import Controller, ToolFail
     client = MagicMock()
+    client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     ctrl = Controller(client, MagicMock(), MagicMock(), auto_lease=False)
 
     # 1. format_tcp derives rpy_deg from quat_wxyz when rpy_rad is absent
@@ -2449,6 +2451,7 @@ def test_mcp_fallback_schema_and_orientation_dof_guard():
     from rebot_companion.mcp_server import Controller, ToolFail
 
     mock_client = MagicMock()
+    mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     mock_client.get_schema.side_effect = Exception("network down")
 
     ctrl = Controller(mock_client, MagicMock(), MagicMock(), auto_lease=False)

@@ -28,6 +28,7 @@ TOOLS = {
     "snapshot",
     "snapshot_annotated",
     "detect",
+    "grasp_dry_run",
     "move_to",
     "move_relative",
     "gripper",
@@ -93,7 +94,8 @@ def camera_url():
 def make_ctrl(armd, camera_url):
     made = []
 
-    def make(start=True, **kw):
+    def make(start=True, devplat=True, **kw):
+        armd.devplat = devplat
         ctrl = Controller(
             armd.client,
             VideoGrabber(camera_url, backend="auto"),
@@ -146,7 +148,13 @@ async def test_get_state_shape(make_ctrl):
     assert s["tcp"]["xyz_m"] == pytest.approx([0.260, 0.0, 0.192], abs=2e-3)  # home pose, host FK
     assert len(s["tcp"]["quat"]) == 4 and len(s["tcp"]["rpy_deg"]) == 3
     assert s["gripper"] == {"rad": 0.0, "fraction": 0.0}
-    assert {"action", "feedback_valid", "epoch_id", "fault_reason", "is_torqued"} <= set(s)
+    assert {"action", "feedback_valid", "epoch_id", "fault_reason", "is_torqued", "environment"} <= set(s)
+    assert s["environment"] == {
+        "follower": "mock",
+        "is_sim": True,
+        "sandbox_mode": "none",
+        "profile_id": None,
+    }
 
 
 @pytest.mark.asyncio
@@ -362,7 +370,7 @@ async def test_poses_place_keepout_tools(armd, make_ctrl):
 
 @pytest.mark.asyncio
 async def test_new_tools_report_old_armd(armd, make_ctrl):
-    async with Client(build_server(make_ctrl())) as c:  # capabilities version 5
+    async with Client(build_server(make_ctrl(devplat=False, allow_real_arm=True))) as c:  # capabilities version 5
         for tool, args in (
             ("list_poses", {}),
             ("save_pose", {"name": "a"}),
@@ -443,14 +451,14 @@ async def test_recover_refuses_collision_fault(armd, make_ctrl):
 
 @pytest.mark.asyncio
 async def test_collision_tools_need_capability(armd, make_ctrl):
-    async with Client(build_server(make_ctrl(), allow_safety_config=True)) as c:
+    async with Client(build_server(make_ctrl(devplat=False, allow_real_arm=True), allow_safety_config=True)) as c:
         assert body(await c.call_tool("collision_guard_status", {}))["code"] == "UNSUPPORTED"
         assert body(await c.call_tool("set_collision_guard", {"enabled": True}))["code"] == "UNSUPPORTED"
 
 
 @pytest.mark.asyncio
 async def test_describe_safety(armd, make_ctrl):
-    async with Client(build_server(make_ctrl())) as c:
+    async with Client(build_server(make_ctrl(devplat=False))) as c:
         assert body(await c.call_tool("describe_safety", {}))["code"] == "UNSUPPORTED"
     armd.devplat = True
     async with Client(build_server(make_ctrl())) as c:
@@ -717,6 +725,7 @@ async def test_move_to_5dof_omitted_orientation_auto_yaw():
     from rebot_companion.mcp_server import Controller
 
     mock_client = MagicMock()
+    mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     mock_schema = ObservationSchema.from_dict({
         "dof": 6,
         "arm_dof": 5,
@@ -1489,3 +1498,650 @@ def test_mcp_cli_blank_root_and_client_sandbox_error_mapping():
     sent_up = json.loads(captured[-1][2].decode("utf-8"))
     assert sent_up["files"]["sidecar.txt"]["encoding"] == "base64"
     assert base64.b64decode(sent_up["files"]["sidecar.txt"]["data"]) == b"YWJjZGVm"
+
+
+# --------------------------------------------------------------------------- safety modes, grasp_dry_run & env
+
+
+READ_ONLY_TOOLS = {
+    "get_state",
+    "snapshot",
+    "snapshot_annotated",
+    "detect",
+    "grasp_dry_run",
+    "list_poses",
+    "get_keepout",
+    "describe_safety",
+    "collision_guard_status",
+    "sandbox_catalog",
+    "sandbox_status",
+    "e_stop",
+}
+
+
+def _wrap_armd_with_follower_and_trace(
+    armd, follower_ref: dict[str, Any], http_calls: list[tuple[str, str, dict | None]]
+):
+    from rebot.client import ArmdClient
+
+    base_transport = armd.transport
+
+    def traced_transport(method, url, body_bytes, headers, timeout):
+        parsed_body = None
+        if body_bytes:
+            try:
+                parsed_body = json.loads(body_bytes.decode("utf-8"))
+            except Exception:
+                parsed_body = None
+        http_calls.append((method, url, parsed_body))
+        if method == "GET" and url.endswith("/api/v1/safety/describe"):
+            resp = base_transport(method, url, body_bytes, headers, timeout)
+            if resp.status_code == 200:
+                data = json.loads(resp.body.decode("utf-8"))
+                if follower_ref.get("follower") is None:
+                    data["device"].pop("follower", None)
+                else:
+                    data["device"]["follower"] = follower_ref["follower"]
+                if "profile_id" in follower_ref:
+                    data["device"]["profile_id"] = follower_ref["profile_id"]
+                return Response(200, json=data)
+            return resp
+        if method == "GET" and url.endswith("/api/v1/observation/schema"):
+            resp = base_transport(method, url, body_bytes, headers, timeout)
+            if resp.status_code == 200 and "schema_profile_id" in follower_ref:
+                data = json.loads(resp.body.decode("utf-8"))
+                data["profile_id"] = follower_ref["schema_profile_id"]
+                return Response(200, json=data)
+            return resp
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    session_opens: list[tuple[str, bool]] = []
+    client = ArmdClient(armd.url, transport=traced_transport)
+    orig_session = client.session
+
+    def traced_session(*args, **kwargs):
+        session_opens.append((kwargs.get("client_id", ""), bool(kwargs.get("force", False))))
+        return orig_session(*args, **kwargs)
+
+    client.session = traced_session  # type: ignore[method-assign]
+    return client, session_opens
+
+
+@pytest.mark.asyncio
+async def test_read_only_mode_precedence_zero_lease_and_estop(armd, camera_url, monkeypatch):
+    from rebot_companion import mcp_server as mod
+
+    armd.devplat = True
+    http_calls: list[tuple[str, str, dict | None]] = []
+    client, session_opens = _wrap_armd_with_follower_and_trace(armd, {"follower": "mock"}, http_calls)
+
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=True,
+        allow_safety_config=True,
+        read_only=True,
+        sim_only=True,
+        allow_real_arm=True,
+    )
+    assert ctrl.safety_mode == "read_only"
+    assert ctrl.auto_lease is False
+    assert ctrl.allow_safety_config is False
+
+    # Startup does 0 lease/WS calls
+    ctrl.start()
+    assert session_opens == []
+    assert armd.acquires == []
+    assert armd.ws_paths == []
+
+    # Even if optional elevation flags are passed to build_server, read_only wins
+    server = build_server(ctrl, allow_clear_fault=True, allow_preempt=True, allow_safety_config=True)
+    assert "read-only" in (server.instructions or "").lower()
+
+    async with Client(server) as c:
+        tools = {t.name for t in (await c.list_tools()).tools}
+        assert tools == READ_ONLY_TOOLS
+
+        # Read-only perception & query tools work with 0 lease
+        st = body(await c.call_tool("get_state", {}))
+        assert st["lease"]["held"] is False
+        assert st["environment"] == {
+            "follower": "mock",
+            "is_sim": True,
+            "sandbox_mode": "none",
+            "profile_id": None,
+        }
+        det = body(await c.call_tool("detect", {"wait_ms": 500, "min_score": 0.3}))
+        assert det["count"] == 1
+        assert body(await c.call_tool("list_poses", {}))["count"] == 0
+        assert body(await c.call_tool("get_keepout", {}))["boxes"] == []
+        assert body(await c.call_tool("collision_guard_status", {}))["enabled"] is False
+        assert "Physical e-stop" in body(await c.call_tool("describe_safety", {}))["summary"]
+        assert body(await c.call_tool("sandbox_catalog", {}))["mode"] == "none"
+        assert body(await c.call_tool("sandbox_status", {}))["mode"] == "none"
+
+        # e_stop remains available in read-only mode without lease
+        es = await c.call_tool("e_stop", {})
+        assert not es.is_error and body(es)["safety_state"] == "EStop"
+
+    # Direct Controller calls in read_only reject before any lease/motion/write call
+    for fn in (
+        lambda: ctrl.acquire(False),
+        lambda: ctrl.release(),
+        lambda: ctrl.actuator(),
+        lambda: ctrl.move_to(0.25, 0.0, 0.25, None, None, None, None, None, None),
+        lambda: ctrl.enable(),
+        lambda: ctrl.save_pose("p1"),
+        lambda: ctrl.upload_sandbox_pack("scene", files={"scene.json": "{}"}),
+        lambda: ctrl.activate_sandbox("wasm", scene="default"),
+        lambda: ctrl.set_keepout([], _authorized=True),
+        lambda: ctrl.set_collision_guard(True, "low", _authorized=True),
+    ):
+        with pytest.raises(ToolFail) as exc_info:
+            fn()
+        assert exc_info.value.code == "PERMISSION_DENIED"
+
+    # Exception cleanup path does 0 lease/WS/unload calls
+    ctrl.shutdown(RuntimeError("simulated crash"))
+    assert session_opens == []
+    assert armd.acquires == []
+    assert armd.ws_paths == []
+    assert armd.commands == []
+    assert armd.action_bodies == []
+    assert not any("/api/v1/sandbox/scenes" in url and m == "POST" for m, url, _ in http_calls)
+    assert not any("/api/v1/sandbox/activate" in url and m == "POST" for m, url, _ in http_calls)
+
+    # Verify CLI --read-only overrides all elevation and sim/real flags
+    captured_cli: list[tuple[str, bool, bool, bool, bool | None]] = []
+
+    def fake_build(c, allow_clear_fault=False, allow_preempt=False, allow_safety_config=None):
+        captured_cli.append((c.safety_mode, c.auto_lease, allow_clear_fault, allow_preempt, allow_safety_config))
+
+        class _Dummy:
+            def run(self, _t):
+                return None
+
+        return _Dummy()
+
+    monkeypatch.setattr(mod.Controller, "start", lambda self: None)
+    monkeypatch.setattr(mod.Controller, "shutdown", lambda self, exc=None: None)
+    monkeypatch.setattr(mod, "build_server", fake_build)
+    mod.main(
+        [
+            "--read-only",
+            "--sim-only",
+            "--allow-real-arm",
+            "--allow-clear-fault",
+            "--allow-preempt",
+            "--allow-safety-config",
+        ]
+    )
+    assert captured_cli == [("read_only", False, False, False, False)]
+
+
+@pytest.mark.asyncio
+async def test_default_real_arm_and_reconnect_zero_lease_and_motion(armd, camera_url):
+    armd.devplat = True
+    follower_ref: dict[str, Any] = {"follower": "so-arm101", "schema_profile_id": "so-arm101"}
+    http_calls: list[tuple[str, str, dict | None]] = []
+    client, session_opens = _wrap_armd_with_follower_and_trace(armd, follower_ref, http_calls)
+
+    # Default mode (allow_real_arm=False) against real arm: 0 lease at start, lazy calls, and shutdown
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=True,
+        allow_safety_config=True,
+    )
+    assert ctrl.safety_mode == "sim_default"
+    ctrl.start()
+    assert session_opens == []
+    assert armd.acquires == []
+    assert armd.ws_paths == []
+
+    async with Client(build_server(ctrl, allow_clear_fault=True, allow_preempt=True, allow_safety_config=True)) as c:
+        st = body(await c.call_tool("get_state", {}))
+        assert st["lease"]["held"] is False
+        assert st["environment"] == {
+            "follower": "so-arm101",
+            "is_sim": False,
+            "sandbox_mode": "none",
+            "profile_id": "so-arm101",
+        }
+
+        # Every motion, lease, config write, and sandbox mutation is refused with PERMISSION_DENIED
+        for name, args in (
+            ("take_control", {"force": True}),
+            ("release_control", {}),
+            ("enable", {}),
+            ("move_to", {"x": 0.25, "y": 0.0, "z": 0.25}),
+            ("move_relative", {"frame": "base", "dz": 0.05}),
+            ("gripper", {"command": "open"}),
+            ("home", {}),
+            ("park", {}),
+            ("stop", {}),
+            ("save_pose", {"name": "p1"}),
+            ("move_to_pose", {"name": "p1"}),
+            ("place", {"x": 0.2, "y": 0.0, "z": 0.1}),
+            ("recover", {}),
+            ("clear_fault", {}),
+            ("set_keepout", {"boxes": []}),
+            ("set_collision_guard", {"enabled": True}),
+            (
+                "upload_sandbox_pack",
+                {
+                    "kind": "scene",
+                    "files": {
+                        "scene.json": json.dumps({"id": "s1", "name": "S1"}),
+                        "world.xml": "<mujoco><worldbody/></mujoco>",
+                    },
+                },
+            ),
+            ("activate_sandbox", {"mode": "wasm", "scene": "default"}),
+        ):
+            res = await c.call_tool(name, args)
+            assert res.is_error is True, name
+            assert body(res)["code"] == "PERMISSION_DENIED", name
+
+        # Unknown follower (safety_describe unavailable) is also refused
+        armd.devplat = False
+        res_unknown = await c.call_tool("home", {})
+        assert res_unknown.is_error is True and body(res_unknown)["code"] == "PERMISSION_DENIED"
+        st_unknown = body(await c.call_tool("get_state", {}))
+        assert st_unknown["environment"]["follower"] is None
+        assert st_unknown["environment"]["is_sim"] is False
+
+        # e_stop still works on real/unknown arm without lease
+        es = await c.call_tool("e_stop", {})
+        assert not es.is_error and body(es)["safety_state"] == "EStop"
+
+    ctrl.shutdown(RuntimeError("cleanup"))
+    assert session_opens == []
+    assert armd.acquires == []
+    assert armd.ws_paths == []
+    assert armd.commands == []
+    assert armd.action_bodies == []
+    assert not any(
+        m == "POST" and ("/api/v1/sandbox/" in url)
+        for m, url, _ in http_calls
+    )
+
+    # Reconnect verification: start on mock (1 acquire), then follower switches to real arm
+    armd.devplat = True
+    armd.state, armd.fault = "Idle", None
+    follower_ref["follower"] = "mock"
+    ctrl2 = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=True,
+    )
+    ctrl2.start()
+    assert len(armd.acquires) == 1
+    assert ctrl2.session is not None and ctrl2.session.has_lease
+
+    # Case A: open session detects follower switched to real arm before dispatching motion
+    follower_ref["follower"] = "so-arm101"
+    with pytest.raises(ToolFail) as exc_mid:
+        ctrl2.move_to(0.25, 0.0, 0.25, None, None, None, None, None, None)
+    assert exc_mid.value.code == "PERMISSION_DENIED"
+    assert ctrl2.session is None
+    assert armd.action_bodies == []
+
+    # Case B: disconnected session must NOT reconnect when follower is real arm
+    with pytest.raises(ToolFail) as exc_reconn:
+        ctrl2.acquire(False)
+    assert exc_reconn.value.code == "PERMISSION_DENIED"
+    assert len(armd.acquires) == 1
+    ctrl2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sim_only_overrides_allow_real_arm_and_wasm_cannot_bypass(armd, camera_url, monkeypatch):
+    from rebot_companion import mcp_server as mod
+
+    armd.devplat = True
+    armd.sandbox_mode = "wasm"  # sandbox_mode="wasm" must NEVER bypass follower check
+    follower_ref: dict[str, Any] = {"follower": "so-arm101", "schema_profile_id": "so-arm101"}
+    http_calls: list[tuple[str, str, dict | None]] = []
+    client, session_opens = _wrap_armd_with_follower_and_trace(armd, follower_ref, http_calls)
+
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=True,
+        allow_safety_config=True,
+        sim_only=True,
+        allow_real_arm=True,
+    )
+    assert ctrl.safety_mode == "sim_only"
+    ctrl.start()
+    assert session_opens == []
+    assert armd.acquires == []
+
+    async with Client(build_server(ctrl, allow_preempt=True, allow_safety_config=True)) as c:
+        st = body(await c.call_tool("get_state", {}))
+        assert st["environment"] == {
+            "follower": "so-arm101",
+            "is_sim": False,
+            "sandbox_mode": "wasm",
+            "profile_id": "so-arm101",
+        }
+        for name, args in (
+            ("move_to", {"x": 0.25, "y": 0.0, "z": 0.25}),
+            ("enable", {}),
+            ("take_control", {"force": True}),
+            ("save_pose", {"name": "p1"}),
+            ("set_keepout", {"boxes": []}),
+            (
+                "upload_sandbox_pack",
+                {
+                    "kind": "scene",
+                    "files": {
+                        "scene.json": json.dumps({"id": "s1", "name": "S1"}),
+                        "world.xml": "<mujoco><worldbody/></mujoco>",
+                    },
+                },
+            ),
+            ("activate_sandbox", {"mode": "wasm", "scene": "default"}),
+        ):
+            res = await c.call_tool(name, args)
+            assert res.is_error is True, name
+            assert body(res)["code"] == "PERMISSION_DENIED", name
+            assert "--sim-only" in body(res)["message"], name
+
+        # e_stop remains available
+        assert not (await c.call_tool("e_stop", {})).is_error
+
+    assert armd.acquires == []
+    assert armd.action_bodies == []
+    assert armd.commands == []
+    assert not any(m == "POST" and "/api/v1/sandbox/" in url for m, url, _ in http_calls)
+
+    # When follower IS sim, --sim-only + --allow-real-arm allows control & sandbox upload/activate
+    armd.state, armd.fault = "Idle", None
+    follower_ref["follower"] = "sim"
+    async with Client(build_server(ctrl, allow_safety_config=True)) as c:
+        assert body(await c.call_tool("take_control", {}))["held"] is True
+        assert body(await c.call_tool("enable", {}))["is_torqued"] is True
+        assert body(await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "default"}))["mode"] == "wasm"
+    ctrl.shutdown()
+
+    # Without --sim-only, --allow-real-arm permits real arm control
+    follower_ref["follower"] = "so-arm101"
+    ctrl_real = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        allow_real_arm=True,
+    )
+    assert ctrl_real.safety_mode == "allow_real_arm"
+    ctrl_real.start()
+    assert len(armd.acquires) == 2
+    ctrl_real.shutdown()
+
+    # Verify CLI wiring for --sim-only and --allow-real-arm
+    seen_modes: list[tuple[str, bool, bool]] = []
+
+    def fake_build(c, **_kw):
+        seen_modes.append((c.safety_mode, c.sim_only, c.allow_real_arm))
+
+        class _Dummy:
+            def run(self, _t):
+                return None
+
+        return _Dummy()
+
+    monkeypatch.setattr(mod.Controller, "start", lambda self: None)
+    monkeypatch.setattr(mod.Controller, "shutdown", lambda self, exc=None: None)
+    monkeypatch.setattr(mod, "build_server", fake_build)
+    mod.main(["--sim-only", "--allow-real-arm"])
+    mod.main(["--allow-real-arm"])
+    assert seen_modes == [("sim_only", True, True), ("allow_real_arm", False, True)]
+
+
+@pytest.mark.asyncio
+async def test_grasp_dry_run_tool_is_lease_free_rest(armd, camera_url, monkeypatch):
+    from rebot.client import ArmdClient
+
+    armd.devplat = True
+    grasp_posts: list[dict] = []
+    base_transport = armd.transport
+
+    def dry_run_transport(method, url, body_bytes, headers, timeout):
+        if method == "POST" and url.endswith("/api/v1/action/grasp"):
+            payload = json.loads(body_bytes.decode("utf-8"))
+            grasp_posts.append(payload)
+            if payload.get("task") == "unsupported_task":
+                return Response(422, json={"code": "TASK_UNSUPPORTED", "message": "depth required"})
+            return Response(200, json={"reachable": True, "code": None, "message": None})
+        if method == "GET" and url.endswith("/api/v1/observation/schema"):
+            resp = base_transport(method, url, body_bytes, headers, timeout)
+            data = json.loads(resp.body.decode("utf-8"))
+            data["capabilities"]["grasp_tasks"] = True
+            return Response(200, json=data)
+        if method == "GET" and url.endswith("/api/v1/safety/describe"):
+            resp = base_transport(method, url, body_bytes, headers, timeout)
+            data = json.loads(resp.body.decode("utf-8"))
+            data["device"]["follower"] = "so-arm101"
+            return Response(200, json=data)
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    # Ensure Arm() is never constructed during grasp_dry_run
+    import rebot
+
+    def _boom_arm(*_a, **_kw):
+        raise AssertionError("Arm must not be constructed for grasp_dry_run")
+
+    monkeypatch.setattr(rebot, "Arm", _boom_arm)
+
+    client = ArmdClient(armd.url, transport=dry_run_transport)
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        read_only=True,
+    )
+    ctrl.start()
+
+    async with Client(build_server(ctrl)) as c:
+        res = await c.call_tool(
+            "grasp_dry_run",
+            {"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "frame_id": 5, "ts_ms": 1234.0},
+        )
+        assert not res.is_error, res.content
+        assert body(res) == {"reachable": True, "code": None, "message": None}
+
+        res_task = await c.call_tool(
+            "grasp_dry_run",
+            {"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "task": "unsupported_task"},
+        )
+        assert not res_task.is_error
+        assert body(res_task) == {"reachable": False, "code": "TASK_UNSUPPORTED", "message": "depth required"}
+
+        bad = await c.call_tool("grasp_dry_run", {"label": "  ", "box_norm": [0.4, 0.4, 0.6, 0.6]})
+        assert bad.is_error and body(bad)["code"] == "INVALID_ARGUMENT"
+
+    assert len(grasp_posts) == 2
+    assert grasp_posts[0] == {
+        "label": "cup",
+        "box_norm": [0.4, 0.4, 0.6, 0.6],
+        "dry_run": True,
+        "frame_id": 5,
+        "ts_ms": 1234.0,
+    }
+    assert grasp_posts[1]["dry_run"] is True and grasp_posts[1]["task"] == "unsupported_task"
+    assert armd.acquires == []
+    assert armd.ws_paths == []
+    ctrl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_and_cancel_recheck_follower_no_motion_or_clear_fault(armd, camera_url):
+    armd.devplat = True
+    follower_ref: dict[str, Any] = {"follower": "mock"}
+    http_calls: list[tuple[str, str, dict | None]] = []
+    client, _ = _wrap_armd_with_follower_and_trace(armd, follower_ref, http_calls)
+
+    # 1. Exception shutdown after follower switches to real arm skips safe_exit (no clear_fault/torque/unload)
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        sim_only=True,
+        allow_real_arm=True,
+    )
+    ctrl.start()
+    assert ctrl.session is not None and ctrl.session.has_lease
+    # Arm is torqued & faulted with a recoverable fault so safe_exit="error" WOULD send clear_fault/torque/unload
+    armd.is_torqued = True
+    armd.trigger_fault("WatchdogTimeout")
+    armd.commands.clear()
+
+    follower_ref["follower"] = "so-arm101"
+    ctrl.shutdown(RuntimeError("agent crash"))
+    assert ctrl.session is None
+    assert armd.commands == []
+    assert armd.action_bodies == []
+    assert armd.state == "Fault"  # untouched
+
+    # 2. Motion cancellation after follower switches to real arm skips stop()
+    armd.state, armd.fault, armd.is_torqued = "Idle", None, False
+    armd.action_duration = 0.8
+    follower_ref["follower"] = "mock"
+    ctrl2 = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=True,
+    )
+    ctrl2.start()
+    assert ctrl2.session is not None and ctrl2.session.has_lease
+
+    move_entered = threading.Event()
+    orig_move_pose = ctrl2.session.move_pose
+
+    def slow_move_pose(*args, **kwargs):
+        move_entered.set()
+        return orig_move_pose(*args, **kwargs)
+
+    ctrl2.session.move_pose = slow_move_pose  # type: ignore[method-assign]
+    armd.commands.clear()
+    armd.action_bodies.clear()
+
+    async with Client(build_server(ctrl2)) as c:
+        task = asyncio.create_task(c.call_tool("move_to", {"x": 0.25, "y": 0.0, "z": 0.25}))
+        assert await anyio.to_thread.run_sync(lambda: move_entered.wait(timeout=5.0))
+        follower_ref["follower"] = "so-arm101"
+        task.cancel()
+        with pytest.raises((asyncio.CancelledError, anyio.get_cancelled_exc_class())):
+            await task
+
+    assert "/api/v1/motion/stop" not in armd.commands
+    assert ctrl2.session is None
+
+
+def test_upload_sandbox_pack_rechecks_follower_before_post(armd, camera_url, tmp_path):
+    from rebot_companion.scenes.spec import scaffold_pack
+
+    armd.devplat = True
+    allowed_root = tmp_path / "packs"
+    allowed_root.mkdir()
+    scene_dir = scaffold_pack(allowed_root / "s1", kind="scene", pack_id="s1")
+
+    follower_ref: dict[str, Any] = {"follower": "mock"}
+    http_calls: list[tuple[str, str, dict | None]] = []
+    client, _ = _wrap_armd_with_follower_and_trace(armd, follower_ref, http_calls)
+
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=False,
+        sandbox_pack_roots=(allowed_root,),
+    )
+
+    # Switch follower AFTER initial check passes (during pack encoding) and BEFORE POST
+    orig_encode = sys.modules["rebot_companion.mcp_server"]._validate_and_encode_pack
+
+    def switching_encode(kind, decoded, pack_id):
+        res = orig_encode(kind, decoded, pack_id)
+        follower_ref["follower"] = "so-arm101"
+        return res
+
+    import rebot_companion.mcp_server as mod
+
+    orig_attr = mod._validate_and_encode_pack
+    mod._validate_and_encode_pack = switching_encode  # type: ignore[assignment]
+    try:
+        with pytest.raises(ToolFail) as exc_info:
+            ctrl.upload_sandbox_pack("scene", pack_dir=str(scene_dir))
+        assert exc_info.value.code == "PERMISSION_DENIED"
+    finally:
+        mod._validate_and_encode_pack = orig_attr  # type: ignore[assignment]
+
+    assert not any(m == "POST" and "/api/v1/sandbox/" in url for m, url, _ in http_calls)
+    assert "s1" not in armd.sandbox_scenes
+
+
+@pytest.mark.asyncio
+async def test_get_state_environment_refreshes_on_device_switch(armd, camera_url):
+    armd.devplat = True
+    follower_ref: dict[str, Any] = {
+        "follower": "mock",
+        "profile_id": "rebot_b601_dm",
+        "schema_profile_id": "rebot_b601_dm",
+    }
+    http_calls: list[tuple[str, str, dict | None]] = []
+    client, _ = _wrap_armd_with_follower_and_trace(armd, follower_ref, http_calls)
+
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=False,
+    )
+
+    async with Client(build_server(ctrl)) as c:
+        st_a = body(await c.call_tool("get_state", {}))
+        assert st_a["environment"] == {
+            "follower": "mock",
+            "is_sim": True,
+            "sandbox_mode": "none",
+            "profile_id": "rebot_b601_dm",
+        }
+        assert ctrl.schema().profile_id == "rebot_b601_dm"
+
+        # Switch to Device B where safety_describe reports new follower + new profile_id
+        follower_ref["follower"] = "so-arm101"
+        follower_ref["profile_id"] = "so-arm101"
+        follower_ref["schema_profile_id"] = "so-arm101"
+        st_b = body(await c.call_tool("get_state", {}))
+        assert st_b["environment"] == {
+            "follower": "so-arm101",
+            "is_sim": False,
+            "sandbox_mode": "none",
+            "profile_id": "so-arm101",
+        }
+        assert ctrl.schema().profile_id == "so-arm101"
+
+        # Switch to Device C where safety_describe omits profile_id, schema must still be invalidated
+        del follower_ref["profile_id"]
+        follower_ref["follower"] = "sim"
+        follower_ref["schema_profile_id"] = "sim_custom_v2"
+        st_c = body(await c.call_tool("get_state", {}))
+        assert st_c["environment"] == {
+            "follower": "sim",
+            "is_sim": True,
+            "sandbox_mode": "none",
+            "profile_id": "sim_custom_v2",
+        }
+        assert ctrl.schema().profile_id == "sim_custom_v2"
+
+        # Even if follower stays "sim", safety_describe.device.profile_id takes priority over cached schema
+        follower_ref["profile_id"] = "sim_override_v3"
+        st_d = body(await c.call_tool("get_state", {}))
+        assert st_d["environment"]["profile_id"] == "sim_override_v3"

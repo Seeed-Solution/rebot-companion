@@ -29,7 +29,7 @@ Python SDK and stdio [MCP](https://modelcontextprotocol.io) server bridging **Se
 
 ## Key Features
 
-- **Stdio MCP server for AI agents (`rebot-mcp`)**: 24 tools by default (state, snapshots, detection, motion, gripper, stop, named poses, place, keep-out boxes, fault recovery, collision guard, safety description). Works with MCP clients that support stdio servers; end-to-end tests used the Python `mcp` client against a real arm. Fault clearing and cockpit takeover are off unless enabled at launch (see [MCP server](#mcp-server-agent-control)).
+- **Stdio MCP server for AI agents (`rebot-mcp`)**: **27 tools by default** (up to 30 with `--allow-clear-fault` and `--allow-safety-config`; **12 tools** in `--read-only` mode: 11 read-only/dry-run tools + `e_stop`). Covers state + environment context, snapshots, detection, lease-free `grasp_dry_run`, motion, gripper, stop, named poses, place, keep-out boxes, fault recovery, collision guard, safety description, and sandbox packs. Works with MCP clients that support stdio servers; end-to-end tests used the Python `mcp` client against a real arm. Motion, lease acquisition, and writes default to `mock`/`sim` followers unless `--allow-real-arm` is passed; fault clearing and cockpit takeover are off unless enabled at launch (see [MCP server](#mcp-server-agent-control)).
 - **Hand-eye calibration**: eye-to-hand (closed-form Horn point registration) and eye-in-hand (Park & Martin $AX=XB$), cross-checked against OpenCV `CALIB_HAND_EYE_PARK` in the tests. Accuracy is verified on synthetic data only; it has not been measured on a real arm yet.
 - **Two stages**: Stage 1, an agent orchestrates the tools; Stage 2, a deterministic local pick-and-place pipeline that needs no LLM.
 - **Kinematics**: full URDF forward kinematics (within 0.1 mm of an independent URDF parser in the tests) and an analytic planar inverse kinematics solver for the B601-DM.
@@ -431,7 +431,8 @@ means the frame had no marker. Markers without a `pose` are skipped.
 ```bash
 uv run --directory /path/to/rebot-companion --extra agent rebot-mcp \
   --armd http://192.168.42.1:8765 --camera-ws ws://192.168.42.1:8001/ \
-  [--client-id rebot-mcp] [--no-auto-lease] [--decoder auto|pyav|ffmpeg] \
+  [--client-id rebot-mcp] [--no-auto-lease] [--read-only] [--sim-only] [--allow-real-arm] \
+  [--decoder auto|pyav|ffmpeg] [--sandbox-pack-root DIR] \
   [--allow-clear-fault] [--allow-preempt] [--allow-safety-config] [--log-level INFO]
 ```
 
@@ -475,25 +476,32 @@ Logs go to stderr; stdout is the MCP channel.
 | `--camera-ws` | `ws://192.168.42.1:8001/` | camera H.264 stream for snapshots |
 | `--client-id` | `rebot-mcp` | lease label shown to other clients |
 | `--no-auto-lease` | off | do not acquire the lease until `take_control` |
+| `--read-only` | **off** | expose only the 12 read-only / `grasp_dry_run` / `e_stop` tools; never acquire a lease (highest precedence) |
+| `--sim-only` | **off** | refuse motion, torque, lease, config writes (including `save_pose`), and sandbox upload/activate unless `safety_describe.device.follower` is `mock` or `sim` (overrides `--allow-real-arm`) |
+| `--allow-real-arm` | **off** | allow motion, lease, and write tools on real or unknown followers (overridden by `--read-only` and `--sim-only`) |
 | `--decoder` | `auto` | `pyav`, `ffmpeg`, or `auto` (PyAV if installed) |
-| `--allow-clear-fault` | **off** | adds the `clear_fault` tool |
-| `--allow-preempt` | **off** | adds `force` to `take_control` (take control from the web cockpit) |
-| `--allow-safety-config` | **off** | adds `set_keepout` and `set_collision_guard` (default: keep-out and collision guard are read-only) |
+| `--sandbox-pack-root` | `[]` | allowed host root directory for `pack_dir` uploads; repeatable (also reads `REBOT_MCP_PACK_ROOTS`) |
+| `--allow-clear-fault` | **off** | adds the `clear_fault` tool (ignored under `--read-only`) |
+| `--allow-preempt` | **off** | adds `force` to `take_control` (ignored under `--read-only`) |
+| `--allow-safety-config` | **off** | adds `set_keepout` and `set_collision_guard` (ignored under `--read-only`) |
+| `--operator-token` | `None` | operator bearer token for protected commands (or `REBOT_OPERATOR_TOKEN`) |
+| `--allow-insecure-auth` | `None` | allow sending operator credentials over plaintext non-loopback `http://` / `ws://` |
 
 Tools:
 
 | Tool | Input | Result |
 |---|---|---|
-| `get_state` | — | safety state, fault, torque, lease, joints (positions / commanded / velocities / torques / temperatures), `tcp` (host FK: `xyz_m`, `rpy_deg`, `quat` [w,x,y,z]), gripper, latest `action`, `epoch_id`. No lease needed |
+| `get_state` | — | safety state, fault, torque, lease, joints (positions / commanded / velocities / torques / temperatures), `tcp` (host FK: `xyz_m`, `rpy_deg`, `quat` [w,x,y,z]), gripper, latest `action`, `epoch_id`, `environment: {follower, is_sim, sandbox_mode, profile_id}`. No lease needed |
 | `snapshot` | `max_width` (800, 64..1920), `quality` (80, 10..95) | JPEG image + JSON `{width, height, device_ts_ms, age_ms}` |
 | `snapshot_annotated` | `min_score` (0.3), `max_width`, `quality` | JPEG with the latest detector boxes + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms` (2500, 0..5000), `min_score` (0.3), `pipelines` (`yolo` / `aruco` / `both`, default both) | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`; uses `POST /api/v1/detection/trigger` with `{"pipelines": [...]}` when the detector reports `per_request_pipelines` (rebot-vision >= 1.3, perception API 2); older detectors run their current mode and `pipelines` in the result is null; on 404: enable inference → `latest` → disable (only if it enabled inference) |
+| `grasp_dry_run` | `label`, `box_norm` (`[x0, y0, x1, y1]`), optional `frame_id`, `ts_ms`, `task`, `timeout_s` | `{reachable, code, message}` via lease-free REST `POST /api/v1/action/grasp` (`dry_run: true`); available under `--read-only` and on real arms without `--allow-real-arm`. Optional `task` needs capability `grasp_tasks` |
 | `move_to` | `x, y, z` (m), `roll_deg/pitch_deg/yaw_deg` or `quat`, `speed_mps` (≤ 0.15, default 0.05), `timeout_s` (≤ 60) | `{action_id, state, settled, tcp_after, duration_s}`; straight line of `end_link`; orientation omitted = keep |
 | `move_relative` | `frame` (`base`/`tool`/`camera`), `dx/dy/dz` (each ≤ 0.30 m), `dyaw_deg/dpitch_deg/droll_deg` (each ≤ 90), `level`, `speed_mps` | same as `move_to` |
 | `gripper` | `command` (`open`/`close`/`move`), `fraction` (0 closed .. 1 open), `grasp` | `{holding, gap_rad, torque_nm, fraction, state}` |
 | `home` / `park` | — | action result; `park` ends Idle with torque off |
 | `stop` | — | `{state}`; runs while another tool is moving |
-| `e_stop` | — | `{safety_state, epoch_id}`; no lease needed |
+| `e_stop` | — | `{safety_state, epoch_id}`; no lease needed; always available including `--read-only` |
 | `enable` | — | torque on |
 | `list_poses` | — | `{count, poses[{name, positions, tcp}]}`; no lease needed. Needs armd capability `poses` |
 | `save_pose` | `name` (letters, digits, `_`, `-`; max 64) | saves the current joint positions under `name`, replacing a pose of that name. Changes the device's saved poses. Capability `poses` |
@@ -508,6 +516,10 @@ Tools:
 | `clear_fault` | — | clear EStop or Fault; listed only with `--allow-clear-fault` |
 | `take_control` | `force` (only with `--allow-preempt`) | acquire a free lease; with `--allow-preempt`, `force=true` takes control from the web cockpit |
 | `release_control` | — | release the lease; if the arm is torqued, armd's watchdog parks it |
+| `sandbox_catalog` | — | list server scenes, tools, policies, active mode, and built-in local packs; no lease needed |
+| `sandbox_status` | — | current sandbox mode, active scene/tool/policy IDs, task stages, I/O, and policy status; no lease needed |
+| `upload_sandbox_pack` | `kind`, `pack_dir` or `files`, optional `pack_id` | validate and upload a scene/tool/policy pack to armd's sandbox store |
+| `activate_sandbox` | `mode` (`none`/`wasm`/`sim`), optional `scene`, `tool`, `policy`, `seed`, `auto_start_policy` | activate a sandbox simulation pack on armd |
 
 `save_pose` writes to the device (poses file) and is registered by default; `set_keepout` and `set_collision_guard` are hidden by default unless `--allow-safety-config` is passed.
 Tools that need a capability return `UNSUPPORTED` with the message "Update rebot-armd" when armd is older.
@@ -521,7 +533,11 @@ the server's input schema before a call reaches armd; armd applies its own limit
 
 Lease and safety rules:
 
-- At startup the server tries a non-force lease. If the web cockpit or another client holds it,
+- **Mode precedence**: `--read-only` > `--sim-only` > `--allow-real-arm`.
+  - `--read-only`: registers only the 12 read-only, `grasp_dry_run`, and `e_stop` tools; never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
+  - `--sim-only`: even when combined with `--allow-real-arm`, refuses motion, torque, lease acquisition/preemption, configuration writes (including `save_pose`), and `upload_sandbox_pack`/`activate_sandbox` unless `safety_describe.device.follower` is `mock` or `sim`.
+  - Default (without `--allow-real-arm`): allows motion, lease acquisition, and write tools only when `safety_describe.device.follower` is `mock` or `sim`; real or unknown followers are restricted to read-only tools + `e_stop` with zero lease calls, re-verified at startup, lazy load, reconnect, and tool dispatch. `sandbox_mode` (`"wasm"` / `"sim"`) is never used as follower identity.
+- At startup the server tries a non-force lease (skipped under `--read-only`, `--no-auto-lease`, or when the follower check refuses). If the web cockpit or another client holds it,
   the server keeps running without it and actuator tools return `LEASE_BUSY`; each actuator
   call retries a non-force acquire. The server never sends `force=true` by itself.
 - While the server holds the lease, its 150 ms heartbeat keeps it; the cockpit's non-force
@@ -549,7 +565,7 @@ Lease and safety rules:
   [Arm control](#arm-control)).
 
 Errors come back as `isError` results whose text is JSON `{code, message, hint, safety_state}`;
-codes include `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE`, `ESTOP_ACTIVE`, `FAULT_ACTIVE`,
+codes include `PERMISSION_DENIED`, `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE`, `ESTOP_ACTIVE`, `FAULT_ACTIVE`,
 `NOT_ARMED`, `WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
 `MOTION_TIMEOUT` (stop was sent), `TRACKING_STALL`, `STOPPED`, `SUPERSEDED`, `BUSY`,
 `CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`.

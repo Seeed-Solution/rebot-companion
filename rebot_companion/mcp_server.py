@@ -79,7 +79,7 @@ from rebot.detection import (
     DetectorUnavailable,
     parse_detections,
 )
-from rebot.errors import UnsupportedError
+from rebot.errors import RebotError, UnsupportedError
 
 from . import calibration, kinematics, units
 from .onnx_policy import validate_policy_dir
@@ -104,6 +104,7 @@ MAX_LINEAR_MPS = 0.15
 _SCHEMA_RETRY_COOLDOWN_S = 5.0
 MAX_STEP_M = 0.30
 MAX_ROT_DEG = 90.0
+SIM_FOLLOWERS = frozenset({"mock", "sim"})
 
 # Tool argument types (module level: annotations are evaluated from module globals).
 Speed = Annotated[float | None, Field(gt=0, le=MAX_LINEAR_MPS, description="linear speed, m/s (default 0.05)")]
@@ -141,13 +142,22 @@ HINTS = {
     "collision.active is false, then retry once",
     "COLLISION_HOLD": "the arm is holding after a collision; wait until get_state shows collision.active false, "
     "then retry",
+    "OPERATOR_REQUIRED": "this operation requires operator authentication; restart rebot-mcp with --operator-token "
+    "(or set REBOT_OPERATOR_TOKEN) after obtaining an operator token",
+    "POLICY_REVISION_MISMATCH": (
+        "configuration changed concurrently on armd; re-read the current configuration and retry"
+    ),
+    "PERSIST_FAILED": "armd failed to persist configuration to disk; check device storage",
+    "SAFETY_PROFILE_INCOMPLETE": (
+        "safety profile on armd is incomplete; check robot safety configuration before retrying"
+    ),
 }
 
 POSE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 INSTRUCTIONS_BASE = """Controls a reBot B601-DM arm through rebot-armd, plus the wrist/scene camera.
 Coordinates: metres in the arm base frame (x forward, y left, z up); poses are of end_link.
-Use snapshot / snapshot_annotated / detect to look before moving. stop and e_stop always work.
+Use snapshot / snapshot_annotated / detect / grasp_dry_run to inspect before moving. e_stop always works.
 Named poses (list_poses, save_pose, move_to_pose) and place need a recent armd; save_pose changes
 the device's saved configuration, so use it only when the user asks.
 recover clears only faults armd marks recoverable; a COLLISION fault is never cleared by recover.
@@ -161,7 +171,34 @@ def build_instructions(
     allow_clear_fault: bool,
     allow_preempt: bool,
     allow_safety_config: bool = False,
+    *,
+    read_only: bool = False,
+    sim_only: bool = False,
+    allow_real_arm: bool = False,
 ) -> str:
+    if read_only:
+        return (
+            f"{INSTRUCTIONS_BASE}\n"
+            "Safety mode: --read-only is active. Only read-only observation, perception, grasp_dry_run, "
+            "and e_stop are exposed; this server never acquires a control lease or moves/configures the arm."
+        )
+    if sim_only:
+        mode_line = (
+            "Safety mode: --sim-only is active (takes precedence over --allow-real-arm). Motion, torque, "
+            "lease acquisition, configuration writes (including save_pose), and sandbox upload/activate are "
+            "permitted only when safety_describe.device.follower is 'mock' or 'sim'."
+        )
+    elif allow_real_arm:
+        mode_line = (
+            "Safety mode: --allow-real-arm is active. Motion, lease acquisition, and write tools are allowed "
+            "on real or unknown followers."
+        )
+    else:
+        mode_line = (
+            "Safety mode: default sim-guarded mode (--allow-real-arm not set). Motion, lease acquisition, "
+            "and write tools are permitted only when safety_describe.device.follower is 'mock' or 'sim'; "
+            "real or unknown followers are restricted to read-only tools and e_stop."
+        )
     lease = (
         "Control lease: the web cockpit and this server share one control lease. If a tool returns "
         "LEASE_BUSY, ask the user to release control in the cockpit"
@@ -184,7 +221,7 @@ def build_instructions(
         else "Safety config: keep-out boxes (get_keepout) and collision guard (collision_guard_status) are "
         "read-only on this server and must be changed by the operator in the web cockpit."
     )
-    return f"{INSTRUCTIONS_BASE}\n{lease}\n{fault}\n{safety_config}"
+    return f"{INSTRUCTIONS_BASE}\n{mode_line}\n{lease}\n{fault}\n{safety_config}"
 
 
 INSTRUCTIONS = build_instructions(False, False, False)
@@ -267,6 +304,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
             return ToolFail("LEASE_BUSY", str(exc))
         if exc.reason == "preemption_cooldown":
             return ToolFail("PREEMPT_COOLDOWN", str(exc), remaining_ms=exc.raw.get("remaining_ms"))
+        if exc.reason in ("OPERATOR_REQUIRED", "operator_required"):
+            return ToolFail("OPERATOR_REQUIRED", str(exc))
         return ToolFail("LEASE_LOST", str(exc))
     if isinstance(exc, ArmConnectionError):  # includes HTTP errors (rebot._http.HttpError)
         return ToolFail("ARMD_UNAVAILABLE", str(exc), "check that armd is reachable")
@@ -278,6 +317,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         return ToolFail("SNAPSHOT_FAILED", str(exc))
     if isinstance(exc, DetectorUnavailable):
         return ToolFail("DETECTOR_UNAVAILABLE", str(exc))
+    if isinstance(exc, RebotError):
+        return ToolFail(exc.code, exc.message or str(exc))
     if isinstance(exc, ValueError):
         return ToolFail("INVALID_ARGUMENT", str(exc))
     return None
@@ -336,6 +377,17 @@ def _tcp_rpy_rad(obs_tcp: Any) -> list[float] | None:
     return None
 
 
+def _normalize_follower(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    return val if val else None
+
+
+def _is_sim_follower(follower: str | None) -> bool:
+    return follower is not None and follower.lower() in SIM_FOLLOWERS
+
+
 class Controller:
     """Lease and SDK state behind the MCP tools (synchronous; tools call it from worker threads)."""
 
@@ -348,13 +400,22 @@ class Controller:
         auto_lease: bool = True,
         sandbox_pack_roots: tuple[Path | str, ...] = (),
         allow_safety_config: bool = False,
+        operator_token: str | None = None,
+        read_only: bool = False,
+        sim_only: bool = False,
+        allow_real_arm: bool = False,
     ) -> None:
         self.client = client
+        if operator_token is not None:
+            self.client.operator_token = operator_token or None
         self.grabber = grabber
         self.detector = detector
         self.client_id = client_id
-        self.auto_lease = auto_lease
-        self.allow_safety_config = bool(allow_safety_config)
+        self.read_only = bool(read_only)
+        self.sim_only = bool(sim_only)
+        self.allow_real_arm = bool(allow_real_arm)
+        self.auto_lease = bool(auto_lease) and not self.read_only
+        self.allow_safety_config = bool(allow_safety_config) and not self.read_only
         self._sandbox_pack_roots: tuple[Path, ...] = tuple(
             Path(r).expanduser().resolve() for r in sandbox_pack_roots if str(r).strip()
         )
@@ -366,6 +427,136 @@ class Controller:
         self._schema_is_fallback: bool = False
         self._last_schema_attempt: float | None = None
         self._cached_fallback_schema: ObservationSchema | None = None
+        self._last_device_key: tuple[str | None, str | None, Any] | None = None
+
+    @property
+    def safety_mode(self) -> str:
+        """Effective safety mode following precedence: read_only > sim_only > allow_real_arm."""
+        if self.read_only:
+            return "read_only"
+        if self.sim_only:
+            return "sim_only"
+        if self.allow_real_arm:
+            return "allow_real_arm"
+        return "sim_default"
+
+    def _requires_sim_follower(self) -> bool:
+        return (not self.read_only) and (self.sim_only or not self.allow_real_arm)
+
+    def _invalidate_device_caches(self) -> None:
+        self._schema = None
+        self._schema_is_fallback = False
+        self._last_schema_attempt = None
+        self._cached_fallback_schema = None
+        self._joint_map = None
+
+    def _record_device_signature(
+        self, follower: str | None, describe_profile_id: str | None, dof: Any
+    ) -> None:
+        sig = (follower, describe_profile_id, dof)
+        if self._last_device_key is not None and self._last_device_key != sig:
+            self._invalidate_device_caches()
+        elif (
+            describe_profile_id is not None
+            and self._schema is not None
+            and not self._schema_is_fallback
+            and self._schema.profile_id is not None
+            and self._schema.profile_id != describe_profile_id
+        ):
+            self._invalidate_device_caches()
+        self._last_device_key = sig
+
+    def _probe_follower(self) -> tuple[str | None, str | None, dict | None]:
+        """Fetch safety_describe fresh and return (follower, reason_if_unknown, raw_describe)."""
+        try:
+            describe = self.client.get_safety_describe()
+        except (RebotError, OSError, ValueError) as exc:
+            self._record_device_signature(None, None, None)
+            return None, str(exc), None
+        if not isinstance(describe, dict):
+            self._record_device_signature(None, None, None)
+            return None, "safety_describe returned non-object payload", None
+        dev = describe.get("device")
+        if not isinstance(dev, dict):
+            self._record_device_signature(None, None, None)
+            return None, "safety_describe.device is missing", describe
+        follower = _normalize_follower(dev.get("follower"))
+        describe_profile_id = _normalize_follower(dev.get("profile_id"))
+        raw_dof = dev.get("dof")
+        dof = raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else None
+        self._record_device_signature(follower, describe_profile_id, dof)
+        if follower is None:
+            return None, "safety_describe.device.follower is missing", describe
+        return follower, None, describe
+
+    def _control_still_allowed(self) -> bool:
+        """Re-check whether this server is currently allowed to send control/stop/unload commands."""
+        if self.read_only:
+            return False
+        if not self._requires_sim_follower():
+            return True
+        follower, _, _ = self._probe_follower()
+        return _is_sim_follower(follower)
+
+    def _require_control_allowed(self, action_name: str) -> None:
+        """Enforce read_only > sim_only > allow_real_arm before any lease, motion, or write call."""
+        if self.read_only:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                f"{action_name} is disabled in --read-only mode",
+                hint="restart rebot-mcp without --read-only to enable control or write tools",
+            )
+        if not self._requires_sim_follower():
+            return
+        follower, reason, _ = self._probe_follower()
+        if _is_sim_follower(follower):
+            return
+        with self._lock:
+            if self.session is not None:
+                self._close_session_silent()
+        who = follower or "unknown"
+        detail = f" ({reason})" if reason and follower is None else ""
+        if self.sim_only:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                f"{action_name} blocked by --sim-only: armd follower is {who}{detail} (expected 'mock' or 'sim')",
+                hint="connect to a mock/sim armd or restart rebot-mcp without --sim-only",
+            )
+        raise ToolFail(
+            "PERMISSION_DENIED",
+            f"{action_name} blocked: armd follower is {who}{detail} (not 'mock' or 'sim')",
+            hint="restart rebot-mcp with --allow-real-arm after verifying the arm and workspace",
+        )
+
+    def _environment_info(self) -> dict[str, Any]:
+        """Collect lease-free environment metadata for get_state."""
+        follower, _, describe = self._probe_follower()
+        sandbox_mode: str | None = None
+        try:
+            sb = self.client.get_sandbox_state()
+            if isinstance(sb, dict) and isinstance(sb.get("mode"), str):
+                sandbox_mode = sb["mode"].strip() or None
+        except (RebotError, OSError, ValueError):
+            sandbox_mode = None
+
+        profile_id: str | None = None
+        if isinstance(describe, dict):
+            dev = describe.get("device")
+            if isinstance(dev, dict):
+                profile_id = _normalize_follower(dev.get("profile_id"))
+        if profile_id is None:
+            try:
+                sch = self.schema()
+                profile_id = _normalize_follower(getattr(sch, "profile_id", None))
+            except Exception:
+                profile_id = None
+
+        return {
+            "follower": follower,
+            "is_sim": _is_sim_follower(follower),
+            "sandbox_mode": sandbox_mode,
+            "profile_id": profile_id,
+        }
 
     def _build_fallback_schema(self) -> ObservationSchema:
         obs = self.observation()
@@ -472,6 +663,9 @@ class Controller:
     # ---- lease ---------------------------------------------------------------
 
     def start(self) -> None:
+        if self.read_only:
+            log.info("read-only mode enabled; skipping control lease")
+            return
         if not self.auto_lease:
             log.info("auto lease disabled; call take_control to acquire")
             return
@@ -483,6 +677,7 @@ class Controller:
 
     def acquire(self, force: bool) -> dict:
         with self._lock:
+            self._require_control_allowed("take_control")
             s = self.session
             if s is not None and s.has_lease and not s.closed_reason:
                 return self.lease_info()
@@ -499,6 +694,7 @@ class Controller:
 
     def release(self) -> dict:
         with self._lock:
+            self._require_control_allowed("release_control")
             self._close_session(None)
             self.released = True
         return {"released": True}
@@ -515,9 +711,39 @@ class Controller:
         except Exception as err:  # pragma: no cover - best effort on shutdown
             log.warning("closing session: %s", err)
 
+    def _close_session_silent(self, target: ArmSession | None = None) -> None:
+        """Close local WS/threads without sending safe_exit/unload/release commands."""
+        if target is None:
+            s, self.session = self.session, None
+        else:
+            s = target
+            if self.session is target:
+                self.session = None
+        if s is None:
+            return
+        try:
+            shutdown_fn = getattr(s, "_shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
+            else:
+                close_fn = getattr(s, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn(release=False)
+                    except TypeError:
+                        close_fn()
+        except Exception as err:  # pragma: no cover - best effort on silent shutdown
+            log.warning("closing session silently: %s", err)
+
     def shutdown(self, exc: BaseException | None = None) -> None:
         with self._lock:
-            self._close_session((type(exc), exc, exc.__traceback__) if exc is not None else None)
+            if self.session is None:
+                return
+            if self._control_still_allowed():
+                self._close_session((type(exc), exc, exc.__traceback__) if exc is not None else None)
+            else:
+                log.warning("skipping safe_exit/release during shutdown: follower check refused control")
+                self._close_session_silent()
 
     def lease_info(self) -> dict:
         s = self.session
@@ -535,6 +761,7 @@ class Controller:
     def actuator(self) -> ArmSession:
         """The lease-holding session, or ToolFail(LEASE_BUSY | LEASE_LOST | NO_LEASE)."""
         with self._lock:
+            self._require_control_allowed("actuator")
             s = self.session
             if s is not None and s.has_lease and not s.closed_reason:
                 return s
@@ -609,6 +836,7 @@ class Controller:
             "feedback_valid": obs.feedback_valid,
             "epoch_id": obs.epoch_id,
             "collision": obs.collision,
+            "environment": self._environment_info(),
         }
 
     def _action_dict(self, res: ActionResult) -> dict:
@@ -751,6 +979,7 @@ class Controller:
         return self._action_dict(res)
 
     def gripper(self, command: str, fraction: float | None, grasp: bool | None) -> dict:
+        self._require_control_allowed("gripper")
         gj = self.gripper_joint()
         if gj is None:
             raise ToolFail("UNSUPPORTED", "This arm model does not have a gripper")
@@ -785,8 +1014,15 @@ class Controller:
         return {"state": s.wait_for_observation(timeout=1.0).safety_state}
 
     def stop_quiet(self) -> None:
+        if self.read_only:
+            return
         s = self.session
-        if s is not None and s.has_lease:
+        if s is not None and getattr(s, "has_lease", False):
+            if not self._control_still_allowed():
+                log.warning("skipping stop after cancellation: follower check refused control")
+                with self._lock:
+                    self._close_session_silent(s)
+                return
             try:
                 s.stop()
             except Exception as exc:
@@ -798,6 +1034,7 @@ class Controller:
         return {"safety_state": res.get("safety_state"), "epoch_id": res.get("epoch_id")}
 
     def enable(self) -> dict:
+        self._require_control_allowed("enable")
         obs = self.observation()
         if obs.e_stopped:
             raise ToolFail("ESTOP_ACTIVE", "E-stop is latched")
@@ -825,6 +1062,7 @@ class Controller:
         }
 
     def save_pose(self, name: str) -> dict:
+        self._require_control_allowed("save_pose")
         if not POSE_NAME.match(name):
             raise ToolFail("INVALID_ARGUMENT", "name must be 1-64 characters: letters, digits, _ and -")
         self.actuator().save_pose(name)
@@ -846,6 +1084,7 @@ class Controller:
         speed_scale: float,
         timeout_s: float | None,
     ) -> dict:
+        self._require_control_allowed("place")
         xyz = [x, y, z]
         if pose is not None and any(v is not None for v in xyz):
             raise ToolFail("INVALID_ARGUMENT", "give pose or x, y, z, not both")
@@ -868,6 +1107,8 @@ class Controller:
         return self.client.get_keepout()
 
     def set_keepout(self, boxes: list[dict], *, _authorized: bool = False) -> dict:
+        if self.read_only:
+            self._require_control_allowed("set_keepout")
         if not (self.allow_safety_config or _authorized):
             raise ToolFail(
                 "PERMISSION_DENIED",
@@ -877,7 +1118,13 @@ class Controller:
                     "with --allow-safety-config"
                 ),
             )
-        self.actuator().set_keepout(boxes)
+        s = self.actuator()
+        current = self.client.get_keepout()
+        rev = current.get("revision") if isinstance(current, dict) else None
+        if isinstance(rev, int) and not isinstance(rev, bool):
+            s.set_keepout(boxes, expected_revision=rev)
+        else:
+            s.set_keepout(boxes)
         return self.client.get_keepout()
 
     def recover(self) -> dict:
@@ -973,6 +1220,8 @@ class Controller:
         return self.client.get_collision_guard()
 
     def set_collision_guard(self, enabled: bool | None, sensitivity: str | None, *, _authorized: bool = False) -> dict:
+        if self.read_only:
+            self._require_control_allowed("set_collision_guard")
         if not (self.allow_safety_config or _authorized):
             raise ToolFail(
                 "PERMISSION_DENIED",
@@ -984,7 +1233,13 @@ class Controller:
             )
         if enabled is None and sensitivity is None:
             raise ToolFail("INVALID_ARGUMENT", "give enabled and/or sensitivity")
-        self.actuator().set_collision_guard(enabled, sensitivity)
+        s = self.actuator()
+        current = self.client.get_collision_guard()
+        rev = current.get("revision") if isinstance(current, dict) else None
+        if isinstance(rev, int) and not isinstance(rev, bool):
+            s.set_collision_guard(enabled, sensitivity, expected_revision=rev)
+        else:
+            s.set_collision_guard(enabled, sensitivity)
         return self.client.get_collision_guard()
 
     def snapshot(self, max_width: int, quality: int) -> list:
@@ -1025,6 +1280,37 @@ class Controller:
             out["timeout"] = True
         return out
 
+    def grasp_dry_run(
+        self,
+        label: str,
+        box_norm: list[float],
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        task: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
+        if not isinstance(label, str) or not label.strip():
+            raise ToolFail("INVALID_ARGUMENT", "label must be a non-empty string")
+        if (
+            not isinstance(box_norm, list)
+            or len(box_norm) != 4
+            or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                for v in box_norm
+            )
+        ):
+            raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
+        reachable, code, message = self.client.grasp_dry_run(
+            label,
+            [float(v) for v in box_norm],
+            frame_id=frame_id,
+            ts_ms=ts_ms,
+            timeout=timeout_s,
+            task=task,
+        )
+        return {"reachable": bool(reachable), "code": code, "message": message}
+
     # ---- sandbox tools (lease-free) ----------------------------------------
 
     def sandbox_catalog(self) -> dict:
@@ -1042,6 +1328,7 @@ class Controller:
         pack_id: str | None = None,
         files: dict[str, str] | None = None,
     ) -> dict:
+        self._require_control_allowed("upload_sandbox_pack")
         if kind not in ("scene", "tool", "policy"):
             raise ToolFail("INVALID_ARGUMENT", f"unsupported pack kind {kind!r}; expected scene, tool, or policy")
         has_dir = pack_dir is not None and bool(str(pack_dir).strip())
@@ -1075,6 +1362,7 @@ class Controller:
         else:
             decoded = _decode_inline_pack_files(files or {})
         wire_files, effective_override = _validate_and_encode_pack(kind, decoded, resolved_override)
+        self._require_control_allowed("upload_sandbox_pack")
         return self.client.upload_sandbox_pack(kind, wire_files, pack_id=effective_override)
 
     def activate_sandbox(
@@ -1086,6 +1374,7 @@ class Controller:
         seed: int | None = None,
         auto_start_policy: bool | None = None,
     ) -> dict:
+        self._require_control_allowed("activate_sandbox")
         if mode not in ("none", "wasm", "sim"):
             raise ToolFail("INVALID_ARGUMENT", f"unsupported sandbox mode {mode!r}; expected none, wasm, or sim")
         if seed is not None:
@@ -1435,9 +1724,26 @@ def build_server(
     allow_clear_fault: bool = False,
     allow_preempt: bool = False,
     allow_safety_config: bool | None = None,
+    read_only: bool | None = None,
 ) -> MCPServer:
-    safety_config = ctrl.allow_safety_config if allow_safety_config is None else allow_safety_config
-    server = MCPServer("rebot", instructions=build_instructions(allow_clear_fault, allow_preempt, safety_config))
+    is_read_only = ctrl.read_only if read_only is None else bool(read_only)
+    effective_clear_fault = bool(allow_clear_fault) and not is_read_only
+    effective_preempt = bool(allow_preempt) and not is_read_only
+    safety_config = (
+        (ctrl.allow_safety_config if allow_safety_config is None else bool(allow_safety_config))
+        and not is_read_only
+    )
+    server = MCPServer(
+        "rebot",
+        instructions=build_instructions(
+            effective_clear_fault,
+            effective_preempt,
+            safety_config,
+            read_only=is_read_only,
+            sim_only=ctrl.sim_only,
+            allow_real_arm=ctrl.allow_real_arm,
+        ),
+    )
     motion_lock = anyio.Lock()
     activate_lock = threading.Lock()
     stop_limiter = anyio.CapacityLimiter(4)
@@ -1468,7 +1774,7 @@ def build_server(
                     fail = map_exception(exc)
                     if fail is None:
                         raise
-                    apply_policy(fail, allow_clear_fault, allow_preempt)
+                    apply_policy(fail, effective_clear_fault, effective_preempt)
                     if fail.code in ("BUSY", "INVALID_ARGUMENT", "PERMISSION_DENIED"):
                         state = ctrl.cached_safety_state()
                     else:
@@ -1482,7 +1788,7 @@ def build_server(
 
     @tool(
         "Arm state: safety_state, fault, torque, lease, joints, end_link pose (host FK), gripper, "
-        "latest action. No lease needed."
+        "latest action, environment. No lease needed."
     )
     async def get_state() -> dict:
         return await run(ctrl.get_state)
@@ -1521,142 +1827,30 @@ def build_server(
         return await run(ctrl.detect, wait_ms, min_score, pipelines)
 
     @tool(
-        "Straight-line move of end_link to (x, y, z) m in the base frame. Orientation: roll/pitch/yaw "
-        "in degrees (URDF fixed-axis; missing angles keep the current value) or quat [w, x, y, z]; "
-        "omit both to keep the current orientation (on 5-DOF arms with orient_dof=2, yaw is coupled: "
-        "omitted yaw or omitted orientation uses auto_yaw to solve yaw while maintaining pitch/roll). "
-        "Blocks until done."
+        "Check grasp reachability for a detected box [x0, y0, x1, y1] (normalised 0..1) without moving "
+        "or acquiring a control lease (REST POST /api/v1/action/grasp with dry_run=true). "
+        "Returns {reachable, code, message}. Optional task needs armd capability 'grasp_tasks'."
     )
-    async def move_to(
-        x: float,
-        y: float,
-        z: float,
-        roll_deg: float | None = None,
-        pitch_deg: float | None = None,
-        yaw_deg: float | None = None,
-        quat: Annotated[list[float] | None, Field(min_length=4, max_length=4)] = None,
-        speed_mps: Speed = None,
+    async def grasp_dry_run(
+        label: str,
+        box_norm: Annotated[list[float], Field(min_length=4, max_length=4)],
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        task: str | None = None,
         timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
     ) -> dict:
-        return await motion(ctrl.move_to, x, y, z, roll_deg, pitch_deg, yaw_deg, quat, speed_mps, timeout_s)
-
-    @tool(
-        "Relative move of end_link. frame: base (base axes), tool (end_link axes) or camera (x right, "
-        "y down, z forward along the view; dpitch > 0 looks down, dyaw > 0 looks right; level keeps "
-        "the image level, default true). Translations in m (each <= 0.30), rotations in degrees "
-        "(each <= 90), centred on end_link. Blocks until done."
-    )
-    async def move_relative(
-        frame: Literal["base", "tool", "camera"],
-        dx: Step = None,
-        dy: Step = None,
-        dz: Step = None,
-        dyaw_deg: Rot = None,
-        dpitch_deg: Rot = None,
-        droll_deg: Rot = None,
-        level: bool | None = None,
-        speed_mps: Speed = None,
-    ) -> dict:
-        d = [dx or 0.0, dy or 0.0, dz or 0.0]
-        rot = {"dyaw": dyaw_deg, "dpitch": dpitch_deg, "droll": droll_deg}
-        return await motion(ctrl.move_relative, frame, d, rot, level, speed_mps)
-
-    @tool(
-        "Gripper: open, close (grasp=true by default: stops on contact and reports holding) or move "
-        "to fraction (0 closed .. 1 open). Returns {holding, gap_rad, torque_nm, fraction, state}."
-    )
-    async def gripper(
-        command: Literal["open", "close", "move"],
-        fraction: Annotated[float | None, Field(ge=0, le=1)] = None,
-        grasp: bool | None = None,
-    ) -> dict:
-        return await motion(ctrl.gripper, command, fraction, grasp)
-
-    @tool("Move to the home pose. Blocks until done.")
-    async def home() -> dict:
-        return await motion(ctrl.home)
-
-    @tool("Park at the resting pose and turn torque off (ends Idle). Blocks until done.")
-    async def park() -> dict:
-        return await motion(ctrl.park)
-
-    @tool("Stop the current motion and hold position (torque stays on). Works while another tool runs.")
-    async def stop() -> dict:
-        return await anyio.to_thread.run_sync(ctrl.stop, abandon_on_cancel=True, limiter=stop_limiter)
+        return await run(ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s)
 
     @tool(
         "Emergency stop. Needs no lease; latches EStop until "
-        + ("clear_fault." if allow_clear_fault else "a person clears it in the web cockpit.")
+        + ("clear_fault." if effective_clear_fault else "a person clears it in the web cockpit.")
     )
     async def e_stop() -> dict:
         return await anyio.to_thread.run_sync(ctrl.e_stop, abandon_on_cancel=True, limiter=estop_limiter)
 
-    @tool("Turn torque on (arm holds its pose). Rejected while E-stopped or faulted.")
-    async def enable() -> dict:
-        return await motion(ctrl.enable)
-
-    if allow_clear_fault:
-
-        @tool("Clear EStop / Fault back to Idle; call enable before moving.")
-        async def clear_fault() -> dict:
-            return await motion(ctrl.clear_fault)
-
-    if allow_preempt:
-
-        @tool(
-            "Acquire the control lease. force=true takes control from the web cockpit; only call after "
-            "the user explicitly confirms."
-        )
-        async def take_control(force: bool = False) -> dict:
-            return await run(ctrl.acquire, force)
-
-    else:
-
-        @tool("Acquire the control lease when no other client holds it. Cannot take control from the web cockpit.")
-        async def take_control() -> dict:
-            return await run(ctrl.acquire, False)
-
-    # -- named poses, place, keep-out, recovery. Each needs an armd with the matching capability and
-    # returns UNSUPPORTED (with an update hint) otherwise.
-
     @tool("Saved poses: {count, poses[{name, positions, tcp}]}. No lease needed. Needs armd capability 'poses'.")
     async def list_poses() -> dict:
         return await run(ctrl.list_poses)
-
-    @tool(
-        "CONFIGURATION CHANGE: save the arm's current joint positions under a name (letters, digits, _ and -, "
-        "max 64), replacing a pose with that name. Move the arm there first (the user can hand-guide it "
-        "or use the cockpit). Persisted on the device. Needs capability 'poses'."
-    )
-    async def save_pose(name: str) -> dict:
-        return await run(ctrl.save_pose, name)
-
-    @tool("Joint-space move to a saved pose; speed_scale 0.1..1.0 of the planned speed. Blocks until done.")
-    async def move_to_pose(name: str, speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5) -> dict:
-        return await motion(ctrl.move_to_pose, name, speed_scale)
-
-    @tool(
-        "Put the held object down: lift, move above the target, descend, open the gripper, retreat. Target: "
-        "a saved pose name (its gripper position is the place point) or x, y, z in m (base frame). "
-        "rpy_deg optionally sets the orientation [roll, pitch, yaw]. release=false keeps the object, "
-        "retreat=false stays at the target. Fails with IK_UNREACHABLE / WORKSPACE_VIOLATION (also for "
-        "keep-out boxes) / TRACKING_STALL / PLACE_TIMEOUT. Needs capability 'place'. Blocks until done."
-    )
-    async def place(
-        pose: str | None = None,
-        x: float | None = None,
-        y: float | None = None,
-        z: float | None = None,
-        rpy_deg: Annotated[list[float] | None, Field(min_length=3, max_length=3)] = None,
-        approach_height_m: Annotated[float, Field(ge=0.02, le=0.30)] = 0.08,
-        release: bool = True,
-        retreat: bool = True,
-        speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5,
-        timeout_s: Annotated[float | None, Field(gt=0, le=120)] = None,
-    ) -> dict:
-        return await motion(
-            ctrl.place, pose, x, y, z, rpy_deg, approach_height_m, release, retreat, speed_scale, timeout_s
-        )
 
     @tool(
         "Keep-out boxes the arm must not enter: {boxes[{name, min_m, max_m}], source}. "
@@ -1664,27 +1858,6 @@ def build_server(
     )
     async def get_keepout() -> dict:
         return await run(ctrl.get_keepout)
-
-    if safety_config:
-
-        @tool(
-            "CONFIGURATION CHANGE: replace the runtime keep-out boxes (max 16; min_m < max_m per axis, metres, base "
-            "frame). Motions into a box fail with WORKSPACE_VIOLATION. Pass [] to remove all. Persisted on the "
-            "device. Show the user the boxes before setting them. Needs capability 'keepout'."
-        )
-        async def set_keepout(boxes: Annotated[list[KeepoutBox], Field(max_length=16)]) -> dict:
-            return await motion(
-                functools.partial(ctrl.set_keepout, _authorized=True),
-                [b.model_dump() for b in boxes],
-            )
-
-    @tool(
-        "Clear a fault that armd marks recoverable (WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED) "
-        "and turn torque on again. Any other fault or an E-stop returns NOT_RECOVERABLE and stays latched "
-        "for a person to clear in the web cockpit. Needs capability 'fault_codes'."
-    )
-    async def recover() -> dict:
-        return await motion(ctrl.recover)
 
     @tool(
         "What the arm's safety system does and does not do: stops, faults (with recoverable flags), speed and "
@@ -1702,27 +1875,6 @@ def build_server(
     async def collision_guard_status() -> dict:
         return await run(ctrl.collision_guard_status)
 
-    if safety_config:
-
-        @tool(
-            "CONFIGURATION CHANGE: switch the collision guard on or off and/or set its sensitivity (low, medium, "
-            "high). Persisted on the device. With the guard on, contact stops the arm; it resumes by itself when "
-            "the contact is gone and latches a COLLISION fault after repeated trips. Thresholds are uncalibrated "
-            "placeholders. Use only when the user asks. Needs capability 'collision_guard'."
-        )
-        async def set_collision_guard(
-            enabled: bool | None = None, sensitivity: Literal["low", "medium", "high"] | None = None
-        ) -> dict:
-            return await motion(
-                functools.partial(ctrl.set_collision_guard, _authorized=True),
-                enabled,
-                sensitivity,
-            )
-
-    @tool("Release the control lease (the web cockpit will acquire it automatically).")
-    async def release_control() -> dict:
-        return await run(ctrl.release)
-
     @tool(
         "List available simulation scenes, tools, ONNX policies, and current active mode on armd "
         "(plus built-in local packs). No lease needed."
@@ -1737,69 +1889,244 @@ def build_server(
     async def sandbox_status() -> dict:
         return await run(ctrl.sandbox_status)
 
-    @tool(
-        "Validate and upload a simulation scene, tool, or ONNX policy pack to armd's sandbox store. "
-        "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR files "
-        "(map of relative path to UTF-8 text or 'base64:...' string). Validates manifest and XML/model "
-        "file presence. No lease needed."
-    )
-    async def upload_sandbox_pack(
-        kind: Literal["scene", "tool", "policy"],
-        pack_dir: str | None = None,
-        pack_id: str | None = None,
-        files: dict[str, str] | None = None,
-    ) -> dict:
-        if not upload_slots.acquire(blocking=False):
-            raise ToolFail("BUSY", "too many concurrent sandbox uploads")
-        state_lock = threading.Lock()
-        started = False
-        aborted_before_start = False
+    if not is_read_only:
 
-        def _run_upload_sync() -> dict:
-            nonlocal started
-            with state_lock:
-                if aborted_before_start:
-                    raise RuntimeError("upload cancelled before worker start")
-                started = True
-            try:
-                return ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files)
-            finally:
-                upload_slots.release()
+        @tool(
+            "Straight-line move of end_link to (x, y, z) m in the base frame. Orientation: roll/pitch/yaw "
+            "in degrees (URDF fixed-axis; missing angles keep the current value) or quat [w, x, y, z]; "
+            "omit both to keep the current orientation (on 5-DOF arms with orient_dof=2, yaw is coupled: "
+            "omitted yaw or omitted orientation uses auto_yaw to solve yaw while maintaining pitch/roll). "
+            "Blocks until done."
+        )
+        async def move_to(
+            x: float,
+            y: float,
+            z: float,
+            roll_deg: float | None = None,
+            pitch_deg: float | None = None,
+            yaw_deg: float | None = None,
+            quat: Annotated[list[float] | None, Field(min_length=4, max_length=4)] = None,
+            speed_mps: Speed = None,
+            timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
+        ) -> dict:
+            return await motion(ctrl.move_to, x, y, z, roll_deg, pitch_deg, yaw_deg, quat, speed_mps, timeout_s)
 
-        try:
-            return await anyio.to_thread.run_sync(_run_upload_sync, abandon_on_cancel=True)
-        except BaseException:
-            with state_lock:
-                if not started:
-                    aborted_before_start = True
+        @tool(
+            "Relative move of end_link. frame: base (base axes), tool (end_link axes) or camera (x right, "
+            "y down, z forward along the view; dpitch > 0 looks down, dyaw > 0 looks right; level keeps "
+            "the image level, default true). Translations in m (each <= 0.30), rotations in degrees "
+            "(each <= 90), centred on end_link. Blocks until done."
+        )
+        async def move_relative(
+            frame: Literal["base", "tool", "camera"],
+            dx: Step = None,
+            dy: Step = None,
+            dz: Step = None,
+            dyaw_deg: Rot = None,
+            dpitch_deg: Rot = None,
+            droll_deg: Rot = None,
+            level: bool | None = None,
+            speed_mps: Speed = None,
+        ) -> dict:
+            d = [dx or 0.0, dy or 0.0, dz or 0.0]
+            rot = {"dyaw": dyaw_deg, "dpitch": dpitch_deg, "droll": droll_deg}
+            return await motion(ctrl.move_relative, frame, d, rot, level, speed_mps)
+
+        @tool(
+            "Gripper: open, close (grasp=true by default: stops on contact and reports holding) or move "
+            "to fraction (0 closed .. 1 open). Returns {holding, gap_rad, torque_nm, fraction, state}."
+        )
+        async def gripper(
+            command: Literal["open", "close", "move"],
+            fraction: Annotated[float | None, Field(ge=0, le=1)] = None,
+            grasp: bool | None = None,
+        ) -> dict:
+            return await motion(ctrl.gripper, command, fraction, grasp)
+
+        @tool("Move to the home pose. Blocks until done.")
+        async def home() -> dict:
+            return await motion(ctrl.home)
+
+        @tool("Park at the resting pose and turn torque off (ends Idle). Blocks until done.")
+        async def park() -> dict:
+            return await motion(ctrl.park)
+
+        @tool("Stop the current motion and hold position (torque stays on). Works while another tool runs.")
+        async def stop() -> dict:
+            return await anyio.to_thread.run_sync(ctrl.stop, abandon_on_cancel=True, limiter=stop_limiter)
+
+        @tool("Turn torque on (arm holds its pose). Rejected while E-stopped or faulted.")
+        async def enable() -> dict:
+            return await motion(ctrl.enable)
+
+        if effective_clear_fault:
+
+            @tool("Clear EStop / Fault back to Idle; call enable before moving.")
+            async def clear_fault() -> dict:
+                return await motion(ctrl.clear_fault)
+
+        if effective_preempt:
+
+            @tool(
+                "Acquire the control lease. force=true takes control from the web cockpit; only call after "
+                "the user explicitly confirms."
+            )
+            async def take_control(force: bool = False) -> dict:
+                return await run(ctrl.acquire, force)
+
+        else:
+
+            @tool(
+                "Acquire the control lease when no other client holds it. "
+                "Cannot take control from the web cockpit."
+            )
+            async def take_control() -> dict:
+                return await run(ctrl.acquire, False)
+
+        # -- named poses, place, keep-out, recovery. Each needs an armd with the matching capability and
+        # returns UNSUPPORTED (with an update hint) otherwise.
+
+        @tool(
+            "CONFIGURATION CHANGE: save the arm's current joint positions under a name (letters, digits, _ and -, "
+            "max 64), replacing a pose with that name. Move the arm there first (the user can hand-guide it "
+            "or use the cockpit). Persisted on the device. Needs capability 'poses'."
+        )
+        async def save_pose(name: str) -> dict:
+            return await run(ctrl.save_pose, name)
+
+        @tool("Joint-space move to a saved pose; speed_scale 0.1..1.0 of the planned speed. Blocks until done.")
+        async def move_to_pose(name: str, speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5) -> dict:
+            return await motion(ctrl.move_to_pose, name, speed_scale)
+
+        @tool(
+            "Put the held object down: lift, move above the target, descend, open the gripper, retreat. Target: "
+            "a saved pose name (its gripper position is the place point) or x, y, z in m (base frame). "
+            "rpy_deg optionally sets the orientation [roll, pitch, yaw]. release=false keeps the object, "
+            "retreat=false stays at the target. Fails with IK_UNREACHABLE / WORKSPACE_VIOLATION (also for "
+            "keep-out boxes) / TRACKING_STALL / PLACE_TIMEOUT. Needs capability 'place'. Blocks until done."
+        )
+        async def place(
+            pose: str | None = None,
+            x: float | None = None,
+            y: float | None = None,
+            z: float | None = None,
+            rpy_deg: Annotated[list[float] | None, Field(min_length=3, max_length=3)] = None,
+            approach_height_m: Annotated[float, Field(ge=0.02, le=0.30)] = 0.08,
+            release: bool = True,
+            retreat: bool = True,
+            speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5,
+            timeout_s: Annotated[float | None, Field(gt=0, le=120)] = None,
+        ) -> dict:
+            return await motion(
+                ctrl.place, pose, x, y, z, rpy_deg, approach_height_m, release, retreat, speed_scale, timeout_s
+            )
+
+        if safety_config:
+
+            @tool(
+                "CONFIGURATION CHANGE: replace the runtime keep-out boxes (max 16; min_m < max_m per axis, "
+                "metres, base frame). Motions into a box fail with WORKSPACE_VIOLATION. Pass [] to remove all. "
+                "Persisted on the device. Show the user the boxes before setting them. Needs capability 'keepout'."
+            )
+            async def set_keepout(boxes: Annotated[list[KeepoutBox], Field(max_length=16)]) -> dict:
+                return await motion(
+                    functools.partial(ctrl.set_keepout, _authorized=True),
+                    [b.model_dump() for b in boxes],
+                )
+
+        @tool(
+            "Clear a fault that armd marks recoverable (WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED) "
+            "and turn torque on again. Any other fault or an E-stop returns NOT_RECOVERABLE and stays latched "
+            "for a person to clear in the web cockpit. Needs capability 'fault_codes'."
+        )
+        async def recover() -> dict:
+            return await motion(ctrl.recover)
+
+        if safety_config:
+
+            @tool(
+                "CONFIGURATION CHANGE: switch the collision guard on or off and/or set its sensitivity "
+                "(low, medium, high). Persisted on the device. With the guard on, contact stops the arm; it "
+                "resumes by itself when the contact is gone and latches a COLLISION fault after repeated trips. "
+                "Thresholds are uncalibrated placeholders. Use only when the user asks. "
+                "Needs capability 'collision_guard'."
+            )
+            async def set_collision_guard(
+                enabled: bool | None = None, sensitivity: Literal["low", "medium", "high"] | None = None
+            ) -> dict:
+                return await motion(
+                    functools.partial(ctrl.set_collision_guard, _authorized=True),
+                    enabled,
+                    sensitivity,
+                )
+
+        @tool("Release the control lease (the web cockpit will acquire it automatically).")
+        async def release_control() -> dict:
+            return await run(ctrl.release)
+
+        @tool(
+            "Validate and upload a simulation scene, tool, or ONNX policy pack to armd's sandbox store. "
+            "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR files "
+            "(map of relative path to UTF-8 text or 'base64:...' string). Validates manifest and XML/model "
+            "file presence. No lease needed."
+        )
+        async def upload_sandbox_pack(
+            kind: Literal["scene", "tool", "policy"],
+            pack_dir: str | None = None,
+            pack_id: str | None = None,
+            files: dict[str, str] | None = None,
+        ) -> dict:
+            if not upload_slots.acquire(blocking=False):
+                raise ToolFail("BUSY", "too many concurrent sandbox uploads")
+            state_lock = threading.Lock()
+            started = False
+            aborted_before_start = False
+
+            def _run_upload_sync() -> dict:
+                nonlocal started
+                with state_lock:
+                    if aborted_before_start:
+                        raise RuntimeError("upload cancelled before worker start")
+                    started = True
+                try:
+                    return ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files)
+                finally:
                     upload_slots.release()
-            raise
 
-    @tool(
-        "Activate a sandbox simulation pack on armd (mode: 'wasm' for browser sandbox, 'sim' for rebot-sim, "
-        "'none' to disable) with scene, tool, and optional policy IDs. Does not move the physical arm."
-    )
-    async def activate_sandbox(
-        mode: Literal["none", "wasm", "sim"],
-        scene: str | None = None,
-        tool: str | None = None,
-        policy: str | None = None,
-        seed: Annotated[StrictInt, Field(ge=0, le=_SANDBOX_MAX_U64)] | None = None,
-        auto_start_policy: bool | None = None,
-    ) -> dict:
-        cancelled = threading.Event()
+            try:
+                return await anyio.to_thread.run_sync(_run_upload_sync, abandon_on_cancel=True)
+            except BaseException:
+                with state_lock:
+                    if not started:
+                        aborted_before_start = True
+                        upload_slots.release()
+                raise
 
-        def _run_activate_sync() -> dict:
-            with activate_lock:
-                if cancelled.is_set():
-                    raise RuntimeError("activation cancelled before worker start")
-                return ctrl.activate_sandbox(mode, scene, tool, policy, seed, auto_start_policy)
+        @tool(
+            "Activate a sandbox simulation pack on armd (mode: 'wasm' for browser sandbox, 'sim' for rebot-sim, "
+            "'none' to disable) with scene, tool, and optional policy IDs. Does not move the physical arm."
+        )
+        async def activate_sandbox(
+            mode: Literal["none", "wasm", "sim"],
+            scene: str | None = None,
+            tool: str | None = None,
+            policy: str | None = None,
+            seed: Annotated[StrictInt, Field(ge=0, le=_SANDBOX_MAX_U64)] | None = None,
+            auto_start_policy: bool | None = None,
+        ) -> dict:
+            cancelled = threading.Event()
 
-        try:
-            return await anyio.to_thread.run_sync(_run_activate_sync, abandon_on_cancel=True)
-        except BaseException:
-            cancelled.set()
-            raise
+            def _run_activate_sync() -> dict:
+                with activate_lock:
+                    if cancelled.is_set():
+                        raise RuntimeError("activation cancelled before worker start")
+                    return ctrl.activate_sandbox(mode, scene, tool, policy, seed, auto_start_policy)
+
+            try:
+                return await anyio.to_thread.run_sync(_run_activate_sync, abandon_on_cancel=True)
+            except BaseException:
+                cancelled.set()
+                raise
 
     return server
 
@@ -1810,6 +2137,30 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--camera-ws", default="ws://192.168.42.1:8001/", help="camera debug stream WebSocket")
     p.add_argument("--client-id", default="rebot-mcp", help="lease label shown to other clients")
     p.add_argument("--no-auto-lease", action="store_true", help="do not acquire the lease until take_control")
+    p.add_argument(
+        "--read-only",
+        action="store_true",
+        help=(
+            "expose only read-only observation, perception, grasp_dry_run, and e_stop tools; "
+            "never acquire a lease (highest precedence)"
+        ),
+    )
+    p.add_argument(
+        "--sim-only",
+        action="store_true",
+        help=(
+            "refuse motion, torque, lease, configuration writes, and sandbox upload/activate unless "
+            "safety_describe.device.follower is mock/sim (overrides --allow-real-arm)"
+        ),
+    )
+    p.add_argument(
+        "--allow-real-arm",
+        action="store_true",
+        help=(
+            "allow motion, lease, and write tools when connected to a real or unknown follower "
+            "(overridden by --read-only and --sim-only)"
+        ),
+    )
     p.add_argument("--decoder", default="auto", choices=("auto", "pyav", "ffmpeg"))
     p.add_argument(
         "--sandbox-pack-root",
@@ -1835,6 +2186,17 @@ def main(argv: list[str] | None = None) -> None:
             "(default: read-only; operator changes them in the web cockpit)"
         ),
     )
+    p.add_argument(
+        "--operator-token",
+        default=None,
+        help="operator bearer token for protected maintenance/safety commands (or set REBOT_OPERATOR_TOKEN)",
+    )
+    p.add_argument(
+        "--allow-insecure-auth",
+        action="store_true",
+        default=None,
+        help="allow sending operator credentials over plaintext non-loopback http:// / ws://",
+    )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=args.log_level.upper(), format="%(asctime)s %(name)s %(message)s")
@@ -1846,22 +2208,38 @@ def main(argv: list[str] | None = None) -> None:
         cli_roots.append(str(raw_root))
     env_roots = [r for r in os.environ.get("REBOT_MCP_PACK_ROOTS", "").split(os.pathsep) if r.strip()]
     pack_roots = tuple(Path(r).expanduser().resolve() for r in (*cli_roots, *env_roots))
+    operator_token = (
+        args.operator_token if args.operator_token is not None else (os.environ.get("REBOT_OPERATOR_TOKEN") or None)
+    )
+
+    effective_auto_lease = (not args.no_auto_lease) and (not args.read_only)
+    effective_allow_clear_fault = args.allow_clear_fault and (not args.read_only)
+    effective_allow_preempt = args.allow_preempt and (not args.read_only)
+    effective_allow_safety_config = args.allow_safety_config and (not args.read_only)
 
     ctrl = Controller(
-        ArmdClient(args.armd),
+        ArmdClient(
+            args.armd,
+            operator_token=operator_token,
+            allow_insecure_operator_auth=args.allow_insecure_auth,
+        ),
         VideoGrabber(args.camera_ws, backend=args.decoder),
         DetectionClient(args.armd),
         client_id=args.client_id,
-        auto_lease=not args.no_auto_lease,
+        auto_lease=effective_auto_lease,
         sandbox_pack_roots=pack_roots,
-        allow_safety_config=args.allow_safety_config,
+        allow_safety_config=effective_allow_safety_config,
+        operator_token=operator_token,
+        read_only=args.read_only,
+        sim_only=args.sim_only,
+        allow_real_arm=args.allow_real_arm,
     )
     ctrl.start()
     server = build_server(
         ctrl,
-        allow_clear_fault=args.allow_clear_fault,
-        allow_preempt=args.allow_preempt,
-        allow_safety_config=args.allow_safety_config,
+        allow_clear_fault=effective_allow_clear_fault,
+        allow_preempt=effective_allow_preempt,
+        allow_safety_config=effective_allow_safety_config,
     )
     try:
         server.run("stdio")
