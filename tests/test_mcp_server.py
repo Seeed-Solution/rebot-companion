@@ -44,6 +44,9 @@ TOOLS = {
     "collision_guard_status",
     "set_collision_guard",
     "describe_safety",
+    "list_sequences",
+    "run_sequence",
+    "list_episodes",
 }
 
 
@@ -366,6 +369,57 @@ async def test_new_tools_report_old_armd(armd, make_ctrl):
         ):
             err = body(await c.call_tool(tool, args))
             assert err["code"] == "UNSUPPORTED" and "Update rebot-armd" in err["message"], tool
+
+
+@pytest.mark.asyncio
+async def test_sequence_and_episode_tools(armd, make_ctrl):
+    armd.devplat = True
+    armd.teach = True
+    armd.wait_scale = 0.3
+    async with Client(build_server(make_ctrl())) as c:
+        await c.call_tool("enable", {})
+        assert body(await c.call_tool("list_sequences", {})) == {"count": 0, "sequences": []}
+        assert body(await c.call_tool("save_pose", {"name": "scan"}))["saved"] == "scan"
+        pose_id = armd.poses["scan"]["id"]
+        armd.sequences["01J00000000000000000000500"] = {
+            "id": "01J00000000000000000000500",
+            "name": "demo",
+            "description": "",
+            "steps": [{"type": "pose", "pose_id": pose_id, "speed_scale": 0.4, "gripper": "keep"},
+                      {"type": "wait", "s": 1.0}],
+            "rev": 1,
+        }
+        seqs = body(await c.call_tool("list_sequences", {}))
+        assert seqs["count"] == 1 and seqs["sequences"][0]["max_speed_scale"] == 0.4
+        r = await c.call_tool("run_sequence", {"sequence": "demo", "repeat": 2, "record_dataset": "pick"})
+        assert not r.is_error, r.content
+        r = body(r)
+        assert r["kind"] == "sequence" and r["state"] == "done" and r["repeats"] == 2
+        assert [(st["repeat_index"], st["step_index"]) for st in r["steps_seen"]] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+        sent = armd.action_bodies[-1]
+        assert sent == ("/api/v1/action/run_sequence",
+                        {"id": "01J00000000000000000000500", "repeat": 2, "record": {"dataset": "pick"}})
+        eps = body(await c.call_tool("list_episodes", {"dataset": "pick"}))
+        assert eps["count"] == 2 and {e["source"] for e in eps["episodes"]} == {"sequence"}
+        assert body(await c.call_tool("run_sequence", {"sequence": "nope"}))["code"] == "SEQUENCE_NOT_FOUND"
+        armd.stale_ids.add(pose_id)
+        err = body(await c.call_tool("run_sequence", {"sequence": "demo"}))
+        assert err["code"] == "DATA_STALE" and "allow_stale" in err["hint"]
+        armd.stale_ids.clear()
+        armd.sequence_fail = (1, "STOPPED")
+        err = body(await c.call_tool("run_sequence", {"sequence": "demo"}))
+        assert err["code"] == "STOPPED" and err["failed_step"]["step_index"] == 1
+        assert err["sequence_id"] == "01J00000000000000000000500"
+        assert (await c.call_tool("run_sequence", {"sequence": "demo", "repeat": 101})).is_error
+
+
+@pytest.mark.asyncio
+async def test_sequence_tools_need_teach(armd, make_ctrl):
+    armd.devplat = True
+    async with Client(build_server(make_ctrl())) as c:
+        for tool, args in (("list_sequences", {}), ("run_sequence", {"sequence": "a"}), ("list_episodes", {})):
+            err = body(await c.call_tool(tool, args))
+            assert err["code"] == "UNSUPPORTED" and "teach" in err["message"], tool
 
 
 @pytest.mark.asyncio

@@ -63,6 +63,7 @@ from rebot.detection import (
     parse_detections,
 )
 from rebot.errors import UnsupportedError
+from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
 from .snapshot import (
@@ -118,6 +119,17 @@ HINTS = {
     "collision.active is false, then retry once",
     "COLLISION_HOLD": "the arm is holding after a collision; wait until get_state shows collision.active false, "
     "then retry",
+    "SEQUENCE_NOT_FOUND": "call list_sequences; sequences are created in the web cockpit or with the SDK",
+    "SEQUENCE_REF_MISSING": "a step references a pose or episode that no longer exists; "
+    "fix the sequence in the cockpit",
+    "DATA_STALE": "a pose or episode was taught before the joint zero changed; ask the user to check it in the "
+    "cockpit. Pass allow_stale=true only after the user confirmed it",
+    "CALIBRATION_CHANGED": "the calibration changed during the run; check get_state and start again",
+    "PLAN_STALE": "the workspace or arm state changed during the run; check get_state and start again",
+    "IN_USE": "a sequence references it; remove the reference first",
+    "RECORDER_BUSY": "another client is recording; ask the user to stop that recording first",
+    "RECORDER_NOT_OWNER": "only the client that started the recording can stop it",
+    "IMPORT_INVALID": "armd refused the episode; see reason",
 }
 
 POSE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -130,7 +142,10 @@ set_keepout change the device's saved configuration, so use them only when the u
 recover clears only faults armd marks recoverable; a COLLISION fault is never cleared by recover.
 The collision guard (collision_guard_status, set_collision_guard) is off by default and its thresholds
 are uncalibrated placeholders. set_collision_guard changes the device's saved configuration, so use it
-only when the user asks."""
+only when the user asks.
+Sequences (list_sequences, run_sequence) and episodes (list_episodes) need armd capability 'teach'.
+run_sequence moves the arm through every step: check the steps and speeds with list_sequences, keep the
+first run of a sequence at speed_scale <= 0.5, and make sure the user is at the arm."""
 
 
 def build_instructions(allow_clear_fault: bool, allow_preempt: bool) -> str:
@@ -808,6 +823,87 @@ class Controller:
         )
         return self._action_dict(res)
 
+    # ---- teach v1 (capability teach) -----------------------------------------
+
+    def list_sequences(self) -> dict:
+        seqs = self.client.get_sequences()
+        out = []
+        for sq in seqs:
+            steps = sq.get("steps") or []
+            speeds = [float(st["speed_scale"]) for st in steps if st.get("type") == "pose" and "speed_scale" in st]
+            out.append(
+                {
+                    "id": sq.get("id"),
+                    "name": sq.get("name"),
+                    "description": sq.get("description", ""),
+                    "rev": sq.get("rev"),
+                    "steps": steps,
+                    "max_speed_scale": max(speeds) if speeds else None,
+                }
+            )
+        return {"count": len(out), "sequences": out}
+
+    def run_sequence(
+        self,
+        sequence: str,
+        repeat: int,
+        from_step: int,
+        single_step: bool,
+        allow_stale: bool,
+        record_dataset: str | None,
+        record_task: str | None,
+        timeout_s: float | None,
+    ) -> dict:
+        seqs = self.client.get_sequences()
+        found = [sq for sq in seqs if sq.get("id") == sequence] or [sq for sq in seqs if sq.get("name") == sequence]
+        if not found:
+            raise ToolFail("SEQUENCE_NOT_FOUND", f"no sequence named or with id '{sequence}'")
+        seq = found[0]
+        record = None
+        if record_dataset is not None:
+            record = {"dataset": record_dataset, "task": record_task}
+        elif record_task is not None:
+            raise ToolFail("INVALID_ARGUMENT", "record_task needs record_dataset")
+        result = SequenceResult(seq, repeat)
+        s = self.actuator()
+        t0 = time.monotonic()
+        try:
+            res = s.run_sequence(
+                seq["id"],
+                repeat=repeat,
+                record=record,
+                from_step=from_step,
+                single_step=single_step,
+                allow_stale=allow_stale,
+                timeout=timeout_s,
+                on_progress=lambda a: result._progress(a, time.monotonic()),
+            )
+        except ActionFailed as exc:
+            if exc.status is not None:
+                result._progress(exc.status, time.monotonic())
+            fail = map_exception(exc)
+            fail.extra.update(sequence_id=result.sequence_id, failed_step=result.failed_step, steps_seen=result.steps)
+            raise fail from None
+        result.ok = True
+        result.duration_s = time.monotonic() - t0
+        if res.action is not None:
+            result._progress(res.action, time.monotonic())
+        out = self._action_dict(res)
+        out.update(
+            sequence_id=result.sequence_id,
+            name=result.name,
+            repeats=repeat,
+            steps_seen=result.steps,
+            expected_duration_s=res.ack.get("expected_duration_s"),
+        )
+        return out
+
+    def list_episodes(self, dataset: str | None, limit: int) -> dict:
+        eps = self.client.get_episodes(dataset=dataset, limit=limit)
+        keys = ("id", "dataset", "task", "source", "outcome", "recorded_at", "duration_s", "frames", "stale",
+                "sequence_id", "repeat_index")
+        return {"count": len(eps), "episodes": [{k: e.get(k) for k in keys if k in e} for e in eps]}
+
     def get_keepout(self) -> dict:
         return self.client.get_keepout()
 
@@ -1103,6 +1199,54 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
     @tool("Joint-space move to a saved pose; speed_scale 0.1..1.0 of the planned speed. Blocks until done.")
     async def move_to_pose(name: str, speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5) -> dict:
         return await motion(ctrl.move_to_pose, name, speed_scale)
+
+    @tool(
+        "Saved sequences: {count, sequences[{id, name, steps, max_speed_scale, rev}]}. Steps: pose (pose_id, "
+        "speed_scale, gripper keep|pose), gripper (open|close|move), wait (s), replay (episode_id). No lease needed. "
+        "Needs armd capability 'teach'."
+    )
+    async def list_sequences() -> dict:
+        return await run(ctrl.list_sequences)
+
+    @tool(
+        "Run a saved sequence (by name or id) as one action; blocks until it ends. Any failing step, stop, "
+        "collision, fault or lease loss ends the whole run (the error names failed_step). Check the steps and "
+        "max_speed_scale with list_sequences first; the first run of a sequence needs max_speed_scale <= 0.5 "
+        "and the user at the arm. repeat 1..100; from_step / single_step run part of it. record_dataset records "
+        "one device episode per repeat. allow_stale=true runs poses/episodes taught before a joint zero change: "
+        "only after the user checked them."
+    )
+    async def run_sequence(
+        sequence: str,
+        repeat: Annotated[int, Field(ge=1, le=100)] = 1,
+        from_step: Annotated[int, Field(ge=0, le=199)] = 0,
+        single_step: bool = False,
+        allow_stale: bool = False,
+        record_dataset: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
+        record_task: Annotated[str | None, Field(max_length=200)] = None,
+        timeout_s: Annotated[float | None, Field(gt=0, le=7200)] = None,
+    ) -> dict:
+        return await motion(
+            ctrl.run_sequence,
+            sequence,
+            repeat,
+            from_step,
+            single_step,
+            allow_stale,
+            record_dataset,
+            record_task,
+            timeout_s,
+        )
+
+    @tool(
+        "Recorded episodes on the device, newest first: {count, episodes[{id, dataset, task, source, outcome, "
+        "duration_s, frames, stale}]}. No lease needed. Needs armd capability 'teach'."
+    )
+    async def list_episodes(
+        dataset: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 50,
+    ) -> dict:
+        return await run(ctrl.list_episodes, dataset, limit)
 
     @tool(
         "Put the held object down: lift, move above the target, descend, open the gripper, retreat. Target: "
