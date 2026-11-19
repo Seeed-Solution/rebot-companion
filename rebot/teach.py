@@ -92,7 +92,8 @@ class SequenceResult:
     ``{"repeat_index", "step_index", "step_type", "phase", "t_s"}`` (``t_s`` seconds after the start).
     Observations arrive at ``obs_hz``, so a step shorter than one observation period can be missing.
     ``ok`` is False when the run failed; :meth:`rebot.Arm.run_sequence` then raises
-    :class:`rebot.ActionFailed` whose ``result`` attribute is this object.
+    :class:`rebot.ActionFailed` whose ``result`` attribute is this object. ``episodes``: ids of the episodes
+    a run with ``record`` saved (one per completed repeat).
     """
 
     def __init__(self, sequence: dict, repeats: int) -> None:
@@ -106,12 +107,15 @@ class SequenceResult:
         self.message: str = ""
         self.duration_s = 0.0
         self.expected_duration_s: Optional[float] = None
+        self.episodes: List[str] = []
         self._t0: Optional[float] = None
 
     def _progress(self, action: Any, now: float) -> None:
         if self._t0 is None:
             self._t0 = now
         self.action = action
+        if getattr(action, "episodes", None):
+            self.episodes = list(action.episodes)
         if action.step_index is None:
             return
         key = (action.repeat_index, action.step_index)
@@ -132,8 +136,23 @@ class SequenceResult:
 
     @property
     def failed_step(self) -> Optional[dict]:
-        """The step that was running when the run failed (None after a successful run)."""
-        return None if self.ok or not self.steps else self.steps[-1]
+        """The step that was running when the run failed (None after a successful run); armd's
+        ``failed_step`` when it reports one, else the last step seen."""
+        if self.ok:
+            return None
+        idx = getattr(self.action, "failed_step", None)
+        if idx is not None:
+            for st in reversed(self.steps):
+                if st["step_index"] == idx:
+                    return st
+            return {
+                "repeat_index": getattr(self.action, "repeat_index", None),
+                "step_index": idx,
+                "step_type": getattr(self.action, "step_type", None),
+                "phase": None,
+                "t_s": None,
+            }
+        return self.steps[-1] if self.steps else None
 
     def to_dict(self) -> dict:
         return {
@@ -145,6 +164,7 @@ class SequenceResult:
             "repeats": self.repeats,
             "steps": [dict(s) for s in self.steps],
             "failed_step": self.failed_step,
+            "episodes": list(self.episodes),
             "duration_s": round(self.duration_s, 3),
             "expected_duration_s": self.expected_duration_s,
         }

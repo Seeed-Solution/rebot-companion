@@ -83,6 +83,7 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `delete_sequence(name_or_id)` | configuration change |
 | `run_sequence(name_or_id, repeat=1, record=None, from_step=0, single_step=False, allow_stale=False)` | one armd action for the whole run; returns `SequenceResult` (`ok`, `steps` seen as `{repeat_index, step_index, step_type, phase, t_s}`, `failed_step`); `record={"dataset": ..., "task": ...}` records one episode per repeat; waits up to `2 * expected_duration_s + 5` (no 60 s cap) |
 | `with arm.record(dataset=None, task=None) as rec:` | device recording owned by this program; saved on a normal exit (`rec.episode`), discarded on an exception |
+| `create_dataset(name, description=None, exist_ok=True)` | create a device dataset; `record()` and `run_sequence(record=...)` into a missing one fail with `DATASET_NOT_FOUND` (an import creates its dataset); a configuration change |
 | `episodes(dataset=None, limit=None)`, `datasets()` | recorded episodes (`id`, `dataset`, `task`, `source`, `outcome`, `duration_s`, `stale`, ...) and datasets; capability `teach` (`episodes`) |
 
 Every call blocks until armd reports the result and raises a `RebotError` subclass with `.code` and
@@ -179,6 +180,7 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 | `DATA_STALE` | a pose or episode was taught before the joint zero changed | the user checks it in the cockpit; then `allow_stale=True` or teach it again |
 | `CALIBRATION_CHANGED`, `PLAN_STALE` | calibration, workspace or arm state changed during a sequence run | stop; check the arm with the user, then start the run again |
 | `RECORDER_BUSY` | another client is recording (`raw["owner"]`) | ask the user to stop that recording |
+| `DATASET_NOT_FOUND` | `record()` / `run_sequence(record=...)` into a dataset that does not exist | `arm.create_dataset(name)` when the user asks, or record into `default` |
 | `RECORDER_NOT_OWNER` | this client did not start the recording | stop it from the client that started it |
 | `IMPORT_INVALID` | armd refused an imported episode (`raw["reason"]`: joint names/order, units, limits, length, joint zero) | fix the dataset (`rebot-dataset push --units`, joint names) |
 
@@ -230,7 +232,8 @@ by stable ids; names are for display.
    pose_step("bin_a", 0.3)])`. Replay steps (`replay_step(episode_id)`) play back a recorded episode.
 3. **Run.** `arm.run_sequence("pick_demo")` (first runs at `speed_scale` <= 0.5, user at the arm);
    `from_step` / `single_step=True` test one step. On failure `ActionFailed.result.failed_step` names the step.
-4. **Record.** `with arm.record(dataset="pick", task="pick the cup"):` around scripted motions, or
+4. **Record.** `arm.create_dataset("pick")` once (when the user asks), then
+   `with arm.record(dataset="pick", task="pick the cup"):` around scripted motions, or
    `arm.run_sequence(..., repeat=10, record={"dataset": "pick", "task": "pick the cup"})` (one episode per
    repeat; an aborted repeat is discarded). The device stores measured samples (no video).
 5. **Export / push** (PC, `--extra record`, no lerobot needed):

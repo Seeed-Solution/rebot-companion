@@ -832,8 +832,10 @@ with Arm() as arm:
         wait_step(1.0),
         pose_step("bin_a", speed_scale=0.3),
     ])
+    arm.create_dataset("pick")                # recording needs an existing dataset (else DATASET_NOT_FOUND)
     res = arm.run_sequence("pick_demo", repeat=3, record={"dataset": "pick", "task": "pick the cup"})
     print(res.steps)                          # [{repeat_index, step_index, step_type, phase, t_s}, ...]
+    print(res.episodes)                       # ids of the episodes recorded by the run
 
     with arm.record(dataset="pick", task="wave") as rec:   # saved on exit, discarded on an exception
         arm.move_to_pose("wave_1", speed_scale=0.3)
@@ -842,7 +844,7 @@ with Arm() as arm:
 
 `run_sequence` is one armd action (kind `sequence`): a failing step, stop, collision, fault, E-stop or
 lease loss ends the whole run, also during a wait. It raises `ActionFailed` whose `result.failed_step`
-names the step. The SDK waits up to `2 * expected_duration_s + 5` (armd's upper bound), without the 60 s
+names the step (armd's `failed_step`). The SDK waits up to `2 * expected_duration_s + 5` (armd's upper bound), without the 60 s
 cap of single actions. With `record`, the run owns the recorder and stores one episode per repeat; an
 aborted repeat's episode is discarded. `arm.record()` owns the recorder for this program; another
 recording gives `RECORDER_BUSY`.

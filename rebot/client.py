@@ -219,7 +219,9 @@ class ActionStatus:
     ``kind``: move_to | move_relative | gripper | joint_move | home | park | sequence | ...
     ``state``: running | done | failed | cancelled; ``code`` is set for failed / cancelled.
     Sequence runs (kind ``sequence``, capability ``teach``) also report ``step_index``, ``step_type``,
-    ``repeat_index`` and ``repeats``; ``phase`` names the step's phase.
+    ``repeat_index`` and ``repeats``; ``phase`` names the step's phase; ``sequence_id`` the sequence (``id``
+    stays the numeric action id), ``failed_step`` the step index a failed run ended at and ``episodes`` the
+    ids of the episodes the run recorded so far.
     """
 
     id: int
@@ -242,6 +244,9 @@ class ActionStatus:
     step_type: str | None = None
     repeat_index: int | None = None
     repeats: int | None = None
+    sequence_id: str | None = None
+    failed_step: int | None = None
+    episodes: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, d: dict) -> ActionStatus:
@@ -268,6 +273,9 @@ class ActionStatus:
             step_type=None if d.get("step_type") is None else str(d.get("step_type")),
             repeat_index=_opt_int(d.get("repeat_index")),
             repeats=_opt_int(d.get("repeats")),
+            sequence_id=None if d.get("sequence_id") is None else str(d.get("sequence_id")),
+            failed_step=_opt_int(d.get("failed_step")),
+            episodes=tuple(str(x) for x in d.get("episodes") or () if isinstance(x, str)),
         )
 
     @property
@@ -2126,6 +2134,15 @@ class ArmSession:
         if outcome is not None:
             body["outcome"] = str(outcome)
         return self.command("/api/v1/record/stop", body)
+
+    def create_dataset(self, name: str, description: str | None = None) -> dict:
+        """``/api/v1/datasets/create`` (``DATASET_EXISTS`` when the name is taken). Recording and sequence runs
+        with ``record`` need an existing dataset (``DATASET_NOT_FOUND``); an import creates its dataset."""
+        self.require_teach("episodes", "Creating datasets")
+        body: dict = {"name": str(name)}
+        if description is not None:
+            body["description"] = str(description)
+        return self.command("/api/v1/datasets/create", body)
 
     def update_episode(self, episode_id: str, task: str | None = None, dataset: str | None = None) -> dict:
         """``/api/v1/episodes/update``: change an episode's task or dataset."""

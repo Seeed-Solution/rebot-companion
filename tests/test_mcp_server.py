@@ -391,6 +391,7 @@ async def test_sequence_and_episode_tools(armd, make_ctrl):
         }
         seqs = body(await c.call_tool("list_sequences", {}))
         assert seqs["count"] == 1 and seqs["sequences"][0]["max_speed_scale"] == 0.4
+        armd.datasets.add("pick")  # created in the cockpit (armd refuses a recording into a missing dataset)
         r = await c.call_tool("run_sequence", {"sequence": "demo", "repeat": 2, "record_dataset": "pick"})
         assert not r.is_error, r.content
         r = body(r)

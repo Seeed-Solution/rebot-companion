@@ -155,6 +155,7 @@ class FakeArmd:
         self.seq_run: dict | None = None
         self.sequence_fail: tuple[int, str] | None = None
         self.stale_ids: set[str] = set()
+        self.datasets: set[str] = {"default"}  # like armd: record / run_sequence(record) need an existing one
         self.wait_scale = 0.05
         self.sequence_expected: float | None = None  # overrides the ack's expected_duration_s
         self.imports: list[tuple[bytes, dict]] = []
@@ -338,6 +339,8 @@ class FakeArmd:
         return self.action is not None and self.action["state"] == "running"
 
     def finish_action(self, state: str, code: str | None = None, message: str | None = None, **extra) -> None:
+        if self.action.get("kind") == "sequence" and state != "done":
+            extra.setdefault("failed_step", self.action.get("step_index"))
         self.action.update(state=state, code=code, message=message, finished_at=time.monotonic(), **extra)
         if state == "done":
             self.action["progress"] = 1.0
@@ -866,9 +869,11 @@ class FakeArmd:
             pose = {"name": name, "positions": positions, "tcp": None, "saved_at_ms": 1}
             if self.teach:
                 pose["id"] = (self.poses.get(name) or {}).get("id") or self.new_id()
+                pose["stale"] = None  # armd: null or {reason, at}; a re-save clears it
+                self.stale_ids.discard(pose["id"])
             self.poses[name] = pose
             return None
-        if self.teach and path.startswith(("/api/v1/sequences/", "/api/v1/record/", "/api/v1/episodes/")):
+        if self.teach and path.startswith(("/api/v1/sequences/", "/api/v1/record/", "/api/v1/episodes/", "/api/v1/datasets/")):
             return self.execute_teach(path, body)
         if path == "/api/v1/workspace/keepout":
             boxes = body.get("boxes")
@@ -915,6 +920,7 @@ class FakeArmd:
             **extra,
         }
         self.episodes[eid] = side
+        self.datasets.add(dataset)
         self.episode_data[eid] = episode_parquet(ts, states, states)
         return side
 
@@ -960,7 +966,17 @@ class FakeArmd:
             return None
         if path == "/api/v1/sequences/delete":
             return None if self.sequences.pop(body.get("id"), None) else (404, "SEQUENCE_NOT_FOUND")
+        if path == "/api/v1/datasets/create":
+            name = body.get("name")
+            if not isinstance(name, str) or not name:
+                return 400, "INVALID_COMMAND"
+            if name in self.datasets:
+                return 409, "DATASET_EXISTS"
+            self.datasets.add(name)
+            return None
         if path == "/api/v1/record/start":
+            if (body.get("dataset") or "default") not in self.datasets:
+                return 404, "DATASET_NOT_FOUND"
             if self.recorder is not None:
                 self.ack_extra = {"owner": self.recorder["owner"]}
                 return 409, "RECORDER_BUSY"
@@ -1036,6 +1052,8 @@ class FakeArmd:
                     self.ack_extra = {"step": i}
                     return 409, "DATA_STALE"
         record = body.get("record")
+        if record and record.get("dataset") not in self.datasets:
+            return 404, "DATASET_NOT_FOUND"
         if record and self.recorder is not None:
             return 409, "RECORDER_BUSY"
         if self.action_running():
@@ -1065,6 +1083,8 @@ class FakeArmd:
             "step_type": None,
             "repeat_index": 0,
             "repeats": repeat,
+            "sequence_id": seq["id"],  # armd: id stays the numeric action id
+            "episodes": [],
         }
         self.action_gen = self.lease["generation"] if self.lease else None
         self.traj_action_id = None
@@ -1092,8 +1112,9 @@ class FakeArmd:
         if run["record"] and prev_rep is not None and prev_rep != rep_now and self.recorder:
             self.recorder = None  # repeat finished: save its episode
             rec = run["record"]
-            self.add_episode(dataset=rec.get("dataset", "default"), task=rec.get("task") or "", source="sequence",
-                             sequence_id=run["sequence_id"], repeat_index=prev_rep)
+            side = self.add_episode(dataset=rec.get("dataset", "default"), task=rec.get("task") or "", source="sequence",
+                                    sequence_id=run["sequence_id"], repeat_index=prev_rep)
+            self.action["episodes"] = self.action.get("episodes", []) + [side["id"]]
         if done:
             self.seq_run = None
             if self.state == "Moving":
@@ -1110,7 +1131,7 @@ class FakeArmd:
             if run["record"] and self.recorder and self.recorder["owner"] == "sequence":
                 self.recorder = None
             self.state = "Armed"
-            self.finish_action("failed", self.sequence_fail[1], f"step {i} failed")
+            self.finish_action("failed", self.sequence_fail[1], f"step {i} failed", failed_step=i)
             return
         target = list(self.positions)
         if st["type"] == "pose":
@@ -1153,7 +1174,7 @@ class FakeArmd:
                 return HttpResponse(200, self.episode_data[eid], {"Content-Type": "application/vnd.apache.parquet"})
             return Response(200, json=self.public_episode(eid))
         if method == "GET" and path == "/api/v1/datasets":
-            names = {"default"} | {e["dataset"] for e in self.episodes.values()}
+            names = self.datasets | {e["dataset"] for e in self.episodes.values()}
             out = []
             for n in sorted(names):
                 eps = [e for e in self.episodes.values() if e["dataset"] == n]
@@ -1228,7 +1249,9 @@ class FakeArmd:
             if self.teach and teach_path:
                 return self.rest_teach(request)
             if method == "GET" and path == "/api/v1/poses" and self.devplat:
-                return Response(200, json={"poses": list(self.poses.values())})
+                stale = {"reason": "software zero of joints [1]; taught with the old zero", "at": "2026-11-19T10:00:00Z"}
+                return Response(200, json={"poses": [{**p, "stale": stale} if p.get("id") in self.stale_ids else p
+                                                     for p in self.poses.values()]})
             if method == "GET" and path == "/api/v1/safety/collision" and self.devplat and self.collision_cap:
                 scale = {"low": 1.5, "medium": 1.0, "high": 0.7}[self.collision_cfg["sensitivity"]]
                 return Response(

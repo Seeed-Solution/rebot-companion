@@ -827,7 +827,8 @@ class Arm:
             print(rec.episode_id)
 
         This program owns the recording (``RECORDER_BUSY`` while another one runs). armd discards it 5 s after
-        this program disconnects.
+        this program disconnects. ``dataset`` must exist on the device (``DATASET_NOT_FOUND``; see
+        :meth:`create_dataset`); without it the episode goes to ``"default"``.
         """
         ack = self._run(lambda: self.session.record_start(dataset=dataset, task=task, source="sdk"))
         rec = Recording(ack, dataset, task)
@@ -854,6 +855,23 @@ class Arm:
     def datasets(self) -> List[dict]:
         """Datasets on the device: ``[{"name", "episodes", "duration_s", "bytes"}]``."""
         return self._run(lambda: self.client.get_datasets(self.schema))
+
+    def create_dataset(self, name: str, description: Optional[str] = None, exist_ok: bool = True) -> dict:
+        """Create a dataset on the device for :meth:`record` and ``run_sequence(record=...)`` and return its
+        summary. An existing name is returned as it is (``exist_ok=False`` raises ``DATASET_EXISTS`` instead).
+        Names: letters (incl. Chinese), digits, spaces, ``_`` and ``-``, up to 64. This changes what is stored on
+        the device."""
+
+        def go() -> dict:
+            try:
+                self.session.create_dataset(name, description=description)
+            except ArmCommandRejected as exc:
+                if not (exist_ok and exc.code == "DATASET_EXISTS"):
+                    raise
+            found = [d for d in self.client.get_datasets(self.schema) if d.get("name") == name]
+            return dict(found[0]) if found else {"name": name}
+
+        return self._run(go)
 
     # ---- vision --------------------------------------------------------------
 

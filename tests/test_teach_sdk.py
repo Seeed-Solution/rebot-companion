@@ -200,12 +200,23 @@ def test_run_sequence_records_one_episode_per_repeat(teach_armd):
     with open_arm(teach_armd) as arm:
         _teach_poses(arm)
         seq = arm.save_sequence("demo", [pose_step("scan"), pose_step("bin_a")])
-        arm.run_sequence("demo", repeat=3, record={"dataset": "pick", "task": "move it"})
+        # like armd: recording into a dataset that does not exist is refused; create_dataset makes it
+        with pytest.raises(ArmCommandRejected) as info:
+            arm.run_sequence("demo", record={"dataset": "pick"})
+        assert info.value.code == "DATASET_NOT_FOUND"
+        assert arm.create_dataset("pick")["name"] == "pick"
+        assert arm.create_dataset("pick")["name"] == "pick"  # exist_ok
+        with pytest.raises(ArmCommandRejected) as info:
+            arm.create_dataset("pick", exist_ok=False)
+        assert info.value.code == "DATASET_EXISTS"
+        res = arm.run_sequence("demo", repeat=3, record={"dataset": "pick", "task": "move it"})
         assert teach_armd.action_bodies[-1][1]["record"] == {"dataset": "pick", "task": "move it"}
         eps = arm.episodes(dataset="pick")
         assert len(eps) == 3 and {e["source"] for e in eps} == {"sequence"}
         assert sorted(e["repeat_index"] for e in eps) == [0, 1, 2]
         assert {e["sequence_id"] for e in eps} == {seq["id"]} and {e["task"] for e in eps} == {"move it"}
+        assert sorted(res.episodes) == sorted(e["id"] for e in eps) and res.to_dict()["episodes"] == res.episodes
+        assert res.action.sequence_id == seq["id"] and isinstance(res.action.id, int)
         assert teach_armd.recorder is None
         with pytest.raises(ValueError):
             arm.run_sequence("demo", record={"task": "no dataset"})
@@ -216,8 +227,10 @@ def test_aborted_repeat_is_discarded(teach_armd):
         _teach_poses(arm)
         arm.save_sequence("demo", [pose_step("scan"), pose_step("bin_a")])
         teach_armd.sequence_fail = (1, "TRACKING_STALL")
-        with pytest.raises(ActionFailed):
+        arm.create_dataset("pick")
+        with pytest.raises(ActionFailed) as info:
             arm.run_sequence("demo", repeat=2, record={"dataset": "pick"})
+        assert info.value.result.failed_step["step_index"] == 1 and info.value.result.action.failed_step == 1
         assert arm.episodes(dataset="pick") == [] and teach_armd.recorder is None
 
 
@@ -249,6 +262,11 @@ def test_guard_budget_follows_the_sequence_duration(teach_armd, monkeypatch):
 
 def test_record_saves_on_exit_and_discards_on_exception(teach_armd):
     with open_arm(teach_armd) as arm:
+        with pytest.raises(ArmCommandRejected) as info:
+            with arm.record(dataset="wave"):
+                pass
+        assert info.value.code == "DATASET_NOT_FOUND"
+        arm.create_dataset("wave")
         with arm.record(dataset="wave", task="wave hello") as rec:
             assert rec.recording_id and rec.owner == arm.session.client_id
             assert teach_armd.recorder["owner"] == arm.session.client_id
@@ -260,7 +278,7 @@ def test_record_saves_on_exit_and_discards_on_exception(teach_armd):
         assert rec2.discarded and rec2.episode is None and teach_armd.recorder is None
         assert [e["id"] for e in arm.episodes(dataset="wave")] == [rec.episode_id]
         sent = [c for c in teach_armd.commands if "/record/" in c]
-        assert sent == ["/api/v1/record/start", "/api/v1/record/stop"] * 2
+        assert sent == ["/api/v1/record/start"] + ["/api/v1/record/start", "/api/v1/record/stop"] * 2
         ds = {d["name"]: d for d in arm.datasets()}
         assert ds["wave"]["episodes"] == 1 and "default" in ds
 
@@ -279,7 +297,7 @@ def test_record_refused_while_another_client_records(teach_armd):
 
 def test_recording_is_dropped_when_the_owner_disconnects(teach_armd):
     arm = open_arm(teach_armd, park_on_exit=False)
-    arm.session.record_start(dataset="x")
+    arm.session.record_start(dataset="default")
     assert teach_armd.recorder is not None
     arm.close()
     time.sleep(0.2)
