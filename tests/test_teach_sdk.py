@@ -9,6 +9,7 @@ import pytest
 from fake_armd import open_arm, q
 
 from rebot import ActionFailed, ArmCommandRejected, SequenceResult, UnsupportedError
+from rebot.arm import default_client_id
 from rebot.client import ActionStatus
 from rebot.teach import check_steps, gripper_step, pose_step, replay_step, wait_step
 
@@ -327,3 +328,17 @@ def test_action_status_parses_sequence_fields():
     assert (a.step_index, a.step_type, a.repeat_index, a.repeats, a.phase) == (2, "wait", 1, 4, "wait")
     b = ActionStatus.from_dict({"id": 1, "kind": "move_to", "state": "done"})
     assert b.step_index is None and b.repeats is None
+
+
+def test_default_client_ids(teach_armd, monkeypatch):
+    import os
+
+    monkeypatch.delenv("REBOT_APP_NAME", raising=False)
+    assert default_client_id() == f"rebot-{os.getpid()}"
+    monkeypatch.setenv("REBOT_APP_NAME", "sort bins")
+    assert default_client_id() == "rebot-app-sort_bins"
+    with open_arm(teach_armd) as arm:
+        assert arm.session.client_id == "rebot-app-sort_bins"
+    assert teach_armd.acquires[-1] == ("rebot-app-sort_bins", False)
+    with open_arm(teach_armd, client_id="mine") as arm:
+        assert arm.session.client_id == "mine"

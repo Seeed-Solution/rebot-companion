@@ -1672,7 +1672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if stop_requested.is_set():
             return 0
 
-        session = ArmSession(client, safe_exit="off")
+        session = ArmSession(client, client_id=f"rebot-teleop-{os.getpid()}", safe_exit="off")
         session.open()
         if stop_requested.is_set():
             return 0

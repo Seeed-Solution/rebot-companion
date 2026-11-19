@@ -1676,7 +1676,7 @@ class PolicyRunner:
                     self.camera.wait_first(self.connect_timeout)
             self.session = ArmSession(
                 self.client,
-                client_id=self.client_id,
+                client_id=self.client_id or f"rebot-policy-{os.getpid()}",
                 safe_exit="off",
                 connect_timeout=self.connect_timeout,
                 obs_hz=self.obs_hz,

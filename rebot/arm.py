@@ -75,6 +75,13 @@ def _collision_message(exc: ActionFailed) -> str:
     return f"{what}; the arm stopped and resumes by itself when the contact is gone"
 
 
+def default_client_id() -> str:
+    """Lease client id of a program: ``rebot-app-<name>`` under the device app runner (``$REBOT_APP_NAME``),
+    else ``rebot-<pid>``. The cockpit shows lease holders by this id."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.environ.get("REBOT_APP_NAME", "").strip())[:100]
+    return f"rebot-app-{name}" if name else f"rebot-{os.getpid()}"
+
+
 _ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
 
@@ -138,7 +145,7 @@ class Arm:
             ) from exc
         hz = obs_hz if obs_hz and self.schema.has("obs_rate") else None
         self.session: ArmSession = self.client.session(
-            client_id=client_id or f"rebot-{os.getpid()}", force=force, safe_exit="off", obs_hz=hz
+            client_id=client_id or default_client_id(), force=force, safe_exit="off", obs_hz=hz
         )
         self.session._schema = self.schema  # already fetched
         self.session.open()
@@ -976,4 +983,4 @@ class Arm:
         raise ArmFaultError(obs, f"recovery failed after {max_attempts} attempt(s): {last}{where}")
 
 
-__all__ = ["Arm"]
+__all__ = ["Arm", "default_client_id"]

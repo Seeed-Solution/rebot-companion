@@ -1125,3 +1125,10 @@ def test_an_explicit_obs_age_still_applies_to_low_rate_telemetry(arm):
     arm.obs_hz_cap = 5
     res = runner(arm, sine(), max_seconds=2.0, park=False, max_obs_age_s=0.05).run()
     assert res.reason == "stale_observation"
+
+
+def test_lease_client_id(arm):
+    runner(arm, SinePolicy(0, 0.05, 1.0), max_seconds=0.2).run()
+    assert arm.acquires[-1][0] == f"rebot-policy-{os.getpid()}"
+    runner(arm, SinePolicy(0, 0.05, 1.0), max_seconds=0.2, client_id="my-policy").run()
+    assert arm.acquires[-1][0] == "my-policy"
