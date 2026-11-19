@@ -309,23 +309,28 @@ def load_onnx_manifest(path: str | Path) -> OnnxPolicyManifest:
     return manifest
 
 
-def validate_policy_dir(path: str | Path) -> OnnxPolicyManifest:
+def validate_policy_dir(path: str | Path, *, check_runtime: bool = True) -> OnnxPolicyManifest:
     """Validate that a directory contains a valid ONNX policy package.
 
-    Loads manifest, verifies ``model_file`` exists and is non-empty, and if
-    ``onnxruntime`` is installed, checks that declared inputs and outputs exist
-    in the ONNX model.
+    Loads manifest, verifies ``model_file`` exists within ``path`` and is non-empty,
+    and when ``check_runtime=True`` and ``onnxruntime`` is installed, checks that
+    declared inputs and outputs exist in the ONNX model.
     """
     dir_path = Path(path).resolve()
     if not dir_path.is_dir():
         raise ValueError(f"Not a directory: {dir_path}")
 
     manifest = load_onnx_manifest(dir_path)
-    model_path = dir_path / manifest.model_file
+    model_path = (dir_path / manifest.model_file).resolve()
+    if dir_path not in model_path.parents:
+        raise ValueError(f"Model file {manifest.model_file!r} escapes policy directory {dir_path}")
     if not model_path.is_file():
         raise FileNotFoundError(f"Model file does not exist: {model_path}")
     if model_path.stat().st_size == 0:
         raise ValueError(f"Model file is empty: {model_path}")
+
+    if not check_runtime:
+        return manifest
 
     try:
         import onnxruntime as ort

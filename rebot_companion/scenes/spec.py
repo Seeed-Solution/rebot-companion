@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+VALID_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 VALID_TOOL_KINDS = {"gripper", "suction", "screwdriver", "custom"}
 
 
@@ -97,8 +97,10 @@ class SceneManifest:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], source_dir: Path | None = None) -> SceneManifest:
+        if not isinstance(raw, dict):
+            raise ValueError("Scene manifest must be a JSON object")
         pack_id = str(raw.get("id") or "").strip()
-        if not VALID_ID_RE.match(pack_id):
+        if not VALID_ID_RE.fullmatch(pack_id):
             raise ValueError(f"Invalid scene id {pack_id!r}; expected match for {VALID_ID_RE.pattern}")
         name = str(raw.get("name") or pack_id).strip()
         assets = [AssetRef.from_dict(item) for item in raw.get("assets", [])]
@@ -176,8 +178,10 @@ class ToolManifest:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], source_dir: Path | None = None) -> ToolManifest:
+        if not isinstance(raw, dict):
+            raise ValueError("Tool manifest must be a JSON object")
         pack_id = str(raw.get("id") or "").strip()
-        if not VALID_ID_RE.match(pack_id):
+        if not VALID_ID_RE.fullmatch(pack_id):
             raise ValueError(f"Invalid tool id {pack_id!r}; expected match for {VALID_ID_RE.pattern}")
         kind = str(raw.get("kind") or "gripper").strip().lower()
         if kind not in VALID_TOOL_KINDS:
@@ -237,6 +241,37 @@ class ToolManifest:
         }
 
 
+def validate_xml_security(xml_text: str, *, required_elem: str | None = None, source_name: str = "XML") -> None:
+    """Reject NUL bytes and DOCTYPE/ENTITY declarations, and verify optional top-level child element."""
+    if "\x00" in xml_text:
+        raise ValueError(f"{source_name}: NUL bytes are forbidden in XML")
+    lowered = xml_text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        raise ValueError(f"{source_name}: DOCTYPE and ENTITY declarations are forbidden")
+
+    parser = ET.XMLParser()
+
+    def _reject_dtd(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError(f"{source_name}: DOCTYPE and ENTITY declarations are forbidden")
+
+    expat = getattr(parser, "parser", None)
+    if expat is not None:
+        for handler_name in (
+            "StartDoctypeDeclHandler",
+            "EntityDeclHandler",
+            "UnparsedEntityDeclHandler",
+            "NotationDeclHandler",
+            "ExternalEntityRefHandler",
+        ):
+            if hasattr(expat, handler_name):
+                setattr(expat, handler_name, _reject_dtd)
+
+    parser.feed(xml_text)
+    root = parser.close()
+    if required_elem and root.tag != required_elem and root.find(required_elem) is None:
+        raise ValueError(f"{source_name}: missing required <{required_elem}> element")
+
+
 def validate_scene_dir(path: str | Path) -> SceneManifest:
     """Validate and load a scene directory (or direct `scene.json` file)."""
     p = Path(path).expanduser().resolve()
@@ -249,7 +284,11 @@ def validate_scene_dir(path: str | Path) -> SceneManifest:
     world_path = _resolve_within(scene_dir, manifest.world_xml)
     if not world_path.is_file():
         raise FileNotFoundError(f"Scene world XML not found: {world_path}")
-    ET.parse(world_path)
+    validate_xml_security(
+        world_path.read_text(encoding="utf-8"),
+        required_elem="worldbody",
+        source_name=str(world_path.name),
+    )
     return manifest
 
 
@@ -266,7 +305,11 @@ def validate_tool_dir(path: str | Path) -> ToolManifest:
         tool_path = _resolve_within(tool_dir, manifest.tool_xml)
         if not tool_path.is_file():
             raise FileNotFoundError(f"Tool XML not found: {tool_path}")
-        ET.parse(tool_path)
+        validate_xml_security(
+            tool_path.read_text(encoding="utf-8"),
+            required_elem=None,
+            source_name=str(tool_path.name),
+        )
     return manifest
 
 
@@ -280,7 +323,7 @@ def load_registry() -> dict[str, Any]:
 
 def resolve_builtin_path(kind: str, pack_id: str) -> Path | None:
     """Return built-in pack directory if one exists for `kind` ('scene'|'tool') and `pack_id`."""
-    if not VALID_ID_RE.match(pack_id):
+    if not VALID_ID_RE.fullmatch(pack_id):
         return None
     sub = "scenes" if kind in {"scene", "scenes"} else "tools"
     candidate = builtin_root() / sub / pack_id
@@ -396,7 +439,7 @@ def scaffold_pack(
     """Create a starter custom scene or custom tool directory."""
     dest = Path(target_dir).expanduser().resolve()
     resolved_id = (pack_id or dest.name or f"custom_{kind}").strip()
-    if not VALID_ID_RE.match(resolved_id):
+    if not VALID_ID_RE.fullmatch(resolved_id):
         raise ValueError(f"Invalid pack id {resolved_id!r}")
     if kind not in {"scene", "tool"}:
         raise ValueError(f"kind must be 'scene' or 'tool', got {kind!r}")
