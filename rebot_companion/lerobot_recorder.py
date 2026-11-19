@@ -613,18 +613,7 @@ class LeRobotRecorder:
                             f"armd schema gripper_joint required for unit_mode {self.unit_mode!r} "
                             f"(arm_dof={schema.arm_dof}, dof={schema.dof})"
                         )
-            self.schema = schema
-            self.profile_id = schema.profile_id
-            self.arm_dof = schema.arm_dof
-            self.gripper_joint = schema.gripper_joint
-            self.limits = schema.limits
-            if schema.joint_names and not self._custom_joint_names:
-                self.joint_names = list(schema.joint_names)
-            if self.gripper_joint is not None:
-                self.closed_rad, self.open_rad = units.resolve_schema_gripper_bounds(
-                    schema.gripper_policy, schema.limits, self.gripper_joint
-                )
-            self._schema_fetched = True
+            self.use_schema(schema)
         except Exception as exc:
             if isinstance(exc, RecorderError):
                 raise
@@ -635,6 +624,21 @@ class LeRobotRecorder:
             log.info("schema fetch skipped or unavailable: %s", exc)
         finally:
             self._last_schema_fetch_attempt = time.monotonic()
+
+    def use_schema(self, schema: Any) -> None:
+        """Take joint names, DOF layout, limits and gripper bounds from an armd schema already fetched."""
+        self.schema = schema
+        self.profile_id = schema.profile_id
+        self.arm_dof = schema.arm_dof
+        self.gripper_joint = schema.gripper_joint
+        self.limits = schema.limits
+        if schema.joint_names and not self._custom_joint_names:
+            self.joint_names = list(schema.joint_names)
+        if self.gripper_joint is not None:
+            self.closed_rad, self.open_rad = units.resolve_schema_gripper_bounds(
+                schema.gripper_policy, schema.limits, self.gripper_joint
+            )
+        self._schema_fetched = True
 
     def open(self) -> LeRobotRecorder:
         """Start the sources and wait for the first observation / camera frame."""

@@ -158,6 +158,7 @@ class FakeArmd:
         self.wait_scale = 0.05
         self.sequence_expected: float | None = None  # overrides the ack's expected_duration_s
         self.imports: list[tuple[bytes, dict]] = []
+        self.import_reason: str | None = None  # refuse every import with IMPORT_INVALID {reason}
         self.joint_zero = {"offsets_rad": [0.0] * DOF, "rev": 3}
         self._ids = itertools.count(1)
         self._cur_client: str | None = None
@@ -1167,8 +1168,10 @@ class FakeArmd:
             except (KeyError, ValueError):
                 return Response(400, json={"code": "IMPORT_INVALID", "reason": "parquet and sidecar parts required"})
             names = [f"joint_{i + 1}" for i in range(DOF)]
-            reason = None
-            if side.get("units") != "rad":
+            reason = self.import_reason
+            if reason is not None:
+                pass
+            elif side.get("units") != "rad":
                 reason = f"units must be rad, got {side.get('units')!r}"
             elif side.get("joint_names") != names:
                 reason = "joint_names do not match the profile"
