@@ -20,6 +20,51 @@ SUPPORTED_ROBOTS = ("b601dm", "so-arm101")
 SUPPORTED_UNIT_MODES = ("rad", "so101_norm")
 SUPPORTED_ACTION_DIMS = (6, 7)
 
+ROBOT_ALIASES: dict[str, str] = {
+    "b601dm": "b601dm",
+    "b601-dm": "b601dm",
+    "b601_dm": "b601dm",
+    "rebot-dm": "b601dm",
+    "rebot_dm": "b601dm",
+    "rebot-b601dm": "b601dm",
+    "rebot_b601dm": "b601dm",
+    "rebot-b601-dm": "b601dm",
+    "rebot_b601_dm": "b601dm",
+    "so-arm101": "so-arm101",
+    "so_arm101": "so-arm101",
+    "soarm101": "so-arm101",
+    "so101": "so-arm101",
+    "so-101": "so-arm101",
+    "so_101": "so-arm101",
+}
+
+
+def canonical_robot_id(raw: str | None) -> str | None:
+    """Normalize a robot or schema ``profile_id`` string via ``ROBOT_ALIASES``."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower()
+    if not norm:
+        return None
+    if norm in ROBOT_ALIASES:
+        return ROBOT_ALIASES[norm]
+    collapsed = norm.replace("_", "-")
+    return ROBOT_ALIASES.get(collapsed, collapsed)
+
+
+def _parse_joint_names(raw: Any, label: str) -> tuple[str, ...]:
+    """Validate a sequence of non-empty unique joint name strings."""
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError(f"{label} must be a non-empty list of strings, got {raw!r}")
+    out: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label}[{idx}] must be a non-empty string, got {item!r}")
+        out.append(item)
+    if len(set(out)) != len(out):
+        raise ValueError(f"{label} must not contain duplicate joint names: {out!r}")
+    return tuple(out)
+
 
 def validate_image_spec(image_spec: dict[str, Any]) -> None:
     """Validate image input specification according to the rebot-onnx-policy contract.
@@ -160,10 +205,21 @@ class OnnxPolicyManifest:
     description: str = ""
     action_space: str = "joint_positions"
     image_y_up: bool = False
+    joint_names: tuple[str, ...] | None = None
+    has_explicit_action_space: bool = field(default=True, repr=False, compare=False)
+    has_explicit_unit_mode: bool = field(default=True, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert manifest to a plain JSON-serializable dictionary."""
-        return asdict(self)
+        excluded = {"has_explicit_action_space", "has_explicit_unit_mode", "joint_names"}
+        if not self.has_explicit_action_space:
+            excluded.add("action_space")
+        if not self.has_explicit_unit_mode:
+            excluded.add("unit_mode")
+        d = {k: v for k, v in asdict(self).items() if k not in excluded}
+        if self.joint_names is not None:
+            d["joint_names"] = list(self.joint_names)
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OnnxPolicyManifest:
@@ -191,9 +247,13 @@ class OnnxPolicyManifest:
         if action_dim not in SUPPORTED_ACTION_DIMS:
             raise ValueError(f"action_dim must be one of {SUPPORTED_ACTION_DIMS}, got {action_dim!r}")
 
-        unit_mode = data.get("unit_mode", "rad")
-        if unit_mode not in SUPPORTED_UNIT_MODES:
-            raise ValueError(f"unit_mode must be one of {SUPPORTED_UNIT_MODES}, got {unit_mode!r}")
+        has_explicit_unit_mode = "unit_mode" in data and data["unit_mode"] is not None
+        if "unit_mode" in data:
+            unit_mode = data["unit_mode"]
+            if unit_mode not in SUPPORTED_UNIT_MODES:
+                raise ValueError(f"unit_mode must be one of {SUPPORTED_UNIT_MODES}, got {unit_mode!r}")
+        else:
+            unit_mode = "rad"
 
         model_file = data.get("model_file", "model.onnx")
         if not isinstance(model_file, str) or not model_file.strip():
@@ -231,6 +291,8 @@ class OnnxPolicyManifest:
             io_out = outputs["io"]
             if not isinstance(io_out, dict):
                 raise ValueError("outputs.io must be a dictionary")
+            if "name" not in io_out or not isinstance(io_out["name"], str) or not io_out["name"].strip():
+                raise ValueError("outputs.io must have a non-empty 'name' string")
             if "channels" in io_out and not isinstance(io_out["channels"], (list, tuple)):
                 raise ValueError("outputs.io channels must be a list")
 
@@ -242,8 +304,30 @@ class OnnxPolicyManifest:
         state_dim = int(state_shape[-1]) if state_shape else action_dim
         validate_normalization_stats(normalization, state_dim=state_dim, action_dim=action_dim)
 
+        state_jn_raw = state_in.get("joint_names")
+        top_jn_raw = data.get("joint_names")
+        state_jn = _parse_joint_names(state_jn_raw, "inputs.state.joint_names") if state_jn_raw is not None else None
+        top_jn = _parse_joint_names(top_jn_raw, "joint_names") if top_jn_raw is not None else None
+        if state_jn is not None and top_jn is not None and state_jn != top_jn:
+            raise ValueError(
+                f"Conflicting joint_names between top-level {list(top_jn)!r} "
+                f"and inputs.state.joint_names {list(state_jn)!r}"
+            )
+        joint_names = state_jn if state_jn is not None else top_jn
+        if joint_names is not None and state_shape and len(joint_names) != state_dim:
+            raise ValueError(f"joint_names length ({len(joint_names)}) does not match state_dim ({state_dim})")
+
         description = str(data.get("description", ""))
-        action_space = str(data.get("action_space", "joint_positions"))
+        has_explicit_action_space = "action_space" in data and data["action_space"] is not None
+        if has_explicit_action_space:
+            raw_as = data["action_space"]
+            if not isinstance(raw_as, str) or not raw_as.strip():
+                raise ValueError(f"action_space must be a non-empty string, got {raw_as!r}")
+            action_space = raw_as.strip()
+        elif "action_space" in data and data["action_space"] is None:
+            raise ValueError("action_space must be a non-empty string, got None")
+        else:
+            action_space = "joint_positions"
         image_y_up = bool(data.get("image_y_up", False))
 
         return cls(
@@ -260,6 +344,9 @@ class OnnxPolicyManifest:
             description=description,
             action_space=action_space,
             image_y_up=image_y_up,
+            joint_names=joint_names,
+            has_explicit_action_space=has_explicit_action_space,
+            has_explicit_unit_mode=has_explicit_unit_mode,
         )
 
     def save(self, path: str | Path) -> Path:
@@ -268,6 +355,78 @@ class OnnxPolicyManifest:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
         return target
+
+
+def validate_execution_contract(
+    manifest: OnnxPolicyManifest,
+    schema: Any,
+    *,
+    follower: str | None = None,
+    strict: bool | None = None,
+) -> None:
+    """Validate an ONNX policy manifest against a live/target arm schema before execution.
+
+    Always rejects non-``joint_positions`` action spaces, mismatched ``action_dim``,
+    mismatched ``joint_names`` (when declared), and mismatched non-empty ``schema.profile_id``.
+    In strict mode (default whenever ``follower not in ("mock", "sim")`` or ``strict=True``),
+    additionally requires explicit ``action_space``, explicit ``unit_mode``, non-empty
+    ``joint_names`` matching ``schema.joint_names`` in exact order, and a non-empty
+    ``schema.profile_id`` matching ``manifest.robot`` via ``ROBOT_ALIASES``.
+    """
+    if manifest.action_space != "joint_positions":
+        raise ValueError(
+            f"ONNX policy {manifest.name!r} declares action_space={manifest.action_space!r}; "
+            "only 'joint_positions' is supported by joint-servo execution"
+        )
+
+    schema_dof = getattr(schema, "dof", None)
+    if schema_dof is not None and manifest.action_dim != int(schema_dof):
+        raise ValueError(f"ONNX policy action_dim ({manifest.action_dim}) does not match arm DOF ({schema_dof})")
+
+    schema_joint_names = tuple(getattr(schema, "joint_names", None) or ())
+    if manifest.joint_names is not None:
+        if not schema_joint_names:
+            raise ValueError(
+                f"ONNX policy {manifest.name!r} declares joint_names={list(manifest.joint_names)!r}, "
+                "but arm schema does not report joint_names"
+            )
+        if tuple(manifest.joint_names) != schema_joint_names:
+            raise ValueError(
+                f"ONNX policy {manifest.name!r} joint_names {list(manifest.joint_names)!r} "
+                f"do not match arm schema joint_names {list(schema_joint_names)!r}"
+            )
+
+    profile_id = getattr(schema, "profile_id", None)
+    canon_profile = canonical_robot_id(profile_id)
+    canon_robot = canonical_robot_id(manifest.robot)
+    if canon_profile is not None and canon_robot != canon_profile:
+        raise ValueError(
+            f"ONNX policy {manifest.name!r} targets robot {manifest.robot!r} ({canon_robot}), "
+            f"which does not match arm schema profile_id {profile_id!r} ({canon_profile})"
+        )
+
+    is_strict = (follower not in ("mock", "sim")) or bool(strict)
+    if is_strict:
+        if not manifest.has_explicit_action_space:
+            raise ValueError(
+                f"ONNX policy {manifest.name!r} must explicitly declare action_space='joint_positions' "
+                f"for follower {follower or 'unknown'!r}"
+            )
+        if not manifest.has_explicit_unit_mode:
+            raise ValueError(
+                f"ONNX policy {manifest.name!r} must explicitly declare 'unit_mode' "
+                f"for follower {follower or 'unknown'!r}"
+            )
+        if manifest.joint_names is None:
+            raise ValueError(
+                f"ONNX policy {manifest.name!r} must declare 'joint_names' "
+                f"for follower {follower or 'unknown'!r}"
+            )
+        if canon_profile is None:
+            raise ValueError(
+                f"Arm schema must report a non-empty 'profile_id' to verify ONNX policy "
+                f"{manifest.name!r} (robot={manifest.robot!r}) on follower {follower or 'unknown'!r}"
+            )
 
 
 def load_onnx_manifest(path: str | Path) -> OnnxPolicyManifest:

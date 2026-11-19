@@ -9,14 +9,21 @@ from typing import Any
 import numpy as np
 import pytest
 
+from rebot.client import ObservationSchema
 from rebot_companion.onnx_policy import (
+    ONNX_POLICY_FORMAT,
+    OnnxPolicyManifest,
     build_linear_onnx_bytes,
+    canonical_robot_id,
+    load_onnx_manifest,
     scaffold_onnx_policy,
+    scaffold_pcb_visual_servo_policy,
+    validate_execution_contract,
     validate_image_spec,
     validate_normalization_stats,
     validate_policy_dir,
 )
-from rebot_companion.policy_runner import OnnxPolicy, Policy, PolicyRunner
+from rebot_companion.policy_runner import OnnxPolicy, Policy, PolicyRunner, RunnerError
 
 
 def test_validate_normalization_stats_paired():
@@ -388,3 +395,389 @@ def test_manifest_validation_rejects_invalid_image_spec():
         validate_image_spec(
             {"name": "img", "shape": [1, 3, 224, 224], "mean": [0.0, float("nan"), 0.0], "std": [1.0, 1.0, 1.0]}
         )
+
+
+def _base_manifest_dict(action_dim: int = 7, robot: str = "b601dm") -> dict[str, Any]:
+    return {
+        "format": ONNX_POLICY_FORMAT,
+        "name": "test_pol",
+        "robot": robot,
+        "fps": 30,
+        "action_dim": action_dim,
+        "unit_mode": "rad",
+        "action_space": "joint_positions",
+        "model_file": "model.onnx",
+        "inputs": {
+            "state": {
+                "name": "observation.state",
+                "shape": [1, action_dim],
+                "dtype": "float32",
+            }
+        },
+        "outputs": {
+            "action": {
+                "name": "action",
+                "shape": [1, action_dim],
+                "dtype": "float32",
+            }
+        },
+        "normalization": {},
+    }
+
+
+def _make_schema(
+    *,
+    dof: int = 7,
+    profile_id: str | None = "rebot-b601dm",
+    joint_names: list[str] | None = None,
+) -> ObservationSchema:
+    names = joint_names if joint_names is not None else [f"joint_{i + 1}" for i in range(dof)]
+    return ObservationSchema.from_dict(
+        {
+            "dof": dof,
+            "profile_id": profile_id,
+            "joint_names": names,
+            "limits": [
+                {
+                    "name": n,
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for n in names
+            ],
+        }
+    )
+
+
+def test_manifest_explicitness_and_joint_names_parsing():
+    d = _base_manifest_dict()
+    d.pop("action_space")
+    d.pop("unit_mode")
+    m = OnnxPolicyManifest.from_dict(d)
+    assert m.action_space == "joint_positions"
+    assert m.unit_mode == "rad"
+    assert m.has_explicit_action_space is False
+    assert m.has_explicit_unit_mode is False
+    assert m.joint_names is None
+    # Internal parser flags do not leak into to_dict()
+    dumped = m.to_dict()
+    assert "has_explicit_action_space" not in dumped
+    assert "has_explicit_unit_mode" not in dumped
+    assert "joint_names" not in dumped
+
+    # Explicit fields + inputs.state.joint_names
+    jn = [f"joint_{i + 1}" for i in range(7)]
+    d_exp = _base_manifest_dict()
+    d_exp["inputs"]["state"]["joint_names"] = jn
+    m_exp = OnnxPolicyManifest.from_dict(d_exp)
+    assert m_exp.has_explicit_action_space is True
+    assert m_exp.has_explicit_unit_mode is True
+    assert m_exp.joint_names == tuple(jn)
+    assert m_exp.to_dict()["joint_names"] == jn
+
+    # Top-level joint_names also supported
+    d_top = _base_manifest_dict()
+    d_top["joint_names"] = jn
+    m_top = OnnxPolicyManifest.from_dict(d_top)
+    assert m_top.joint_names == tuple(jn)
+
+    # Conflicting top-level vs inputs.state joint_names rejected
+    d_conflict = _base_manifest_dict()
+    d_conflict["joint_names"] = jn
+    d_conflict["inputs"]["state"]["joint_names"] = list(reversed(jn))
+    with pytest.raises(ValueError, match="Conflicting joint_names"):
+        OnnxPolicyManifest.from_dict(d_conflict)
+
+    # Duplicate / empty / wrong-length joint_names rejected
+    d_dup = _base_manifest_dict()
+    d_dup["joint_names"] = ["joint_1"] * 7
+    with pytest.raises(ValueError, match="duplicate"):
+        OnnxPolicyManifest.from_dict(d_dup)
+
+    d_short = _base_manifest_dict()
+    d_short["joint_names"] = jn[:6]
+    with pytest.raises(ValueError, match="does not match state_dim"):
+        OnnxPolicyManifest.from_dict(d_short)
+
+
+def test_cartesian_xy_target_upload_passes_but_consumer_rejects(tmp_path: Path):
+    pytest.importorskip("onnxruntime")
+    pol_dir = scaffold_pcb_visual_servo_policy(tmp_path / "pcb_vs", policy_id="pcb_vs")
+    # Playground upload / validate_policy_dir must keep working
+    manifest = validate_policy_dir(pol_dir)
+    assert manifest.action_space == "cartesian_xy_target"
+    assert manifest.has_explicit_action_space is True
+
+    # Joint-servo consumer OnnxPolicy must reject cartesian_xy_target
+    with pytest.raises(RunnerError, match="cartesian_xy_target"):
+        OnnxPolicy(pol_dir)
+
+    # Even if a Policy wrapper exposes manifest with cartesian_xy_target, PolicyRunner rejects it
+    class FakeCartesianPolicy(Policy):
+        fps = 30
+        action_dim = 7
+
+        def __init__(self, m: OnnxPolicyManifest) -> None:
+            self.manifest = m
+            self.info = {"unit_mode": "rad", "fps": 30}
+
+    mock_client = MockArmdClient()
+    mock_client.get_safety_describe = lambda: {"device": {"follower": "mock"}}
+    schema_dict = {
+        "dof": 7,
+        "profile_id": "rebot-b601dm",
+        "joint_names": [f"joint_{i + 1}" for i in range(7)],
+        "limits": [
+            {
+                "name": f"joint_{i + 1}",
+                "min_position": -3.14,
+                "max_position": 3.14,
+                "max_velocity": 2.0,
+                "max_acceleration": 5.0,
+            }
+            for i in range(7)
+        ],
+    }
+
+    def req(method: str, path: str, json: Any = None, **kwargs: Any):
+        class Resp:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self_inner):
+                return schema_dict if path == "/api/v1/observation/schema" else {"mode": "sim"}
+
+        return Resp()
+
+    mock_client.request = req
+    runner = PolicyRunner(mock_client, FakeCartesianPolicy(manifest))
+    with pytest.raises(RunnerError, match="cartesian_xy_target"):
+        runner._read_arm()
+
+
+def test_robot_aliases_and_strict_execution_contract():
+    for alias in ("b601dm", "b601-dm", "b601_dm", "rebot-dm", "rebot_b601dm", "rebot-b601dm"):
+        assert canonical_robot_id(alias) == "b601dm"
+    for alias in ("so-arm101", "so_arm101", "so101"):
+        assert canonical_robot_id(alias) == "so-arm101"
+
+    jn7 = [f"joint_{i + 1}" for i in range(7)]
+    jn6 = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+
+    # Strict mode passes with exact joint_names and matching alias
+    d = _base_manifest_dict(action_dim=7, robot="b601dm")
+    d["inputs"]["state"]["joint_names"] = jn7
+    m = OnnxPolicyManifest.from_dict(d)
+    for prof in ("b601dm", "rebot-dm", "rebot_b601dm", "rebot-b601dm"):
+        validate_execution_contract(m, _make_schema(dof=7, profile_id=prof, joint_names=jn7), follower="rebot-dm")
+
+    d6 = _base_manifest_dict(action_dim=6, robot="so-arm101")
+    d6["inputs"]["state"]["joint_names"] = jn6
+    m6 = OnnxPolicyManifest.from_dict(d6)
+    for prof in ("so-arm101", "so_arm101", "so101"):
+        validate_execution_contract(m6, _make_schema(dof=6, profile_id=prof, joint_names=jn6), follower="so-arm101")
+
+    # Strict mode rejects missing explicit action_space
+    d_no_as = _base_manifest_dict()
+    d_no_as["joint_names"] = jn7
+    d_no_as.pop("action_space")
+    with pytest.raises(ValueError, match="action_space"):
+        validate_execution_contract(
+            OnnxPolicyManifest.from_dict(d_no_as),
+            _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7),
+            follower="rebot-dm",
+        )
+
+    # Strict mode rejects missing explicit unit_mode
+    d_no_um = _base_manifest_dict()
+    d_no_um["joint_names"] = jn7
+    d_no_um.pop("unit_mode")
+    with pytest.raises(ValueError, match="unit_mode"):
+        validate_execution_contract(
+            OnnxPolicyManifest.from_dict(d_no_um),
+            _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7),
+            follower="rebot-dm",
+        )
+
+    # Strict mode rejects missing joint_names
+    d_no_jn = _base_manifest_dict()
+    with pytest.raises(ValueError, match="joint_names"):
+        validate_execution_contract(
+            OnnxPolicyManifest.from_dict(d_no_jn),
+            _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7),
+            follower="rebot-dm",
+        )
+
+    # Strict mode rejects empty/missing schema.profile_id
+    with pytest.raises(ValueError, match="profile_id"):
+        validate_execution_contract(m, _make_schema(dof=7, profile_id=None, joint_names=jn7), follower="rebot-dm")
+
+    # Swapped joint_names rejected in BOTH strict and sim/mock modes
+    d_swap = _base_manifest_dict()
+    d_swap["joint_names"] = [jn7[1], jn7[0], *jn7[2:]]
+    m_swap = OnnxPolicyManifest.from_dict(d_swap)
+    with pytest.raises(ValueError, match="joint_names"):
+        validate_execution_contract(m_swap, _make_schema(dof=7, profile_id=None, joint_names=jn7), follower="mock")
+    with pytest.raises(ValueError, match="joint_names"):
+        validate_execution_contract(
+            m_swap, _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7), follower="rebot-dm"
+        )
+
+    # Mismatched robot vs profile_id rejected even in sim/mock when profile_id is non-empty
+    with pytest.raises(ValueError, match="does not match arm schema profile_id"):
+        validate_execution_contract(m, _make_schema(dof=7, profile_id="rebot-b601rs", joint_names=jn7), follower="sim")
+
+    # Legacy omitted fields are allowed ONLY on mock/sim (when strict is not forced)
+    d_legacy = _base_manifest_dict()
+    d_legacy.pop("action_space")
+    d_legacy.pop("unit_mode")
+    m_legacy = OnnxPolicyManifest.from_dict(d_legacy)
+    validate_execution_contract(m_legacy, _make_schema(dof=7, profile_id=None, joint_names=jn7), follower="mock")
+    validate_execution_contract(m_legacy, _make_schema(dof=7, profile_id=None, joint_names=jn7), follower="sim")
+    with pytest.raises(ValueError, match="action_space"):
+        validate_execution_contract(
+            m_legacy, _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7), follower="sim", strict=True
+        )
+
+
+def test_onnx_policy_select_validates_full_outputs_before_io_mutation(tmp_path: Path):
+    pytest.importorskip("onnxruntime")
+    pol_dir = scaffold_onnx_policy(tmp_path / "io_pol", policy_id="io_pol", action_dim=7)
+
+    # Construct OnnxPolicy with mocked session so we can inject exact outputs
+    class FakeSession:
+        def __init__(self, outs: list[np.ndarray]) -> None:
+            self._outs = outs
+
+        def run(self, names, feed):
+            return self._outs
+
+    pol = OnnxPolicy(pol_dir)
+    pol._io_output_name = "io"
+    pol._io_channels = [{"name": "vacuum", "kind": "bool"}, {"name": "pressure", "kind": "float"}]
+    pol.last_io_updates = {"vacuum": False, "pressure": 0.0}
+
+    obs = {"observation.state": np.zeros(7, dtype=np.float32)}
+
+    # 1. Valid output updates last_io_updates and returns action
+    pol.session = FakeSession([np.ones((1, 7), dtype=np.float32), np.array([[1.0, 0.75]], dtype=np.float32)])
+    act = pol.select(obs, step=0, t=0.0)
+    assert act is not None and np.allclose(act, np.ones(7))
+    assert pol.last_io_updates == {"vacuum": True, "pressure": pytest.approx(0.75)}
+
+    # 2. Non-finite action (NaN) rejects BEFORE mutating last_io_updates
+    prev_io = dict(pol.last_io_updates)
+    pol.session = FakeSession(
+        [
+            np.array([[0.0, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            np.array([[0.0, 0.1]], dtype=np.float32),
+        ]
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        pol.select(obs, step=1, t=0.03)
+    assert pol.last_io_updates == prev_io
+
+    # 3. Wrong action shape rejects BEFORE mutating last_io_updates (including multi-dim (2, 7))
+    pol.session = FakeSession([np.zeros((1, 6), dtype=np.float32), np.array([[0.0, 0.1]], dtype=np.float32)])
+    with pytest.raises(ValueError, match="Action output shape"):
+        pol.select(obs, step=2, t=0.06)
+    assert pol.last_io_updates == prev_io
+
+    pol.session = FakeSession([np.zeros((2, 7), dtype=np.float32), np.array([[0.0, 0.1]], dtype=np.float32)])
+    with pytest.raises(ValueError, match="Action output shape"):
+        pol.select(obs, step=2, t=0.06)
+    assert pol.last_io_updates == prev_io
+
+    # 4. Non-finite IO tensor (NaN/Inf) rejects instead of evaluating (NaN > 0.5 -> False)
+    pol.session = FakeSession(
+        [np.zeros((1, 7), dtype=np.float32), np.array([[float("nan"), 0.5]], dtype=np.float32)]
+    )
+    with pytest.raises(ValueError, match="IO output contains non-finite"):
+        pol.select(obs, step=3, t=0.09)
+    assert pol.last_io_updates == prev_io
+
+    pol.session = FakeSession(
+        [np.zeros((1, 7), dtype=np.float32), np.array([[float("inf"), 0.5]], dtype=np.float32)]
+    )
+    with pytest.raises(ValueError, match="IO output contains non-finite"):
+        pol.select(obs, step=4, t=0.12)
+    assert pol.last_io_updates == prev_io
+
+    # 5. Short OR extra IO tensor (!= len(io_channels)) rejects instead of silently truncating/dropping
+    pol.session = FakeSession([np.zeros((1, 7), dtype=np.float32), np.array([[1.0]], dtype=np.float32)])
+    with pytest.raises(ValueError, match="IO output shape"):
+        pol.select(obs, step=5, t=0.15)
+    assert pol.last_io_updates == prev_io
+
+    pol.session = FakeSession([np.zeros((1, 7), dtype=np.float32), np.array([[1.0, 0.2, 0.9]], dtype=np.float32)])
+    with pytest.raises(ValueError, match="IO output shape"):
+        pol.select(obs, step=6, t=0.18)
+    assert pol.last_io_updates == prev_io
+
+
+def test_onnx_policy_rejects_2x3_action_for_6dof_and_missing_io_name(tmp_path: Path):
+    pytest.importorskip("onnxruntime")
+
+    # Manifest parsing rejects outputs.io object omitting non-empty 'name'
+    d_bad_io = _base_manifest_dict(action_dim=6, robot="so-arm101")
+    d_bad_io["outputs"]["io"] = {"channels": [{"name": "vacuum", "kind": "bool"}]}
+    with pytest.raises(ValueError, match="outputs.io must have a non-empty 'name' string"):
+        OnnxPolicyManifest.from_dict(d_bad_io)
+
+    d_empty_io = _base_manifest_dict(action_dim=6, robot="so-arm101")
+    d_empty_io["outputs"]["io"] = {"name": "   ", "channels": [{"name": "vacuum", "kind": "bool"}]}
+    with pytest.raises(ValueError, match="outputs.io must have a non-empty 'name' string"):
+        OnnxPolicyManifest.from_dict(d_empty_io)
+
+    # (2, 3) output on a 6-DOF OnnxPolicy must be rejected BEFORE reshape(-1) could turn it into 6 values
+    pol_dir = scaffold_onnx_policy(tmp_path / "pol_6dof", policy_id="pol_6dof", action_dim=6, robot="so-arm101")
+    pol = OnnxPolicy(pol_dir)
+
+    class FakeSession2x3:
+        def run(self, names, feed):
+            return [np.ones((2, 3), dtype=np.float32)]
+
+    pol.session = FakeSession2x3()
+    with pytest.raises(ValueError, match="Action output shape .* must be \\(6,\\) or \\(1, 6\\)"):
+        pol.select({"observation.state": np.zeros(6, dtype=np.float32)}, step=0, t=0.0)
+
+
+def test_manifest_roundtrip_preserves_omitted_fields_and_strict_cannot_be_disabled(tmp_path: Path):
+    jn7 = [f"joint_{i + 1}" for i in range(7)]
+    d = _base_manifest_dict(action_dim=7, robot="b601dm")
+    d["joint_names"] = jn7
+    d.pop("unit_mode")
+    d.pop("action_space")
+
+    m1 = OnnxPolicyManifest.from_dict(d)
+    assert m1.has_explicit_unit_mode is False
+    assert m1.has_explicit_action_space is False
+    dumped = m1.to_dict()
+    assert "unit_mode" not in dumped
+    assert "action_space" not in dumped
+
+    saved_path = m1.save(tmp_path / "policy.json")
+    m2 = load_onnx_manifest(saved_path)
+    assert m2.has_explicit_unit_mode is False
+    assert m2.has_explicit_action_space is False
+
+    # Even with strict=False, real or unknown follower unconditionally enforces strict contract
+    schema = _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7)
+    with pytest.raises(ValueError, match="action_space"):
+        validate_execution_contract(m2, schema, follower="rebot-dm", strict=False)
+    with pytest.raises(ValueError, match="action_space"):
+        validate_execution_contract(m2, schema, follower=None, strict=False)
+
+    # Adding explicit action_space only still rejects omitted unit_mode after save -> reload
+    d["action_space"] = "joint_positions"
+    m3 = OnnxPolicyManifest.from_dict(d)
+    m3.save(tmp_path / "policy_um.json")
+    m4 = load_onnx_manifest(tmp_path / "policy_um.json")
+    assert m4.has_explicit_action_space is True
+    assert m4.has_explicit_unit_mode is False
+    with pytest.raises(ValueError, match="unit_mode"):
+        validate_execution_contract(m4, schema, follower="rebot-dm", strict=False)

@@ -1016,8 +1016,10 @@ def test_frames_stay_in_the_intersection_of_limit_and_lead():
     r = stub_runner()
     pos = list(HOME)
     pos[0] = LIMITS[0][1] + 0.1  # beyond the limit, but within the lead of it
+    r._last_sent[0] = LIMITS[0][1] - pr.LIMIT_MARGIN
     r.session = StubSession(r, obs=obs_status(pos), max_frames=2)
     r._send_loop()
+    assert len(r.session.sent) == 2
     lead = r.lead * 0.95
     for f in r.session.sent:
         assert pos[0] - lead - 1e-9 <= f[0] <= LIMITS[0][1]
@@ -1157,3 +1159,555 @@ def test_an_explicit_obs_age_still_applies_to_low_rate_telemetry(arm):
     arm.obs_hz_cap = 5
     res = runner(arm, sine(), max_seconds=2.0, park=False, max_obs_age_s=0.05).run()
     assert res.reason == "stale_observation"
+
+
+# --------------------------------------------------------------------------- P0-T0.2 safety hardening
+
+
+def _scaffold_strict_onnx(
+    tmp_path: Path,
+    *,
+    name: str = "strict_pol",
+    robot: str = "b601dm",
+    action_dim: int = 7,
+    unit_mode: str = "rad",
+    joint_names: list[str] | None = None,
+    with_io: bool = False,
+    bias: np.ndarray | None = None,
+) -> Path:
+    from rebot_companion.onnx_policy import build_linear_onnx_bytes, scaffold_onnx_policy
+
+    pol_dir = scaffold_onnx_policy(tmp_path / name, policy_id=name, action_dim=action_dim, robot=robot)
+    p_json = pol_dir / "policy.json"
+    data = json.loads(p_json.read_text(encoding="utf-8"))
+    data["unit_mode"] = unit_mode
+    data["action_space"] = "joint_positions"
+    data["inputs"]["state"]["joint_names"] = joint_names or [f"joint_{i + 1}" for i in range(action_dim)]
+    if with_io:
+        data["outputs"]["io"] = {
+            "name": "action",
+            "channels": [{"name": "vacuum", "kind": "bool"}]
+            + [{"name": f"aux_{i}", "kind": "float"} for i in range(action_dim - 1)],
+        }
+    p_json.write_text(json.dumps(data), encoding="utf-8")
+    if bias is not None:
+        w = np.eye(action_dim, dtype=np.float32)
+        (pol_dir / "model.onnx").write_bytes(
+            build_linear_onnx_bytes("observation.state", "action", w, np.asarray(bias, dtype=np.float32))
+        )
+    return pol_dir
+
+
+def test_p0_real_and_unknown_follower_hard_blocks_learned_policies_before_lease(arm, tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pol_dir = _scaffold_strict_onnx(tmp_path)
+    onnx_pol = parse_policy(f"onnx:{pol_dir}")
+
+    # 1. Real follower rejects OnnxPolicy EVEN with operator_present=True (--i-am-at-the-arm)
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": "rebot-dm"}})
+    with pytest.raises(RunnerError, match="P1.*--dry-run"):
+        runner(arm, onnx_pol, operator_present=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # 2. Unknown follower rejects OnnxPolicy even with operator_present=True
+    arm.devplat = False
+    with pytest.raises(RunnerError, match="P1.*--dry-run"):
+        runner(arm, onnx_pol, operator_present=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # 3. LeRobotPolicy (stubbed via name="lerobot:act:x") also blocked on real follower with operator_present=True
+    arm.devplat = True
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": "so-arm101"}})
+
+    class FakeLeRobot(Policy):
+        name = "lerobot:act:test"
+        fps = 30
+
+        def select(self, obs, step, t):
+            return hold(obs)
+
+    with pytest.raises(RunnerError, match="P1.*--dry-run"):
+        runner(arm, FakeLeRobot(), operator_present=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # 4. Positive whitelist: unrecognized Policy subclass (e.g. name='pick_policy') also blocked on real follower
+    class PickPolicy(Policy):
+        name = "pick_policy"
+        fps = 30
+
+        def select(self, obs, step, t):
+            return hold(obs)
+
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": "rebot-dm"}})
+    with pytest.raises(RunnerError, match="P1.*--dry-run"):
+        runner(arm, PickPolicy(), operator_present=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # 5. Strict type equality: subclass of SinePolicy / ReplayPolicy is ALSO blocked on real follower
+    class EvilSine(SinePolicy):
+        def select(self, obs, step, t):
+            return hold(obs)
+
+    with pytest.raises(RunnerError, match="P1.*--dry-run"):
+        runner(arm, EvilSine(0, 0.05, 1.0), operator_present=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+
+def test_real_follower_cannot_disable_strict_manifest_validation(arm, tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pol_dir = _scaffold_strict_onnx(tmp_path, name="legacy_pol")
+    p_json = pol_dir / "policy.json"
+    data = json.loads(p_json.read_text(encoding="utf-8"))
+    data.pop("unit_mode")
+    p_json.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": "rebot-dm"}})
+    orig_req = arm.client.request
+
+    def req_with_profile(method, path, **kwargs):
+        res = orig_req(method, path, **kwargs)
+        if path == "/api/v1/observation/schema":
+            schema_data = res.json()
+            schema_data["profile_id"] = "rebot-b601dm"
+            res.json = lambda: schema_data  # noqa: E731
+        return res
+
+    monkeypatch.setattr(arm.client, "request", req_with_profile)
+    onnx_pol = parse_policy(f"onnx:{pol_dir}")
+    # strict_manifest=False cannot disable strict checks on real follower (even in dry_run)
+    with pytest.raises(RunnerError, match="unit_mode"):
+        runner(arm, onnx_pol, strict_manifest=False, dry_run=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+
+def test_cli_p0_hard_blocks_real_follower_with_i_am_at_the_arm(http_armd, tmp_path, capsys, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pol_dir = _scaffold_strict_onnx(tmp_path)
+    orig_rest = http_armd.rest
+
+    def real_follower_rest(req):
+        if req.url.path == "/api/v1/safety/describe":
+            from http_mock import Response
+
+            return Response(200, json={"device": {"follower": "rebot-dm"}})
+        return orig_rest(req)
+
+    monkeypatch.setattr(http_armd, "rest", real_follower_rest)
+    rc = main(["--armd", http_armd.http_url, "--policy", f"onnx:{pol_dir}", "--i-am-at-the-arm"])
+    assert rc == 1
+    assert "P1" in capsys.readouterr().err
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+
+
+def test_shadow_mode_zero_control_traffic_across_outcomes(arm, tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    # Real follower with strict schema matching policy
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": "rebot-dm"}})
+    orig_req = arm.client.request
+
+    def req_with_profile(method, path, **kwargs):
+        res = orig_req(method, path, **kwargs)
+        if path == "/api/v1/observation/schema":
+            data = res.json()
+            data["profile_id"] = "rebot-b601dm"
+            orig_json = res.json
+            res.json = lambda: data  # noqa: E731
+            _ = orig_json
+        return res
+
+    monkeypatch.setattr(arm.client, "request", req_with_profile)
+    pol_dir = _scaffold_strict_onnx(tmp_path, with_io=True)
+    log_path = tmp_path / "shadow.jsonl"
+
+    # 1. Normal completion on idle (untorqued) real follower with IO outputs -> 0 lease/torque/servo/IO writes
+    assert arm.state == "Idle" and not arm.is_torqued
+    onnx_pol = parse_policy(f"onnx:{pol_dir}")
+    res = runner(arm, onnx_pol, dry_run=True, max_steps=4, max_seconds=5.0, log_path=log_path).run()
+    assert res.reason == "max_steps" and res.ok and res.dry_run is True
+    assert res.steps == 4 and res.frames == 0 and res.parked is False
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == [] and arm.sandbox_io_seq == 0
+    lines = [json.loads(x) for x in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 5 and lines[-1]["summary"]["dry_run"] is True and lines[-1]["summary"]["frames"] == 0
+
+    # 2. Timeout (max_seconds) -> 0 control traffic
+    res_to = runner(arm, parse_policy(f"onnx:{pol_dir}"), dry_run=True, max_seconds=0.15).run()
+    assert res_to.reason == "max_seconds" and res_to.frames == 0
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == [] and arm.sandbox_io_seq == 0
+
+    # 3. Inference exception -> error result, 0 control traffic
+    class BoomPolicy(Policy):
+        name = "onnx:boom"
+        fps = 30
+
+        def select(self, obs, step, t):
+            if step == 2:
+                raise RuntimeError("inference boom")
+            return hold(obs)
+
+    res_err = runner(arm, BoomPolicy(), dry_run=True, max_seconds=5.0).run()
+    assert res_err.reason == "error" and "inference boom" in res_err.detail
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == [] and arm.sandbox_io_seq == 0
+
+    # 4. Signal / KeyboardInterrupt -> interrupted result, 0 control traffic
+    class InterruptPolicy(Policy):
+        name = "onnx:sig"
+        fps = 30
+
+        def select(self, obs, step, t):
+            if step == 1:
+                raise KeyboardInterrupt
+            return hold(obs)
+
+    res_int = runner(arm, InterruptPolicy(), dry_run=True, max_seconds=5.0).run()
+    assert res_int.reason == "interrupted" and res_int.frames == 0
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == [] and arm.sandbox_io_seq == 0
+
+    # 5. Strict contract failure on real follower in dry-run rejects before WS/lease
+    bad_dir = _scaffold_strict_onnx(
+        tmp_path,
+        name="bad_swap",
+        joint_names=["joint_2", "joint_1", "joint_3", "joint_4", "joint_5", "joint_6", "joint_7"],
+    )
+    with pytest.raises(RunnerError, match="joint_names"):
+        runner(arm, parse_policy(f"onnx:{bad_dir}"), dry_run=True).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+
+def test_cli_shadow_mode_sigint(http_armd, tmp_path, capfd, monkeypatch):
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signals are delivered to the main thread")
+
+    class SigPolicy(Policy):
+        fps = 30
+
+        def select(self, obs, step, t):
+            if step == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+            return hold(obs)
+
+    monkeypatch.setattr(pr, "parse_policy", lambda *a, **k: SigPolicy())
+    rc = main(["--armd", http_armd.http_url, "--policy", "x", "--dry-run", "--max-seconds", "5"])
+    assert rc == 130
+    out = capfd.readouterr()
+    assert "stopped: interrupted" in out.out
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+
+
+def test_startup_alignment_gate_rejects_large_unclipped_gap_and_denormalizes(arm, tmp_path, monkeypatch):
+    # 1. Radian target exceeding max_start_gap_rad (including huge unclipped 10.0 rad) rejected before servo
+    class BigJump(Policy):
+        fps = 10
+
+        def select(self, obs, step, t):
+            out = hold(obs)
+            out[0] += 10.0
+            return out
+
+    with pytest.raises(RunnerError, match="start alignment gap"):
+        runner(arm, BigJump(), max_start_gap_rad=0.5, max_seconds=1.0).run()
+    assert arm.servo_log == []
+
+    # 2. so101_norm action is denormalized BEFORE checking max_start_gap_rad
+    class NormPolicy(Policy):
+        fps = 10
+        action_dim = 7
+        info = {"unit_mode": "so101_norm", "fps": 10}
+
+        def select(self, obs, step, t):
+            # +50 in so101_norm on [-3.14, 3.14] = +1.57 rad > max_start_gap_rad (0.5)
+            return np.array([50.0, 0.0, 0.0, 0.0, 0.0, 50.0, 0.0], dtype=np.float64)
+
+    with pytest.raises(RunnerError, match="start alignment gap"):
+        runner(arm, NormPolicy(), max_start_gap_rad=0.5, max_seconds=1.0).run()
+    assert arm.servo_log == []
+
+
+def test_quintic_ramp_in_auto_extends_is_monotonic_and_respects_velocity_cap(arm, monkeypatch):
+    """Step 0 starts 0.3 rad away; ramp_seconds=0.4s is auto-extended to >= 1.875*0.3/(0.3*2.0)=0.9375s.
+    During ramp-in, intermediate frames follow the quintic S-curve and every pair obeys speed_scale * v_max * dt."""
+    steps_seen: list[tuple[int, float]] = []
+    sent_frames: list[tuple[float, list[float]]] = []
+    orig_servo = pr.ArmSession.servo
+
+    def spy_servo(self_sess, positions):
+        sent_frames.append((time.monotonic(), list(positions)))
+        return orig_servo(self_sess, positions)
+
+    monkeypatch.setattr(pr.ArmSession, "servo", spy_servo)
+
+    class RampThenStep(Policy):
+        fps = 10
+
+        def select(self, obs, step, t):
+            steps_seen.append((step, t))
+            out = np.array(HOME, dtype=np.float64)
+            if step == 0:
+                out[0] += 0.3
+            else:
+                out[0] += 0.35
+            return out
+
+    r = runner(
+        arm,
+        RampThenStep(),
+        max_start_gap_rad=0.5,
+        ramp_seconds=0.4,
+        speed_scale=0.3,
+        max_steps=3,
+        max_seconds=5.0,
+        park=False,
+    )
+    t_start = time.monotonic()
+    res = r.run()
+    elapsed = time.monotonic() - t_start
+    assert res.reason == "max_steps", res
+    assert elapsed >= 0.9, f"expected extended ramp >= 0.9375s, got {elapsed:.3f}s"
+
+    assert len(sent_frames) >= 40
+    j1 = [pos[0] for _, pos in sent_frames]
+    ramp_t0 = r._ramp_t0
+    ramp_dur = r._ramp_duration
+    assert ramp_dur == pytest.approx(1.875 * 0.3 / (0.3 * 2.0), abs=1e-4)
+
+    def quintic(s: float) -> float:
+        s_c = max(0.0, min(1.0, s))
+        return HOME[0] + 0.3 * (10.0 * s_c**3 - 15.0 * s_c**4 + 6.0 * s_c**5)
+
+    # Every intermediate frame during ramp matches the quintic curve within 30ms timing tolerance
+    tol_s = 0.03
+    ramp_frames = [(t, pos[0]) for t, pos in sent_frames if t <= ramp_t0 + ramp_dur - 0.02]
+    assert len(ramp_frames) >= 35
+    for t_frame, val in ramp_frames:
+        lo_q = quintic((t_frame - ramp_t0 - tol_s) / ramp_dur)
+        hi_q = quintic((t_frame - ramp_t0 + tol_s) / ramp_dur)
+        assert lo_q - 1e-4 <= val <= hi_q + 1e-4, (
+            f"frame at {t_frame - ramp_t0:.3f}s val={val:.5f} outside [{lo_q:.5f}, {hi_q:.5f}]"
+        )
+
+    # Monotonic during ramp-in
+    diffs = [b - a for (_, a), (_, b) in zip(ramp_frames, ramp_frames[1:])]
+    assert all(d >= -1e-9 for d in diffs), f"ramp was not monotonic: {ramp_frames}"
+
+    # Adjacent frames obey per-pair speed_scale * max_velocity * min(dt, 3*period)
+    v_cap = 0.3 * 2.0
+    max_dt_cap = 3.0 / 50.0
+    for (t_a, pos_a), (t_b, pos_b) in zip(sent_frames, sent_frames[1:]):
+        actual_dt = max(t_b - t_a, 1e-3)
+        # Allow +0.004s for jitter between sender's `now` capture and spy_servo's `time.monotonic()`
+        dt_bound = min(actual_dt + 0.004, max_dt_cap)
+        assert abs(pos_b[0] - pos_a[0]) <= v_cap * dt_bound + 1e-6
+
+    assert j1[-1] == pytest.approx(0.35, abs=0.01)
+    assert [s for s, _ in steps_seen] == [0, 1, 2]
+
+
+def test_speed_scale_ema_alpha_and_parameter_validation(arm):
+    for bad_ss in (0.05, 0.0, -0.3, 1.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="speed_scale"):
+            PolicyRunner(None, sine(), speed_scale=bad_ss)
+    for bad_ema in (0.0, -0.1, 1.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="ema_alpha"):
+            PolicyRunner(None, sine(), ema_alpha=bad_ema)
+    for bad_gap in (0.0, -0.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="max_start_gap_rad"):
+            PolicyRunner(None, sine(), max_start_gap_rad=bad_gap)
+    for bad_ramp in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="ramp_seconds"):
+            PolicyRunner(None, sine(), ramp_seconds=bad_ramp)
+
+    # EMA alpha=0.5 blends step 1 target halfway between step 0 (0.0) and step 1 raw (0.2) -> 0.1
+    logged_actions: list[list[float]] = []
+
+    class StepJump(Policy):
+        fps = 10
+
+        def select(self, obs, step, t):
+            out = np.array(HOME, dtype=np.float64)
+            if step >= 1:
+                out[0] = 0.2
+            return out
+
+    r = runner(arm, StepJump(), speed_scale=0.5, ema_alpha=0.5, ramp_seconds=0.0, max_steps=2, park=False)
+    orig_write = r._write_log_step
+
+    def spy_log(step, t_rel, obs_age, inf, lag, action, pos):
+        logged_actions.append([float(x) for x in action])
+        orig_write(step, t_rel, obs_age, inf, lag, action, pos)
+
+    r._write_log_step = spy_log
+    res = r.run()
+    assert res.reason == "max_steps"
+    assert logged_actions[0][0] == pytest.approx(0.0, abs=1e-9)
+    assert logged_actions[1][0] == pytest.approx(0.1, abs=1e-9)
+
+
+def test_send_loop_velocity_cap_delayed_dt_gripper_and_disjoint_stop():
+    # 1. Velocity cap enforced per step on both arm and gripper, and dt capped at 3*period when delayed
+    r = stub_runner(speed_scale=0.2)
+    r.max_velocities = [2.0] * 7
+    target = np.array(HOME, dtype=np.float64)
+    target[0] = 0.3
+    target[6] = -0.3  # gripper moves as well
+    r._segment = _Segment(np.array(HOME), target, time.monotonic() - 1.0, 0.0)
+    r.session = StubSession(r, max_frames=3)
+
+    # Simulate a slow/delayed sender wakeup (0.5s sleep on first servo)
+    orig_servo = r.session.servo
+    first = True
+
+    def delayed_servo(positions):
+        nonlocal first
+        if first:
+            first = False
+            time.sleep(0.12)
+        orig_servo(positions)
+
+    r.session.servo = delayed_servo
+    r._send_loop()
+    assert len(r.session.sent) == 3
+    # Max step even after 0.12s delay must be bounded by speed_scale * max_vel * (3 * period)
+    max_allowed = 0.2 * 2.0 * (3.0 / r.servo_hz) + 1e-9
+    prev = np.array(HOME)
+    for frame in r.session.sent:
+        assert abs(frame[0] - prev[0]) <= max_allowed
+        assert abs(frame[6] - prev[6]) <= max_allowed
+        prev = np.array(frame)
+    # Gripper never counted under lead_clips_per_joint
+    assert r.result.lead_clips_per_joint[6] == 0
+
+    # 2. Disjoint interval between [prev_sent +- max_step] and [measured +- lead] stops immediately
+    r2 = stub_runner(speed_scale=0.1)
+    r2.max_velocities = [2.0] * 7
+    r2.lead = 0.1
+    pos = list(HOME)
+    pos[0] = 0.5  # measured jumped far from _last_sent (0.0)
+    r2.session = StubSession(r2, obs=obs_status(pos), max_frames=5)
+    r2._send_loop()
+    assert r2.session.sent == []
+    assert r2.result.reason == "outside_limits"
+
+
+def test_ramp_interrupted_and_stale_obs_parks_safely(arm):
+    class RampPolicy(Policy):
+        fps = 10
+
+        def select(self, obs, step, t):
+            out = np.array(HOME, dtype=np.float64)
+            out[0] += 0.25
+            return out
+
+    # 1. Deadline hits mid-ramp -> parks and releases lease cleanly
+    res_dl = runner(arm, RampPolicy(), ramp_seconds=2.0, max_seconds=0.25, park=True).run()
+    assert res_dl.reason == "max_seconds"
+    assert res_dl.parked and arm.lease is None and not arm.is_torqued
+
+    # 2. Fault mid-ramp -> stops immediately with fault, does not park
+    def trigger_later():
+        time.sleep(0.15)
+        arm.trigger_fault("FollowingError")
+
+    t = threading.Thread(target=trigger_later, daemon=True)
+    t.start()
+    res_flt = runner(arm, RampPolicy(), ramp_seconds=2.0, max_seconds=5.0).run()
+    t.join(timeout=2.0)
+    assert res_flt.reason == "fault" and res_flt.detail == "FOLLOWING_ERROR"
+    assert not res_flt.parked and arm.lease is None
+
+    # 3. Stale observation in _send_loop stops cleanly
+    r_stale = stub_runner()
+    r_stale.session = StubSession(r_stale, age=0.5)
+    r_stale._send_loop()
+    assert r_stale.session.sent == [] and r_stale.result.reason == "stale_observation"
+
+
+def test_validate_and_convert_action_rejects_multidim_2x7_shape(arm):
+    class BadShapePolicy(Policy):
+        fps = 10
+
+        def select(self, obs, step, t):
+            return np.zeros((2, 7), dtype=np.float64)
+
+    res = runner(arm, BadShapePolicy(), max_seconds=1.0).run()
+    assert res.reason == "bad_action"
+    assert "(2, 7)" in res.detail
+    assert arm.servo_log == []
+
+
+@pytest.mark.parametrize("trigger", ["estop", "collision_hold"])
+@pytest.mark.parametrize("abort_step", [0, 1])
+def test_mid_inference_safety_transition_blocks_io_send(arm, trigger, abort_step):
+    """If E-stop or collision hold occurs DURING select() on step 0 or step >= 1, no IO update is emitted."""
+    if trigger == "collision_hold":
+        arm.collision_cfg["enabled"] = True
+    sent_io: list[dict[str, object]] = []
+
+    class IoDuringFaultPolicy(Policy):
+        fps = 20
+        last_io_updates: dict[str, object] = {}
+
+        def select(self, obs, step, t):
+            if step == abort_step:
+                self.last_io_updates = {"vacuum": True}
+                if trigger == "estop":
+                    arm.do_estop()
+                else:
+                    arm.trip_collision(resume_after_s=1.0)
+                time.sleep(0.04)  # allow ticker (50 Hz) to broadcast updated safety/collision telemetry
+            return hold(obs)
+
+    res = runner(
+        arm,
+        IoDuringFaultPolicy(),
+        servo_hz=10.0,
+        ramp_seconds=0.0,
+        max_steps=5,
+        max_seconds=3.0,
+        io_sender=lambda u: sent_io.append(dict(u)),
+    ).run()
+    assert res.reason == trigger
+    assert sent_io == []
+    if abort_step == 0:
+        assert arm.servo_log == []
+
+    # Direct boundary check: _send_io_update itself refuses to emit if live observation is unsafe
+    r_direct = stub_runner()
+    sent_direct: list[dict[str, object]] = []
+    r_direct.io_sender = lambda u: sent_direct.append(dict(u))
+    r_direct._sandbox_io_checked = True
+    r_direct._sandbox_io_enabled = True
+    r_direct.session = StubSession(r_direct, obs=obs_status(state="EStop"))
+    r_direct._send_io_update({"vacuum": True})
+    assert sent_direct == []
+    assert r_direct.result.reason == "estop"
+
+
+def test_lease_lost_skips_cleanup_io_reset(arm):
+    """After emitting vacuum=True, losing the control lease skips cleanup vacuum=False reset."""
+    sent_io: list[dict[str, object]] = []
+
+    class IoPreemptPolicy(Policy):
+        fps = 20
+        last_io_updates: dict[str, object] = {}
+
+        def select(self, obs, step, t):
+            if step == 0:
+                self.last_io_updates = {"vacuum": True}
+            return hold(obs)
+
+    other = {}
+
+    def preempt():
+        other["s"] = ArmSession(arm.client, client_id="cockpit", force=True).open()
+
+    res = run_with(
+        arm,
+        IoPreemptPolicy(),
+        preempt,
+        at_step=2,
+        ramp_seconds=0.0,
+        max_seconds=5.0,
+        io_sender=lambda u: sent_io.append(dict(u)),
+    )
+    other["s"].close()
+    assert res.reason == "lease_lost"
+    assert sent_io == [{"vacuum": True}]

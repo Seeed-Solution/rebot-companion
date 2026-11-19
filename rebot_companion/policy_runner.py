@@ -71,6 +71,7 @@ from typing import Any
 
 import numpy as np
 
+from rebot import _ws
 from rebot.client import ArmdClient, ArmSession, ArmStatus, ObservationSchema
 from rebot.errors import (
     ArmConnectionError,
@@ -82,7 +83,13 @@ from rebot.errors import (
 
 from . import units
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
-from .onnx_policy import validate_image_spec, validate_normalization_stats, validate_policy_dir
+from .onnx_policy import (
+    OnnxPolicyManifest,
+    validate_execution_contract,
+    validate_image_spec,
+    validate_normalization_stats,
+    validate_policy_dir,
+)
 
 log = logging.getLogger("rebot_companion.policy_runner")
 
@@ -90,6 +97,7 @@ SIM_FOLLOWERS = ("mock", "sim")
 DEFAULT_LEAD_RAD = 0.2  # armd's servo_max_lead_rad default (control_safety_contract.md)
 LEAD_FRACTION = 0.95  # clip inside armd's lead: the observation the clip uses is a few ms old
 LIMIT_MARGIN = 1e-3  # rad inside the joint limits
+DEFAULT_MAX_VELOCITY_RAD_S = 0.6  # conservative fallback when schema omits max_velocity
 WARMUP_TIMEOUT_S = 120.0  # first inference (model load, CUDA init) before the stream starts
 SEND_TIMEOUT_S = 1.0  # bound on one blocking WebSocket send (servo frame)
 STATE_KEY = "observation.state"
@@ -103,12 +111,42 @@ class RunnerError(RuntimeError):
 
 def _positive(name: str, value: Any) -> float:
     """``value`` as a finite float > 0, else ValueError naming the parameter."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
     try:
         v = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{name} must be a finite number > 0, got {value!r}") from None
     if not math.isfinite(v) or v <= 0:
         raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    return v
+
+
+def _non_negative(name: str, value: Any) -> float:
+    """``value`` as a finite float >= 0, else ValueError naming the parameter."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}") from None
+    if not math.isfinite(v) or v < 0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    return v
+
+
+def _bounded_float(name: str, value: Any, lo: float, hi: float, *, lo_inclusive: bool = True) -> float:
+    """``value`` as a finite float within ``[lo, hi]`` (or ``(lo, hi]``), else ValueError."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from None
+    in_lo = v >= lo if lo_inclusive else v > lo
+    if not math.isfinite(v) or not (in_lo and v <= hi):
+        bracket = "[" if lo_inclusive else "("
+        raise ValueError(f"{name} must be in {bracket}{lo:g}, {hi:g}], got {value!r}")
     return v
 
 
@@ -386,6 +424,12 @@ class OnnxPolicy(Policy):
         except FileNotFoundError as exc:
             raise RunnerError(str(exc)) from exc
 
+        if manifest.action_space != "joint_positions":
+            raise RunnerError(
+                f"ONNX policy {manifest.name!r} has action_space={manifest.action_space!r}; "
+                "only 'joint_positions' is supported by joint-servo OnnxPolicy"
+            )
+
         try:
             import onnxruntime as ort
         except ImportError as exc:
@@ -399,17 +443,7 @@ class OnnxPolicy(Policy):
         self.fps = manifest.fps
         self.action_dim = manifest.action_dim
 
-        raw_unit_mode = None
-        policy_json_path = p / "policy.json"
-        if policy_json_path.is_file():
-            try:
-                raw_json = json.loads(policy_json_path.read_text(encoding="utf-8"))
-                if isinstance(raw_json, dict):
-                    raw_unit_mode = raw_json.get("unit_mode")
-            except (OSError, ValueError, TypeError):
-                raw_unit_mode = None
-
-        if raw_unit_mode is not None:
+        if manifest.has_explicit_unit_mode:
             self.unit_mode = manifest.unit_mode
             self.info = {"unit_mode": manifest.unit_mode, "fps": manifest.fps}
         else:
@@ -529,7 +563,14 @@ class OnnxPolicy(Policy):
             output_names.append(str(self._io_output_name))
         outs = self.session.run(output_names, feed)
 
-        action = np.asarray(outs[0], dtype=np.float32).reshape(-1)
+        raw_action = np.asarray(outs[0], dtype=np.float32)
+        if raw_action.shape not in ((self.action_dim,), (1, self.action_dim)):
+            raise ValueError(
+                f"Action output shape {raw_action.shape} must be ({self.action_dim},) or (1, {self.action_dim})"
+            )
+        action = raw_action.reshape(-1)
+        if not np.all(np.isfinite(action)):
+            raise ValueError(f"Action output contains non-finite values: {action.tolist()}")
         if self._action_mean is not None and self._action_std is not None:
             if action.shape != self._action_mean.shape:
                 raise ValueError(
@@ -537,13 +578,23 @@ class OnnxPolicy(Policy):
                     f"normalization action_mean shape {self._action_mean.shape}"
                 )
             action = action * self._action_std + self._action_mean
+            if not np.all(np.isfinite(action)):
+                raise ValueError(f"Denormalized action output contains non-finite values: {action.tolist()}")
 
-        if self._io_output_name and len(outs) > 1:
-            io_vals = np.asarray(outs[1], dtype=np.float32).reshape(-1)
-            updates: dict[str, Any] = {}
+        updates: dict[str, Any] = {}
+        if self._io_output_name:
+            if len(outs) <= 1:
+                raise ValueError(f"Model did not return declared IO output {self._io_output_name!r}")
+            raw_io = np.asarray(outs[1], dtype=np.float32)
+            n_io = len(self._io_channels)
+            if raw_io.shape not in ((n_io,), (1, n_io)):
+                raise ValueError(
+                    f"IO output shape {raw_io.shape} must be ({n_io},) or (1, {n_io}) to match declared io channels"
+                )
+            io_vals = raw_io.reshape(-1)
+            if not np.all(np.isfinite(io_vals)):
+                raise ValueError(f"IO output contains non-finite values: {io_vals.tolist()}")
             for idx, ch in enumerate(self._io_channels):
-                if idx >= io_vals.shape[0]:
-                    break
                 val = float(io_vals[idx])
                 if isinstance(ch, dict):
                     ch_name = str(ch.get("name", ""))
@@ -551,6 +602,8 @@ class OnnxPolicy(Policy):
                         updates[ch_name] = bool(val > 0.5) if ch.get("kind") == "bool" else val
                 elif isinstance(ch, str) and ch:
                     updates[ch] = bool(val > 0.5) if ch == "vacuum" else val
+
+        if self._io_output_name:
             self.last_io_updates = updates
 
         return action.astype(np.float64)
@@ -823,6 +876,7 @@ class RunResult:
     detail: str = ""
     policy: str = ""
     follower: str | None = None
+    dry_run: bool = False
     fps: int = 0
     servo_hz: float = 0.0
     duration_s: float = 0.0
@@ -845,6 +899,124 @@ class RunResult:
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+
+class _ObservationStream:
+    """Read-only WebSocket telemetry subscriber for shadow mode (``--dry-run``).
+
+    Connects to ``/api/v1/ws`` and receives pushed :class:`ArmStatus` observations without
+    acquiring a control lease, sending heartbeats, or issuing any actuator commands.
+    """
+
+    def __init__(self, client: ArmdClient, *, obs_hz: int | None = None, connect_timeout: float = 5.0) -> None:
+        self.client = client
+        self.obs_hz = None if obs_hz is None else max(1, int(obs_hz))
+        self.connect_timeout = connect_timeout
+        self._ws = None
+        self._state = threading.Condition()
+        self._obs: ArmStatus | None = None
+        self._obs_rx: float | None = None
+        self._frames = 0
+        self._closed_reason: str | None = None
+        self._stop = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+
+    @property
+    def ws_url(self) -> str:
+        base = self.client.base_url
+        if base.startswith("https://"):
+            base = "wss://" + base[len("https://") :]
+        elif base.startswith("http://"):
+            base = "ws://" + base[len("http://") :]
+        query = f"?obs_hz={self.obs_hz}" if self.obs_hz else ""
+        return f"{base}/api/v1/ws{query}"
+
+    def open(self) -> _ObservationStream:
+        if self._ws is not None:
+            return self
+        ws_url = self.ws_url
+        token = getattr(self.client, "operator_token", None)
+        if token and hasattr(self.client, "_require_secure_operator_auth"):
+            self.client._require_secure_operator_auth(ws_url)
+        connect_kw: dict[str, Any] = {"timeout": self.connect_timeout}
+        if token:
+            connect_kw["headers"] = {"Authorization": f"Bearer {token}"}
+        try:
+            self._ws = _ws.connect(ws_url, **connect_kw)
+        except RebotError:
+            raise
+        except Exception as exc:
+            raise ArmConnectionError(f"Cannot open read-only observation stream {ws_url}: {exc}") from exc
+        self._stop.clear()
+        self._reader_thread = threading.Thread(target=self._reader, name="shadow-obs-reader", daemon=True)
+        self._reader_thread.start()
+        try:
+            self.wait_for_observation(timeout=self.connect_timeout)
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def _reader(self) -> None:
+        ws = self._ws
+        try:
+            while not self._stop.is_set():
+                text = ws.recv()
+                try:
+                    msg = json.loads(text)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(msg, dict) and msg.get("type") is None and "positions" in msg and "safety_state" in msg:
+                    obs = ArmStatus.from_dict(msg)
+                    rx = time.monotonic()
+                    with self._state:
+                        self._obs = obs
+                        self._obs_rx = rx
+                        self._frames += 1
+                        self._state.notify_all()
+        except _ws.WebSocketClosed as exc:
+            reason = f"WebSocket closed ({exc})"
+        except Exception as exc:  # pragma: no cover - defensive
+            reason = f"reader failed: {type(exc).__name__}: {exc}"
+        else:
+            reason = "stream closed"
+        with self._state:
+            self._closed_reason = reason
+            self._state.notify_all()
+
+    def wait_for_observation(self, timeout: float = 2.0) -> ArmStatus:
+        with self._state:
+            start = self._frames
+            if not self._state.wait_for(lambda: self._frames > start or self._closed_reason, timeout):
+                raise ArmConnectionError("No telemetry from armd")
+            if self._closed_reason is not None:
+                raise ArmConnectionError(self._closed_reason)
+            assert self._obs is not None
+            return self._obs
+
+    def latest_observation(self) -> ArmStatus | None:
+        with self._state:
+            if self._closed_reason is not None:
+                raise ArmConnectionError(self._closed_reason)
+            return self._obs
+
+    def latest_observation_timed(self) -> tuple[float, ArmStatus] | None:
+        with self._state:
+            if self._closed_reason is not None:
+                raise ArmConnectionError(self._closed_reason)
+            return None if self._obs is None or self._obs_rx is None else (self._obs_rx, self._obs)
+
+    def close(self) -> None:
+        self._stop.set()
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        t, self._reader_thread = self._reader_thread, None
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=2.0)
 
 
 class _InferenceWorker:
@@ -947,6 +1119,12 @@ class PolicyRunner:
         max_steps: int | None = None,
         park: bool = True,
         operator_present: bool = False,
+        dry_run: bool = False,
+        max_start_gap_rad: float = 0.5,
+        ramp_seconds: float = 2.0,
+        speed_scale: float = 0.3,
+        ema_alpha: float = 1.0,
+        strict_manifest: bool | None = None,
         stall_s: float = 1.0,
         max_frame_age_s: float = 0.5,
         max_obs_age_s: float | None = None,
@@ -976,6 +1154,12 @@ class PolicyRunner:
         if max_steps is not None and (isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1):
             raise ValueError(f"max_steps must be a whole number >= 1, got {max_steps!r}")
         self.max_steps = max_steps
+        self.dry_run = bool(dry_run)
+        self.max_start_gap_rad = _positive("max_start_gap_rad", max_start_gap_rad)
+        self.ramp_seconds = _non_negative("ramp_seconds", ramp_seconds)
+        self.speed_scale = _bounded_float("speed_scale", speed_scale, 0.1, 1.0, lo_inclusive=True)
+        self.ema_alpha = _bounded_float("ema_alpha", ema_alpha, 0.0, 1.0, lo_inclusive=False)
+        self.strict_manifest = strict_manifest
         self.stall_s = _positive("stall_s", stall_s)
         self.max_frame_age_s = _positive("max_frame_age_s", max_frame_age_s)
         # None: max(0.1 s, 3 observation periods) at the rate armd actually sends, resolved at start
@@ -1034,9 +1218,13 @@ class PolicyRunner:
             raise RunnerError(f"policy reads {policy.image_key}: a camera is required")
 
         self.session: ArmSession | None = None
+        self._obs_stream: _ObservationStream | None = None
         self.lead = DEFAULT_LEAD_RAD
         self.limits: list[tuple[float, float]] = []
-        self.result = RunResult(reason="", policy=policy.name, fps=self.fps, servo_hz=self.servo_hz)
+        self.max_velocities: list[float] = []
+        self.result = RunResult(
+            reason="", policy=policy.name, dry_run=self.dry_run, fps=self.fps, servo_hz=self.servo_hz
+        )
         self._stop = threading.Event()
         self._wake = threading.Event()  # set by request_stop and by a finished inference
         self._worker: _InferenceWorker | None = None
@@ -1053,6 +1241,13 @@ class PolicyRunner:
         self._last_target_t = 0.0
         self._deadline = math.inf  # monotonic end of the stream, set when it starts
         self._sender: threading.Thread | None = None
+        self._ramp_done = threading.Event()
+        self._ramp_done.set()
+        self._ramp_start: np.ndarray | None = None
+        self._ramp_target: np.ndarray | None = None
+        self._ramp_duration: float = 0.0
+        self._ramp_t0: float = 0.0
+        self._smoothed_target: np.ndarray | None = None
         self._lat: dict[str, list[float]] = {
             "obs_age": [],
             "camera_age": [],
@@ -1082,6 +1277,10 @@ class PolicyRunner:
 
         self._torque_sent = False  # torque-on was sent: the arm may be armed, so cleanup stops and parks
         self._stopping = False  # stop/cleanup in progress: handle_signal ignores further signals
+
+    def _is_learned_policy(self) -> bool:
+        """Positive whitelist: only exact ReplayPolicy and SinePolicy types are allowed as scripted policies."""
+        return type(self.policy) not in (ReplayPolicy, SinePolicy)
 
     # ---- stop bookkeeping ----------------------------------------------------
 
@@ -1160,11 +1359,18 @@ class PolicyRunner:
         except (RebotError, OSError, ValueError) as exc:
             log.info("no safety description (%s); follower unknown", exc)
         self.result.follower = follower
-        if follower not in SIM_FOLLOWERS and not self.operator_present:
-            raise RunnerError(
-                f"armd follower is {follower or 'unknown'} (not mock/sim): the policy would move a real arm. "
-                "Stand at the arm with a way to cut power and pass --i-am-at-the-arm."
-            )
+        if not self.dry_run and follower not in SIM_FOLLOWERS:
+            if self._is_learned_policy():
+                raise RunnerError(
+                    f"armd follower is {follower or 'unknown'} (not mock/sim): live execution of learned policy "
+                    f"{self.policy.name!r} on real hardware is blocked pending the P1 release gate, "
+                    "even when --i-am-at-the-arm is set. Use --dry-run (shadow mode) to evaluate without actuation."
+                )
+            if not self.operator_present:
+                raise RunnerError(
+                    f"armd follower is {follower or 'unknown'} (not mock/sim): the policy would move a real arm. "
+                    "Stand at the arm with a way to cut power and pass --i-am-at-the-arm."
+                )
         res = self.client.request("GET", "/api/v1/observation/schema")
         res.raise_for_status()
         raw_schema = res.json()
@@ -1184,6 +1390,25 @@ class PolicyRunner:
         ):
             raise RunnerError(f"armd schema joint limits are unusable (need {self.dof} finite min < max): {limits}")
         self.limits = limits
+
+        max_velocities: list[float] = []
+        for idx, lim in enumerate(raw_schema.get("limits") or []):
+            raw_v = lim.get("max_velocity") if isinstance(lim, dict) else getattr(lim, "max_velocity", None)
+            if raw_v is None:
+                max_velocities.append(DEFAULT_MAX_VELOCITY_RAD_S)
+            else:
+                if isinstance(raw_v, bool):
+                    raise RunnerError(f"armd schema joint {idx + 1} max_velocity must be numeric, got {raw_v!r}")
+                try:
+                    vf = float(raw_v)
+                except (TypeError, ValueError) as exc:
+                    raise RunnerError(f"armd schema joint {idx + 1} max_velocity is malformed: {exc}") from exc
+                if not math.isfinite(vf) or vf <= 0:
+                    raise RunnerError(
+                        f"armd schema joint {idx + 1} max_velocity must be finite > 0, got {raw_v!r}"
+                    )
+                max_velocities.append(vf)
+        self.max_velocities = max_velocities
 
         self.closed_rad, self.open_rad = units.resolve_schema_gripper_bounds(
             schema.gripper_policy, limits, self.gripper_joint
@@ -1224,6 +1449,24 @@ class PolicyRunner:
 
         if policy_dof is not None and policy_dof != self.dof:
             raise RunnerError(f"policy action dimension ({policy_dof}) does not match arm DOF ({self.dof})")
+
+        raw_as = getattr(self.policy, "action_space", None)
+        if isinstance(raw_as, str) and raw_as != "joint_positions":
+            raise RunnerError(
+                f"policy {self.policy.name!r} uses action_space={raw_as!r}; only 'joint_positions' is supported"
+            )
+        manifest = getattr(self.policy, "manifest", None)
+        if isinstance(manifest, OnnxPolicyManifest):
+            effective_strict = (follower not in SIM_FOLLOWERS) or bool(self.strict_manifest)
+            try:
+                validate_execution_contract(
+                    manifest,
+                    schema,
+                    follower=follower,
+                    strict=effective_strict,
+                )
+            except ValueError as exc:
+                raise RunnerError(str(exc)) from exc
 
         if isinstance(self.policy, SinePolicy):
             self.policy.bind_schema(schema)
@@ -1423,25 +1666,45 @@ class PolicyRunner:
 
     # ---- servo sender --------------------------------------------------------
 
-    def _shape(self, frame: np.ndarray, measured: Sequence[float]) -> tuple[np.ndarray | None, str]:
-        """Clip ``frame`` per joint to [limit] intersected with [measured +- lead] (gripper: limit only).
-        Returns ``(frame, "")``, or ``(None, detail)`` when a joint's interval is empty."""
+    def _shape(
+        self,
+        frame: np.ndarray,
+        measured: Sequence[float],
+        *,
+        prev_sent: Sequence[float] | None = None,
+        dt: float | None = None,
+    ) -> tuple[np.ndarray | None, str]:
+        """Clip ``frame`` per joint to [limit] intersected with [measured +- lead] (gripper: limit only)
+        and, when ``prev_sent`` and ``dt`` are given, [prev_sent +- speed_scale * max_velocity * dt].
+        Returns ``(frame, "")``, or ``(None, detail)`` when any joint's interval is empty."""
         out = np.array(frame, dtype=np.float64)
         lead = self.lead * LEAD_FRACTION
         limit_clip = lead_clip = False
         for j in range(len(out)):
             lim_lo, lim_hi = self.limits[j][0] + LIMIT_MARGIN, self.limits[j][1] - LIMIT_MARGIN
-            lo, hi = lim_lo, lim_hi
+            lo_lead, hi_lead = lim_lo, lim_hi
             if self.gripper_joint is None or j != self.gripper_joint:  # armd exempts the gripper from the lead cap
-                m = measured[j]
-                lo, hi = max(lo, m - lead), min(hi, m + lead)
-                if lo > hi:
-                    return None, f"joint {j + 1} measured {m:.3f} rad, limits [{lim_lo:.3f}, {lim_hi:.3f}]"
+                m = float(measured[j])
+                lo_lead, hi_lead = max(lim_lo, m - lead), min(lim_hi, m + lead)
+            lo, hi = lo_lead, hi_lead
+            if prev_sent is not None and dt is not None:
+                v_max = self.max_velocities[j] if j < len(self.max_velocities) else 2.0
+                max_step = self.speed_scale * v_max * dt
+                p = float(prev_sent[j])
+                lo, hi = max(lo, p - max_step), min(hi, p + max_step)
+            if lo > hi + 1e-9:
+                return (
+                    None,
+                    f"joint {j + 1} empty safe interval [{lo:.4f}, {hi:.4f}] "
+                    f"(measured={float(measured[j]):.3f}, limits=[{lim_lo:.3f}, {lim_hi:.3f}])",
+                )
             x = out[j]
-            v = min(max(x, lo), hi)
+            v = 0.5 * (lo + hi) if lo > hi else min(max(x, lo), hi)
             if not lim_lo <= x <= lim_hi:
                 limit_clip = True
-            if v != min(max(x, lim_lo), lim_hi):
+            if (self.gripper_joint is None or j != self.gripper_joint) and not (
+                lo_lead <= min(max(x, lim_lo), lim_hi) <= hi_lead
+            ):
                 self.result.lead_clips_per_joint[j] += 1
                 lead_clip = True
             out[j] = v
@@ -1452,6 +1715,7 @@ class PolicyRunner:
     def _send_loop(self) -> None:
         period = 1.0 / self.servo_hz
         next_t = time.monotonic()
+        prev_t = next_t - period
         s = self.session
         try:
             while not self._stop.is_set():
@@ -1459,6 +1723,8 @@ class PolicyRunner:
                 if now >= self._deadline:
                     self.request_stop("max_seconds", f"{self.max_seconds:g} s")
                     break
+                dt = min(max(now - prev_t, 1e-3), 3.0 * period)
+                prev_t = now
                 self._lat["send_lag"].append(max(0.0, now - next_t))
                 timed = s.latest_observation_timed()
                 stop = self._check_telemetry(timed, time.monotonic())
@@ -1470,17 +1736,33 @@ class PolicyRunner:
                 if stop:
                     self.request_stop(*stop)
                     break
+                ramping = not self._ramp_done.is_set()
                 with self._lock:
                     last_target = self._last_target_t
-                if now - last_target > self.stall_s:
+                if not ramping and now - last_target > self.stall_s:
                     self.request_stop("policy_stall", f"no new target for {now - last_target:.2f} s")
                     break
                 # Compute and commit the frame under _lock (it becomes the next segment's start before it is
                 # sent, so _publish never starts from an older frame), then send under _send_lock only.
                 with self._lock:
-                    frame, problem = self._shape(self._segment.at(now), obs.positions)
+                    if ramping and self._ramp_start is not None and self._ramp_target is not None:
+                        s_prog = (
+                            min(1.0, max(0.0, (now - self._ramp_t0) / self._ramp_duration))
+                            if self._ramp_duration > 0
+                            else 1.0
+                        )
+                        alpha = 10.0 * (s_prog**3) - 15.0 * (s_prog**4) + 6.0 * (s_prog**5)
+                        desired = self._ramp_start + (self._ramp_target - self._ramp_start) * alpha
+                    else:
+                        s_prog = 1.0
+                        desired = self._segment.at(now)
+                    frame, problem = self._shape(desired, obs.positions, prev_sent=self._last_sent, dt=dt)
                     if frame is not None:
                         self._last_sent = frame
+                        if ramping and s_prog >= 1.0:
+                            self._segment = _Segment(frame.copy(), self._ramp_target.copy(), now, 0.0)
+                            self._last_target_t = now
+                            self._ramp_done.set()
                 if frame is None:
                     self.request_stop("outside_limits", problem)
                     break
@@ -1614,6 +1896,11 @@ class PolicyRunner:
         """Best-effort reset of previously sent boolean IO channels back to False."""
         if not self._sandbox_io_enabled:
             return
+        if self.result.reason == "lease_lost" or (
+            self.session is not None and (not self.session.has_lease or getattr(self.session, "lease_lost", None))
+        ):
+            log.warning("Skipping boolean IO reset on stop: control lease is not held")
+            return
         bool_resets = {k: False for k, v in self._last_io_sent.items() if isinstance(v, bool) and v is not False}
         if not bool_resets:
             bool_resets = {k: False for k, v in self._last_io_sent.items() if isinstance(v, bool)}
@@ -1628,9 +1915,31 @@ class PolicyRunner:
         except Exception as exc:
             log.warning("Failed to reset boolean IO channels to False on stop: %s", exc)
 
+    def _verify_live_control_state(self) -> ArmStatus | None:
+        """Re-verify stop flag, telemetry freshness, safety state, and lease before actuating or sending IO."""
+        if self._stop.is_set():
+            return None
+        s = self.session
+        if s is None:
+            self.request_stop("connection_lost", "session closed")
+            return None
+        timed = s.latest_observation_timed()
+        stop = self._check_telemetry(timed, time.monotonic())
+        if stop:
+            self.request_stop(*stop)
+            return None
+        obs = timed[1]
+        stop = self._check(obs)
+        if stop:
+            self.request_stop(*stop)
+            return None
+        return obs
+
     def _send_io_update(self, updates: dict[str, Any]) -> None:
         """Send changed IO outputs to armd POST /api/v1/sandbox/io."""
-        if not updates:
+        if not updates or self._stop.is_set():
+            return
+        if self.session is not None and self._verify_live_control_state() is None:
             return
         if not self._sandbox_io_checked:
             self._check_sandbox_io()
@@ -1653,6 +1962,66 @@ class PolicyRunner:
 
     # ---- run -----------------------------------------------------------------
 
+    def _validate_and_convert_action(self, raw_action: Any) -> tuple[np.ndarray | None, str]:
+        raw_arr = np.asarray(raw_action, dtype=np.float64)
+        if raw_arr.shape not in ((self.dof,), (1, self.dof)):
+            return None, f"policy returned invalid shape {raw_arr.shape}"
+        action = raw_arr.reshape(-1)
+        if not np.all(np.isfinite(action)):
+            return None, f"policy returned {action.tolist()}"
+        if self.action_units != "rad":
+            limits, closed_rad, open_rad = self._unit_bounds()
+            action_rad = units.to_armd(
+                action.tolist(),
+                self.action_units,
+                limits=limits,
+                gripper_joint=self.gripper_joint,
+                closed_rad=closed_rad,
+                open_rad=open_rad,
+            )
+            action = np.asarray(action_rad, dtype=np.float64).reshape(-1)
+            if action.shape[0] != self.dof or not np.all(np.isfinite(action)):
+                return None, f"post-conversion action returned {action.tolist()}"
+        return action, ""
+
+    def _apply_ema(self, target: np.ndarray, *, step: int) -> np.ndarray:
+        if step == 0 or self._smoothed_target is None or self.ema_alpha >= 1.0:
+            self._smoothed_target = target.copy()
+            return target
+        smoothed = self.ema_alpha * target + (1.0 - self.ema_alpha) * self._smoothed_target
+        self._smoothed_target = smoothed.copy()
+        return smoothed
+
+    def _write_log_step(
+        self,
+        step: int,
+        t_rel: float,
+        obs_age_s: float,
+        inf_s: float,
+        lag_s: float,
+        action: Sequence[float] | np.ndarray,
+        positions: Sequence[float],
+    ) -> None:
+        if self._log_file is None:
+            return
+        self._log_file.write(
+            json.dumps(
+                {
+                    "step": step,
+                    "t": round(t_rel, 4),
+                    "obs_age_ms": round(obs_age_s * 1000, 2),
+                    "camera_age_ms": round(self._lat["camera_age"][-1] * 1000, 2)
+                    if self.policy.image_key and self._lat["camera_age"]
+                    else None,
+                    "inference_ms": round(inf_s * 1000, 2),
+                    "step_lag_ms": round(lag_s * 1000, 2),
+                    "action": [round(float(x), 5) for x in action],
+                    "state": [round(float(x), 5) for x in positions],
+                }
+            )
+            + "\n"
+        )
+
     def run(self) -> RunResult:
         """Blocks until a stop condition; returns the result (``result.reason`` says why it stopped).
         A runner runs once; a policy whose inference from an earlier run is still blocked is refused."""
@@ -1665,6 +2034,8 @@ class PolicyRunner:
                 f"policy {self.policy.name} is still inside an inference abandoned by an earlier run; "
                 "wait for it or create a new policy"
             )
+        if self.dry_run:
+            return self._run_shadow()
         self._read_arm()
         self._check_sandbox_io()
         self.result.lead_clips_per_joint = [0] * self.dof
@@ -1705,8 +2076,18 @@ class PolicyRunner:
             finally:
                 self._stopping = True
                 self._stop.set()
-                self._reset_io_channels()
                 sender_done = self._stop_sender()
+                s = self.session
+                if (
+                    sender_done
+                    and s is not None
+                    and s.has_lease
+                    and not getattr(s, "lease_lost", None)
+                    and self.result.reason != "lease_lost"
+                ):
+                    self._reset_io_channels()
+                elif self._last_io_sent:
+                    log.warning("Skipping boolean IO reset on stop: control lease lost or sender did not stop")
                 self.result.duration_s = round(time.monotonic() - t_start, 3)
                 if (self._streaming or self._torque_sent) and sender_done:
                     self._finish()
@@ -1726,7 +2107,154 @@ class PolicyRunner:
             if self._log_file is not None:
                 self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
                 self._log_file.close()
+                self._log_file = None
         return self.result
+
+    def _run_shadow(self) -> RunResult:
+        """Independent read-only shadow mode lifecycle (0 lease, 0 torque, 0 servo, 0 IO write)."""
+        self._sandbox_io_checked = True
+        self._sandbox_io_enabled = False
+        self._read_arm()
+        self.result.lead_clips_per_joint = [0] * self.dof
+        self.result.park_detail = "dry-run (shadow mode: no control lease, no actuation)"
+        if self.log_path:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_file = open(self.log_path, "w", encoding="utf-8")
+        cam_started = False
+        t_start = time.monotonic()
+        stream: _ObservationStream | None = None
+        try:
+            if self.camera is not None and self.policy.image_key:
+                if hasattr(self.camera, "start"):
+                    self.camera.start()
+                cam_started = True
+                if hasattr(self.camera, "wait_first"):
+                    self.camera.wait_first(self.connect_timeout)
+            try:
+                stream = _ObservationStream(
+                    self.client,
+                    obs_hz=self.obs_hz,
+                    connect_timeout=self.connect_timeout,
+                ).open()
+                self._obs_stream = stream
+                self._prepare_shadow(stream)
+                t_start = time.monotonic()
+                self._shadow_loop(stream)
+            except KeyboardInterrupt:
+                self._stopping = True
+                self._stop.set()
+                if not self.result.reason:
+                    self.result.reason, self.result.detail = "interrupted", "Ctrl-C / SIGTERM"
+            except Exception as exc:
+                self._stopping = True
+                self._stop.set()
+                if not self.result.reason:
+                    self.result.reason = "error"
+                    self.result.detail = (
+                        str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}"
+                    )
+            finally:
+                self._stopping = True
+                self._stop.set()
+                self.result.duration_s = round(time.monotonic() - t_start, 3)
+        finally:
+            self._stopping = True
+            w, self._worker = self._worker, None
+            if w is not None and not w.close(timeout=1.0):
+                log.warning("policy inference is still running (abandoned); its thread ends when it returns")
+            self._obs_stream = None
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception as exc:  # pragma: no cover - defensive
+                    log.warning("closing observation stream failed: %s", exc)
+            if cam_started and hasattr(self.camera, "close"):
+                self.camera.close()
+            self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
+            if self._log_file is not None:
+                self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
+                self._log_file.close()
+                self._log_file = None
+        return self.result
+
+    def _prepare_shadow(self, stream: _ObservationStream) -> None:
+        obs = stream.wait_for_observation(self.connect_timeout)
+        self._resolve_obs_age()
+        self.policy.reset()
+        if self.policy.warmup:
+            o = self._observation(obs)
+            if self.policy.image_key:
+                image = self._camera_image(time.monotonic())
+                if image is not None:
+                    o[self.policy.image_key] = image
+            t = time.perf_counter()
+            ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
+            if not ok:
+                raise RunnerError(f"warm-up inference did not return within {WARMUP_TIMEOUT_S:g} s")
+            log.info("warm-up inference %.1f ms", (time.perf_counter() - t) * 1000)
+            self.policy.reset()
+        self._deadline = time.monotonic() + self.max_seconds
+
+    def _shadow_loop(self, stream: _ObservationStream) -> None:
+        period = 1.0 / self.fps
+        t0 = time.monotonic()
+        k = 0
+        while not self._stop.is_set():
+            due = t0 + k * period
+            now = time.monotonic()
+            if due > now:
+                if self._stop.wait(due - now):
+                    break
+                now = time.monotonic()
+            lag = now - due
+            self._lat["step_lag"].append(lag)
+            if lag > period:
+                self.result.late_steps += 1
+                t0 = now - k * period
+            if now >= self._deadline:
+                self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                break
+            timed = stream.latest_observation_timed()
+            stop = self._check_telemetry(timed, time.monotonic())
+            if stop:
+                self.request_stop(*stop)
+                break
+            rx, obs = timed
+            self._lat["obs_age"].append(now - rx)
+            o = self._observation(obs)
+            if self.policy.image_key:
+                image = self._camera_image(now)
+                if image is None:
+                    break
+                o[self.policy.image_key] = image
+            t_inf = time.perf_counter()
+            ok, action = self._infer((o, k, k * period), min(self._deadline - time.monotonic(), self.stall_s))
+            inf = time.perf_counter() - t_inf
+            if not ok:
+                if time.monotonic() >= self._deadline:
+                    self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                else:
+                    self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                break
+            self._lat["inference"].append(inf)
+            if action is None:
+                self.request_stop("policy_done", f"{k} steps")
+                break
+            action_rad, bad_detail = self._validate_and_convert_action(action)
+            if action_rad is None:
+                self.request_stop("bad_action", bad_detail)
+                break
+            target = self._apply_ema(action_rad, step=k)
+            shaped, problem = self._shape(target, obs.positions)
+            if shaped is None:
+                self.request_stop("outside_limits", problem)
+                break
+            self.result.steps = k + 1
+            self._write_log_step(k, k * period, now - rx, inf, lag, target, obs.positions)
+            k += 1
+            if self.max_steps is not None and k >= self.max_steps:
+                self.request_stop("max_steps", f"{k} steps")
+                break
 
     def _resolve_obs_age(self) -> None:
         """Default observation age bound: max(0.1 s, 3 periods) at min(requested obs_hz, armd control_hz,
@@ -1736,7 +2264,8 @@ class PolicyRunner:
         hz = float(self.obs_hz)
         if self._control_hz:
             hz = min(hz, self._control_hz)
-        s, rx = self.session, []
+        s = self._obs_stream if self._obs_stream is not None else self.session
+        rx = []
         end = time.monotonic() + self.connect_timeout
         while len(rx) < 4 and time.monotonic() < end:
             s.wait_for_observation(self.connect_timeout)
@@ -1801,22 +2330,136 @@ class PolicyRunner:
                 raise RunnerError(f"warm-up inference did not return within {WARMUP_TIMEOUT_S:g} s")
             log.info("warm-up inference %.1f ms", (time.perf_counter() - t) * 1000)
             self.policy.reset()
-        here = np.asarray(s.latest_observation().positions, dtype=np.float64)
+
+        # First-frame inference & unclipped start-alignment gate before starting the servo stream.
+        now = time.monotonic()
+        timed = s.latest_observation_timed()
+        stop = self._check_telemetry(timed, now)
+        if stop:
+            self.request_stop(*stop)
+            return
+        rx, obs = timed
+        stop = self._check(obs)
+        if stop:
+            self.request_stop(*stop)
+            return
+        o = self._observation(obs)
+        if self.policy.image_key:
+            image = self._camera_image(now)
+            if image is None:
+                return
+            o[self.policy.image_key] = image
+
+        self._deadline = time.monotonic() + self.max_seconds
+        t_inf = time.perf_counter()
+        try:
+            ok, raw_action = self._infer((o, 0, 0.0), min(self._deadline - time.monotonic(), self.stall_s))
+        except Exception as exc:
+            self.request_stop("error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}")
+            return
+        inf = time.perf_counter() - t_inf
+        if not ok:
+            if time.monotonic() >= self._deadline:
+                self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+            else:
+                self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+            return
+        self._lat["inference"].append(inf)
+        if raw_action is None:
+            self.request_stop("policy_done", "0 steps")
+            return
+        first_target, bad_detail = self._validate_and_convert_action(raw_action)
+        if first_target is None:
+            self.request_stop("bad_action", bad_detail)
+            return
+
+        obs_now = self._verify_live_control_state()
+        if obs_now is None:
+            return
+        here = np.asarray(obs_now.positions, dtype=np.float64)
+        gaps = np.abs(first_target - here)
+        worst_idx = int(np.argmax(gaps)) if len(gaps) else 0
+        worst_gap = float(gaps[worst_idx]) if len(gaps) else 0.0
+        if worst_gap > self.max_start_gap_rad:
+            raise RunnerError(
+                f"start alignment gap {worst_gap:.3f} rad on joint {worst_idx + 1} "
+                f"(target={first_target[worst_idx]:.3f}, measured={here[worst_idx]:.3f}) "
+                f"exceeds --max-start-gap-rad {self.max_start_gap_rad:.3f}"
+            )
+
+        if worst_gap <= 1e-6:
+            effective_ramp = 0.0
+            self._ramp_done.set()
+            self._ramp_start = None
+            self._ramp_target = None
+            self._ramp_duration = 0.0
+            seg = _Segment(here.copy(), first_target.copy(), time.monotonic(), 0.0)
+        else:
+            t_min = 0.0
+            for j in range(self.dof):
+                v_max = self.max_velocities[j] if j < len(self.max_velocities) else DEFAULT_MAX_VELOCITY_RAD_S
+                v_cap = self.speed_scale * v_max
+                t_min = max(t_min, 1.875 * float(gaps[j]) / v_cap)
+            effective_ramp = max(self.ramp_seconds, t_min)
+            if effective_ramp > self.ramp_seconds + 1e-6:
+                log.info(
+                    "extending ramp_seconds from %.2f s to %.2f s to respect speed_scale=%.2f * max_velocity",
+                    self.ramp_seconds,
+                    effective_ramp,
+                    self.speed_scale,
+                )
+            self._ramp_done.clear()
+            self._ramp_start = here.copy()
+            self._ramp_target = first_target.copy()
+            self._ramp_duration = effective_ramp
+            seg = _Segment(here.copy(), here.copy(), time.monotonic(), 0.0)
+
+        self._smoothed_target = first_target.copy()
+        io_updates = getattr(self.policy, "last_io_updates", None)
+        if io_updates:
+            if self._verify_live_control_state() is None:
+                return
+            try:
+                self._send_io_update(io_updates)
+            except Exception:
+                return
+        self.result.steps = 1
+        self._write_log_step(0, 0.0, now - rx, inf, 0.0, first_target, obs.positions)
+
+        stream_t0 = time.monotonic()
         with self._lock:
-            self._segment = _Segment(here, here, time.monotonic(), 0.0)
+            self._segment = seg
             self._last_sent = here.copy()  # reference for the first segment: the measured position
-            self._last_target_t = time.monotonic()
+            self._last_target_t = stream_t0
+        self._ramp_t0 = stream_t0
         self._sender = threading.Thread(target=self._send_loop, name="policy-servo", daemon=True)
         # absolute end of the stream, enforced by the sender whatever the policy's inference time
-        self._deadline = time.monotonic() + self.max_seconds
+        self._deadline = stream_t0 + self.max_seconds
         self._streaming = True
         self._sender.start()
 
     def _loop(self) -> None:
+        if self._stop.is_set():
+            return
+        ramped = self._ramp_duration > 0.0
+        while not self._ramp_done.is_set() and not self._stop.is_set():
+            now = time.monotonic()
+            if now >= self._deadline:
+                self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                return
+            if self.policy.image_key and self._camera_stale(now):
+                return
+            self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
+        if self._stop.is_set():
+            return
+        if self.max_steps is not None and 1 >= self.max_steps:
+            self._end_of_policy("max_steps", "1 steps")
+            return
+
         s = self.session
         period = 1.0 / self.fps
-        t0 = time.monotonic()
-        k = 0
+        t0 = time.monotonic() - (period if ramped else 0.0)
+        k = 1
         while not self._stop.is_set():
             due = t0 + k * period
             now = time.monotonic()
@@ -1863,50 +2506,24 @@ class PolicyRunner:
             if action is None:
                 self._end_of_policy("policy_done", f"{k} steps")
                 break
-            action = np.asarray(action, dtype=np.float64).reshape(-1)
-            if action.shape[0] != self.dof or not np.all(np.isfinite(action)):
-                self.request_stop("bad_action", f"policy returned {action.tolist()}")
+            action_rad, bad_detail = self._validate_and_convert_action(action)
+            if action_rad is None:
+                self.request_stop("bad_action", bad_detail)
                 break
-            if self.action_units != "rad":
-                limits, closed_rad, open_rad = self._unit_bounds()
-                action_rad = units.to_armd(
-                    action.tolist(),
-                    self.action_units,
-                    limits=limits,
-                    gripper_joint=self.gripper_joint,
-                    closed_rad=closed_rad,
-                    open_rad=open_rad,
-                )
-                action = np.asarray(action_rad, dtype=np.float64).reshape(-1)
-                if action.shape[0] != self.dof or not np.all(np.isfinite(action)):
-                    self.request_stop("bad_action", f"post-conversion action returned {action.tolist()}")
-                    break
-            self._publish(action)
+            if self._verify_live_control_state() is None:
+                break
+            target = self._apply_ema(action_rad, step=k)
+            self._publish(target)
             io_updates = getattr(self.policy, "last_io_updates", None)
             if io_updates:
+                if self._verify_live_control_state() is None:
+                    break
                 try:
                     self._send_io_update(io_updates)
                 except Exception:
                     break
             self.result.steps = k + 1
-            if self._log_file is not None:
-                self._log_file.write(
-                    json.dumps(
-                        {
-                            "step": k,
-                            "t": round(k * period, 4),
-                            "obs_age_ms": round((now - rx) * 1000, 2),
-                            "camera_age_ms": round(self._lat["camera_age"][-1] * 1000, 2)
-                            if self.policy.image_key
-                            else None,
-                            "inference_ms": round(inf * 1000, 2),
-                            "step_lag_ms": round(lag * 1000, 2),
-                            "action": [round(float(x), 5) for x in action],
-                            "state": [round(float(x), 5) for x in obs.positions],
-                        }
-                    )
-                    + "\n"
-                )
+            self._write_log_step(k, k * period, now - rx, inf, lag, target, obs.positions)
             k += 1
             if self.max_steps is not None and k >= self.max_steps:
                 self._end_of_policy("max_steps", f"{k} steps")
@@ -2050,6 +2667,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p.add_argument("--log", help="write per-step JSON lines (latency, action, state) and a summary")
     p.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="shadow mode: read-only telemetry + inference + validation without lease, torque, servo, or IO writes",
+    )
+    p.add_argument(
+        "--max-start-gap-rad",
+        type=float,
+        default=0.5,
+        help="maximum allowed per-joint gap (rad) between step-0 target and measured positions (default 0.5)",
+    )
+    p.add_argument(
+        "--ramp-seconds",
+        type=float,
+        default=2.0,
+        help="quintic ramp-in duration (s) when initial target differs from measured (default 2.0)",
+    )
+    p.add_argument(
+        "--speed-scale",
+        type=float,
+        default=0.3,
+        help="velocity scaling factor in [0.1, 1.0] applied to schema max_velocity in the 50 Hz sender (default 0.3)",
+    )
+    p.add_argument(
+        "--ema-alpha",
+        type=float,
+        default=1.0,
+        help="EMA smoothing factor in (0.0, 1.0] for policy targets after step 0 (default 1.0 = disabled)",
+    )
+    p.add_argument(
         "--i-am-at-the-arm",
         action="store_true",
         help="required when armd drives a real arm (follower not mock/sim): you watch it and can cut power",
@@ -2097,6 +2744,11 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             max_steps=args.max_steps,
             park=not args.no_park,
             operator_present=args.i_am_at_the_arm,
+            dry_run=args.dry_run,
+            max_start_gap_rad=args.max_start_gap_rad,
+            ramp_seconds=args.ramp_seconds,
+            speed_scale=args.speed_scale,
+            ema_alpha=args.ema_alpha,
             stall_s=args.stall_s,
             max_frame_age_s=args.max_frame_age,
             max_obs_age_s=args.max_obs_age,
