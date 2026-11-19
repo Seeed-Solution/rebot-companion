@@ -8,12 +8,15 @@ Provides zero-PyTorch-dependency ONNX packaging from LeRobot ``meta/info.json`` 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -495,51 +498,243 @@ def _resolve_image_input_spec(
     return image_key, spec
 
 
-def _check_onnx_tensor_shapes(model_path: Path, manifest: OnnxPolicyManifest) -> None:
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    """Decode a protobuf base-128 varint starting at ``pos``."""
+    val = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("Invalid ONNX protobuf: truncated varint")
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift >= 70:
+            raise ValueError("Invalid ONNX protobuf: varint overflow")
+
+
+def _iter_protobuf_fields(buf: bytes) -> list[tuple[int, int, Any]]:
+    """Parse top-level fields of a protobuf message into ``(field_num, wire_type, value)``."""
+    fields: list[tuple[int, int, Any]] = []
+    pos = 0
+    end = len(buf)
+    while pos < end:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            raise ValueError("Invalid ONNX protobuf: field number 0")
+        if wire_type == 0:
+            val, pos = _read_varint(buf, pos)
+            fields.append((field_num, wire_type, val))
+        elif wire_type == 1:
+            if pos + 8 > end:
+                raise ValueError("Invalid ONNX protobuf: truncated 64-bit field")
+            fields.append((field_num, wire_type, buf[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _read_varint(buf, pos)
+            if pos + length > end:
+                raise ValueError("Invalid ONNX protobuf: truncated length-delimited field")
+            fields.append((field_num, wire_type, buf[pos : pos + length]))
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > end:
+                raise ValueError("Invalid ONNX protobuf: truncated 32-bit field")
+            fields.append((field_num, wire_type, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            raise ValueError(f"Invalid ONNX protobuf: unsupported wire type {wire_type}")
+    return fields
+
+
+def _inspect_tensor_proto_for_external_data(tensor_bytes: bytes) -> None:
+    """Reject a TensorProto if it uses external data (``data_location == 1`` or ``external_data``)."""
+    name = ""
+    data_location = 0
+    has_external_data = False
+    for field_num, wire_type, val in _iter_protobuf_fields(tensor_bytes):
+        if field_num == 8 and wire_type == 2:
+            name = bytes(val).decode("utf-8", errors="replace")
+        elif field_num == 13 and wire_type == 2:
+            has_external_data = True
+        elif field_num == 14 and wire_type == 0:
+            data_location = int(val)
+    if data_location == 1 or has_external_data:
+        raise ValueError(
+            f"ONNX model references external tensor data in tensor {name!r}; "
+            "external weight files are not supported (self-contained model.onnx required)"
+        )
+
+
+def _inspect_attribute_proto_for_external_data(attr_bytes: bytes, depth: int) -> None:
+    for attr_num, attr_wire, attr_val in _iter_protobuf_fields(attr_bytes):
+        if attr_num in (5, 6) and attr_wire == 2:  # AttributeProto.t / tensors
+            _inspect_tensor_proto_for_external_data(attr_val)
+        elif attr_num in (7, 8) and attr_wire == 2:  # AttributeProto.g / graphs
+            _inspect_graph_proto_for_external_data(attr_val, depth + 1)
+
+
+def _inspect_node_proto_for_external_data(node_bytes: bytes, depth: int) -> None:
+    for field_num, wire_type, val in _iter_protobuf_fields(node_bytes):
+        if field_num == 5 and wire_type == 2:  # NodeProto.attribute (AttributeProto)
+            _inspect_attribute_proto_for_external_data(val, depth)
+
+
+def _inspect_graph_proto_for_external_data(graph_bytes: bytes, depth: int = 0) -> None:
+    if depth > 16:
+        raise ValueError("ONNX subgraph nesting exceeds maximum depth (16)")
+    for field_num, wire_type, val in _iter_protobuf_fields(graph_bytes):
+        if field_num == 1 and wire_type == 2:  # GraphProto.node
+            _inspect_node_proto_for_external_data(val, depth)
+        elif field_num == 5 and wire_type == 2:  # GraphProto.initializer
+            _inspect_tensor_proto_for_external_data(val)
+        elif field_num == 15 and wire_type == 2:  # GraphProto.sparse_initializer
+            for sp_num, sp_wire, sp_val in _iter_protobuf_fields(val):
+                if sp_num in (1, 2) and sp_wire == 2:
+                    _inspect_tensor_proto_for_external_data(sp_val)
+
+
+def _reject_external_tensor_data(onnx_bytes: bytes) -> None:
+    """Inspect ONNX ModelProto bytes and fail closed if any tensor uses external data."""
+    found_graph = False
+    for field_num, wire_type, val in _iter_protobuf_fields(onnx_bytes):
+        if field_num == 7 and wire_type == 2:  # ModelProto.graph
+            found_graph = True
+            _inspect_graph_proto_for_external_data(val, depth=0)
+        elif field_num == 25 and wire_type == 2:  # ModelProto.functions (FunctionProto)
+            for fn_num, fn_wire, fn_val in _iter_protobuf_fields(val):
+                if fn_num == 7 and fn_wire == 2:  # FunctionProto.node
+                    _inspect_node_proto_for_external_data(fn_val, depth=0)
+                elif fn_num == 11 and fn_wire == 2:  # FunctionProto.attribute_proto
+                    _inspect_attribute_proto_for_external_data(fn_val, depth=0)
+    if not found_graph:
+        raise ValueError("Invalid ONNX ModelProto: missing top-level graph")
+
+
+def _is_valid_batch_dim(dim: Any) -> bool:
+    if isinstance(dim, bool):
+        return False
+    if isinstance(dim, int):
+        return dim == 1
+    return dim is None or isinstance(dim, str)
+
+
+def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManifest) -> None:
+    """Strictly require ``onnxruntime``, validate runner feed contract, and run a batch=1 smoke inference."""
     try:
         import onnxruntime as ort
-    except ImportError:
-        return
+    except ImportError as exc:
+        raise RuntimeError(
+            "onnxruntime is required to validate exported ONNX policy packages; "
+            "install the 'onnx' extra"
+        ) from exc
 
     session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-    in_map = {inp.name: inp.shape for inp in session.get_inputs()}
-    out_map = {out.name: out.shape for out in session.get_outputs()}
+    sess_inputs = session.get_inputs()
+    sess_outputs = session.get_outputs()
+    in_map = {inp.name: inp for inp in sess_inputs}
+    out_map = {out.name: out for out in sess_outputs}
 
     state_spec = manifest.inputs["state"]
-    state_name = state_spec["name"]
+    state_name = str(state_spec["name"])
     expected_state_dim = int(state_spec["shape"][-1])
-    state_shape = in_map.get(state_name)
-    if state_shape is not None:
-        if len(state_shape) != 2 or (isinstance(state_shape[1], int) and state_shape[1] != expected_state_dim):
+
+    declared_inputs: set[str] = {state_name}
+    if "image" in manifest.inputs:
+        declared_inputs.add(str(manifest.inputs["image"]["name"]))
+
+    undeclared = sorted(name for name in in_map if name not in declared_inputs)
+    if undeclared:
+        raise ValueError(
+            f"ONNX model requires undeclared input(s) {undeclared}; "
+            f"manifest only declares {sorted(declared_inputs)}"
+        )
+
+    for inp in sess_inputs:
+        if inp.type != "tensor(float)":
             raise ValueError(
-                f"ONNX state input {state_name!r} shape {state_shape} "
-                f"does not match expected [batch, {expected_state_dim}]"
+                f"ONNX input {inp.name!r} has unsupported element type {inp.type!r}; "
+                "expected 'tensor(float)' (float32)"
             )
+
+    state_inp = in_map.get(state_name)
+    if state_inp is None:
+        raise ValueError(f"ONNX model inputs {sorted(in_map)} do not contain declared state input {state_name!r}")
+    state_shape = state_inp.shape
+    if (
+        len(state_shape) != 2
+        or not _is_valid_batch_dim(state_shape[0])
+        or (isinstance(state_shape[1], int) and state_shape[1] != expected_state_dim)
+    ):
+        raise ValueError(
+            f"ONNX state input {state_name!r} shape {state_shape} "
+            f"is incompatible with runner feed [1, {expected_state_dim}]"
+        )
+
+    smoke_feed: dict[str, np.ndarray] = {
+        state_name: np.zeros((1, expected_state_dim), dtype=np.float32),
+    }
 
     if "image" in manifest.inputs:
         img_spec = manifest.inputs["image"]
-        img_name = img_spec["name"]
+        img_name = str(img_spec["name"])
         expected_img_shape = [int(v) for v in img_spec["shape"]]
-        img_shape = in_map.get(img_name)
-        if img_shape is not None:
-            if len(img_shape) != 4:
-                raise ValueError(f"ONNX image input {img_name!r} must be 4D, got {img_shape}")
-            for idx in (1, 2, 3):
-                if isinstance(img_shape[idx], int) and img_shape[idx] != expected_img_shape[idx]:
-                    raise ValueError(
-                        f"ONNX image input {img_name!r} shape {img_shape} does not match expected {expected_img_shape}"
-                    )
+        img_inp = in_map.get(img_name)
+        if img_inp is None:
+            raise ValueError(f"ONNX model inputs {sorted(in_map)} do not contain declared image input {img_name!r}")
+        img_shape = img_inp.shape
+        if len(img_shape) != 4 or not _is_valid_batch_dim(img_shape[0]):
+            raise ValueError(
+                f"ONNX image input {img_name!r} shape {img_shape} "
+                f"is incompatible with runner feed {expected_img_shape}"
+            )
+        for idx in (1, 2, 3):
+            if isinstance(img_shape[idx], int) and img_shape[idx] != expected_img_shape[idx]:
+                raise ValueError(
+                    f"ONNX image input {img_name!r} shape {img_shape} does not match expected {expected_img_shape}"
+                )
+        smoke_feed[img_name] = np.zeros(tuple(expected_img_shape), dtype=np.float32)
 
     action_spec = manifest.outputs["action"]
-    action_name = action_spec["name"]
+    action_name = str(action_spec["name"])
     expected_action_dim = int(action_spec["shape"][-1])
-    action_shape = out_map.get(action_name)
-    if action_shape is not None:
-        if len(action_shape) != 2 or (isinstance(action_shape[1], int) and action_shape[1] != expected_action_dim):
-            raise ValueError(
-                f"ONNX action output {action_name!r} shape {action_shape} does not match expected "
-                f"[batch, {expected_action_dim}]"
-            )
+    action_out = out_map.get(action_name)
+    if action_out is None:
+        raise ValueError(f"ONNX model outputs {sorted(out_map)} do not contain declared action output {action_name!r}")
+    if action_out.type != "tensor(float)":
+        raise ValueError(
+            f"ONNX action output {action_name!r} has unsupported element type {action_out.type!r}; "
+            "expected 'tensor(float)' (float32)"
+        )
+    action_shape = action_out.shape
+    valid_1d = (
+        len(action_shape) == 1
+        and (not isinstance(action_shape[0], int) or action_shape[0] == expected_action_dim)
+    )
+    valid_2d = (
+        len(action_shape) == 2
+        and _is_valid_batch_dim(action_shape[0])
+        and (not isinstance(action_shape[1], int) or action_shape[1] == expected_action_dim)
+    )
+    if not (valid_1d or valid_2d):
+        raise ValueError(
+            f"ONNX action output {action_name!r} shape {action_shape} is incompatible with "
+            f"({expected_action_dim},) or [1, {expected_action_dim}]"
+        )
+
+    # Single-sample batch=1 smoke inference matching OnnxPolicy.select() feed shape
+    outs = session.run([action_name], smoke_feed)
+    raw_action = np.asarray(outs[0], dtype=np.float32)
+    if raw_action.shape not in ((expected_action_dim,), (1, expected_action_dim)):
+        raise ValueError(
+            f"ONNX smoke inference output shape {raw_action.shape} must be "
+            f"({expected_action_dim},) or (1, {expected_action_dim})"
+        )
+    if not np.all(np.isfinite(raw_action)):
+        raise ValueError("ONNX smoke inference output contains non-finite values")
 
 
 def _verify_onnx_against_reference(
@@ -690,6 +885,7 @@ def export_onnx_policy_package(
         onnx_bytes = src_onnx.read_bytes()
     if len(onnx_bytes) == 0:
         raise ValueError("ONNX model bytes must not be empty")
+    _reject_external_tensor_data(onnx_bytes)
 
     if (reference_fn is None) != (sample_states is None):
         raise ValueError("Both reference_fn and sample_states must be provided together")
@@ -738,6 +934,8 @@ def export_onnx_policy_package(
     )
 
     dest = Path(out_dir).expanduser().resolve()
+    if dest.parent == dest:
+        raise ValueError(f"out_dir cannot be filesystem root: {dest}")
     if dest.exists():
         if not dest.is_dir():
             raise ValueError(f"out_dir exists and is not a directory: {dest}")
@@ -747,8 +945,9 @@ def export_onnx_policy_package(
     worst_err: float | None = None
     checked = 0
 
-    with tempfile.TemporaryDirectory(prefix=".rebot-onnx-export-") as tmp_str:
-        staging = Path(tmp_str)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.staging-", dir=str(dest.parent)))
+    try:
         staging_model = staging / "model.onnx"
         staging_manifest = staging / "policy.json"
 
@@ -756,7 +955,7 @@ def export_onnx_policy_package(
         manifest.save(staging_manifest)
 
         validated = validate_policy_dir(staging, check_runtime=True)
-        _check_onnx_tensor_shapes(staging_model, validated)
+        _validate_onnx_runtime_contract(staging_model, validated)
         schema = _ContractSchema(dof=meta.action_dim, joint_names=meta.joint_names, profile_id=canon_robot)
         validate_execution_contract(validated, schema, follower=canon_robot, strict=True)
 
@@ -770,36 +969,38 @@ def export_onnx_policy_package(
                 max_abs_err=max_abs_err,
             )
 
-        dest_existed = dest.exists()
-        dest.mkdir(parents=True, exist_ok=True)
-        try:
-            tmp_model = dest / ".model.onnx.tmp"
-            tmp_policy = dest / ".policy.json.tmp"
-            shutil.copyfile(staging_model, tmp_model)
-            shutil.copyfile(staging_manifest, tmp_policy)
-            tmp_model.replace(dest / "model.onnx")
-            tmp_policy.replace(dest / "policy.json")
-        except BaseException:
-            for leftover in (dest / ".model.onnx.tmp", dest / ".policy.json.tmp"):
-                if leftover.exists():
-                    leftover.unlink()
-            if not dest_existed:
-                shutil.rmtree(dest, ignore_errors=True)
-            raise
+        model_sha256 = hashlib.sha256(onnx_bytes).hexdigest()
+        policy_sha256 = compute_policy_sha256(staging)
 
-    final_manifest = validate_policy_dir(dest, check_runtime=True)
-    validate_execution_contract(
-        final_manifest,
-        _ContractSchema(dof=meta.action_dim, joint_names=meta.joint_names, profile_id=canon_robot),
-        follower=canon_robot,
-        strict=True,
-    )
-    model_sha256 = hashlib.sha256(onnx_bytes).hexdigest()
-    policy_sha256 = compute_policy_sha256(dest)
+        lock_path = dest.parent / ".rebot-policy-export.lock"
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if dest.exists() and any(dest.iterdir()):
+                    if not overwrite:
+                        raise FileExistsError(
+                            f"Target directory {dest} already exists and is not empty; pass overwrite=True"
+                        )
+                    backup = dest.parent / f".{dest.name}.backup-{uuid.uuid4().hex}"
+                    os.replace(dest, backup)
+                    try:
+                        os.replace(staging, dest)
+                    except BaseException:
+                        if backup.exists() and not dest.exists():
+                            os.replace(backup, dest)
+                        raise
+                    shutil.rmtree(backup, ignore_errors=True)
+                else:
+                    os.replace(staging, dest)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
     return ExportResult(
         out_dir=dest,
-        manifest=final_manifest,
+        manifest=validated,
         policy_sha256=policy_sha256,
         model_sha256=model_sha256,
         max_observed_err=worst_err,

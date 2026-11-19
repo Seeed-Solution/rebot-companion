@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 from rebot.client import ObservationSchema
 from rebot_companion.onnx_policy import (
     ONNX_POLICY_FORMAT,
+    _encode_bytes,
     _encode_int,
     _encode_message,
     _encode_string,
@@ -243,11 +245,17 @@ def test_export_linear_and_mlp_passes_strict_contract_and_numerical_parity(tmp_p
     schema_b601 = _make_schema(dof=7, profile_id="rebot-b601dm", joint_names=jn7)
     validate_execution_contract(manifest_lin, schema_b601, follower="rebot-dm", strict=True)
 
-    # Verify exported package executes cleanly via OnnxPolicy
+    # Verify exported package executes cleanly via OnnxPolicy with non-identity normalization stats
     pol = OnnxPolicy(out_lin)
-    raw_state = np.array([0.2] * 7, dtype=np.float32)
+    raw_state = np.array([0.25, -0.15, 0.40, 0.05, 0.80, -0.30, 0.50], dtype=np.float32)
     act = pol.select({"observation.state": raw_state}, step=0, t=0.0)
-    assert act is not None and act.shape == (7,) and np.all(np.isfinite(act))
+    assert act is not None and act.shape == (7,)
+    sm = np.array(manifest_lin.normalization["state_mean"], dtype=np.float32)
+    ss = np.array(manifest_lin.normalization["state_std"], dtype=np.float32)
+    am = np.array(manifest_lin.normalization["action_mean"], dtype=np.float32)
+    astd = np.array(manifest_lin.normalization["action_std"], dtype=np.float32)
+    expected_lin_act = (((raw_state - sm) / ss).reshape(1, -1) @ w_lin + b_lin).reshape(-1) * astd + am
+    assert np.allclose(act, expected_lin_act, atol=1e-4, rtol=0.0)
 
     # 2. Pure-ONNX 2-layer ReLU MLP policy on 6-DOF SO-ARM101 (so101_norm)
     jn6 = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
@@ -259,6 +267,10 @@ def test_export_linear_and_mlp_passes_strict_contract_and_numerical_parity(tmp_p
         robot_type="so_arm101",
         joint_names=jn6,
         dof=6,
+        state_mean=[-12.0, 15.0, -30.0, 8.0, 22.0, 40.0],
+        state_std=[20.0, 25.0, 15.0, 18.0, 30.0, 12.0],
+        action_mean=[-10.0, 14.0, -28.0, 9.0, 20.0, 42.0],
+        action_std=[18.0, 22.0, 14.0, 16.0, 28.0, 11.0],
     )
     w1 = rng.normal(0.0, 0.4, size=(6, 16)).astype(np.float32)
     b1 = rng.normal(0.0, 0.05, size=(16,)).astype(np.float32)
@@ -292,6 +304,17 @@ def test_export_linear_and_mlp_passes_strict_contract_and_numerical_parity(tmp_p
         follower="so-arm101",
         strict=True,
     )
+
+    pol_mlp = OnnxPolicy(out_mlp)
+    raw_s6 = np.array([-5.0, 22.0, -18.0, 3.5, 40.0, 52.0], dtype=np.float32)
+    act6 = pol_mlp.select({"observation.state": raw_s6}, step=0, t=0.0)
+    assert act6 is not None
+    sm6 = np.array(manifest_mlp.normalization["state_mean"], dtype=np.float32)
+    ss6 = np.array(manifest_mlp.normalization["state_std"], dtype=np.float32)
+    am6 = np.array(manifest_mlp.normalization["action_mean"], dtype=np.float32)
+    astd6 = np.array(manifest_mlp.normalization["action_std"], dtype=np.float32)
+    expected_mlp_act = _mlp_ref(((raw_s6 - sm6) / ss6).reshape(1, -1)).reshape(-1) * astd6 + am6
+    assert np.allclose(act6, expected_mlp_act, atol=1e-4, rtol=0.0)
 
 
 def test_numerical_mismatch_fails_closed_and_cleans_up(tmp_path: Path):
@@ -620,3 +643,295 @@ def test_cli_rebot_policy_export_outputs_sha256_and_handles_errors(tmp_path: Pat
     assert not bad_out.exists()
     err_out = capsys.readouterr().err
     assert "joint_positions" in err_out
+
+
+
+def _build_external_data_onnx_bytes(*, location: str = "initializer") -> bytes:
+    """Build an ONNX ModelProto referencing external tensor data (data_location=1)."""
+    # StringStringEntryProto: key=1, value=2
+    ext_entry = _encode_string(1, "location") + _encode_string(2, "weights.bin")
+    # TensorProto with data_location=14 (EXTERNAL=1), external_data=13, dims=1, data_type=2 (FLOAT=1), name=8
+    ext_tensor = (
+        _encode_int(1, 7)
+        + _encode_int(1, 7)
+        + _encode_int(2, 1)
+        + _encode_string(8, "ext_weight")
+        + _encode_message(13, ext_entry)
+        + _encode_int(14, 1)
+    )
+    vi_in = _make_value_info("observation.state", 1, [1, 7])
+    vi_out = _make_value_info("action", 1, [1, 7])
+    opset = _encode_string(1, "") + _encode_int(2, 13)
+    extra_model_parts = b""
+
+    if location == "constant_attr":
+        # AttributeProto: name=1 ("value"), t=5 (TensorProto), type=20 (TENSOR=4)
+        attr = _encode_string(1, "value") + _encode_message(5, ext_tensor) + _encode_int(20, 4)
+        n_const = _encode_string(2, "const_w") + _encode_string(4, "Constant") + _encode_message(5, attr)
+        n_mm = _make_node("MatMul", ["observation.state", "const_w"], ["action"], "n_mm")
+        graph = b"".join(
+            [
+                _encode_message(1, n_const),
+                _encode_message(1, n_mm),
+                _encode_string(2, "ext_const_graph"),
+                _encode_message(11, vi_in),
+                _encode_message(12, vi_out),
+            ]
+        )
+    elif location == "function":
+        # FunctionProto (ModelProto field 25): node=7 contains Constant with external TensorProto
+        attr = _encode_string(1, "value") + _encode_message(5, ext_tensor) + _encode_int(20, 4)
+        fn_const = _encode_string(2, "const_w") + _encode_string(4, "Constant") + _encode_message(5, attr)
+        fn_mm = _make_node("MatMul", ["x", "const_w"], ["y"], "fn_mm")
+        fn_proto = (
+            _encode_string(1, "ext_fn")
+            + _encode_string(4, "x")
+            + _encode_string(5, "y")
+            + _encode_message(7, fn_const)
+            + _encode_message(7, fn_mm)
+            + _encode_message(9, opset)
+            + _encode_string(10, "local")
+        )
+        call_node = (
+            _encode_string(1, "observation.state")
+            + _encode_string(2, "action")
+            + _encode_string(3, "n_call")
+            + _encode_string(4, "ext_fn")
+            + _encode_string(7, "local")
+        )
+        graph = b"".join(
+            [
+                _encode_message(1, call_node),
+                _encode_string(2, "ext_fn_graph"),
+                _encode_message(11, vi_in),
+                _encode_message(12, vi_out),
+            ]
+        )
+        extra_model_parts = _encode_message(8, _encode_string(1, "local") + _encode_int(2, 1)) + _encode_message(
+            25, fn_proto
+        )
+    else:
+        n_mm = _make_node("MatMul", ["observation.state", "ext_weight"], ["action"], "n_mm")
+        graph = b"".join(
+            [
+                _encode_message(1, n_mm),
+                _encode_string(2, "ext_init_graph"),
+                _encode_message(5, ext_tensor),
+                _encode_message(11, vi_in),
+                _encode_message(12, vi_out),
+            ]
+        )
+
+    return (
+        _encode_int(1, 8)
+        + _encode_string(2, "rebot-companion")
+        + _encode_message(7, graph)
+        + _encode_message(8, opset)
+        + extra_model_parts
+    )
+
+
+def _make_typed_tensor(name: str, array: np.ndarray, elem_type: int) -> bytes:
+    arr = np.ascontiguousarray(array)
+    b_dims = b"".join(_encode_int(1, int(d)) for d in arr.shape)
+    return b_dims + _encode_int(2, elem_type) + _encode_string(8, name) + _encode_bytes(9, arr.tobytes())
+
+
+def _build_custom_linear_onnx_bytes(
+    *,
+    state_dims: list[int | str] = (1, 7),
+    state_elem_type: int = 1,
+    extra_input: tuple[str, int, list[int | str]] | None = None,
+    bias: np.ndarray | None = None,
+) -> bytes:
+    """Build a customizable linear ONNX ModelProto for negative contract tests."""
+    np_dtype = np.float64 if state_elem_type == 11 else np.float32
+    w = np.eye(7, dtype=np_dtype)
+    b = np.zeros(7, dtype=np_dtype) if bias is None else np.asarray(bias, dtype=np_dtype)
+    t_w = _make_typed_tensor("W_weight", w, state_elem_type)
+    t_b = _make_typed_tensor("B_bias", b, state_elem_type)
+
+    nodes = [_make_node("MatMul", ["observation.state", "W_weight"], ["mm_out"], "n_mm")]
+    inputs = [_make_value_info("observation.state", state_elem_type, list(state_dims))]
+    if extra_input is not None:
+        ex_name, ex_type, ex_dims = extra_input
+        inputs.append(_make_value_info(ex_name, ex_type, list(ex_dims)))
+        nodes.append(_make_node("Add", ["mm_out", ex_name], ["mm_extra"], "n_extra"))
+        nodes.append(_make_node("Add", ["mm_extra", "B_bias"], ["action"], "n_add"))
+    else:
+        nodes.append(_make_node("Add", ["mm_out", "B_bias"], ["action"], "n_add"))
+
+    vi_out = _make_value_info("action", state_elem_type, [state_dims[0], 7])
+    graph = b"".join(
+        [
+            *[_encode_message(1, n) for n in nodes],
+            _encode_string(2, "custom_contract_graph"),
+            _encode_message(5, t_w),
+            _encode_message(5, t_b),
+            *[_encode_message(11, vi) for vi in inputs],
+            _encode_message(12, vi_out),
+        ]
+    )
+    opset = _encode_string(1, "") + _encode_int(2, 13)
+    return (
+        _encode_int(1, 8)
+        + _encode_string(2, "rebot-companion")
+        + _encode_message(7, graph)
+        + _encode_message(8, opset)
+    )
+
+
+def test_external_tensor_data_rejected_fail_closed(tmp_path: Path):
+    ds = _write_lerobot_v3_dataset(tmp_path / "ds_ext", dof=7)
+
+    for loc in ("initializer", "constant_attr", "function"):
+        ext_bytes = _build_external_data_onnx_bytes(location=loc)
+        out_dir = tmp_path / f"pkg_ext_{loc}"
+        with pytest.raises(ValueError, match="external tensor data"):
+            export_onnx_policy_package(
+                out_dir,
+                ext_bytes,
+                ds,
+                robot="b601dm",
+                policy_id=f"ext_{loc}",
+            )
+        assert not out_dir.exists()
+
+
+def test_overwrite_failure_preserves_existing_package_atomically(tmp_path: Path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+
+    ds = _write_lerobot_v3_dataset(tmp_path / "ds_atomic", dof=7)
+    w_v1 = np.eye(7, dtype=np.float32)
+    b_v1 = np.zeros(7, dtype=np.float32)
+    onnx_v1 = build_linear_onnx_bytes("observation.state", "action", w_v1, b_v1)
+
+    out_dir = tmp_path / "pkg_atomic"
+    res_v1 = export_onnx_policy_package(out_dir, onnx_v1, ds, robot="b601dm", policy_id="v1_policy")
+    v1_sha = res_v1.policy_sha256
+    v1_model_bytes = (out_dir / "model.onnx").read_bytes()
+    v1_policy_text = (out_dir / "policy.json").read_text(encoding="utf-8")
+
+    # 1. Pre-swap validation failure with overwrite=True must leave v1 completely intact
+    w_v2 = np.eye(7, dtype=np.float32) * 2.0
+    onnx_v2 = build_linear_onnx_bytes("observation.state", "action", w_v2, b_v1)
+    with pytest.raises(ValueError, match="numerical consistency check failed"):
+        export_onnx_policy_package(
+            out_dir,
+            onnx_v2,
+            ds,
+            robot="b601dm",
+            policy_id="v2_bad",
+            reference_fn=lambda x: x @ w_v2 + 1.0,
+            sample_states=np.ones((2, 7), dtype=np.float32),
+            overwrite=True,
+        )
+    assert compute_policy_sha256(out_dir) == v1_sha
+    assert (out_dir / "model.onnx").read_bytes() == v1_model_bytes
+    assert (out_dir / "policy.json").read_text(encoding="utf-8") == v1_policy_text
+
+    # 2. Failure during atomic swap (after backup move) must restore complete v1 backup cleanly
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        calls["n"] += 1
+        # Call #1 moves dest -> backup; fail on call #2 (moving staging -> dest)
+        if calls["n"] == 2:
+            raise OSError("simulated atomic swap failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    with pytest.raises(OSError, match="simulated atomic swap failure"):
+        export_onnx_policy_package(
+            out_dir,
+            onnx_v2,
+            ds,
+            robot="b601dm",
+            policy_id="v2_swap_fail",
+            overwrite=True,
+        )
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    assert compute_policy_sha256(out_dir) == v1_sha
+    assert (out_dir / "model.onnx").read_bytes() == v1_model_bytes
+    assert (out_dir / "policy.json").read_text(encoding="utf-8") == v1_policy_text
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".pkg_atomic.")]
+    assert leftovers == []
+
+    # 3. Verify policy_sha256 is computed from staging before publish (immune to post-publish overwrite)
+    import rebot_companion.policy_export as pe_mod
+
+    sha_dirs: list[Path] = []
+    real_compute_sha = pe_mod.compute_policy_sha256
+
+    def _spy_compute_sha(pdir: Any) -> str:
+        sha_dirs.append(Path(pdir))
+        return real_compute_sha(pdir)
+
+    monkeypatch.setattr(pe_mod, "compute_policy_sha256", _spy_compute_sha)
+    res_v2 = export_onnx_policy_package(
+        out_dir,
+        onnx_v2,
+        ds,
+        robot="b601dm",
+        policy_id="v2_ok",
+        overwrite=True,
+    )
+    assert len(sha_dirs) == 1
+    assert sha_dirs[0] != out_dir
+    assert ".pkg_atomic.staging-" in sha_dirs[0].name
+    assert res_v2.policy_sha256 == real_compute_sha(out_dir)
+
+
+def test_missing_onnxruntime_fails_closed(tmp_path: Path, monkeypatch):
+    ds = _write_lerobot_v3_dataset(tmp_path / "ds_no_ort", dof=7)
+    onnx_bytes = build_linear_onnx_bytes(
+        "observation.state", "action", np.eye(7, dtype=np.float32), np.zeros(7, dtype=np.float32)
+    )
+
+    real_import = builtins.__import__
+
+    def _block_ort(name: str, *args: Any, **kwargs: Any):
+        if name == "onnxruntime" or name.startswith("onnxruntime."):
+            raise ImportError("No module named 'onnxruntime'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _block_ort)
+
+    out_dir = tmp_path / "pkg_no_ort"
+    with pytest.raises(RuntimeError, match="onnxruntime is required"):
+        export_onnx_policy_package(out_dir, onnx_bytes, ds, robot="b601dm", policy_id="no_ort")
+    assert not out_dir.exists()
+
+
+def test_runner_feed_contract_rejects_bad_batch_extra_input_dtype_and_nan_output(tmp_path: Path):
+    pytest.importorskip("onnxruntime")
+
+    ds = _write_lerobot_v3_dataset(tmp_path / "ds_contract", dof=7)
+
+    # 1. Fixed batch=2 rejects because runner feeds batch=1
+    bad_batch = _build_custom_linear_onnx_bytes(state_dims=[2, 7])
+    with pytest.raises(ValueError, match="incompatible with runner feed"):
+        export_onnx_policy_package(tmp_path / "pkg_b2", bad_batch, ds, robot="b601dm", policy_id="bad_b2")
+    assert not (tmp_path / "pkg_b2").exists()
+
+    # 2. Extra undeclared required input rejected
+    extra_in = _build_custom_linear_onnx_bytes(extra_input=("extra_ctx", 1, [1, 7]))
+    with pytest.raises(ValueError, match="undeclared input"):
+        export_onnx_policy_package(tmp_path / "pkg_extra", extra_in, ds, robot="b601dm", policy_id="bad_extra")
+    assert not (tmp_path / "pkg_extra").exists()
+
+    # 3. Non-float32 input (float64 / DOUBLE, elem_type=11) rejected
+    bad_dtype = _build_custom_linear_onnx_bytes(state_elem_type=11)
+    with pytest.raises(ValueError, match="unsupported element type"):
+        export_onnx_policy_package(tmp_path / "pkg_dtype", bad_dtype, ds, robot="b601dm", policy_id="bad_dtype")
+    assert not (tmp_path / "pkg_dtype").exists()
+
+    # 4. Non-finite output caught by mandatory batch=1 smoke inference even without reference_fn
+    nan_bias = np.array([0.0, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    nan_model = _build_custom_linear_onnx_bytes(bias=nan_bias)
+    with pytest.raises(ValueError, match="non-finite"):
+        export_onnx_policy_package(tmp_path / "pkg_nan", nan_model, ds, robot="b601dm", policy_id="bad_nan")
+    assert not (tmp_path / "pkg_nan").exists()
