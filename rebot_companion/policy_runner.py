@@ -53,6 +53,7 @@ or ``sim`` (``GET /api/v1/safety/describe`` ``device.follower``, unknown on armd
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -61,9 +62,11 @@ import queue
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,13 +92,15 @@ from .onnx_policy import (
     validate_execution_contract,
     validate_image_spec,
     validate_normalization_stats,
-    validate_policy_dir,
 )
 from .release_gate import (
+    EMPTY_CALIBRATION_DIGEST,
+    SHADOW_EVIDENCE_SCHEMA_VERSION,
     ReleaseGate,
     ReleaseGateError,
-    compute_policy_digest,
+    load_immutable_onnx_snapshot,
     load_release_gate,
+    reject_external_onnx_data,
     verify_release_gate,
 )
 
@@ -428,9 +433,18 @@ class OnnxPolicy(Policy):
             raise RunnerError(f"ONNX policy directory {path} does not exist")
 
         try:
-            manifest = validate_policy_dir(p)
-        except FileNotFoundError as exc:
-            raise RunnerError(str(exc)) from exc
+            dir_path, policy_json_bytes, _, model_bytes, policy_sha256 = load_immutable_onnx_snapshot(p)
+        except ReleaseGateError as exc:
+            msg = str(exc)
+            if "not found:" in msg or "does not exist:" in msg:
+                raise RunnerError(msg) from exc
+            raise RunnerError(msg) from exc
+
+        try:
+            raw_manifest = json.loads(policy_json_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Failed to read {dir_path / 'policy.json'}: {exc}") from exc
+        manifest = OnnxPolicyManifest.from_dict(raw_manifest)
 
         if manifest.action_space != "joint_positions":
             raise RunnerError(
@@ -439,17 +453,44 @@ class OnnxPolicy(Policy):
             )
 
         try:
+            reject_external_onnx_data(model_bytes)
+        except ReleaseGateError as exc:
+            raise RunnerError(str(exc)) from exc
+
+        try:
             import onnxruntime as ort
         except ImportError as exc:
             raise RunnerError("ONNX policies require onnxruntime, e.g. uv run --extra onnx rebot-policy ...") from exc
 
-        model_path = p / manifest.model_file
-        self.session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-        self.policy_dir = p.resolve()
+        try:
+            session = ort.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
+        except Exception as exc:
+            raise ValueError(f"onnxruntime failed to load {dir_path / manifest.model_file}: {exc}") from exc
+
+        sess_in_names = {inp.name for inp in session.get_inputs()}
+        sess_out_names = {out.name for out in session.get_outputs()}
+        state_name = manifest.inputs["state"]["name"]
+        if state_name not in sess_in_names:
+            raise ValueError(f"Model inputs {sess_in_names} do not contain declared state input {state_name!r}")
+        if "image" in manifest.inputs:
+            img_name = manifest.inputs["image"]["name"]
+            if img_name not in sess_in_names:
+                raise ValueError(f"Model inputs {sess_in_names} do not contain declared image input {img_name!r}")
+        action_name = manifest.outputs["action"]["name"]
+        if action_name not in sess_out_names:
+            raise ValueError(f"Model outputs {sess_out_names} do not contain declared action output {action_name!r}")
+        if "io" in manifest.outputs:
+            io_name = manifest.outputs["io"].get("name")
+            if io_name and io_name not in sess_out_names:
+                raise ValueError(f"Model outputs {sess_out_names} do not contain declared io output {io_name!r}")
+
+        self.session = session
+        self.policy_dir = dir_path
+        self.policy_sha256 = policy_sha256
         self.manifest = manifest
         self.action_space = manifest.action_space
         self.name = f"onnx:{manifest.name}"
-        self.source = f"local directory {p.resolve()}"
+        self.source = f"local directory {dir_path}"
         self.fps = manifest.fps
         self.action_dim = manifest.action_dim
 
@@ -1150,6 +1191,10 @@ class PolicyRunner:
         io_sender: Any = None,
         release_gate: str | Path | ReleaseGate | None = None,
         write_shadow_evidence: str | Path | None = None,
+        shadow_evidence: str | Path | None = None,
+        scene_id: str | None = None,
+        tool_id: str | None = None,
+        calibration_digest: str | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -1171,6 +1216,11 @@ class PolicyRunner:
             raise RunnerError("--write-shadow-evidence can only be used with --dry-run")
         self.release_gate = release_gate
         self.write_shadow_evidence = Path(write_shadow_evidence) if write_shadow_evidence is not None else None
+        self.shadow_evidence = Path(shadow_evidence) if shadow_evidence is not None else None
+        self.scene_id = scene_id
+        self.tool_id = tool_id
+        self.calibration_digest = calibration_digest
+        self._shadow_run_id: str | None = None
         self.max_start_gap_rad = _positive("max_start_gap_rad", max_start_gap_rad)
         self.ramp_seconds = _non_negative("ramp_seconds", ramp_seconds)
         self.speed_scale = _bounded_float("speed_scale", speed_scale, 0.1, 1.0, lo_inclusive=True)
@@ -1212,6 +1262,7 @@ class PolicyRunner:
         self._lerobot_limits: list[tuple[float, float]] | None = None
         self._lerobot_closed_rad: float | None = None
         self._lerobot_open_rad: float | None = None
+        self._lerobot_calib_digest: str | None = None
         self._recorded_limits: list[tuple[float, float]] | None = None
         self._recorded_closed_rad: float | None = None
         self._recorded_open_rad: float | None = None
@@ -1454,7 +1505,33 @@ class PolicyRunner:
                     "PolicyRunner: --lerobot-calib used but follower feetech_joints schema is missing; "
                     "assuming default direction and center ticks"
                 )
-            l_limits, l_closed, l_open = units.load_lerobot_norm_bounds(self.lerobot_calib, schema=self.schema)
+            calib_path = Path(self.lerobot_calib).expanduser().resolve()
+            if not calib_path.is_file():
+                raise RunnerError(f"calibration file not found: {calib_path}")
+            try:
+                calib_bytes = calib_path.read_bytes()
+            except OSError as exc:
+                raise RunnerError(f"failed to read calibration file {calib_path}: {exc}") from exc
+            if not calib_bytes:
+                raise RunnerError(f"calibration file is empty: {calib_path}")
+            self._lerobot_calib_digest = hashlib.sha256(calib_bytes).hexdigest()
+            tmp_calib: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    suffix=".json",
+                    delete=False,
+                ) as tf:
+                    tmp_calib = tf.name
+                    tf.write(calib_bytes)
+                    tf.flush()
+                l_limits, l_closed, l_open = units.load_lerobot_norm_bounds(tmp_calib, schema=self.schema)
+            finally:
+                if tmp_calib is not None:
+                    try:
+                        os.unlink(tmp_calib)
+                    except OSError:
+                        pass
             self._lerobot_limits = l_limits
             self._lerobot_closed_rad = l_closed
             self._lerobot_open_rad = l_open
@@ -1642,9 +1719,10 @@ class PolicyRunner:
                 raise RunnerError(
                     f"--release-gate only supports OnnxPolicy (rebot-onnx-policy/v1), got {type(self.policy).__name__}"
                 )
-            policy_dir = getattr(self.policy, "policy_dir", None)
-            if policy_dir is None:
-                raise RunnerError("OnnxPolicy is missing policy_dir; cannot verify release gate")
+            policy_sha256 = getattr(self.policy, "policy_sha256", None)
+            policy_manifest = getattr(self.policy, "manifest", None)
+            if not isinstance(policy_sha256, str) or not isinstance(policy_manifest, OnnxPolicyManifest):
+                raise RunnerError("OnnxPolicy is missing immutable snapshot digest/manifest; cannot verify release gate")
             if self.action_units != self.state_units:
                 raise RunnerError(
                     f"action_units ({self.action_units!r}) and state_units ({self.state_units!r}) "
@@ -1656,14 +1734,20 @@ class PolicyRunner:
                     if isinstance(self.release_gate, ReleaseGate)
                     else load_release_gate(self.release_gate)
                 )
+                eff_scene_id, eff_tool_id, eff_calib_digest = self._resolve_release_gate_context()
                 verified_digest = verify_release_gate(
                     gate,
-                    policy_dir=policy_dir,
+                    policy_sha256=policy_sha256,
+                    manifest=policy_manifest,
                     profile_id=schema.profile_id,
                     speed_scale=self.speed_scale,
                     unit_mode=self.action_units,
-                    action_space=manifest.action_space if isinstance(manifest, OnnxPolicyManifest) else None,
+                    action_space=policy_manifest.action_space,
                     fps=self.fps,
+                    scene_id=eff_scene_id,
+                    tool_id=eff_tool_id,
+                    calibration_digest=eff_calib_digest,
+                    shadow_evidence_path=self.shadow_evidence,
                 )
             except ReleaseGateError as exc:
                 raise RunnerError(str(exc)) from exc
@@ -1673,6 +1757,73 @@ class PolicyRunner:
                 gate.profile_id,
                 verified_digest[:12],
             )
+
+    def _resolve_release_gate_context(self) -> tuple[str | None, str | None, str]:
+        """Resolve runtime ``(scene_id, tool_id, calibration_digest)`` for release-gate verification."""
+        scene_id = self.scene_id.strip() if isinstance(self.scene_id, str) and self.scene_id.strip() else None
+        tool_id = self.tool_id.strip() if isinstance(self.tool_id, str) and self.tool_id.strip() else None
+
+        sandbox_state: dict[str, Any] | None = None
+        try:
+            raw_state = self._sandbox_get("/api/v1/sandbox/state")
+            if isinstance(raw_state, dict):
+                sandbox_state = raw_state
+        except Exception:
+            sandbox_state = None
+
+        if sandbox_state is not None:
+            sb_mode = sandbox_state.get("mode")
+            sb_scene = sandbox_state.get("active_scene")
+            sb_tool = sandbox_state.get("active_tool")
+            sb_scene_str = sb_scene.strip() if isinstance(sb_scene, str) and sb_scene.strip() else None
+            sb_tool_str = sb_tool.strip() if isinstance(sb_tool, str) and sb_tool.strip() else None
+            if sb_mode in ("sim", "wasm"):
+                if scene_id is not None and sb_scene_str is not None and sb_scene_str != scene_id:
+                    raise RunnerError(
+                        f"Runtime scene_id {scene_id!r} conflicts with armd active_scene {sb_scene_str!r}"
+                    )
+                if tool_id is not None and sb_tool_str is not None and sb_tool_str != tool_id:
+                    raise RunnerError(
+                        f"Runtime tool_id {tool_id!r} conflicts with armd active_tool {sb_tool_str!r}"
+                    )
+            else:
+                if scene_id is not None and sb_scene_str not in (None, "default") and sb_scene_str != scene_id:
+                    raise RunnerError(
+                        f"Runtime scene_id {scene_id!r} conflicts with armd active_scene {sb_scene_str!r}"
+                    )
+                if tool_id is not None and sb_tool_str not in (None, "default") and sb_tool_str != tool_id:
+                    raise RunnerError(
+                        f"Runtime tool_id {tool_id!r} conflicts with armd active_tool {sb_tool_str!r}"
+                    )
+            if scene_id is None and sb_scene_str is not None:
+                scene_id = sb_scene_str
+            if tool_id is None and sb_tool_str is not None:
+                tool_id = sb_tool_str
+
+        if self.lerobot_calib is not None:
+            calib_file_digest = self._lerobot_calib_digest
+            if calib_file_digest is None:
+                raise RunnerError("Internal error: --lerobot-calib digest was not captured during _read_arm()")
+            if isinstance(self.calibration_digest, str) and self.calibration_digest.strip():
+                explicit_calib = self.calibration_digest.strip()
+                if explicit_calib != calib_file_digest:
+                    raise RunnerError(
+                        f"Explicit calibration_digest {explicit_calib!r} does not match "
+                        f"--lerobot-calib file SHA-256 {calib_file_digest!r}"
+                    )
+            calib_digest = calib_file_digest
+        elif isinstance(self.calibration_digest, str) and self.calibration_digest.strip():
+            explicit_calib = self.calibration_digest.strip()
+            if explicit_calib != EMPTY_CALIBRATION_DIGEST:
+                raise RunnerError(
+                    "Explicit --calibration-digest without --lerobot-calib must match "
+                    f"EMPTY_CALIBRATION_DIGEST ({EMPTY_CALIBRATION_DIGEST}), got {explicit_calib!r}"
+                )
+            calib_digest = EMPTY_CALIBRATION_DIGEST
+        else:
+            calib_digest = EMPTY_CALIBRATION_DIGEST
+
+        return scene_id, tool_id, calib_digest
 
     def _unit_bounds(self) -> tuple[Any, Any, Any]:
         """``(limits, closed_rad, open_rad)`` for unit conversion: LeRobot calib, else recorded, else schema."""
@@ -2178,16 +2329,18 @@ class PolicyRunner:
         """Independent read-only shadow mode lifecycle (0 lease, 0 torque, 0 servo, 0 IO write)."""
         self._sandbox_io_checked = True
         self._sandbox_io_enabled = False
-        self._read_arm()
+        self._shadow_run_id = uuid.uuid4().hex
         self.result.lead_clips_per_joint = [0] * self.dof
         self.result.park_detail = "dry-run (shadow mode: no control lease, no actuation)"
-        if self.log_path:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log_file = open(self.log_path, "w", encoding="utf-8")
         cam_started = False
         t_start = time.monotonic()
         stream: _ObservationStream | None = None
         try:
+            self._read_arm()
+            self.result.lead_clips_per_joint = [0] * self.dof
+            if self.log_path:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log_file = open(self.log_path, "w", encoding="utf-8")
             if self.camera is not None and self.policy.image_key:
                 if hasattr(self.camera, "start"):
                     self.camera.start()
@@ -2221,6 +2374,13 @@ class PolicyRunner:
                 self._stopping = True
                 self._stop.set()
                 self.result.duration_s = round(time.monotonic() - t_start, 3)
+        except BaseException as exc:
+            self._stopping = True
+            self._stop.set()
+            if not self.result.reason:
+                self.result.reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else "error"
+                self.result.detail = str(exc) or type(exc).__name__
+            raise
         finally:
             self._stopping = True
             w, self._worker = self._worker, None
@@ -2244,10 +2404,7 @@ class PolicyRunner:
         return self.result
 
     def _build_shadow_evidence(self) -> dict[str, Any]:
-        policy_dir = getattr(self.policy, "policy_dir", None)
-        policy_sha256: str | None = None
-        if policy_dir is not None:
-            policy_sha256 = compute_policy_digest(policy_dir)
+        policy_sha256: str | None = getattr(self.policy, "policy_sha256", None)
         violations: list[dict[str, Any]] = []
         if not self.result.ok:
             violations.append(
@@ -2269,7 +2426,8 @@ class PolicyRunner:
         shadow_run_passed = bool(self.result.ok and self.result.steps > 0 and not violations)
         profile_id = self.schema.profile_id if self.schema is not None else None
         return {
-            "schema_version": "rebot-shadow-evidence/v1",
+            "schema_version": SHADOW_EVIDENCE_SCHEMA_VERSION,
+            "run_id": self._shadow_run_id or uuid.uuid4().hex,
             "policy": self.policy.name,
             "policy_sha256": policy_sha256,
             "profile_id": profile_id,
@@ -2287,12 +2445,7 @@ class PolicyRunner:
 
     def _write_shadow_evidence_file(self) -> None:
         assert self.write_shadow_evidence is not None
-        payload = self._build_shadow_evidence()
-        self.write_shadow_evidence.parent.mkdir(parents=True, exist_ok=True)
-        self.write_shadow_evidence.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        _write_shadow_evidence_atomic(self.write_shadow_evidence, self._build_shadow_evidence())
 
     def _prepare_shadow(self, stream: _ObservationStream) -> None:
         obs = stream.wait_for_observation(self.connect_timeout)
@@ -2818,6 +2971,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="path to rebot-release-gate/v1 JSON authorizing live OnnxPolicy execution on real hardware",
     )
     p.add_argument(
+        "--shadow-evidence",
+        help="path to shadow-mode verification receipt JSON (required when gate declares shadow_evidence_sha256)",
+    )
+    p.add_argument(
+        "--scene",
+        dest="scene_id",
+        help="active scene_id bound to the release gate (fallback: armd /api/v1/sandbox/state active_scene)",
+    )
+    p.add_argument(
+        "--tool",
+        dest="tool_id",
+        help="active tool_id bound to the release gate (fallback: armd /api/v1/sandbox/state active_tool)",
+    )
+    p.add_argument(
+        "--calibration-digest",
+        help="calibration digest bound to the release gate (defaults to SHA-256 of --lerobot-calib or empty digest)",
+    )
+    p.add_argument(
         "--write-shadow-evidence",
         help="write shadow-mode verification receipt JSON to this path (requires --dry-run)",
     )
@@ -2849,8 +3020,71 @@ def main(argv: Sequence[str] | None = None) -> int:
             signal.signal(sig, old)
 
 
+def _write_shadow_evidence_atomic(target: Path, payload: dict[str, Any]) -> None:
+    """Atomically publish a shadow-evidence JSON receipt via temp file + fsync + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(serialized)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _write_early_shadow_failure_evidence(
+    args: argparse.Namespace,
+    policy: Policy | None,
+    *,
+    reason: str,
+    detail: str,
+) -> None:
+    if not (getattr(args, "dry_run", False) and getattr(args, "write_shadow_evidence", None)):
+        return
+    fps_val = args.fps if getattr(args, "fps", None) is not None else getattr(policy, "fps", None)
+    payload = {
+        "schema_version": SHADOW_EVIDENCE_SCHEMA_VERSION,
+        "run_id": uuid.uuid4().hex,
+        "policy": getattr(policy, "name", str(args.policy)),
+        "policy_sha256": getattr(policy, "policy_sha256", None),
+        "profile_id": None,
+        "canonical_profile_id": None,
+        "follower": None,
+        "fps": int(fps_val) if isinstance(fps_val, int) and not isinstance(fps_val, bool) else 0,
+        "steps": 0,
+        "frames": 0,
+        "reason": reason,
+        "detail": detail,
+        "violations": [
+            {"type": reason, "detail": detail},
+            {"type": "no_steps_executed", "detail": "shadow run failed before executing policy steps"},
+        ],
+        "shadow_run_passed": False,
+        "dry_run": True,
+    }
+    _write_shadow_evidence_atomic(Path(args.write_shadow_evidence), payload)
+
+
 def _main(args: argparse.Namespace, handle: Any) -> int:
     camera = None
+    policy: Policy | None = None
+    shadow_run_started = False
     try:
         policy = parse_policy(args.policy, device=args.device, task=args.task)
         if policy.image_key:
@@ -2884,6 +3118,10 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             lerobot_calib=args.lerobot_calib,
             release_gate=args.release_gate,
             write_shadow_evidence=args.write_shadow_evidence,
+            shadow_evidence=args.shadow_evidence,
+            scene_id=args.scene_id,
+            tool_id=args.tool_id,
+            calibration_digest=args.calibration_digest,
         )
         print(
             f"policy {policy.name}"
@@ -2893,11 +3131,16 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
         # from here a second Ctrl-C / SIGTERM during the stop and park is ignored instead of aborting it
         handle(signal.SIGINT, runner.handle_signal)
         handle(signal.SIGTERM, runner.handle_signal)
+        shadow_run_started = True
         result = runner.run()
     except (RunnerError, ReleaseGateError, ValueError, ImportError, RebotError, OSError) as exc:
+        if not shadow_run_started:
+            _write_early_shadow_failure_evidence(args, policy, reason="error", detail=str(exc) or type(exc).__name__)
         print(f"rebot-policy: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:  # before the stream started (loading the policy, connecting)
+        if not shadow_run_started:
+            _write_early_shadow_failure_evidence(args, policy, reason="interrupted", detail="Ctrl-C / SIGTERM")
         print("rebot-policy: interrupted", file=sys.stderr)
         return 130
     _print_summary(result)

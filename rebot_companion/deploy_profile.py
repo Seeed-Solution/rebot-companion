@@ -216,7 +216,10 @@ def validate_deploy_profile(raw: dict[str, Any], source_path: Path | None = None
     program["dwell_s"] = dwell_s
     program["via_point_z"] = via_point_z
     program["ng_sorting"] = bool(program.get("ng_sorting", False))
-    program["policy_enabled"] = bool(program.get("policy_enabled", False))
+    raw_policy_enabled = program.get("policy_enabled", False)
+    if not isinstance(raw_policy_enabled, bool):
+        raise ValueError(f"program.policy_enabled must be a boolean, got {raw_policy_enabled!r}")
+    program["policy_enabled"] = raw_policy_enabled
     program["io_actions"] = list(program.get("io_actions", []))
 
     return DeployProfile(
@@ -233,8 +236,26 @@ def validate_deploy_profile(raw: dict[str, Any], source_path: Path | None = None
     )
 
 
+def _validate_profile_identifiers(profile: DeployProfile) -> tuple[str, str, str]:
+    """Strictly validate robot, scene_id, and tool_id at script/launcher rendering boundaries."""
+    robot = str(profile.robot or "").strip().lower()
+    if robot not in SUPPORTED_ROBOTS:
+        raise ValueError(f"Unsupported robot {profile.robot!r}; expected one of {SUPPORTED_ROBOTS}")
+
+    scene_id = profile.scene_id
+    if not isinstance(scene_id, str) or not VALID_ID_RE.fullmatch(scene_id):
+        raise ValueError(f"Invalid scene_id {scene_id!r}; expected match for {VALID_ID_RE.pattern}")
+
+    tool_id = profile.tool_id
+    if not isinstance(tool_id, str) or not VALID_ID_RE.fullmatch(tool_id):
+        raise ValueError(f"Invalid tool_id {tool_id!r}; expected match for {VALID_ID_RE.pattern}")
+
+    return robot, scene_id, tool_id
+
+
 def render_main_py(profile: DeployProfile) -> str:
     """Generate a clean, standalone Python 3.8 stdlib-only `main.py` script."""
+    _, scene_id, tool_id = _validate_profile_identifiers(profile)
     # Enforce first-run speed safety clamp
     speed_scale = min(float(profile.motion.get("speed_scale", 0.3)), 0.3)
     linear_speed_mps = min(float(profile.motion.get("linear_speed_mps", 0.04)), 0.04)
@@ -242,11 +263,14 @@ def render_main_py(profile: DeployProfile) -> str:
     dwell_s = float(profile.program.get("dwell_s", 0.5))
     via_point_z = float(profile.program.get("via_point_z", 0.11))
     ng_sorting = bool(profile.program.get("ng_sorting", False))
-    policy_enabled = bool(profile.program.get("policy_enabled", False))
+    raw_policy_enabled = profile.program.get("policy_enabled", False)
+    if not isinstance(raw_policy_enabled, bool):
+        raise ValueError(f"program.policy_enabled must be a boolean, got {raw_policy_enabled!r}")
+    policy_enabled = raw_policy_enabled
 
     if policy_enabled:
         handoff_code = f'''#!/usr/bin/env python3
-"""Auto-generated reBot companion handoff script for {profile.scene_id} (policy_enabled=True).
+"""Auto-generated reBot companion handoff script (policy_enabled=True).
 
 Single-host / single-lease ownership:
 - Closed-loop policy execution is handed over to the standalone Python >= 3.10
@@ -259,8 +283,8 @@ Single-host / single-lease ownership:
 import os
 import sys
 
-SCENE_ID = {profile.scene_id!r}
-TOOL_ID = {profile.tool_id!r}
+SCENE_ID = {scene_id!r}
+TOOL_ID = {tool_id!r}
 
 CONFIG = {{
     "host": os.environ.get("REBOT_HOST", "127.0.0.1"),
@@ -484,7 +508,7 @@ if __name__ == "__main__":
             time.sleep(dwell_s)'''
 
     code = f'''#!/usr/bin/env python3
-"""Auto-generated reBot companion application script for {profile.scene_id}.
+"""Auto-generated reBot companion application script (rebot-deploy-profile/v1).
 
 Safety constraints:
 - Speed scaled down for safe initial execution (speed_scale <= 0.3).
@@ -670,14 +694,28 @@ def render_policy_launch_spec(
     when ``policy_enabled=True``, and the standalone ``rebot-policy`` process holds the
     sole control lease with ``--speed-scale 0.3`` (by default) and ``--release-gate``.
     """
+    raw_pe = profile.program.get("policy_enabled", False)
+    if raw_pe is not True:
+        raise ValueError(f"render_policy_launch_spec requires profile.program['policy_enabled'] is True, got {raw_pe!r}")
+
+    robot, scene_id, tool_id = _validate_profile_identifiers(profile)
+
+    if not isinstance(host, str) or not host.strip() or any(ch.isspace() or ord(ch) < 32 for ch in host):
+        raise ValueError(f"Invalid host {host!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port!r}")
+
     raw_policy_dir = str(policy_dir or "").strip()
-    if not raw_policy_dir:
-        raise ValueError("policy_dir must be a non-empty path")
+    if not raw_policy_dir or any(ch in raw_policy_dir for ch in ("\n", "\r", "\x00")):
+        raise ValueError("policy_dir must be a non-empty single-line path")
     policy_dir_str = str(Path(raw_policy_dir))
 
     gate_str: str | None = None
     if release_gate_path is not None and str(release_gate_path).strip():
-        gate_str = str(Path(str(release_gate_path).strip()))
+        raw_gate = str(release_gate_path).strip()
+        if any(ch in raw_gate for ch in ("\n", "\r", "\x00")):
+            raise ValueError("release_gate_path must be a valid single-line path")
+        gate_str = str(Path(raw_gate))
     elif not dry_run:
         raise ValueError("release_gate_path is required for live rebot-policy launch")
 
@@ -690,7 +728,7 @@ def render_policy_launch_spec(
         if not math.isfinite(eff_speed_scale) or not (0.1 <= eff_speed_scale <= 1.0):
             raise ValueError(f"speed_scale must be in [0.1, 1.0], got {speed_scale!r}")
 
-    armd_http_url = host_url("http", host, port)
+    armd_http_url = host_url("http", host.strip(), port)
     argv: list[str] = [
         "uv",
         "run",
@@ -705,13 +743,23 @@ def render_policy_launch_spec(
         f"onnx:{policy_dir_str}",
         "--speed-scale",
         f"{eff_speed_scale:g}",
+        "--scene",
+        scene_id,
+        "--tool",
+        tool_id,
     ]
     if camera is not None and str(camera).strip():
-        argv.extend(["--camera", str(camera).strip()])
+        cam_str = str(camera).strip()
+        if any(ch.isspace() or ord(ch) < 32 for ch in cam_str):
+            raise ValueError(f"Invalid camera {camera!r}")
+        argv.extend(["--camera", cam_str])
     if dry_run:
         argv.append("--dry-run")
         if shadow_evidence_path is not None and str(shadow_evidence_path).strip():
-            argv.extend(["--write-shadow-evidence", str(Path(str(shadow_evidence_path).strip()))])
+            raw_ev = str(shadow_evidence_path).strip()
+            if any(ch in raw_ev for ch in ("\n", "\r", "\x00")):
+                raise ValueError("shadow_evidence_path must be a valid single-line path")
+            argv.extend(["--write-shadow-evidence", str(Path(raw_ev))])
     if gate_str is not None:
         argv.extend(["--release-gate", gate_str])
 
@@ -724,19 +772,48 @@ def render_policy_launch_spec(
     script = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f"# Standalone Python >= 3.10 rebot-policy launcher for scene={profile.scene_id} robot={profile.robot}\n"
+        f"# Standalone Python >= 3.10 rebot-policy launcher for scene={scene_id} robot={robot}\n"
         "# Single-host / single-lease ownership: no Python 3.8 main.py lease is acquired alongside this runner.\n"
         f"{operator_note}"
-        f'exec {command} "$@"\n'
+        "EXTRA_ARGS=()\n"
+        "SEEN_OP=0\n"
+        "SEEN_SHADOW=0\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        '  case "$1" in\n'
+        "    --i-am-at-the-arm)\n"
+        "      if [[ $SEEN_OP -ne 0 ]]; then\n"
+        '        echo "duplicate argument: $1" >&2\n'
+        "        exit 2\n"
+        "      fi\n"
+        "      SEEN_OP=1\n"
+        '      EXTRA_ARGS+=("$1")\n'
+        "      shift\n"
+        "      ;;\n"
+        "    --shadow-evidence)\n"
+        '      if [[ $SEEN_SHADOW -ne 0 || $# -lt 2 || -z "$2" || "$2" == -* ]]; then\n'
+        '        echo "invalid or duplicate argument: $1" >&2\n'
+        "        exit 2\n"
+        "      fi\n"
+        "      SEEN_SHADOW=1\n"
+        '      EXTRA_ARGS+=("$1" "$2")\n'
+        "      shift 2\n"
+        "      ;;\n"
+        "    *)\n"
+        '      echo "disallowed argument (locked launch spec): $1" >&2\n'
+        "      exit 2\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec {command} "${{EXTRA_ARGS[@]+"${{EXTRA_ARGS[@]}}"}}"\n'
     )
     return {
         "schema_version": "rebot-policy-launch/v1",
         "python_requires": ">=3.10",
         "lease_ownership": "single_host_rebot_policy",
-        "policy_enabled": bool(profile.program.get("policy_enabled", False)),
-        "scene_id": profile.scene_id,
-        "tool_id": profile.tool_id,
-        "robot": profile.robot,
+        "policy_enabled": True,
+        "scene_id": scene_id,
+        "tool_id": tool_id,
+        "robot": robot,
         "armd_url": armd_http_url,
         "policy_dir": policy_dir_str,
         "release_gate_path": gate_str,

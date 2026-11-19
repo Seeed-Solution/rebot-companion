@@ -12,18 +12,22 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .onnx_policy import canonical_robot_id, load_onnx_manifest
+from .onnx_policy import OnnxPolicyManifest, canonical_robot_id
 
 RELEASE_GATE_SCHEMA_VERSION = "rebot-release-gate/v1"
+SHADOW_EVIDENCE_SCHEMA_VERSION = "rebot-shadow-evidence/v1"
+EMPTY_CALIBRATION_DIGEST = hashlib.sha256(b"rebot-calibration:none/v1").hexdigest()
 AUTHORIZATION_TIERS = ("supervised_first_run", "production_release")
 SUPERVISED_FIRST_RUN_MAX_SPEED_SCALE = 0.3
 MIN_SIM_EVAL_SEEDS = 10
 SUPPORTED_RUNNER_UNIT_MODES = ("rad", "so101_norm", "deg")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+_MAX_ONNX_PROTO_DEPTH = 32
 
 
 class ReleaseGateError(RuntimeError):
@@ -70,8 +74,155 @@ def _require_bool(value: Any, label: str) -> bool:
     return value
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python ONNX Protobuf External-Tensor-Data Scanner
+# ---------------------------------------------------------------------------
+
+
+def _read_varint(buf: memoryview, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ReleaseGateError("Truncated protobuf varint in ONNX model")
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift >= 70:
+            raise ReleaseGateError("Malformed protobuf varint in ONNX model")
+
+
+def _iter_pb_fields(buf: memoryview) -> Iterator[tuple[int, int, int | memoryview | None]]:
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            raise ReleaseGateError("Invalid protobuf field number 0 in ONNX model")
+        if wire_type == 0:
+            val, pos = _read_varint(buf, pos)
+            yield field_num, wire_type, val
+        elif wire_type == 1:
+            if pos + 8 > n:
+                raise ReleaseGateError("Truncated 64-bit protobuf field in ONNX model")
+            pos += 8
+            yield field_num, wire_type, None
+        elif wire_type == 2:
+            length, pos = _read_varint(buf, pos)
+            if pos + length > n:
+                raise ReleaseGateError("Truncated length-delimited protobuf field in ONNX model")
+            sub = buf[pos : pos + length]
+            pos += length
+            yield field_num, wire_type, sub
+        elif wire_type == 5:
+            if pos + 4 > n:
+                raise ReleaseGateError("Truncated 32-bit protobuf field in ONNX model")
+            pos += 4
+            yield field_num, wire_type, None
+        else:
+            raise ReleaseGateError(f"Unsupported protobuf wire type {wire_type} in ONNX model")
+
+
+def _check_tensor_proto(buf: memoryview) -> None:
+    tensor_name = ""
+    has_external_data = False
+    data_location: int | None = None
+    for field_num, wire_type, val in _iter_pb_fields(buf):
+        if field_num == 8 and wire_type == 2 and isinstance(val, memoryview):
+            try:
+                tensor_name = bytes(val).decode("utf-8", errors="replace")
+            except Exception:
+                tensor_name = "<decode-error>"
+        elif field_num == 13 and wire_type == 2:
+            has_external_data = True
+        elif field_num == 14 and wire_type == 0 and isinstance(val, int):
+            data_location = val
+    label = f" {tensor_name!r}" if tensor_name else ""
+    if data_location is not None and data_location != 0:
+        raise ReleaseGateError(
+            f"ONNX tensor{label} declares data_location={data_location} (EXTERNAL); "
+            "external tensor data is forbidden"
+        )
+    if has_external_data:
+        raise ReleaseGateError(
+            f"ONNX tensor{label} declares external_data; external tensor data is forbidden"
+        )
+
+
+def _check_sparse_tensor_proto(buf: memoryview) -> None:
+    for field_num, wire_type, val in _iter_pb_fields(buf):
+        if field_num in (1, 2) and wire_type == 2 and isinstance(val, memoryview):
+            _check_tensor_proto(val)
+
+
+def _check_attribute_proto(buf: memoryview, depth: int) -> None:
+    for field_num, wire_type, val in _iter_pb_fields(buf):
+        if wire_type != 2 or not isinstance(val, memoryview):
+            continue
+        if field_num in (5, 10):  # t, tensors
+            _check_tensor_proto(val)
+        elif field_num in (6, 11):  # g, graphs
+            _check_graph_proto(val, depth + 1)
+        elif field_num in (22, 23):  # sparse_tensor, sparse_tensors
+            _check_sparse_tensor_proto(val)
+
+
+def _check_node_proto(buf: memoryview, depth: int) -> None:
+    for field_num, wire_type, val in _iter_pb_fields(buf):
+        if field_num == 5 and wire_type == 2 and isinstance(val, memoryview):
+            _check_attribute_proto(val, depth)
+
+
+def _check_graph_proto(buf: memoryview, depth: int) -> None:
+    if depth > _MAX_ONNX_PROTO_DEPTH:
+        raise ReleaseGateError("ONNX graph nesting exceeds maximum supported depth")
+    for field_num, wire_type, val in _iter_pb_fields(buf):
+        if wire_type != 2 or not isinstance(val, memoryview):
+            continue
+        if field_num == 1:  # node
+            _check_node_proto(val, depth)
+        elif field_num == 5:  # initializer
+            _check_tensor_proto(val)
+        elif field_num == 15:  # sparse_initializer
+            _check_sparse_tensor_proto(val)
+
+
+def _check_function_proto(buf: memoryview, depth: int) -> None:
+    for field_num, wire_type, val in _iter_pb_fields(buf):
+        if wire_type != 2 or not isinstance(val, memoryview):
+            continue
+        if field_num == 7:  # node
+            _check_node_proto(val, depth)
+        elif field_num == 11:  # attribute_proto
+            _check_attribute_proto(val, depth)
+
+
+def reject_external_onnx_data(model_bytes: bytes) -> None:
+    """Fail closed if any TensorProto in an ONNX ModelProto uses external tensor storage."""
+    if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
+        raise ReleaseGateError("ONNX model bytes must be non-empty")
+    mv = memoryview(model_bytes)
+    for field_num, wire_type, val in _iter_pb_fields(mv):
+        if wire_type != 2 or not isinstance(val, memoryview):
+            continue
+        if field_num == 7:  # graph
+            _check_graph_proto(val, 0)
+        elif field_num == 25:  # functions
+            _check_function_proto(val, 0)
+
+
+# ---------------------------------------------------------------------------
+# Immutable Snapshot, Policy Digest & Calibration Digest
+# ---------------------------------------------------------------------------
+
+
 def _resolve_policy_dir_files(policy_dir: str | Path) -> tuple[Path, Path, bytes, str, Path, bytes]:
-    """Resolve and validate `policy.json` and the declared model file inside `policy_dir`."""
+    """Resolve and read `policy.json` and the declared model file inside `policy_dir` once."""
     try:
         dir_path = Path(policy_dir).expanduser().resolve()
     except OSError as exc:
@@ -119,17 +270,80 @@ def _resolve_policy_dir_files(policy_dir: str | Path) -> tuple[Path, Path, bytes
     return dir_path, policy_json_path, policy_json_bytes, model_rel_posix, model_path, model_bytes
 
 
-def compute_policy_digest(policy_dir: str | Path) -> str:
-    """Compute a deterministic SHA-256 digest over ``policy.json`` and ``model.onnx``."""
-    _, _, policy_json_bytes, model_rel_posix, _, model_bytes = _resolve_policy_dir_files(policy_dir)
+def compute_policy_digest_from_bytes(
+    policy_json_bytes: bytes,
+    model_bytes: bytes,
+    model_rel_posix: str = "model.onnx",
+) -> str:
+    """Compute a deterministic SHA-256 digest from in-memory ``policy.json`` and ONNX bytes."""
+    if not isinstance(policy_json_bytes, (bytes, bytearray)) or not policy_json_bytes:
+        raise ReleaseGateError("policy.json bytes must be non-empty")
+    if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
+        raise ReleaseGateError("ONNX model bytes must be non-empty")
+    rel = _require_non_empty_str(model_rel_posix, "model_rel_posix")
+    reject_external_onnx_data(bytes(model_bytes))
+
     h = hashlib.sha256()
-    for rel_name, content in (("policy.json", policy_json_bytes), (model_rel_posix, model_bytes)):
+    for rel_name, content in (("policy.json", bytes(policy_json_bytes)), (rel, bytes(model_bytes))):
         h.update(rel_name.encode("utf-8"))
         h.update(b"\x00")
         h.update(str(len(content)).encode("ascii"))
         h.update(b"\x00")
         h.update(content)
     return h.hexdigest()
+
+
+def load_immutable_onnx_snapshot(policy_dir: str | Path) -> tuple[Path, bytes, str, bytes, str]:
+    """Read an ONNX policy package once into memory, reject external data, and compute its digest."""
+    dir_path, _, policy_json_bytes, model_rel_posix, _, model_bytes = _resolve_policy_dir_files(policy_dir)
+    digest = compute_policy_digest_from_bytes(policy_json_bytes, model_bytes, model_rel_posix)
+    return dir_path, policy_json_bytes, model_rel_posix, model_bytes, digest
+
+
+def compute_policy_digest(policy_dir: str | Path) -> str:
+    """Compute a deterministic SHA-256 digest over ``policy.json`` and ``model.onnx``."""
+    _, _, _, _, digest = load_immutable_onnx_snapshot(policy_dir)
+    return digest
+
+
+def compute_calibration_digest(calib_path: str | Path | None = None) -> str:
+    """Return SHA-256 hex digest of ``calib_path``, or :data:`EMPTY_CALIBRATION_DIGEST` when None."""
+    if calib_path is None:
+        return EMPTY_CALIBRATION_DIGEST
+    try:
+        p = Path(calib_path).expanduser().resolve()
+    except OSError as exc:
+        raise ReleaseGateError(f"Cannot resolve calibration path {calib_path!r}: {exc}") from exc
+    if not p.is_file():
+        raise ReleaseGateError(f"Calibration file does not exist: {p}")
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        raise ReleaseGateError(f"Failed to read calibration file {p}: {exc}") from exc
+    if not data:
+        raise ReleaseGateError(f"Calibration file is empty: {p}")
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# ReleaseGate Schema & Verification
+# ---------------------------------------------------------------------------
+
+
+def _validate_real_run_record(rec: Any, expected_policy_sha256: str) -> dict[str, Any]:
+    rec_dict = _require_dict(rec, "supervised_real_run_record")
+    if not rec_dict:
+        raise ReleaseGateError("supervised_real_run_record must not be empty")
+    passed = _require_bool(rec_dict.get("passed"), "supervised_real_run_record.passed")
+    if passed is not True:
+        raise ReleaseGateError("production_release supervised_real_run_record.passed must be True")
+    rec_sha = _require_sha256_hex(rec_dict.get("policy_sha256"), "supervised_real_run_record.policy_sha256")
+    if rec_sha != expected_policy_sha256:
+        raise ReleaseGateError(
+            f"supervised_real_run_record.policy_sha256 ({rec_sha}) "
+            f"does not match gate policy_sha256 ({expected_policy_sha256})"
+        )
+    return dict(rec_dict)
 
 
 @dataclass
@@ -253,10 +467,13 @@ class ReleaseGate:
         raw_rec = raw.get("supervised_real_run_record")
         supervised_real_run_record: dict[str, Any] | None = None
         if raw_rec is not None:
-            rec_dict = _require_dict(raw_rec, "supervised_real_run_record")
-            if not rec_dict:
-                raise ReleaseGateError("supervised_real_run_record must not be empty when provided")
-            supervised_real_run_record = dict(rec_dict)
+            if authorization_tier == "production_release":
+                supervised_real_run_record = _validate_real_run_record(raw_rec, policy_sha256)
+            else:
+                rec_dict = _require_dict(raw_rec, "supervised_real_run_record")
+                if not rec_dict:
+                    raise ReleaseGateError("supervised_real_run_record must not be empty when provided")
+                supervised_real_run_record = dict(rec_dict)
         elif authorization_tier == "production_release":
             raise ReleaseGateError(
                 "authorization_tier 'production_release' requires a non-empty 'supervised_real_run_record'"
@@ -297,12 +514,91 @@ def load_release_gate(path: str | Path) -> ReleaseGate:
     return ReleaseGate.from_dict(data, source_path=gate_path)
 
 
+def _verify_shadow_evidence_file(
+    shadow_evidence_path: str | Path,
+    *,
+    expected_ev_sha: str | None,
+    expected_policy_sha256: str,
+    expected_canon_profile: str,
+    expected_fps: int,
+) -> None:
+    try:
+        ev_path = Path(shadow_evidence_path).expanduser().resolve()
+    except OSError as exc:
+        raise ReleaseGateError(f"Cannot resolve shadow evidence path {shadow_evidence_path!r}: {exc}") from exc
+    if not ev_path.is_file():
+        raise ReleaseGateError(f"Shadow evidence file does not exist: {ev_path}")
+    try:
+        ev_bytes = ev_path.read_bytes()
+    except OSError as exc:
+        raise ReleaseGateError(f"Failed to read shadow evidence {ev_path}: {exc}") from exc
+
+    if expected_ev_sha is not None:
+        actual_ev_sha = hashlib.sha256(ev_bytes).hexdigest()
+        if actual_ev_sha != expected_ev_sha:
+            raise ReleaseGateError(
+                f"Shadow evidence SHA-256 mismatch: expected {expected_ev_sha}, got {actual_ev_sha}"
+            )
+
+    try:
+        ev_data = json.loads(ev_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReleaseGateError(f"Failed to parse shadow evidence {ev_path}: {exc}") from exc
+    ev_dict = _require_dict(ev_data, "shadow_evidence")
+
+    ev_schema = _require_non_empty_str(ev_dict.get("schema_version"), "shadow_evidence.schema_version")
+    if ev_schema != SHADOW_EVIDENCE_SCHEMA_VERSION:
+        raise ReleaseGateError(
+            f"Shadow evidence schema_version {ev_schema!r} != {SHADOW_EVIDENCE_SCHEMA_VERSION!r}"
+        )
+    if _require_bool(ev_dict.get("dry_run"), "shadow_evidence.dry_run") is not True:
+        raise ReleaseGateError("Shadow evidence dry_run must be True")
+    if _require_bool(ev_dict.get("shadow_run_passed"), "shadow_evidence.shadow_run_passed") is not True:
+        raise ReleaseGateError(f"Shadow evidence {ev_path} does not report shadow_run_passed=True")
+
+    ev_policy_sha = _require_sha256_hex(ev_dict.get("policy_sha256"), "shadow_evidence.policy_sha256")
+    if ev_policy_sha != expected_policy_sha256:
+        raise ReleaseGateError(
+            f"Shadow evidence policy_sha256 {ev_policy_sha!r} does not match gate {expected_policy_sha256!r}"
+        )
+
+    ev_profile = _require_non_empty_str(ev_dict.get("profile_id"), "shadow_evidence.profile_id")
+    ev_canon_profile = canonical_robot_id(ev_profile)
+    if ev_canon_profile != expected_canon_profile:
+        raise ReleaseGateError(
+            f"Shadow evidence profile_id {ev_profile!r} ({ev_canon_profile}) "
+            f"does not match gate profile_id ({expected_canon_profile})"
+        )
+
+    ev_fps = _require_int(ev_dict.get("fps"), "shadow_evidence.fps")
+    if ev_fps != expected_fps:
+        raise ReleaseGateError(f"Shadow evidence fps ({ev_fps}) does not match gate fps ({expected_fps})")
+
+    ev_steps = _require_int(ev_dict.get("steps"), "shadow_evidence.steps")
+    if ev_steps <= 0:
+        raise ReleaseGateError(f"Shadow evidence steps must be > 0, got {ev_steps}")
+
+    ev_violations = ev_dict.get("violations")
+    if isinstance(ev_violations, list):
+        if len(ev_violations) != 0:
+            raise ReleaseGateError(f"Shadow evidence violations must be empty, got {len(ev_violations)} item(s)")
+    elif isinstance(ev_violations, int) and not isinstance(ev_violations, bool):
+        if ev_violations != 0:
+            raise ReleaseGateError(f"Shadow evidence violations must be 0, got {ev_violations}")
+    else:
+        raise ReleaseGateError(
+            f"Shadow evidence violations must be an empty list or 0, got {ev_violations!r}"
+        )
+
+
 def verify_release_gate(
     gate: ReleaseGate,
     *,
-    policy_dir: str | Path,
-    profile_id: str | None,
-    speed_scale: float,
+    policy_dir: str | Path | None = None,
+    policy_sha256: str | None = None,
+    manifest: OnnxPolicyManifest | None = None,
+    profile_id: str | None = None,
+    speed_scale: float = 0.3,
     unit_mode: str | None = None,
     action_space: str | None = None,
     fps: int | None = None,
@@ -311,31 +607,46 @@ def verify_release_gate(
     calibration_digest: str | None = None,
     shadow_evidence_path: str | Path | None = None,
 ) -> str:
-    """Fail-closed verification of a :class:`ReleaseGate` against policy artifact and runtime parameters.
+    """Fail-closed verification of a :class:`ReleaseGate` against policy snapshot and runtime bindings.
 
     Returns the verified ``policy_sha256`` digest on success; raises :class:`ReleaseGateError` on any violation.
     """
     if not isinstance(gate, ReleaseGate):
         raise ReleaseGateError(f"Expected ReleaseGate instance, got {type(gate).__name__}")
 
-    # Re-validate structure & types in case ReleaseGate was instantiated directly in Python
     validated = ReleaseGate.from_dict(asdict(gate), source_path=gate.source_path)
 
-    # 1. Verify policy artifact digest and manifest binding
-    actual_digest = compute_policy_digest(policy_dir)
+    # 1. Verify immutable policy snapshot digest and manifest binding (no post-load disk TOCTOU)
+    if policy_sha256 is not None and manifest is not None:
+        actual_digest = _require_sha256_hex(policy_sha256, "runtime policy_sha256")
+        resolved_manifest = manifest
+    else:
+        if policy_dir is None:
+            raise ReleaseGateError("Either (policy_sha256, manifest) or policy_dir is required")
+        _, policy_json_bytes, _, _, snap_digest = load_immutable_onnx_snapshot(policy_dir)
+        actual_digest = (
+            _require_sha256_hex(policy_sha256, "runtime policy_sha256")
+            if policy_sha256 is not None
+            else snap_digest
+        )
+        if manifest is not None:
+            resolved_manifest = manifest
+        else:
+            try:
+                raw_m = json.loads(policy_json_bytes.decode("utf-8"))
+                resolved_manifest = OnnxPolicyManifest.from_dict(raw_m)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                raise ReleaseGateError(f"Failed to parse ONNX policy manifest in {policy_dir}: {exc}") from exc
+
     if actual_digest != validated.policy_sha256:
         raise ReleaseGateError(
             f"Policy SHA-256 mismatch: gate binds {validated.policy_sha256}, "
-            f"but {Path(policy_dir)} computed {actual_digest}"
+            f"but runtime policy computed {actual_digest}"
         )
-
-    try:
-        manifest = load_onnx_manifest(policy_dir)
-    except (FileNotFoundError, ValueError, OSError) as exc:
-        raise ReleaseGateError(f"Failed to load ONNX policy manifest in {policy_dir}: {exc}") from exc
 
     # 2. Verify profile_id identity via canonical_robot_id
     canon_gate_profile = canonical_robot_id(validated.profile_id)
+    assert canon_gate_profile is not None
     canon_runtime_profile = canonical_robot_id(profile_id)
     if canon_runtime_profile is None:
         raise ReleaseGateError("Runtime arm schema did not report a non-empty 'profile_id'")
@@ -344,10 +655,10 @@ def verify_release_gate(
             f"Release gate profile_id {validated.profile_id!r} ({canon_gate_profile}) "
             f"does not match runtime arm profile_id {profile_id!r} ({canon_runtime_profile})"
         )
-    canon_manifest_robot = canonical_robot_id(manifest.robot)
+    canon_manifest_robot = canonical_robot_id(resolved_manifest.robot)
     if canon_manifest_robot != canon_gate_profile:
         raise ReleaseGateError(
-            f"ONNX manifest robot {manifest.robot!r} ({canon_manifest_robot}) "
+            f"ONNX manifest robot {resolved_manifest.robot!r} ({canon_manifest_robot}) "
             f"does not match release gate profile_id {validated.profile_id!r} ({canon_gate_profile})"
         )
 
@@ -374,45 +685,62 @@ def verify_release_gate(
             f"Runtime speed_scale ({runtime_speed}) exceeds release gate max_speed_scale ({rc['max_speed_scale']})"
         )
 
-    if unit_mode is not None and unit_mode != rc["unit_mode"]:
+    runtime_unit_mode = _require_non_empty_str(unit_mode, "runtime unit_mode")
+    if runtime_unit_mode != rc["unit_mode"]:
         raise ReleaseGateError(
-            f"Runtime unit_mode {unit_mode!r} does not match release gate runner_config.unit_mode {rc['unit_mode']!r}"
+            f"Runtime unit_mode {runtime_unit_mode!r} does not match "
+            f"release gate runner_config.unit_mode {rc['unit_mode']!r}"
         )
-    if manifest.has_explicit_unit_mode and manifest.unit_mode != rc["unit_mode"]:
+    if resolved_manifest.has_explicit_unit_mode and resolved_manifest.unit_mode != rc["unit_mode"]:
         raise ReleaseGateError(
-            f"ONNX manifest unit_mode {manifest.unit_mode!r} does not match "
+            f"ONNX manifest unit_mode {resolved_manifest.unit_mode!r} does not match "
             f"release gate runner_config.unit_mode {rc['unit_mode']!r}"
         )
 
-    if action_space is not None and action_space != rc["action_space"]:
+    runtime_action_space = _require_non_empty_str(action_space, "runtime action_space")
+    if runtime_action_space != rc["action_space"]:
         raise ReleaseGateError(
-            f"Runtime action_space {action_space!r} does not match "
+            f"Runtime action_space {runtime_action_space!r} does not match "
             f"release gate runner_config.action_space {rc['action_space']!r}"
         )
-    if manifest.action_space != rc["action_space"]:
+    if resolved_manifest.action_space != rc["action_space"]:
         raise ReleaseGateError(
-            f"ONNX manifest action_space {manifest.action_space!r} does not match "
+            f"ONNX manifest action_space {resolved_manifest.action_space!r} does not match "
             f"release gate runner_config.action_space {rc['action_space']!r}"
         )
 
-    if fps is not None:
-        runtime_fps = _require_int(fps, "fps")
-        if runtime_fps != rc["fps"]:
-            raise ReleaseGateError(
-                f"Runtime fps ({runtime_fps}) does not match release gate runner_config.fps ({rc['fps']})"
-            )
-
-    if scene_id is not None and scene_id != validated.scene_id:
-        raise ReleaseGateError(f"Runtime scene_id {scene_id!r} does not match release gate {validated.scene_id!r}")
-    if tool_id is not None and tool_id != validated.tool_id:
-        raise ReleaseGateError(f"Runtime tool_id {tool_id!r} does not match release gate {validated.tool_id!r}")
-    if calibration_digest is not None and calibration_digest != validated.calibration_digest:
+    runtime_fps = _require_int(fps, "runtime fps")
+    if runtime_fps != rc["fps"]:
         raise ReleaseGateError(
-            f"Runtime calibration_digest {calibration_digest!r} does not match "
+            f"Runtime fps ({runtime_fps}) does not match release gate runner_config.fps ({rc['fps']})"
+        )
+    if resolved_manifest.fps is not None and int(resolved_manifest.fps) != rc["fps"]:
+        raise ReleaseGateError(
+            f"ONNX manifest fps ({resolved_manifest.fps}) does not match "
+            f"release gate runner_config.fps ({rc['fps']})"
+        )
+
+    # 4. Mandatory scene_id, tool_id, and calibration_digest bindings
+    runtime_scene_id = _require_non_empty_str(scene_id, "runtime scene_id")
+    if runtime_scene_id != validated.scene_id:
+        raise ReleaseGateError(
+            f"Runtime scene_id {runtime_scene_id!r} does not match release gate {validated.scene_id!r}"
+        )
+
+    runtime_tool_id = _require_non_empty_str(tool_id, "runtime tool_id")
+    if runtime_tool_id != validated.tool_id:
+        raise ReleaseGateError(
+            f"Runtime tool_id {runtime_tool_id!r} does not match release gate {validated.tool_id!r}"
+        )
+
+    runtime_calib = _require_non_empty_str(calibration_digest, "runtime calibration_digest")
+    if runtime_calib != validated.calibration_digest:
+        raise ReleaseGateError(
+            f"Runtime calibration_digest {runtime_calib!r} does not match "
             f"release gate {validated.calibration_digest!r}"
         )
 
-    # 4. Verify simulation evaluation gate
+    # 5. Verify simulation evaluation gate
     sim = validated.sim_eval
     if sim["seeds_total"] < MIN_SIM_EVAL_SEEDS:
         raise ReleaseGateError(
@@ -433,7 +761,7 @@ def verify_release_gate(
     if sim["keepout_violations"] != 0:
         raise ReleaseGateError(f"sim_eval.keepout_violations must be 0, got {sim['keepout_violations']}")
 
-    # 5. Verify human/shadow prerequisites
+    # 6. Verify human/shadow prerequisites (mandatory shadow_evidence_sha256 verification when declared)
     pre = validated.prerequisites
     if pre["calibration_verified"] is not True:
         raise ReleaseGateError("prerequisites.calibration_verified must be True")
@@ -442,45 +770,30 @@ def verify_release_gate(
     if pre["shadow_run_passed"] is not True:
         raise ReleaseGateError("prerequisites.shadow_run_passed must be True")
 
-    if shadow_evidence_path is not None:
-        ev_path = Path(shadow_evidence_path).expanduser().resolve()
-        if not ev_path.is_file():
-            raise ReleaseGateError(f"Shadow evidence file does not exist: {ev_path}")
-        try:
-            ev_bytes = ev_path.read_bytes()
-            ev_data = json.loads(ev_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ReleaseGateError(f"Failed to parse shadow evidence {ev_path}: {exc}") from exc
-        if not isinstance(ev_data, dict) or ev_data.get("shadow_run_passed") is not True:
-            raise ReleaseGateError(f"Shadow evidence {ev_path} does not report shadow_run_passed=True")
-        if ev_data.get("policy_sha256") != validated.policy_sha256:
+    expected_ev_sha = pre.get("shadow_evidence_sha256")
+    if expected_ev_sha is not None:
+        if shadow_evidence_path is None:
             raise ReleaseGateError(
-                f"Shadow evidence policy_sha256 {ev_data.get('policy_sha256')!r} "
-                f"does not match gate {validated.policy_sha256!r}"
+                "Release gate declares prerequisites.shadow_evidence_sha256; --shadow-evidence <path> is required"
             )
-        expected_ev_sha = pre.get("shadow_evidence_sha256")
-        if expected_ev_sha is not None:
-            actual_ev_sha = hashlib.sha256(ev_bytes).hexdigest()
-            if actual_ev_sha != expected_ev_sha:
-                raise ReleaseGateError(
-                    f"Shadow evidence SHA-256 mismatch: expected {expected_ev_sha}, got {actual_ev_sha}"
-                )
+        _verify_shadow_evidence_file(
+            shadow_evidence_path,
+            expected_ev_sha=expected_ev_sha,
+            expected_policy_sha256=validated.policy_sha256,
+            expected_canon_profile=canon_gate_profile,
+            expected_fps=rc["fps"],
+        )
+    elif shadow_evidence_path is not None:
+        _verify_shadow_evidence_file(
+            shadow_evidence_path,
+            expected_ev_sha=None,
+            expected_policy_sha256=validated.policy_sha256,
+            expected_canon_profile=canon_gate_profile,
+            expected_fps=rc["fps"],
+        )
 
-    # 6. Verify production_release supervised real-run record
+    # 7. Verify production_release supervised real-run record
     if validated.authorization_tier == "production_release":
-        rec = validated.supervised_real_run_record
-        if not isinstance(rec, dict) or not rec:
-            raise ReleaseGateError(
-                "production_release requires a non-empty supervised_real_run_record"
-            )
-        if "passed" in rec and rec["passed"] is not True:
-            raise ReleaseGateError("production_release supervised_real_run_record.passed must be True")
-        if "policy_sha256" in rec:
-            rec_sha = _require_sha256_hex(rec["policy_sha256"], "supervised_real_run_record.policy_sha256")
-            if rec_sha != validated.policy_sha256:
-                raise ReleaseGateError(
-                    f"supervised_real_run_record.policy_sha256 ({rec_sha}) "
-                    f"does not match gate policy_sha256 ({validated.policy_sha256})"
-                )
+        _validate_real_run_record(validated.supervised_real_run_record, validated.policy_sha256)
 
     return actual_digest

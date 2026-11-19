@@ -1767,6 +1767,10 @@ def _write_gate_file(
     *,
     tier: str = "supervised_first_run",
     profile_id: str = "b601dm",
+    scene_id: str = "pcb_inspection",
+    tool_id: str = "suction",
+    calibration_digest: str | None = None,
+    fps: int = 30,
     max_speed_scale: float = 0.3,
     seeds_total: int = 10,
     seeds_passed: int = 10,
@@ -1776,20 +1780,33 @@ def _write_gate_file(
     calibration_verified: bool = True,
     power_cut_witnessed: bool = True,
     shadow_run_passed: bool = True,
+    shadow_evidence_sha256: str | None = None,
     supervised_real_run_record: dict[str, object] | None = None,
 ) -> Path:
-    from rebot_companion.release_gate import RELEASE_GATE_SCHEMA_VERSION, compute_policy_digest
+    from rebot_companion.release_gate import (
+        EMPTY_CALIBRATION_DIGEST,
+        RELEASE_GATE_SCHEMA_VERSION,
+        compute_policy_digest,
+    )
+
+    pre: dict[str, object] = {
+        "calibration_verified": calibration_verified,
+        "power_cut_witnessed": power_cut_witnessed,
+        "shadow_run_passed": shadow_run_passed,
+    }
+    if shadow_evidence_sha256 is not None:
+        pre["shadow_evidence_sha256"] = shadow_evidence_sha256
 
     payload: dict[str, object] = {
         "schema_version": RELEASE_GATE_SCHEMA_VERSION,
         "authorization_tier": tier,
         "policy_sha256": compute_policy_digest(pol_dir),
-        "scene_id": "pcb_inspection",
-        "tool_id": "suction",
+        "scene_id": scene_id,
+        "tool_id": tool_id,
         "profile_id": profile_id,
-        "calibration_digest": "calib-sha256-0001",
+        "calibration_digest": calibration_digest if calibration_digest is not None else EMPTY_CALIBRATION_DIGEST,
         "runner_config": {
-            "fps": 30,
+            "fps": fps,
             "max_speed_scale": max_speed_scale,
             "unit_mode": "rad",
             "action_space": "joint_positions",
@@ -1801,11 +1818,7 @@ def _write_gate_file(
             "collisions": collisions,
             "keepout_violations": keepout_violations,
         },
-        "prerequisites": {
-            "calibration_verified": calibration_verified,
-            "power_cut_witnessed": power_cut_witnessed,
-            "shadow_run_passed": shadow_run_passed,
-        },
+        "prerequisites": pre,
     }
     if supervised_real_run_record is not None:
         payload["supervised_real_run_record"] = supervised_real_run_record
@@ -1815,6 +1828,8 @@ def _write_gate_file(
 
 def test_p1_supervised_first_run_release_gate_allows_live_onnx_and_blocks_tampering(arm, tmp_path, monkeypatch):
     pytest.importorskip("onnxruntime")
+    from rebot_companion.onnx_policy import build_linear_onnx_bytes
+
     pol_dir = _scaffold_strict_onnx(
         tmp_path,
         name="live_pol",
@@ -1823,12 +1838,14 @@ def test_p1_supervised_first_run_release_gate_allows_live_onnx_and_blocks_tamper
     _patch_real_follower_schema(arm, monkeypatch, follower="rebot-dm", profile_id="rebot-b601dm")
     gate_path = _write_gate_file(tmp_path / "gate.json", pol_dir, tier="supervised_first_run", profile_id="b601dm")
 
-    # 1. Valid supervised_first_run gate + speed_scale <= 0.3 + --i-am-at-the-arm enters Live lifecycle
+    # 1. Valid supervised_first_run gate + speed_scale <= 0.3 + --i-am-at-the-arm + scene/tool enters Live lifecycle
     res = runner(
         arm,
         parse_policy(f"onnx:{pol_dir}"),
         operator_present=True,
         release_gate=gate_path,
+        scene_id="pcb_inspection",
+        tool_id="suction",
         speed_scale=0.3,
         ramp_seconds=0.1,
         max_steps=3,
@@ -1838,47 +1855,156 @@ def test_p1_supervised_first_run_release_gate_allows_live_onnx_and_blocks_tamper
     assert res.frames > 0 and res.parked
     assert arm.acquires != [] and arm.servo_log != []
 
+    # 1b. TOCTOU protection: load OnnxPolicy BEFORE tampering disk model.onnx;
+    #     session runs verified in-memory bytes (does NOT jump to tampered 10.0 rad), and policy_sha256 stays locked.
+    arm.acquires.clear()
+    arm.commands.clear()
+    arm.servo_log.clear()
+    arm.positions = list(HOME)
+    model_path = pol_dir / "model.onnx"
+    orig_model = model_path.read_bytes()
+    locked_pol = parse_policy(f"onnx:{pol_dir}")
+    evil_bytes = build_linear_onnx_bytes(
+        "observation.state",
+        "action",
+        np.eye(7, dtype=np.float32),
+        np.array([10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    model_path.write_bytes(evil_bytes)
+    res_toctou = runner(
+        arm,
+        locked_pol,
+        operator_present=True,
+        release_gate=gate_path,
+        scene_id="pcb_inspection",
+        tool_id="suction",
+        speed_scale=0.3,
+        ramp_seconds=0.1,
+        max_steps=2,
+        max_seconds=3.0,
+    ).run()
+    assert res_toctou.reason == "max_steps" and res_toctou.ok
+    assert all(abs(t[0] - HOME[0]) < 0.2 for _, t, _ in arm.servo_log)
+
     # Reset spy logs before negative checks
     arm.acquires.clear()
     arm.commands.clear()
     arm.servo_log.clear()
 
-    # 2. Tamper model.onnx by 1 byte -> rejected BEFORE lease
-    model_path = pol_dir / "model.onnx"
-    orig_model = model_path.read_bytes()
-    tampered = bytearray(orig_model)
-    tampered[-1] ^= 0x01
-    model_path.write_bytes(bytes(tampered))
+    # 2. Reloading after model.onnx tamper -> rejected BEFORE lease
     with pytest.raises(RunnerError, match="SHA-256 mismatch"):
         runner(
             arm,
             parse_policy(f"onnx:{pol_dir}"),
             operator_present=True,
             release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
             speed_scale=0.3,
         ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
     model_path.write_bytes(orig_model)
 
-    # 3. Wrong profile_id / collisions > 0 / seeds_total < 10 / missing power_cut_witnessed / speed_scale=0.5
+    # 3. Missing/mismatched scene_id, tool_id, calibration_digest -> rejected BEFORE lease
+    # Note: fake_armd /api/v1/sandbox/state reports active_scene="default", active_tool="default"
+    with pytest.raises(RunnerError, match="scene_id"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            tool_id="suction",
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    with pytest.raises(RunnerError, match="tool_id"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            scene_id="pcb_inspection",
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    with pytest.raises(RunnerError, match="EMPTY_CALIBRATION_DIGEST|calibration_digest"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+            calibration_digest="tampered-calib-digest",
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # Forging an arbitrary --calibration-digest without --lerobot-calib must be rejected even if gate binds that string
+    forged_digest = "b" * 64
+    forged_gate = _write_gate_file(
+        tmp_path / "forged_calib_gate.json",
+        pol_dir,
+        calibration_digest=forged_digest,
+    )
+    with pytest.raises(RunnerError, match="EMPTY_CALIBRATION_DIGEST"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=forged_gate,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+            calibration_digest=forged_digest,
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # 4. Wrong profile_id / collisions > 0 / seeds_total < 10 / missing power_cut_witnessed / speed_scale=0.5
     bad_profile_gate = _write_gate_file(tmp_path / "bad_prof.json", pol_dir, profile_id="so-arm101")
     with pytest.raises(RunnerError, match="profile_id"):
-        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_profile_gate).run()
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=bad_profile_gate,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+        ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
 
     bad_col_gate = _write_gate_file(tmp_path / "bad_col.json", pol_dir, collisions=1)
     with pytest.raises(RunnerError, match="collisions"):
-        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_col_gate).run()
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=bad_col_gate,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+        ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
 
     bad_seeds_gate = _write_gate_file(tmp_path / "bad_seeds.json", pol_dir, seeds_total=9, seeds_passed=9)
     with pytest.raises(RunnerError, match="seeds_total"):
-        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_seeds_gate).run()
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=bad_seeds_gate,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+        ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
 
     bad_pwr_gate = _write_gate_file(tmp_path / "bad_pwr.json", pol_dir, power_cut_witnessed=False)
     with pytest.raises(RunnerError, match="power_cut_witnessed"):
-        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_pwr_gate).run()
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=bad_pwr_gate,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+        ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
 
     with pytest.raises(RunnerError, match="0.3"):
@@ -1887,29 +2013,181 @@ def test_p1_supervised_first_run_release_gate_allows_live_onnx_and_blocks_tamper
             parse_policy(f"onnx:{pol_dir}"),
             operator_present=True,
             release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
             speed_scale=0.5,
         ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
 
-    # 4. With --release-gate, missing --i-am-at-the-arm is still rejected before lease
+    # 5. With --release-gate, missing --i-am-at-the-arm is still rejected before lease
     with pytest.raises(RunnerError, match="i-am-at-the-arm"):
         runner(
             arm,
             parse_policy(f"onnx:{pol_dir}"),
             operator_present=False,
             release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
             speed_scale=0.3,
         ).run()
     assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
 
 
+def test_p1_external_onnx_tensor_data_rejected_by_onnx_policy(tmp_path: Path):
+    from rebot_companion.onnx_policy import _encode_int, _encode_message, _encode_string, _make_node, _make_value_info
+
+    pol_dir = _scaffold_strict_onnx(tmp_path, name="ext_onnx_pol")
+    kv = _encode_string(1, "location") + _encode_string(2, "weights.bin")
+    t_proto = _encode_int(1, 7) + _encode_int(1, 7) + _encode_int(2, 1) + _encode_string(8, "W")
+    t_proto += _encode_message(13, kv) + _encode_int(14, 1)
+    node = _make_node("MatMul", ["observation.state", "W"], ["action"], "mm")
+    graph = (
+        _encode_message(1, node)
+        + _encode_string(2, "g")
+        + _encode_message(5, t_proto)
+        + _encode_message(11, _make_value_info("observation.state", 1, [1, 7]))
+        + _encode_message(12, _make_value_info("action", 1, [1, 7]))
+    )
+    model_bytes = (
+        _encode_int(1, 8)
+        + _encode_string(2, "test")
+        + _encode_message(7, graph)
+        + _encode_message(8, _encode_string(1, "") + _encode_int(2, 13))
+    )
+    (pol_dir / "model.onnx").write_bytes(model_bytes)
+    with pytest.raises(RunnerError, match="EXTERNAL|external"):
+        parse_policy(f"onnx:{pol_dir}")
+
+
+def test_p1_lerobot_calib_digest_bound_to_release_gate(arm, tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    from rebot_companion.release_gate import compute_calibration_digest
+
+    # Configure 6-DOF SO-ARM101 schema
+    jn6 = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+    pol_dir = _scaffold_strict_onnx(
+        tmp_path,
+        name="so101_pol",
+        robot="so-arm101",
+        action_dim=6,
+        unit_mode="rad",
+        joint_names=jn6,
+        bias=np.array([0.02, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+
+    calib_path = tmp_path / "so101_calib.json"
+    calib_data = {
+        name: {"id": idx + 1, "drive_mode": 0, "homing_offset": 0, "range_min": 0, "range_max": 4095}
+        for idx, name in enumerate(jn6)
+    }
+    calib_path.write_text(json.dumps(calib_data), encoding="utf-8")
+    calib_sha = compute_calibration_digest(calib_path)
+
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": "so-arm101"}})
+    orig_req = arm.client.request
+
+    def req_so101(method, path, **kwargs):
+        res = orig_req(method, path, **kwargs)
+        if path == "/api/v1/observation/schema":
+            data = res.json()
+            data["dof"] = 6
+            data["arm_dof"] = 5
+            data["gripper_joint"] = 5
+            data["profile_id"] = "so-arm101"
+            data["joint_names"] = jn6
+            data["limits"] = data["limits"][:6]
+            res.json = lambda: data  # noqa: E731
+        return res
+
+    monkeypatch.setattr(arm.client, "request", req_so101)
+    gate_path = _write_gate_file(
+        tmp_path / "so101_gate.json",
+        pol_dir,
+        profile_id="so-arm101",
+        calibration_digest=calib_sha,
+    )
+
+    # Without --lerobot-calib -> EMPTY_CALIBRATION_DIGEST != calib_sha -> rejected before lease
+    with pytest.raises(RunnerError, match="EMPTY_CALIBRATION_DIGEST|calibration_digest"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # With tampered calib file -> digest mismatch -> rejected before lease
+    tampered_calib = tmp_path / "tampered_calib.json"
+    tampered_calib.write_text(json.dumps({**calib_data, "note": "modified"}), encoding="utf-8")
+    with pytest.raises(RunnerError, match="EMPTY_CALIBRATION_DIGEST|calibration_digest"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+            lerobot_calib=tampered_calib,
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # Explicit --calibration-digest conflicting with --lerobot-calib -> rejected before lease
+    with pytest.raises(RunnerError, match="does not match --lerobot-calib"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            scene_id="pcb_inspection",
+            tool_id="suction",
+            lerobot_calib=calib_path,
+            calibration_digest="a" * 64,
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # Single-read TOCTOU guarantee for --lerobot-calib:
+    # Intercept units.load_lerobot_norm_bounds after PolicyRunner reads bytes and mutate calib_path on disk;
+    # the runner must still compute calibration_digest from the same byte snapshot it parsed.
+    orig_loader = pr.units.load_lerobot_norm_bounds
+    parsed_seen: list[str] = []
+
+    def spy_loader(path, schema=None):
+        parsed_seen.append(Path(path).read_text(encoding="utf-8"))
+        # Mutate the original calib_path on disk AFTER bytes were read
+        calib_path.write_text(json.dumps({**calib_data, "tampered_late": True}), encoding="utf-8")
+        return orig_loader(path, schema=schema)
+
+    monkeypatch.setattr(pr.units, "load_lerobot_norm_bounds", spy_loader)
+    r_calib = runner(
+        arm,
+        parse_policy(f"onnx:{pol_dir}"),
+        operator_present=True,
+        release_gate=gate_path,
+        scene_id="pcb_inspection",
+        tool_id="suction",
+        lerobot_calib=calib_path,
+    )
+    r_calib._read_arm()
+    assert r_calib._lerobot_calib_digest == calib_sha
+    assert len(parsed_seen) == 1
+    assert "tampered_late" not in parsed_seen[0]
+
+
 def test_p1_production_release_gate_requires_real_run_record_and_cli_works(http_armd, tmp_path, capsys, monkeypatch):
     pytest.importorskip("onnxruntime")
+    import hashlib
+
+    from rebot_companion.release_gate import SHADOW_EVIDENCE_SCHEMA_VERSION, compute_policy_digest
+
     pol_dir = _scaffold_strict_onnx(
         tmp_path,
         name="prod_pol",
         bias=np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
     )
+    pol_sha = compute_policy_digest(pol_dir)
     _patch_http_armd_real_follower_schema(http_armd, monkeypatch, follower="rebot-dm", profile_id="rebot-b601dm")
 
     # 1. production_release without supervised_real_run_record is rejected before lease
@@ -1928,6 +2206,10 @@ def test_p1_production_release_gate_requires_real_run_record_and_cli_works(http_
             f"onnx:{pol_dir}",
             "--release-gate",
             str(bad_prod),
+            "--scene",
+            "pcb_inspection",
+            "--tool",
+            "suction",
             "--speed-scale",
             "0.5",
             "--i-am-at-the-arm",
@@ -1937,14 +2219,87 @@ def test_p1_production_release_gate_requires_real_run_record_and_cli_works(http_
     assert "supervised_real_run_record" in capsys.readouterr().err
     assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
 
-    # 2. Valid production_release passes via CLI at speed_scale=0.5
+    # 2. Gate declaring shadow_evidence_sha256 rejects missing or mismatched --shadow-evidence before lease
+    ev_path = tmp_path / "shadow_ev.json"
+    ev_bytes = json.dumps(
+        {
+            "schema_version": SHADOW_EVIDENCE_SCHEMA_VERSION,
+            "run_id": "shadow-1",
+            "policy": "onnx:prod_pol",
+            "policy_sha256": pol_sha,
+            "profile_id": "rebot-b601dm",
+            "fps": 30,
+            "steps": 4,
+            "frames": 0,
+            "violations": [],
+            "shadow_run_passed": True,
+            "dry_run": True,
+        }
+    ).encode("utf-8")
+    ev_path.write_bytes(ev_bytes)
+    ev_sha = hashlib.sha256(ev_bytes).hexdigest()
+
     good_prod = _write_gate_file(
         tmp_path / "good_prod.json",
         pol_dir,
         tier="production_release",
         max_speed_scale=0.5,
-        supervised_real_run_record={"run_id": "sup-1", "operator": "qa", "passed": True},
+        shadow_evidence_sha256=ev_sha,
+        supervised_real_run_record={
+            "run_id": "sup-1",
+            "operator": "qa",
+            "passed": True,
+            "policy_sha256": pol_sha,
+        },
     )
+
+    rc_no_ev = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{pol_dir}",
+            "--release-gate",
+            str(good_prod),
+            "--scene",
+            "pcb_inspection",
+            "--tool",
+            "suction",
+            "--speed-scale",
+            "0.5",
+            "--i-am-at-the-arm",
+        ]
+    )
+    assert rc_no_ev == 1
+    assert "shadow-evidence" in capsys.readouterr().err
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+
+    bad_ev_path = tmp_path / "bad_ev.json"
+    bad_ev_path.write_bytes(ev_bytes + b" ")
+    rc_bad_ev = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{pol_dir}",
+            "--release-gate",
+            str(good_prod),
+            "--shadow-evidence",
+            str(bad_ev_path),
+            "--scene",
+            "pcb_inspection",
+            "--tool",
+            "suction",
+            "--speed-scale",
+            "0.5",
+            "--i-am-at-the-arm",
+        ]
+    )
+    assert rc_bad_ev == 1
+    assert "SHA-256 mismatch" in capsys.readouterr().err
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+
+    # 3. Valid production_release + matching --shadow-evidence passes via CLI at speed_scale=0.5
     rc_ok = main(
         [
             "--armd",
@@ -1953,6 +2308,12 @@ def test_p1_production_release_gate_requires_real_run_record_and_cli_works(http_
             f"onnx:{pol_dir}",
             "--release-gate",
             str(good_prod),
+            "--shadow-evidence",
+            str(ev_path),
+            "--scene",
+            "pcb_inspection",
+            "--tool",
+            "suction",
             "--speed-scale",
             "0.5",
             "--ramp-seconds",
@@ -1971,7 +2332,7 @@ def test_p1_production_release_gate_requires_real_run_record_and_cli_works(http_
 
 def test_p1_cli_dry_run_writes_shadow_evidence_with_zero_lease_and_servo(http_armd, tmp_path, capsys, monkeypatch):
     pytest.importorskip("onnxruntime")
-    from rebot_companion.release_gate import compute_policy_digest
+    from rebot_companion.release_gate import SHADOW_EVIDENCE_SCHEMA_VERSION, compute_policy_digest
 
     pol_dir = _scaffold_strict_onnx(tmp_path, name="shadow_pol")
     _patch_http_armd_real_follower_schema(http_armd, monkeypatch, follower="rebot-dm", profile_id="rebot-b601dm")
@@ -1993,7 +2354,7 @@ def test_p1_cli_dry_run_writes_shadow_evidence_with_zero_lease_and_servo(http_ar
     assert not ev_path.exists()
     assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
 
-    # 2. --dry-run --write-shadow-evidence writes complete receipt with 0 lease / 0 servo
+    # 2. --dry-run --write-shadow-evidence writes complete receipt with unique run_id and 0 lease / 0 servo
     rc_shadow = main(
         [
             "--armd",
@@ -2012,6 +2373,8 @@ def test_p1_cli_dry_run_writes_shadow_evidence_with_zero_lease_and_servo(http_ar
     assert rc_shadow == 0
     assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
     ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert ev["schema_version"] == SHADOW_EVIDENCE_SCHEMA_VERSION
+    assert isinstance(ev["run_id"], str) and len(ev["run_id"]) >= 16
     assert ev["policy_sha256"] == compute_policy_digest(pol_dir)
     assert ev["profile_id"] == "rebot-b601dm"
     assert ev["steps"] == 4
@@ -2019,38 +2382,102 @@ def test_p1_cli_dry_run_writes_shadow_evidence_with_zero_lease_and_servo(http_ar
     assert ev["violations"] == []
     assert ev["shadow_run_passed"] is True
 
-    # 3. Failing shadow run writes shadow_run_passed=False and non-empty violations
-    class BadOutPolicy(Policy):
-        name = "onnx:bad_out"
-        fps = 30
-
-        def select(self, obs, step, t):
-            return np.zeros(5, dtype=np.float64)
-
-    bad_ev_path = tmp_path / "evidence" / "bad_shadow.json"
-    res_bad = runner(
-        http_armd,
-        BadOutPolicy(),
-        dry_run=True,
-        max_seconds=2.0,
-        write_shadow_evidence=bad_ev_path,
-    ).run()
-    assert res_bad.reason == "bad_action"
+    # 3. Preflight/schema failure overwrites a stale passing receipt at the SAME path with shadow_run_passed=False
+    bad_swap_dir = _scaffold_strict_onnx(
+        tmp_path,
+        name="bad_swap_shadow",
+        joint_names=["joint_2", "joint_1", "joint_3", "joint_4", "joint_5", "joint_6", "joint_7"],
+    )
+    with pytest.raises(RunnerError, match="joint_names"):
+        runner(
+            http_armd,
+            parse_policy(f"onnx:{bad_swap_dir}"),
+            dry_run=True,
+            write_shadow_evidence=ev_path,
+        ).run()
     assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
-    bad_ev = json.loads(bad_ev_path.read_text(encoding="utf-8"))
-    assert bad_ev["shadow_run_passed"] is False
-    assert bad_ev["steps"] == 0
-    assert len(bad_ev["violations"]) >= 1
+    overwritten = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert overwritten["run_id"] != ev["run_id"]
+    assert overwritten["shadow_run_passed"] is False
+    assert overwritten["steps"] == 0
+    assert len(overwritten["violations"]) >= 1
+
+    # 4. Atomic publish failure (os.replace raises OSError) does NOT corrupt/truncate existing file
+    prev_bytes = ev_path.read_bytes()
+
+    def boom_replace(src, dst):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(OSError, match="simulated disk full"):
+        runner(
+            http_armd,
+            parse_policy(f"onnx:{pol_dir}"),
+            dry_run=True,
+            max_steps=2,
+            max_seconds=2.0,
+            write_shadow_evidence=ev_path,
+        ).run()
+    assert ev_path.read_bytes() == prev_bytes
+    # No stray .tmp files left behind
+    assert [p.name for p in ev_path.parent.iterdir()] == [ev_path.name]
+
+    # 5. CLI failure BEFORE _run_shadow() (e.g. missing policy dir or missing --camera) under
+    #    --dry-run --write-shadow-evidence STILL atomically overwrites stale receipt with shadow_run_passed=False
+    monkeypatch.undo()
+    # First write a fresh passing receipt
+    assert (
+        main(
+            [
+                "--armd",
+                http_armd.http_url,
+                "--policy",
+                f"onnx:{pol_dir}",
+                "--dry-run",
+                "--max-steps",
+                "2",
+                "--max-seconds",
+                "2.0",
+                "--write-shadow-evidence",
+                str(ev_path),
+            ]
+        )
+        == 0
+    )
+    passing_ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert passing_ev["shadow_run_passed"] is True
+
+    # Now fail during parse_policy (before PolicyRunner / _run_shadow is reached)
+    rc_early_fail = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{tmp_path / 'does_not_exist'}",
+            "--dry-run",
+            "--write-shadow-evidence",
+            str(ev_path),
+        ]
+    )
+    assert rc_early_fail == 1
+    early_ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert early_ev["run_id"] != passing_ev["run_id"]
+    assert early_ev["shadow_run_passed"] is False
+    assert early_ev["steps"] == 0
+    assert early_ev["dry_run"] is True
+    assert len(early_ev["violations"]) >= 1
 
 
 def test_t12_deploy_profile_policy_enabled_single_host_launch_spec(tmp_path: Path):
     import ast
+    import shutil
 
     from rebot_companion.deploy_profile import (
         DEPLOY_PROFILE_FORMAT,
         DeployProfile,
         render_main_py,
         render_policy_launch_spec,
+        validate_deploy_profile,
     )
 
     prof = DeployProfile(
@@ -2082,6 +2509,60 @@ def test_t12_deploy_profile_policy_enabled_single_host_launch_spec(tmp_path: Pat
     assert "rebot-policy" in code
     assert "single_host_rebot_policy" in code
 
+    # 1. Injection guard at rendering boundary (newline / triple-quote / shell metacharacters)
+    evil_prof = DeployProfile(
+        format=DEPLOY_PROFILE_FORMAT,
+        robot="b601dm",
+        scene_id='x\n"""\nimport os; os.system("pwn")\n"""',
+        tool_id="suction",
+        poses={"home": [0.0] * 7},
+        keepout_boxes=[],
+        program={"policy_enabled": True},
+    )
+    with pytest.raises(ValueError, match="scene_id"):
+        render_main_py(evil_prof)
+    with pytest.raises(ValueError, match="scene_id"):
+        render_policy_launch_spec(evil_prof, tmp_path / "p", tmp_path / "g.json")
+
+    # 2. policy_enabled=False must be rejected by render_policy_launch_spec
+    disabled_prof = DeployProfile(
+        format=DEPLOY_PROFILE_FORMAT,
+        robot="b601dm",
+        scene_id="level5_pcb_policy",
+        tool_id="suction",
+        poses={"home": [0.0] * 7},
+        keepout_boxes=[],
+        program={"policy_enabled": False},
+    )
+    with pytest.raises(ValueError, match="policy_enabled"):
+        render_policy_launch_spec(disabled_prof, tmp_path / "p", tmp_path / "g.json")
+
+    # String "false" for policy_enabled must be rejected instead of bool("false") == True
+    with pytest.raises(ValueError, match="policy_enabled"):
+        validate_deploy_profile(
+            {
+                "format": DEPLOY_PROFILE_FORMAT,
+                "robot": "b601dm",
+                "scene_id": "level5_pcb_policy",
+                "tool_id": "suction",
+                "poses": {"home": [0.0] * 7},
+                "program": {"policy_enabled": "false"},
+            }
+        )
+    str_false_prof = DeployProfile(
+        format=DEPLOY_PROFILE_FORMAT,
+        robot="b601dm",
+        scene_id="level5_pcb_policy",
+        tool_id="suction",
+        poses={"home": [0.0] * 7},
+        keepout_boxes=[],
+        program={"policy_enabled": "false"},
+    )
+    with pytest.raises(ValueError, match="policy_enabled"):
+        render_policy_launch_spec(str_false_prof, tmp_path / "p", tmp_path / "g.json")
+    with pytest.raises(ValueError, match="policy_enabled"):
+        render_main_py(str_false_prof)
+
     pol_dir = tmp_path / "my_policy"
     gate_path = tmp_path / "gate.json"
     spec = render_policy_launch_spec(prof, pol_dir, gate_path)
@@ -2092,6 +2573,8 @@ def test_t12_deploy_profile_policy_enabled_single_host_launch_spec(tmp_path: Pat
     assert "0.3" in spec["argv"]
     assert "--release-gate" in spec["argv"]
     assert str(gate_path) in spec["argv"]
+    assert "--scene" in spec["argv"] and "level5_pcb_policy" in spec["argv"]
+    assert "--tool" in spec["argv"] and "suction" in spec["argv"]
     assert "--i-am-at-the-arm" not in spec["argv"]
     assert f"onnx:{pol_dir}" in spec["command"]
     assert "--release-gate" in spec["script"]
@@ -2100,3 +2583,42 @@ def test_t12_deploy_profile_policy_enabled_single_host_launch_spec(tmp_path: Pat
     # Live launch without release_gate_path fails closed
     with pytest.raises(ValueError, match="release_gate_path"):
         render_policy_launch_spec(prof, pol_dir, None)
+
+    # 3. Generated bash launcher rejects locked-flag overrides and allows whitelisted flags only
+    if shutil.which("bash"):
+        script_path = tmp_path / "launch.sh"
+        script_path.write_text(spec["script"], encoding="utf-8")
+        script_path.chmod(0o755)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stub_uv = bin_dir / "uv"
+        args_log = tmp_path / "uv_args.txt"
+        stub_uv.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{args_log}"\n', encoding="utf-8")
+        stub_uv.chmod(0o755)
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+        # Disallowed override flags must exit 2 before invoking uv
+        for bad_args in (
+            ["--speed-scale", "1.0"],
+            ["--policy", "evil"],
+            ["--release-gate", "/tmp/evil.json"],
+            ["--armd", "http://evil:8765"],
+            ["--i-am-at-the-arm", "--i-am-at-the-arm"],
+            ["--shadow-evidence"],
+            ["--shadow-evidence", "--speed-scale"],
+        ):
+            proc = subprocess.run(["bash", str(script_path), *bad_args], capture_output=True, text=True, env=env)
+            assert proc.returncode == 2, f"expected exit 2 for {bad_args}, got {proc.returncode}: {proc.stderr}"
+            assert not args_log.exists()
+
+        # Allowed whitelist flags pass cleanly to uv
+        proc_ok = subprocess.run(
+            ["bash", str(script_path), "--i-am-at-the-arm", "--shadow-evidence", str(tmp_path / "ev.json")],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        recorded = args_log.read_text(encoding="utf-8").splitlines()
+        assert "--i-am-at-the-arm" in recorded
+        assert "--shadow-evidence" in recorded
