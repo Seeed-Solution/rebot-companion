@@ -78,6 +78,12 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the guard / set `"low"`, `"medium"`, `"high"`; read the configuration; capability `collision_guard` |
 | `guard(timeout_s)`, `feed()` | release control if `feed()` is not called for `timeout_s`; call `feed()` once per loop cycle |
 | `capabilities` | dict of armd capabilities; version 6 has `poses`, `place`, `fault_codes`, `keepout` |
+| `sequences()`, `sequence(name_or_id)` | stored sequences `{id, name, description, steps, rev}`; capability `teach` (version 1, `sequences`) |
+| `save_sequence(name, steps, description=None, overwrite=False)` | steps from `rebot.teach`: `pose_step(pose, speed_scale=0.3, gripper="keep")`, `gripper_step("open"\|"close"\|"move", fraction)`, `wait_step(s)`, `replay_step(episode_id, speed=1.0, gripper=True)`; pose names are sent as `pose_id`; at most 200 steps |
+| `delete_sequence(name_or_id)` | configuration change |
+| `run_sequence(name_or_id, repeat=1, record=None, from_step=0, single_step=False, allow_stale=False)` | one armd action for the whole run; returns `SequenceResult` (`ok`, `steps` seen as `{repeat_index, step_index, step_type, phase, t_s}`, `failed_step`); `record={"dataset": ..., "task": ...}` records one episode per repeat; waits up to `2 * expected_duration_s + 5` (no 60 s cap) |
+| `with arm.record(dataset=None, task=None) as rec:` | device recording owned by this program; saved on a normal exit (`rec.episode`), discarded on an exception |
+| `episodes(dataset=None, limit=None)`, `datasets()` | recorded episodes (`id`, `dataset`, `task`, `source`, `outcome`, `duration_s`, `stale`, ...) and datasets; capability `teach` (`episodes`) |
 
 Every call blocks until armd reports the result and raises a `RebotError` subclass with `.code` and
 `.message` on failure.
@@ -122,6 +128,22 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 - Do not use `e_stop()` as part of normal program flow. Do not run two programs on one arm: only one
   client holds control at a time.
 - Do not use `force=True` in `Arm(...)`: it takes control from the web cockpit.
+- **Sequences** (capability `teach`). A sequence run is one action: a failing step, `stop()`, a
+  collision, a fault, an E-stop or a lease loss ends the whole run with that code, also during a wait
+  step; armd does not skip a refused step. Before the first real run, read the steps with
+  `sequence(name)` and keep every pose step at `speed_scale` <= 0.5 (0.3 near people, bins or the table),
+  with the user at the stop button. `save_sequence` and `delete_sequence` change what is stored on the
+  device: do them only when the user asks. `run_sequence(..., repeat=n)` is bounded (1..100).
+- **Stale data.** Poses and episodes are joint-space data; after a joint zero change armd marks them
+  stale and refuses them with `DATA_STALE`. Pass `allow_stale=True` only after the user has checked
+  the affected poses or episodes; never set it by default or to get past the error.
+- **Recording.** `arm.record()` and `run_sequence(record=...)` own the device recorder; another client
+  recording gives `RECORDER_BUSY`. Only the owner can stop a recording (`RECORDER_NOT_OWNER`).
+- **Client ids.** The cockpit shows who holds control by client id: `rebot.Arm` uses `rebot-app-<name>`
+  when `REBOT_APP_NAME` is set, else `rebot-<pid>`; `rebot-policy` `rebot-policy-<pid>`;
+  `rebot-teleop-leader` `rebot-teleop-<pid>`; `rebot-mcp` `rebot-mcp`. The device app runner
+  (`rebot-app-run` in rebot-armd) does not export `REBOT_APP_NAME` yet; until it does, programs run
+  by it show as `rebot-<pid>`.
 - **Gripper calibration** (`rebot-gripper-calib`, `Arm.gripper_zero_check`, `Arm.set_gripper_calibration`) moves the gripper
   and writes armd's stored calibration. Run it only when the user asks and is at the arm; never store without the user's
   confirmation.
@@ -150,13 +172,23 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 | `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE` | another client (the cockpit) holds or took control | ask the user to release control in the cockpit |
 | `GuardTimeout` | the script stopped calling `feed()` and control was released | fix the loop, restart the script |
 | `CONNECTION` | armd not reachable | check `REBOT_HOST` and that armd is running |
+| `SEQUENCE_NOT_FOUND` | no sequence with that name or id | `sequences()`; create it in the cockpit or with `save_sequence` when the user asks |
+| `SEQUENCE_REF_MISSING` | a step references a pose or episode that does not exist (`raw["step"]`) | teach the pose / record the episode, or fix the step |
+| `SEQUENCE_CONFLICT` | the sequence changed since it was read (`rev`) | read it again with `sequence(name)`, then save |
+| `IN_USE` | a pose or episode is referenced by a sequence (`raw["sequences"]`) | remove the step from those sequences first |
+| `DATA_STALE` | a pose or episode was taught before the joint zero changed | the user checks it in the cockpit; then `allow_stale=True` or teach it again |
+| `CALIBRATION_CHANGED`, `PLAN_STALE` | calibration, workspace or arm state changed during a sequence run | stop; check the arm with the user, then start the run again |
+| `RECORDER_BUSY` | another client is recording (`raw["owner"]`) | ask the user to stop that recording |
+| `RECORDER_NOT_OWNER` | this client did not start the recording | stop it from the client that started it |
+| `IMPORT_INVALID` | armd refused an imported episode (`raw["reason"]`: joint names/order, units, limits, length, joint zero) | fix the dataset (`rebot-dataset push --units`, joint names) |
 
 ## MCP tools for interactive work
 
 `rebot-mcp` exposes `get_state`, `snapshot`, `snapshot_annotated`, `detect`, `move_to`,
 `move_relative`, `gripper`, `home`, `park`, `stop`, `e_stop`, `enable`, `take_control`,
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`, `set_keepout`,
-`recover`, `collision_guard_status`, `set_collision_guard` and `describe_safety`. `get_state.collision` shows a collision
+`recover`, `collision_guard_status`, `set_collision_guard`, `describe_safety`, `list_sequences`,
+`run_sequence` and `list_episodes`. `get_state.collision` shows a collision
 stop in progress. Use them to find positions and test steps; put the final behaviour in a script so
 it runs without the assistant. Tools needing a newer armd return `UNSUPPORTED`.
 
@@ -186,6 +218,28 @@ do not add them to `pyproject.toml`.
   `onnxruntime-web`. On SO-ARM101, `rebot-onnx-policy/v1` packages require `"unit_mode"` in
   `policy.json` (while browser WASM defaults missing `unit_mode` to `"rad"`), or explicit
   `--action-units`/`--state-units` with `--override-unit-mode`.
+
+## Teach workflow: poses -> sequences -> run / record -> export
+
+Needs armd capability `teach` (version 1). Contract: poses, sequences and episodes reference each other
+by stable ids; names are for display.
+
+1. **Poses.** Teach them as above (`save_pose`, cockpit). Each pose has an `id` (`poses()`).
+2. **Sequences.** Build steps with `rebot.teach` and store them when the user asks:
+   `arm.save_sequence("pick_demo", [pose_step("scan", 0.3), gripper_step("open"), wait_step(1.0),
+   pose_step("bin_a", 0.3)])`. Replay steps (`replay_step(episode_id)`) play back a recorded episode.
+3. **Run.** `arm.run_sequence("pick_demo")` (first runs at `speed_scale` <= 0.5, user at the arm);
+   `from_step` / `single_step=True` test one step. On failure `ActionFailed.result.failed_step` names the step.
+4. **Record.** `with arm.record(dataset="pick", task="pick the cup"):` around scripted motions, or
+   `arm.run_sequence(..., repeat=10, record={"dataset": "pick", "task": "pick the cup"})` (one episode per
+   repeat; an aborted repeat is discarded). The device stores measured samples (no video).
+5. **Export / push** (PC, `--extra record`, no lerobot needed):
+   `rebot-dataset export --host 192.168.42.1 --dataset pick --out ./pick_v1 --fps 30` writes a LeRobot v3.0
+   dataset (state/action, rad, linear resampling; a sample gap > 2 frames splits the episode, `--on-gap refuse`
+   stops) with `meta/rebot.json` provenance (episode ids, joint zero, profile, armd version).
+   `rebot-dataset push --host 192.168.42.1 --dataset-dir ./pick_v1 --episodes 0,2` converts a PC dataset's
+   episodes to rad in armd joint order (`info.json` `unit_mode`: `rad`, `deg`, `so101_norm`) and imports them;
+   armd validates them (`IMPORT_INVALID`). `--dry-run` checks without sending.
 
 ## Simulation & WASM Sandbox (`rebot-scene` / `/api/v1/sandbox/*`)
 

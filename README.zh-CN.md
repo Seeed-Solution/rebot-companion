@@ -55,6 +55,7 @@
 - [夹爪标定](#夹爪标定)
 - [相机内参](#相机内参)
 - [录制 LeRobot 数据集](#录制-lerobot-数据集)
+- [示教：序列与设备端录制](#示教序列与设备端录制)
 - [运行学习策略](#运行学习策略)
 - [示例](#示例)
 - [安全](#安全)
@@ -242,6 +243,7 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `set_collision_guard(enabled=None, sensitivity=None)`、`collision_guard()` | 开关碰撞保护、设置 `"low"`/`"medium"`/`"high"`、读取配置（能力 `collision_guard`） |
 | `recover(max_attempts=1)` | 清除 armd 标记为可恢复的故障，然后上力矩 |
 | `guard(timeout_s)`、`feed()` | 主循环不再调用 `feed()` 时释放控制权 |
+| `sequences()`、`save_sequence(name, steps)`、`run_sequence(name, repeat=1, record=None)`、`record(dataset, task)`、`episodes(dataset)` | 序列、设备端录制与轨迹（能力 `teach`；见[示教](#示教序列与设备端录制)） |
 
 起点：`examples/templates/sort_by_label.py`（YOLO 检测、抓取、按标签放入对应料框）和
 `examples/templates/demo_wave.py`（依次访问三个示教位姿）。用 AI 助手构建程序时见
@@ -289,6 +291,7 @@ rebot-companion/
 │   ├── client.py               # rebot-armd 客户端（REST 读取 + WebSocket 租约会话 + 动作）
 │   ├── detection.py            # 经 armd 检测代理获取检测结果
 │   ├── errors.py               # RebotError 及其子类
+│   ├── teach.py                # 序列步骤辅助函数、SequenceResult、Recording（能力 teach）
 │   ├── _ws.py                  # 最小 RFC 6455 WebSocket 客户端
 │   └── _http.py                # 基于 urllib 的 JSON 请求
 ├── rebot_companion/            # SDK（numpy / scipy）
@@ -296,6 +299,7 @@ rebot-companion/
 │   ├── camera_client.py        # reCamera rebot-vision / aruco-detector 客户端（触发 / 最新结果）
 │   ├── snapshot.py             # 从 H.264 流截取 JPEG 快照 + 检测框叠加
 │   ├── lerobot_recorder.py     # LeRobot v3.0 数据集录制（rebot-record）
+│   ├── dataset_cli.py          # 设备轨迹 <-> LeRobot v3.0 导出 / 推送（rebot-dataset）
 │   ├── policy_runner.py        # LeRobot / 脚本策略 -> armd servo 流（rebot-policy）
 │   ├── mcp_server.py           # stdio MCP 服务器（rebot-mcp）
 │   ├── kinematics.py           # B601-DM FK（完整 URDF 链）与平面 FK/IK（Web 驾驶舱移植）
@@ -471,6 +475,9 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`；不需要租约。`get_state.collision` 显示进行中的碰撞停止。能力 `collision_guard` |
 | `describe_safety` | — | 停止方式、故障（含 `recoverable`）、速度和关节限位、时序、`hardware.physical_estop`，以及一行 `summary`；不需要租约。能力 `safety_describe` |
 | `set_collision_guard` | `enabled`、`sensitivity`（`low`/`medium`/`high`） | 开关碰撞保护和/或设置灵敏度。会修改设备配置。能力 `collision_guard` |
+| `list_sequences` | — | `{count, sequences[{id, name, description, steps, rev, max_speed_scale}]}`；不需要租约。能力 `teach` |
+| `run_sequence` | `sequence`（名称或 id）、`repeat`（1..100）、`from_step`、`single_step`、`allow_stale`（false）、`record_dataset`、`record_task`、`timeout_s` | 动作结果 + `steps_seen`；失败时错误中带 `failed_step`。能力 `teach` |
+| `list_episodes` | `dataset`、`limit`（50，1..500） | `{count, episodes[{id, dataset, task, source, outcome, duration_s, frames, stale, ...}]}`；不需要租约。能力 `teach` |
 | `clear_fault` | — | 清除 EStop 或 Fault；仅在 `--allow-clear-fault` 时列出 |
 | `take_control` | `force`（仅在 `--allow-preempt` 时） | 获取空闲租约；带 `--allow-preempt` 时，`force=true` 从 Web 驾驶舱抢占控制 |
 | `release_control` | — | 释放租约；机械臂带力矩时，armd 看门狗会将其收纳 |
@@ -511,7 +518,8 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 `LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
 `WORKSPACE_VIOLATION`、`IK_UNREACHABLE`、`IK_BRANCH_FLIP`、`MOTION_BUSY`、`MOTION_TIMEOUT`
 （已发送 stop）、`TRACKING_STALL`、`STOPPED`、`SUPERSEDED`、`BUSY`、`CAMERA_UNAVAILABLE`、
-`SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`。
+`SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
+`DATA_STALE`、`CALIBRATION_CHANGED`、`PLAN_STALE`、`IN_USE`、`RECORDER_BUSY`、`RECORDER_NOT_OWNER`。
 
 快照等待相机流上的下一个 IDR 帧（默认超时 6 s），用 PyAV 解码；没有 PyAV 时用 `ffmpeg`。
 检测框坐标按图像归一化；只有检测器输入与视频流宽高比相同时才正确（未在设备上验证）。
@@ -711,6 +719,72 @@ ARMD_DETECTOR_URL=http://127.0.0.1:8090 cargo run --bin armd -- --follower sim \
 ```
 
 `/userdata` 不存在时把 `ARMD_POSES`、`ARMD_KEEPOUT`、`ARMD_GRASP_SETUP` 设为可写路径。然后用 `--armd 127.0.0.1 --camera 127.0.0.1` 录制。仿真相机默认 15 fps（`rebot-sim --fps`，1..30）；录制器为 30 fps 时每隔一行重复一帧相机画面。在 spark 上运行（Linux aarch64，2026-11-11，rebot-armd b3ff997）：`--no-prompt` 录制一段 3 s 的 episode，得到 91 行、1280x720 的 `observation.images.recamera` 视频，迟到 tick 0 次，相机帧重复 45 次。rebot-armd 的 `sim/mujoco/tests/test_camera.py` 也用 rebot-companion 的 `snapshot` 解码器解码该视频流。
+
+---
+
+## 示教：序列与设备端录制
+
+需要 armd 提供能力 `teach`（version 1）。设备上保存三类关节空间数据，彼此用稳定 id 引用（名称只用于显示）：
+
+| 对象 | 内容 | 设备上的存储 |
+|---|---|---|
+| 点位（Pose） | 一个命名的关节构型 | `poses.json`（新增 `id`） |
+| 序列（Sequence） | 有序步骤：`pose`、`gripper`、`wait`、`replay`（最多 200 步） | `sequences.json` |
+| 轨迹（Episode） | 实测关节采样，带 armd 单调时钟时间戳，每次录制一个文件 | `episodes/<id>.parquet` + `<id>.json` 附属文件 |
+
+被序列引用的点位或轨迹不能删除（`IN_USE`）。关节零点改变后，armd 把已示教的点位和已录制的轨迹标记为过期，
+运行时拒绝（`DATA_STALE`），除非传入 `allow_stale`。
+
+```python
+from rebot import Arm
+from rebot.teach import gripper_step, pose_step, wait_step
+
+with Arm() as arm:
+    arm.save_sequence("pick_demo", [
+        pose_step("scan", speed_scale=0.3),   # 保存时点位名称换成 pose_id
+        gripper_step("open"),
+        wait_step(1.0),
+        pose_step("bin_a", speed_scale=0.3),
+    ])
+    res = arm.run_sequence("pick_demo", repeat=3, record={"dataset": "pick", "task": "pick the cup"})
+    print(res.steps)                          # [{repeat_index, step_index, step_type, phase, t_s}, ...]
+
+    with arm.record(dataset="pick", task="wave") as rec:   # 正常退出时保存，异常时丢弃
+        arm.move_to_pose("wave_1", speed_scale=0.3)
+    print(rec.episode_id, len(arm.episodes(dataset="pick")))
+```
+
+`run_sequence` 是一个 armd 动作（kind `sequence`）：任一步骤失败、停止、碰撞、故障、急停或租约丢失都会结束整次运行，
+等待步骤中也一样。它抛出 `ActionFailed`，`result.failed_step` 给出出错的步骤。SDK 最长等待
+`2 * expected_duration_s + 5`（armd 给出的上限），不受单个动作 60 s 上限限制。带 `record` 时由这次运行持有录制器，
+每次重复保存一条轨迹；中止的那次重复的轨迹被丢弃。`arm.record()` 由本程序持有录制器；已有其他录制时返回 `RECORDER_BUSY`。
+
+`rebot-dataset`（需要 `record` extra，不需要 lerobot）在设备与 PC 之间传送轨迹：
+
+```bash
+# 设备数据集 -> LeRobot v3.0 数据集（state/action，rad）
+uv run rebot-dataset export --host 192.168.42.1 --dataset pick --out ./pick_v1 --fps 30
+# PC 上的 LeRobot 数据集 -> 设备轨迹（可回放，可作为 replay 步骤）
+uv run rebot-dataset push --host 192.168.42.1 --dataset-dir ./pick_v1 --episodes 0,2 [--dry-run]
+```
+
+- `export` 在实测采样之间线性插值，把每条轨迹重采样到 `--fps`。采样间隔超过 2 个帧周期时把轨迹拆成多段
+  （`--on-gap refuse` 则停止导出）；不足 2 帧的段被丢弃并列在 `skipped` 中。outcome 为 `aborted` 的轨迹默认跳过
+  （`--include-aborted` 导出）。写入器与 `rebot-record` 相同。`meta/rebot.json` 按输出 episode 记录：设备轨迹 id、
+  分段、关节零点偏置与版本、profile id、armd 版本、来源、任务、过期标记。
+- `push` 读取 `meta/info.json` 的 `unit_mode`（`rad`、`deg`、`so101_norm`；`--units` 可覆盖）和录制时的
+  `normalization_bounds`，换算成 rad，把特征名与 armd 的 `joint_names` 对应（同名不同序时重新排列；其他名称需要
+  `--assume-armd-order`），在本地检查软限位，再 POST `/api/v1/episodes/import`（multipart：`parquet` + `sidecar`）。
+  armd 再次校验，不通过时返回 `IMPORT_INVALID` 和 `reason`。导出时记录的关节零点会一并发送。
+
+已验证（`tests/test_teach_sdk.py`、`tests/test_dataset_cli.py`，实现了 teach 协议的 fake armd）：每个 SDK 调用、
+步骤顺序与进度、等待中停止、租约丢失、`DATA_STALE`、每次重复一条轨迹、中止重复的丢弃、导出往返、间隔拆分/拒绝、
+push 的单位换算与关节重排。导出的数据集可用 lerobot 0.6.1 和 0.7.0 的 `LeRobotDataset` 加载（设置
+`REBOT_LEROBOT_PYTHON` 时运行）。尚未在支持 teach 的真实 armd 上运行。
+
+租约 client id（驾驶舱显示持有者）：`rebot.Arm` 在设置了 `REBOT_APP_NAME` 时为 `rebot-app-<name>`，否则
+`rebot-<pid>`；`rebot-policy` 为 `rebot-policy-<pid>`；`rebot-teleop-leader` 为 `rebot-teleop-<pid>`；`rebot-mcp` 为
+`rebot-mcp`（`--client-id`）。
 
 ---
 
