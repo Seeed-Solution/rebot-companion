@@ -37,10 +37,17 @@ High-level actions follow the contract in rebot-armd
 * Scripted knobs: ``action_duration``, ``action_failure = (code, message)`` (fails at half the
   path), ``action_reject = (status, code)`` (rejects the command), ``gripper_contact`` (jaw angle
   where an object stops a close, None = empty), ``actions_supported = False`` (pre-action armd).
+* Teach v1 (``teach = True``, ``_scratch/teach/CONTRACT.md``): pose ids, sequences (save / delete /
+  ``run_sequence`` as one parent action with step progress), recorder ownership (``record/start|stop``),
+  episodes (REST list / sidecar / parquet data, import, update, delete, ``IN_USE``), datasets.
+  Knobs: ``sequence_fail = (step_index, code)``, ``stale_ids`` (pose / episode ids that are stale),
+  ``wait_scale`` (wait steps take ``s * wait_scale``).
 """
 
 from __future__ import annotations
 
+import io
+import itertools
 import json
 import pathlib
 import threading
@@ -52,6 +59,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
 
 from rebot import Arm
+from rebot._http import HttpResponse
 from rebot.client import ArmdClient
 
 DOF = 7
@@ -138,6 +146,22 @@ class FakeArmd:
         self.collision_next_actions = 0  # trip halfway through each of the next N actions (resume after 0.2 s)
         self.trigger_bodies: list = []
         self.ack_delays: dict[str, float] = {}  # command path -> seconds the ack is held (persisted commands)
+        # teach v1
+        self.teach = False
+        self.sequences: dict[str, dict] = {}
+        self.episodes: dict[str, dict] = {}  # id -> sidecar
+        self.episode_data: dict[str, bytes] = {}  # id -> parquet bytes
+        self.recorder: dict | None = None  # {recording_id, owner, dataset, task, source, started}
+        self.seq_run: dict | None = None
+        self.sequence_fail: tuple[int, str] | None = None
+        self.stale_ids: set[str] = set()
+        self.wait_scale = 0.05
+        self.sequence_expected: float | None = None  # overrides the ack's expected_duration_s
+        self.imports: list[tuple[bytes, dict]] = []
+        self.joint_zero = {"offsets_rad": [0.0] * DOF, "rev": 3}
+        self._ids = itertools.count(1)
+        self._cur_client: str | None = None
+        self._cur_conn: int | None = None
         self._stop = threading.Event()
         self._next_conn = 1
 
@@ -237,6 +261,8 @@ class FakeArmd:
             caps.update(speed_cap=False, residual_torques=True, tick_stats=False)
         if self.grasp_tasks_cap:
             caps["grasp_tasks"] = True
+        if self.teach:
+            caps["teach"] = {"version": 1, "episodes": True, "sequences": True}
         return caps
 
     def trigger_fault(self, reason: str) -> None:
@@ -292,6 +318,7 @@ class FakeArmd:
                     self.positions = [
                         p + max(-step, min(step, t - p)) for p, t in zip(self.positions, self.servo_target)
                     ]
+            self.tick_sequence(now)
             self.reconcile_action()
             text = json.dumps(self.observation())
         for conn_id in list(self.conns):
@@ -334,6 +361,8 @@ class FakeArmd:
     def reconcile_action(self) -> None:
         """armd §2.3: one place that ends a running action whose trajectory is gone."""
         if not self.action_running() or self.traj_action_id == self.action["id"] and self.traj is not None:
+            return
+        if self.seq_run is not None and self.seq_run["aid"] == self.action["id"]:
             return
         if self.state == "EStop":
             self.finish_action("failed", "ESTOP_ACTIVE", "EStop")
@@ -406,6 +435,10 @@ class FakeArmd:
                 return 400, "INVALID_COMMAND"
             if body.get("pose") is not None and body["pose"] not in self.poses:
                 return 404, "POSE_NOT_FOUND"
+        elif kind == "run_sequence":
+            if not self.teach:
+                return 400, "INVALID_COMMAND"
+            return self.start_sequence(body)
         elif kind == "grasp":
             if not isinstance(body.get("label"), str) or len(body.get("box_norm") or []) != 4:
                 return 400, "INVALID_COMMAND"
@@ -452,6 +485,10 @@ class FakeArmd:
         self.traj = None
         self.servo_target = None
         self.pending_unload = False
+        if self.seq_run is not None:  # a stop, fault, e-stop or lease change ends the whole run
+            if self.seq_run.get("record") and self.recorder and self.recorder["owner"] == "sequence":
+                self.recorder = None  # the aborted repeat's episode is discarded
+            self.seq_run = None
 
     def run_ticker(self) -> None:
         while not self._stop.wait(TICK):
@@ -516,6 +553,8 @@ class FakeArmd:
         finally:
             with self.lock:
                 self.conns.pop(conn, None)
+                if self.recorder is not None and self.recorder.get("conn") == conn:
+                    self.recorder = None  # armd discards it 5 s after the owner disconnects
                 if local_gen and self.lease and self.lease["conn"] == conn and self.lease["generation"] == local_gen:
                     self.lease = None
                     self.stop_motion()
@@ -655,6 +694,7 @@ class FakeArmd:
             path = msg.get("path", "")
             self.commands.append(path)
             self.ack_extra = {}
+            self._cur_client, self._cur_conn = label, conn
             err = self.execute(path, msg.get("body") or {})
             if err is None:
                 return (
@@ -681,6 +721,7 @@ class FakeArmd:
                     "error": err[1],
                     "message": err[1],
                     "epoch_id": self.epoch,
+                    **{k: v for k, v in self.ack_extra.items() if k in ("sequences", "step", "owner")},
                 },
                 local_gen,
                 label,
@@ -809,12 +850,25 @@ class FakeArmd:
             if not isinstance(name, str) or not name:
                 return 400, "INVALID_COMMAND"
             if path.endswith("delete"):
-                return None if self.poses.pop(name, None) else (404, "POSE_NOT_FOUND")
+                pose = self.poses.get(name)
+                if pose is None:
+                    return 404, "POSE_NOT_FOUND"
+                users = self.users_of("pose_id", pose.get("id"))
+                if users:
+                    self.ack_extra = {"sequences": users}
+                    return 409, "IN_USE"
+                del self.poses[name]
+                return None
             positions = list(body.get("positions") or self.positions)
             if len(positions) != DOF:
                 return 400, "INVALID_COMMAND"
-            self.poses[name] = {"name": name, "positions": positions, "tcp": None, "saved_at_ms": 1}
+            pose = {"name": name, "positions": positions, "tcp": None, "saved_at_ms": 1}
+            if self.teach:
+                pose["id"] = (self.poses.get(name) or {}).get("id") or self.new_id()
+            self.poses[name] = pose
             return None
+        if self.teach and path.startswith(("/api/v1/sequences/", "/api/v1/record/", "/api/v1/episodes/")):
+            return self.execute_teach(path, body)
         if path == "/api/v1/workspace/keepout":
             boxes = body.get("boxes")
             if not self.devplat or not isinstance(boxes, list) or len(boxes) > 16:
@@ -828,6 +882,312 @@ class FakeArmd:
                 self.state = "Armed"
             return None
         return 400, "INVALID_COMMAND"
+
+    # ---- teach v1 ------------------------------------------------------------
+    def new_id(self) -> str:
+        return f"01J{next(self._ids):023d}"  # 26 Crockford base32 characters, like a ULID
+
+    def users_of(self, field: str, ref: str | None) -> list[str]:
+        return [sid for sid, sq in self.sequences.items() if any(st.get(field) == ref for st in sq["steps"])]
+
+    def add_episode(self, frames: int = 50, dataset: str = "default", task: str = "", source: str = "sdk",
+                    dt: float = 0.02, **extra) -> dict:
+        """Store an episode: ``frames`` samples ``dt`` apart, J1 ramping 0 -> 0.2 rad."""
+        eid = self.new_id()
+        ts = [100.0 + i * dt for i in range(frames)]
+        states = [q(0.2 * i / max(1, frames - 1)) for i in range(frames)]
+        side = {
+            "id": eid,
+            "dataset": dataset,
+            "task": task,
+            "source": source,
+            "outcome": "ok",
+            "recorded_at": "2026-11-19T10:00:00Z",
+            "duration_s": round(ts[-1] - ts[0], 6),
+            "frames": frames,
+            "joint_names": [f"joint_{i + 1}" for i in range(DOF)],
+            "units": "rad",
+            "joint_zero": dict(self.joint_zero),
+            "profile_id": "b601dm",
+            "armd_version": "1.5.0-test",
+            "fps_nominal": round(1.0 / dt),
+            **extra,
+        }
+        self.episodes[eid] = side
+        self.episode_data[eid] = episode_parquet(ts, states, states)
+        return side
+
+    def public_episode(self, eid: str) -> dict:
+        return {**self.episodes[eid], "stale": eid in self.stale_ids}
+
+    def execute_teach(self, path: str, body: dict):
+        if path == "/api/v1/sequences/save":
+            name = body.get("name")
+            steps = body.get("steps")
+            if not isinstance(name, str) or not name or not isinstance(steps, list) or not 0 < len(steps) <= 200:
+                return 400, "INVALID_COMMAND"
+            pose_ids = {p.get("id") for p in self.poses.values()}
+            for i, st in enumerate(steps):
+                missing = (st.get("type") == "pose" and st.get("pose_id") not in pose_ids) or (
+                    st.get("type") == "replay" and st.get("episode_id") not in self.episodes
+                )
+                if missing:
+                    self.ack_extra = {"step": i}
+                    return 422, "SEQUENCE_REF_MISSING"
+                if st.get("type") == "pose" and not 0.1 <= float(st.get("speed_scale", 1.0)) <= 1.0:
+                    return 400, "INVALID_COMMAND"
+            sid = body.get("id")
+            if sid is not None and sid not in self.sequences:
+                return 404, "SEQUENCE_NOT_FOUND"
+            if any(sq["name"] == name and k != sid for k, sq in self.sequences.items()):
+                return 409, "NAME_TAKEN"
+            old = self.sequences.get(sid) if sid else None
+            if old is not None and body.get("rev") is not None and body["rev"] != old["rev"]:
+                return 409, "SEQUENCE_CONFLICT"
+            sid = sid or self.new_id()
+            seq = {
+                "id": sid,
+                "name": name,
+                "description": body.get("description", ""),
+                "steps": [dict(st) for st in steps],
+                "created_at": (old or {}).get("created_at", "2026-11-19T10:00:00Z"),
+                "updated_at": "2026-11-19T10:00:01Z",
+                "rev": (old["rev"] + 1) if old else 1,
+            }
+            self.sequences[sid] = seq
+            self.ack_extra = {"sequence": json.loads(json.dumps(seq))}
+            return None
+        if path == "/api/v1/sequences/delete":
+            return None if self.sequences.pop(body.get("id"), None) else (404, "SEQUENCE_NOT_FOUND")
+        if path == "/api/v1/record/start":
+            if self.recorder is not None:
+                self.ack_extra = {"owner": self.recorder["owner"]}
+                return 409, "RECORDER_BUSY"
+            self.recorder = {
+                "recording_id": self.new_id(),
+                "owner": self._cur_client,
+                "dataset": body.get("dataset") or "default",
+                "task": body.get("task") or "",
+                "source": body.get("source") or "sdk",
+                "conn": self._cur_conn,
+            }
+            self.ack_extra = {"recording_id": self.recorder["recording_id"], "owner": self._cur_client}
+            return None
+        if path == "/api/v1/record/stop":
+            rec = self.recorder
+            if rec is None:
+                return 409, "NOT_RECORDING"
+            if rec["owner"] != self._cur_client:
+                return 403, "RECORDER_NOT_OWNER"
+            self.recorder = None
+            if body.get("save"):
+                side = self.add_episode(dataset=rec["dataset"], task=rec["task"], source=rec["source"])
+                if body.get("outcome"):
+                    side["outcome"] = body["outcome"]
+                self.ack_extra = {"episode": dict(side)}
+            else:
+                self.ack_extra = {"discarded": True}
+            return None
+        if path == "/api/v1/episodes/update":
+            side = self.episodes.get(body.get("id"))
+            if side is None:
+                return 404, "EPISODE_NOT_FOUND"
+            for k in ("task", "dataset"):
+                if body.get(k) is not None:
+                    side[k] = body[k]
+            return None
+        if path == "/api/v1/episodes/delete":
+            eid = body.get("id")
+            if eid not in self.episodes:
+                return 404, "EPISODE_NOT_FOUND"
+            users = self.users_of("episode_id", eid)
+            if users:
+                self.ack_extra = {"sequences": users}
+                return 409, "IN_USE"
+            del self.episodes[eid]
+            self.episode_data.pop(eid, None)
+            return None
+        return 400, "INVALID_COMMAND"
+
+    def step_duration(self, st: dict) -> float:
+        if st["type"] == "wait":
+            return float(st["s"]) * self.wait_scale
+        if st["type"] == "replay":
+            return 0.1
+        return self.action_duration
+
+    def start_sequence(self, body: dict):
+        seq = self.sequences.get(body.get("id"))
+        if seq is None:
+            return 404, "SEQUENCE_NOT_FOUND"
+        repeat = body.get("repeat", 1)
+        if not isinstance(repeat, int) or not 1 <= repeat <= 100:
+            return 400, "INVALID_COMMAND"
+        steps = seq["steps"]
+        first = int(body.get("from_step") or 0)
+        if not 0 <= first < len(steps):
+            return 400, "INVALID_COMMAND"
+        idx = [first] if body.get("single_step") else list(range(first, len(steps)))
+        if not body.get("allow_stale"):
+            for i in idx:
+                ref = steps[i].get("pose_id") or steps[i].get("episode_id")
+                if ref in self.stale_ids:
+                    self.ack_extra = {"step": i}
+                    return 409, "DATA_STALE"
+        record = body.get("record")
+        if record and self.recorder is not None:
+            return 409, "RECORDER_BUSY"
+        if self.action_running():
+            self.finish_action("cancelled", "SUPERSEDED", "replaced by a new motion")
+        if self.action is not None:
+            self.prev_action, self.prev_action_at = dict(self.action), time.monotonic()
+        aid = self.next_action_id
+        self.next_action_id += 1
+        plan = [(r, i, steps[i]) for r in range(repeat) for i in idx]
+        # pin pose targets at start: an edit during the run does not change it
+        pinned = {p["id"]: list(p["positions"]) for p in self.poses.values() if p.get("id")}
+        self.action = {
+            "id": aid,
+            "kind": "sequence",
+            "tag": body.get("tag"),
+            "state": "running",
+            "code": None,
+            "message": None,
+            "progress": 0.0,
+            "started_at": time.monotonic(),
+            "finished_at": None,
+            "holding": None,
+            "gripper_gap_rad": None,
+            "settled": None,
+            "phase": None,
+            "step_index": None,
+            "step_type": None,
+            "repeat_index": 0,
+            "repeats": repeat,
+        }
+        self.action_gen = self.lease["generation"] if self.lease else None
+        self.traj_action_id = None
+        self.seq_run = {"aid": aid, "plan": plan, "k": -1, "until": 0.0, "record": record, "pinned": pinned,
+                        "sequence_id": seq["id"]}
+        self.state = "Moving"
+        self.last_heartbeat = time.monotonic()
+        expected = sum(self.step_duration(st) for _, _, st in plan) + 0.5
+        if self.sequence_expected is not None:
+            expected = self.sequence_expected / 2
+        self.ack_extra = {"action_id": aid, "expected_duration_s": round(expected * 2, 3)}
+        return None
+
+    def tick_sequence(self, now: float) -> None:
+        run = self.seq_run
+        if run is None or not self.action_running() or self.action["id"] != run["aid"]:
+            return
+        if run["k"] >= 0 and (self.traj is not None or now < run["until"]):
+            return
+        prev_rep = run["plan"][run["k"]][0] if run["k"] >= 0 else None
+        run["k"] += 1
+        k = run["k"]
+        done = k >= len(run["plan"])
+        rep_now = None if done else run["plan"][k][0]
+        if run["record"] and prev_rep is not None and prev_rep != rep_now and self.recorder:
+            self.recorder = None  # repeat finished: save its episode
+            rec = run["record"]
+            self.add_episode(dataset=rec.get("dataset", "default"), task=rec.get("task") or "", source="sequence",
+                             sequence_id=run["sequence_id"], repeat_index=prev_rep)
+        if done:
+            self.seq_run = None
+            if self.state == "Moving":
+                self.state = "Armed"
+            self.finish_action("done", settled=True)
+            return
+        r, i, st = run["plan"][k]
+        if run["record"] and self.recorder is None:
+            self.recorder = {"recording_id": self.new_id(), "owner": "sequence"}
+        self.action.update(step_index=i, step_type=st["type"], repeat_index=r, phase="run",
+                           progress=round(k / len(run["plan"]), 3))
+        if self.sequence_fail is not None and self.sequence_fail[0] == i:
+            self.seq_run = None
+            if run["record"] and self.recorder and self.recorder["owner"] == "sequence":
+                self.recorder = None
+            self.state = "Armed"
+            self.finish_action("failed", self.sequence_fail[1], f"step {i} failed")
+            return
+        target = list(self.positions)
+        if st["type"] == "pose":
+            pos = run["pinned"][st["pose_id"]]
+            target[:6] = pos[:6]
+            if st.get("gripper") == "pose":
+                target[6] = pos[6]
+        elif st["type"] == "gripper":
+            target[6] = {"open": GRIP_OPEN, "close": GRIP_CLOSED}.get(
+                st["action"], GRIP_CLOSED + float(st.get("fraction", 0.0)) * (GRIP_OPEN - GRIP_CLOSED)
+            )
+        if st["type"] in ("pose", "gripper"):
+            self.start_traj(target, self.step_duration(st))
+            self.state = "Moving"
+        else:
+            run["until"] = now + self.step_duration(st)
+
+    def rest_teach(self, request: Request) -> Response:
+        path, method = request.url.path, request.method
+        parts = path.strip("/").split("/")  # api v1 <kind> [id] [data]
+        if method == "GET" and path == "/api/v1/sequences":
+            return Response(200, json={"sequences": list(self.sequences.values())})
+        if method == "GET" and len(parts) == 4 and parts[2] == "sequences":
+            seq = self.sequences.get(parts[3])
+            if seq is None:
+                return Response(404, json={"code": "SEQUENCE_NOT_FOUND", "message": "no such sequence"})
+            return Response(200, json=seq)
+        if method == "GET" and path == "/api/v1/episodes":
+            ds = request.url.params.get("dataset")
+            out = [self.public_episode(e) for e in sorted(self.episodes, reverse=True)]
+            out = [e for e in out if ds is None or e["dataset"] == ds]
+            if request.url.params.get("limit"):
+                out = out[: int(request.url.params["limit"])]
+            return Response(200, json={"episodes": out})
+        if method == "GET" and len(parts) in (4, 5) and parts[2] == "episodes":
+            eid = parts[3]
+            if eid not in self.episodes:
+                return Response(404, json={"code": "EPISODE_NOT_FOUND", "message": "no such episode"})
+            if len(parts) == 5 and parts[4] == "data":
+                return HttpResponse(200, self.episode_data[eid], {"Content-Type": "application/vnd.apache.parquet"})
+            return Response(200, json=self.public_episode(eid))
+        if method == "GET" and path == "/api/v1/datasets":
+            names = {"default"} | {e["dataset"] for e in self.episodes.values()}
+            out = []
+            for n in sorted(names):
+                eps = [e for e in self.episodes.values() if e["dataset"] == n]
+                out.append({"name": n, "episodes": len(eps), "duration_s": sum(e["duration_s"] for e in eps),
+                            "bytes": sum(len(self.episode_data.get(e["id"], b"")) for e in eps)})
+            return Response(200, json={"datasets": out})
+        if method == "POST" and path == "/api/v1/episodes/import":
+            files = parse_multipart(request.headers.get("content-type", ""), request.content)
+            try:
+                side = json.loads(files["sidecar"])
+                data = files["parquet"]
+            except (KeyError, ValueError):
+                return Response(400, json={"code": "IMPORT_INVALID", "reason": "parquet and sidecar parts required"})
+            names = [f"joint_{i + 1}" for i in range(DOF)]
+            reason = None
+            if side.get("units") != "rad":
+                reason = f"units must be rad, got {side.get('units')!r}"
+            elif side.get("joint_names") != names:
+                reason = "joint_names do not match the profile"
+            else:
+                import pyarrow.parquet as pq
+
+                table = pq.read_table(io.BytesIO(data))
+                for row in table.column("observation.state").to_pylist():
+                    if any(not lo <= v <= hi for v, (lo, hi) in zip(row, LIMITS)):
+                        reason = "state outside the soft limits"
+                        break
+            if reason is not None:
+                return Response(422, json={"code": "IMPORT_INVALID", "reason": reason, "message": reason})
+            eid = self.new_id()
+            self.imports.append((data, side))
+            self.episodes[eid] = {**side, "id": eid, "source": "import"}
+            self.episode_data[eid] = data
+            return Response(200, json={"id": eid})
+        return Response(404)
 
     def do_estop(self) -> None:
         self.state, self.fault = "EStop", None
@@ -861,6 +1221,9 @@ class FakeArmd:
                         ],
                     },
                 )
+            teach_path = path.startswith(("/api/v1/sequences", "/api/v1/episodes")) or path == "/api/v1/datasets"
+            if self.teach and teach_path:
+                return self.rest_teach(request)
             if method == "GET" and path == "/api/v1/poses" and self.devplat:
                 return Response(200, json={"poses": list(self.poses.values())})
             if method == "GET" and path == "/api/v1/safety/collision" and self.devplat and self.collision_cap:
@@ -903,6 +1266,35 @@ class FakeArmd:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+def episode_parquet(timestamps, states, actions) -> bytes:
+    """armd's episode file: ``timestamp`` float64, ``observation.state`` / ``action`` list<float32>."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.table(
+        {
+            "timestamp": pa.array(timestamps, pa.float64()),
+            "observation.state": pa.array(states, pa.list_(pa.float32())),
+            "action": pa.array(actions, pa.list_(pa.float32())),
+        }
+    )
+    buf = io.BytesIO()
+    pq.write_table(table, buf)
+    return buf.getvalue()
+
+
+def parse_multipart(content_type: str, body: bytes) -> dict[str, bytes]:
+    boundary = content_type.split("boundary=", 1)[1].strip().encode()
+    out: dict[str, bytes] = {}
+    for part in body.split(b"--" + boundary):
+        if b"\r\n\r\n" not in part:
+            continue
+        head, content = part.split(b"\r\n\r\n", 1)
+        name = head.split(b'name="', 1)[1].split(b'"', 1)[0].decode()
+        out[name] = content[:-2] if content.endswith(b"\r\n") else content
+    return out
 
 
 def open_arm(armd, **kw) -> Arm:

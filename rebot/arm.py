@@ -20,11 +20,13 @@ Every method blocks until armd reports the result and raises a :class:`rebot.Reb
 from __future__ import annotations
 
 import atexit
+import contextlib
 import os
+import re
 import signal
 import threading
 import time
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple, Union
 
 from ._http import host_url
 from ._log import _log
@@ -39,6 +41,7 @@ from .errors import (
     RebotError,
     UnsupportedError,
 )
+from .teach import Recording, SequenceResult, check_steps
 
 DEFAULT_PORT = 8765
 DEFAULT_OBS_HZ = 10
@@ -70,6 +73,9 @@ def _collision_message(exc: ActionFailed) -> str:
     if isinstance(nm, (int, float)):
         what += f" ({nm:.1f} N·m)"
     return f"{what}; the arm stopped and resumes by itself when the contact is gone"
+
+
+_ULID = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
 
 def _base_url(host: Optional[str], port: Optional[int]) -> str:
@@ -115,6 +121,7 @@ class Arm:
         self._busy_until: dict = {}  # call token -> monotonic deadline of its guard exemption
         self._busy_ids = iter(range(1, 1 << 62))
         self._busy_lock = threading.Lock()
+        self._busy_tls = threading.local()  # token of the call running on this thread
         self._guard_timeout: Optional[float] = None
         self._last_feed = time.monotonic()
         self._guard_tripped = False
@@ -282,6 +289,8 @@ class Arm:
         with self._busy_lock:
             token = next(self._busy_ids)
             self._busy_until[token] = time.monotonic() + exempt
+        outer = getattr(self._busy_tls, "token", None)
+        self._busy_tls.token = token
         try:
             return fn()
         except RebotError:
@@ -289,9 +298,19 @@ class Arm:
                 raise GuardTimeout(_GUARD_TRIPPED) from None
             raise
         finally:
+            self._busy_tls.token = outer
             with self._busy_lock:
                 self._busy_until.pop(token, None)
             self._last_feed = time.monotonic()
+
+    def _extend_busy(self, budget: float) -> None:
+        """Give the call running on this thread ``budget`` seconds (plus the margin) from now."""
+        token = getattr(self._busy_tls, "token", None)
+        if token is None:
+            return
+        with self._busy_lock:
+            if token in self._busy_until:
+                self._busy_until[token] = time.monotonic() + float(budget) + GUARD_BUSY_MARGIN_S
 
     # ---- state ---------------------------------------------------------------
 
@@ -661,6 +680,173 @@ class Arm:
         return self._motion(
             lambda: self.session.move_to_pose(name, speed_scale=speed_scale, timeout=timeout, tag=tag), f"pose '{name}'", timeout
         )
+
+    # ---- teach v1: sequences, recording, episodes (capability ``teach``) -----
+
+    def sequences(self) -> List[dict]:
+        """Saved sequences: ``[{"id", "name", "description", "steps", "rev", ...}]``."""
+        return self._run(lambda: self.client.get_sequences(self.schema))
+
+    def sequence(self, name_or_id: str) -> dict:
+        """One sequence by id or name (``SEQUENCE_NOT_FOUND`` when neither matches)."""
+        return self._run(lambda: self._find_sequence(name_or_id))
+
+    def _find_sequence(self, name_or_id: str) -> dict:
+        key = str(name_or_id)
+        if _ULID.match(key):
+            try:
+                return self.client.get_sequence(key, self.schema)
+            except ArmCommandRejected as exc:
+                if exc.status != 404 and exc.code not in ("SEQUENCE_NOT_FOUND", "NOT_FOUND"):
+                    raise
+        found = [s for s in self.client.get_sequences(self.schema) if s.get("id") == key or s.get("name") == key]
+        if not found:
+            raise ArmCommandRejected(
+                {"code": "SEQUENCE_NOT_FOUND", "status": 404, "message": f"no sequence named or with id '{key}'"}
+            )
+        return dict(found[0])
+
+    def save_sequence(
+        self,
+        name: str,
+        steps: Sequence[dict],
+        description: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> dict:
+        """Store a sequence under ``name`` and return it (with its ``id`` and ``rev``).
+
+        ``steps``: see :mod:`rebot.teach` (``pose_step``, ``gripper_step``, ``wait_step``, ``replay_step``).
+        Pose steps given by pose name are sent with the pose's ``pose_id``. ``overwrite=True`` replaces an
+        existing sequence with that name (its revision is checked: ``SEQUENCE_CONFLICT`` if it changed
+        meanwhile); without it an existing name raises ``ValueError``. This changes what is stored on the device.
+        """
+        out = [dict(st) for st in steps]
+        check_steps(out)
+
+        def go() -> dict:
+            self.client.require_teach("sequences", "Saving sequences", self.schema)
+            if any(st.get("type") == "pose" and "pose_id" not in st for st in out):
+                ids = {p.get("name"): p.get("id") for p in self.client.get_poses()}
+                for i, st in enumerate(out):
+                    if st.get("type") == "pose" and "pose_id" not in st:
+                        name_ = st.pop("pose", None)
+                        if not ids.get(name_):
+                            raise ArmCommandRejected(
+                                {"code": "POSE_NOT_FOUND", "status": 404, "message": f"step {i}: no pose '{name_}'"}
+                            )
+                        st["pose_id"] = ids[name_]
+            existing = [s for s in self.client.get_sequences(self.schema) if s.get("name") == name]
+            sid = rev = None
+            if existing:
+                if not overwrite:
+                    raise ValueError(f"a sequence named '{name}' exists; pass overwrite=True to replace it")
+                sid, rev = existing[0].get("id"), existing[0].get("rev")
+            return self.session.save_sequence(name, out, description=description, sequence_id=sid, rev=rev)
+
+        return self._run(go)
+
+    def delete_sequence(self, name_or_id: str) -> None:
+        """Delete a sequence (by id or name). This changes what is stored on the device."""
+        self._run(lambda: self.session.delete_sequence(self._find_sequence(name_or_id)["id"]))
+
+    def run_sequence(
+        self,
+        name_or_id: str,
+        repeat: int = 1,
+        record: Optional[dict] = None,
+        from_step: int = 0,
+        single_step: bool = False,
+        allow_stale: bool = False,
+        timeout: Optional[float] = None,
+        tag: Optional[str] = None,
+    ) -> SequenceResult:
+        """Run a saved sequence as one armd action and return a :class:`rebot.teach.SequenceResult`.
+
+        ``repeat``: 1..100 runs. ``record={"dataset": "default", "task": "..."}`` records one episode per
+        repeat (an aborted repeat's episode is discarded). ``from_step`` starts at that step index;
+        ``single_step`` runs only that step. ``allow_stale=True`` runs poses / episodes taught before a joint
+        zero change (armd refuses them with ``DATA_STALE`` otherwise; only after the user checked them).
+        Blocks until the run ends; the default timeout follows armd's ``expected_duration_s``. Any failing
+        step ends the run: :class:`ActionFailed` (``.result`` holds the progress) or
+        :class:`ArmCommandRejected` before it starts (``IN_USE``, ``DATA_STALE``, ``RECORDER_BUSY``, ...).
+        """
+        if not 1 <= int(repeat) <= 100:
+            raise ValueError("repeat must be within 1..100")
+        seq = self._run(lambda: self._find_sequence(name_or_id))
+        result = SequenceResult(seq, int(repeat))
+        t0 = time.monotonic()
+
+        def on_ack(ack: dict, wait_s: float) -> None:
+            result.expected_duration_s = ack.get("expected_duration_s")
+            self._extend_busy(wait_s)
+
+        def go() -> Any:
+            return self.session.run_sequence(
+                seq["id"],
+                repeat=repeat,
+                record=record,
+                from_step=from_step,
+                single_step=single_step,
+                allow_stale=allow_stale,
+                tag=tag,
+                timeout=timeout,
+                on_progress=lambda a: result._progress(a, time.monotonic()),
+                on_ack=on_ack,
+            )
+
+        try:
+            res = self._motion(go, f"sequence '{seq.get('name')}'", timeout)
+        except ActionFailed as exc:
+            result.code, result.message = exc.code, exc.message
+            result.duration_s = time.monotonic() - t0
+            if exc.status is not None:
+                result._progress(exc.status, time.monotonic())
+            exc.result = result  # type: ignore[attr-defined]
+            raise
+        result.ok = True
+        result.duration_s = time.monotonic() - t0
+        if res.action is not None:
+            result._progress(res.action, time.monotonic())
+        return result
+
+    @contextlib.contextmanager
+    def record(self, dataset: Optional[str] = None, task: Optional[str] = None) -> Iterator[Recording]:
+        """Record an episode on the device while the block runs: saved on a normal exit, discarded on an exception.
+
+        ::
+
+            with arm.record(dataset="default", task="wave") as rec:
+                arm.move_to_pose("wave_1", speed_scale=0.3)
+            print(rec.episode_id)
+
+        This program owns the recording (``RECORDER_BUSY`` while another one runs). armd discards it 5 s after
+        this program disconnects.
+        """
+        ack = self._run(lambda: self.session.record_start(dataset=dataset, task=task, source="sdk"))
+        rec = Recording(ack, dataset, task)
+        try:
+            yield rec
+        except BaseException:
+            try:
+                self._run(lambda: self.session.record_stop(save=False))
+            except Exception as exc:  # never mask the program's own exception
+                _log.warning("record: discard failed: %s", exc)
+            rec.discarded = True
+            raise
+        reply = self._run(lambda: self.session.record_stop(save=True))
+        episode = reply.get("episode")
+        if isinstance(episode, dict):
+            rec.episode = episode
+        else:
+            rec.discarded = bool(reply.get("discarded"))
+
+    def episodes(self, dataset: Optional[str] = None, limit: Optional[int] = None) -> List[dict]:
+        """Recorded episodes (newest first): ``[{"id", "dataset", "task", "source", "duration_s", "stale", ...}]``."""
+        return self._run(lambda: self.client.get_episodes(dataset=dataset, limit=limit, schema=self.schema))
+
+    def datasets(self) -> List[dict]:
+        """Datasets on the device: ``[{"name", "episodes", "duration_s", "bytes"}]``."""
+        return self._run(lambda: self.client.get_datasets(self.schema))
 
     # ---- vision --------------------------------------------------------------
 

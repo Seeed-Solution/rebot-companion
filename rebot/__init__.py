@@ -34,6 +34,7 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
+from .teach import Recording, SequenceResult
 
 __all__ = [
     "Arm",
@@ -65,4 +66,6 @@ __all__ = [
     "UnloadFailed",
     "DetectorUnavailable",
     "GuardTimeout",
+    "SequenceResult",
+    "Recording",
 ]
