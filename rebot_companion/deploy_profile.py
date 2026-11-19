@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+import shlex
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -242,6 +243,48 @@ def render_main_py(profile: DeployProfile) -> str:
     via_point_z = float(profile.program.get("via_point_z", 0.11))
     ng_sorting = bool(profile.program.get("ng_sorting", False))
     policy_enabled = bool(profile.program.get("policy_enabled", False))
+
+    if policy_enabled:
+        handoff_code = f'''#!/usr/bin/env python3
+"""Auto-generated reBot companion handoff script for {profile.scene_id} (policy_enabled=True).
+
+Single-host / single-lease ownership:
+- Closed-loop policy execution is handed over to the standalone Python >= 3.10
+  `rebot-policy` host process (see `render_policy_launch_spec(...)`).
+- This Python 3.8 script intentionally does NOT open a control lease and does NOT
+  spawn a nested `rebot-policy` subprocess, avoiding dual-lease conflicts and Python 3.8/3.10
+  runtime mismatches.
+"""
+
+import os
+import sys
+
+SCENE_ID = {profile.scene_id!r}
+TOOL_ID = {profile.tool_id!r}
+
+CONFIG = {{
+    "host": os.environ.get("REBOT_HOST", "127.0.0.1"),
+    "speed_scale": {speed_scale!r},
+    "policy_enabled": True,
+    "lease_ownership": "single_host_rebot_policy",
+}}
+
+
+def main() -> int:
+    print(
+        "[rebot-companion] policy_enabled=True for scene "
+        + SCENE_ID
+        + ": actuator lease and closed-loop execution are owned by the standalone "
+        + "Python >= 3.10 rebot-policy host (launch via render_policy_launch_spec)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+        ast.parse(handoff_code, filename="main.py", mode="exec", feature_version=(3, 8))
+        return handoff_code
 
     scene_id_lower = str(profile.scene_id or "").lower()
     tool_id_lower = str(profile.tool_id or "").lower()
@@ -607,6 +650,103 @@ if __name__ == "__main__":
 
     ast.parse(code, filename="main.py", mode="exec", feature_version=(3, 8))
     return code
+
+
+def render_policy_launch_spec(
+    profile: DeployProfile,
+    policy_dir: str | Path,
+    release_gate_path: str | Path | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    camera: str | None = None,
+    speed_scale: float | None = None,
+    dry_run: bool = False,
+    shadow_evidence_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a standalone Python >= 3.10 ``rebot-policy`` launch configuration/script.
+
+    Guarantees single-host / single-lease ownership: ``main.py`` does not acquire a lease
+    when ``policy_enabled=True``, and the standalone ``rebot-policy`` process holds the
+    sole control lease with ``--speed-scale 0.3`` (by default) and ``--release-gate``.
+    """
+    raw_policy_dir = str(policy_dir or "").strip()
+    if not raw_policy_dir:
+        raise ValueError("policy_dir must be a non-empty path")
+    policy_dir_str = str(Path(raw_policy_dir))
+
+    gate_str: str | None = None
+    if release_gate_path is not None and str(release_gate_path).strip():
+        gate_str = str(Path(str(release_gate_path).strip()))
+    elif not dry_run:
+        raise ValueError("release_gate_path is required for live rebot-policy launch")
+
+    if speed_scale is None:
+        eff_speed_scale = min(float(profile.motion.get("speed_scale", 0.3)), 0.3)
+    else:
+        if isinstance(speed_scale, bool) or not isinstance(speed_scale, (int, float)):
+            raise ValueError(f"speed_scale must be a finite number in [0.1, 1.0], got {speed_scale!r}")
+        eff_speed_scale = float(speed_scale)
+        if not math.isfinite(eff_speed_scale) or not (0.1 <= eff_speed_scale <= 1.0):
+            raise ValueError(f"speed_scale must be in [0.1, 1.0], got {speed_scale!r}")
+
+    armd_http_url = host_url("http", host, port)
+    argv: list[str] = [
+        "uv",
+        "run",
+        "--python",
+        "3.10",
+        "--extra",
+        "onnx",
+        "rebot-policy",
+        "--armd",
+        armd_http_url,
+        "--policy",
+        f"onnx:{policy_dir_str}",
+        "--speed-scale",
+        f"{eff_speed_scale:g}",
+    ]
+    if camera is not None and str(camera).strip():
+        argv.extend(["--camera", str(camera).strip()])
+    if dry_run:
+        argv.append("--dry-run")
+        if shadow_evidence_path is not None and str(shadow_evidence_path).strip():
+            argv.extend(["--write-shadow-evidence", str(Path(str(shadow_evidence_path).strip()))])
+    if gate_str is not None:
+        argv.extend(["--release-gate", gate_str])
+
+    command = shlex.join(argv)
+    operator_note = (
+        "# Live hardware requires explicit operator confirmation: pass --i-am-at-the-arm when at the arm.\n"
+        if not dry_run
+        else "# Shadow dry-run mode: 0 lease, 0 torque, 0 servo.\n"
+    )
+    script = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"# Standalone Python >= 3.10 rebot-policy launcher for scene={profile.scene_id} robot={profile.robot}\n"
+        "# Single-host / single-lease ownership: no Python 3.8 main.py lease is acquired alongside this runner.\n"
+        f"{operator_note}"
+        f'exec {command} "$@"\n'
+    )
+    return {
+        "schema_version": "rebot-policy-launch/v1",
+        "python_requires": ">=3.10",
+        "lease_ownership": "single_host_rebot_policy",
+        "policy_enabled": bool(profile.program.get("policy_enabled", False)),
+        "scene_id": profile.scene_id,
+        "tool_id": profile.tool_id,
+        "robot": profile.robot,
+        "armd_url": armd_http_url,
+        "policy_dir": policy_dir_str,
+        "release_gate_path": gate_str,
+        "speed_scale": eff_speed_scale,
+        "dry_run": bool(dry_run),
+        "requires_operator_confirmation": not bool(dry_run),
+        "argv": argv,
+        "command": command,
+        "script": script,
+    }
 
 
 def _opt_revision(payload: Any) -> int | None:

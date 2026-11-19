@@ -85,10 +85,18 @@ from . import units
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
 from .onnx_policy import (
     OnnxPolicyManifest,
+    canonical_robot_id,
     validate_execution_contract,
     validate_image_spec,
     validate_normalization_stats,
     validate_policy_dir,
+)
+from .release_gate import (
+    ReleaseGate,
+    ReleaseGateError,
+    compute_policy_digest,
+    load_release_gate,
+    verify_release_gate,
 )
 
 log = logging.getLogger("rebot_companion.policy_runner")
@@ -437,7 +445,9 @@ class OnnxPolicy(Policy):
 
         model_path = p / manifest.model_file
         self.session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        self.policy_dir = p.resolve()
         self.manifest = manifest
+        self.action_space = manifest.action_space
         self.name = f"onnx:{manifest.name}"
         self.source = f"local directory {p.resolve()}"
         self.fps = manifest.fps
@@ -1138,6 +1148,8 @@ class PolicyRunner:
         override_unit_mode: bool = False,
         lerobot_calib: str | Path | None = None,
         io_sender: Any = None,
+        release_gate: str | Path | ReleaseGate | None = None,
+        write_shadow_evidence: str | Path | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -1155,6 +1167,10 @@ class PolicyRunner:
             raise ValueError(f"max_steps must be a whole number >= 1, got {max_steps!r}")
         self.max_steps = max_steps
         self.dry_run = bool(dry_run)
+        if write_shadow_evidence is not None and not self.dry_run:
+            raise RunnerError("--write-shadow-evidence can only be used with --dry-run")
+        self.release_gate = release_gate
+        self.write_shadow_evidence = Path(write_shadow_evidence) if write_shadow_evidence is not None else None
         self.max_start_gap_rad = _positive("max_start_gap_rad", max_start_gap_rad)
         self.ramp_seconds = _non_negative("ramp_seconds", ramp_seconds)
         self.speed_scale = _bounded_float("speed_scale", speed_scale, 0.1, 1.0, lo_inclusive=True)
@@ -1361,12 +1377,23 @@ class PolicyRunner:
         self.result.follower = follower
         if not self.dry_run and follower not in SIM_FOLLOWERS:
             if self._is_learned_policy():
-                raise RunnerError(
-                    f"armd follower is {follower or 'unknown'} (not mock/sim): live execution of learned policy "
-                    f"{self.policy.name!r} on real hardware is blocked pending the P1 release gate, "
-                    "even when --i-am-at-the-arm is set. Use --dry-run (shadow mode) to evaluate without actuation."
-                )
-            if not self.operator_present:
+                if self.release_gate is None:
+                    raise RunnerError(
+                        f"armd follower is {follower or 'unknown'} (not mock/sim): live execution of learned policy "
+                        f"{self.policy.name!r} on real hardware is blocked pending the P1 release gate, "
+                        "even when --i-am-at-the-arm is set. Use --dry-run (shadow mode) to evaluate without actuation."
+                    )
+                if not isinstance(self.policy, OnnxPolicy):
+                    raise RunnerError(
+                        f"armd follower is {follower or 'unknown'} (not mock/sim): --release-gate only supports "
+                        f"OnnxPolicy (rebot-onnx-policy/v1), got {type(self.policy).__name__}."
+                    )
+                if not self.operator_present:
+                    raise RunnerError(
+                        f"armd follower is {follower or 'unknown'} (not mock/sim): live execution with --release-gate "
+                        "still requires --i-am-at-the-arm."
+                    )
+            elif not self.operator_present:
                 raise RunnerError(
                     f"armd follower is {follower or 'unknown'} (not mock/sim): the policy would move a real arm. "
                     "Stand at the arm with a way to cut power and pass --i-am-at-the-arm."
@@ -1609,6 +1636,43 @@ class PolicyRunner:
                     "normalizing using armd schema joint limits (rebot-record convention). "
                     "If running an external LeRobot policy, pass --lerobot-calib <calib.json> to align motor ranges."
                 )
+
+        if self.release_gate is not None and not self.dry_run:
+            if not isinstance(self.policy, OnnxPolicy):
+                raise RunnerError(
+                    f"--release-gate only supports OnnxPolicy (rebot-onnx-policy/v1), got {type(self.policy).__name__}"
+                )
+            policy_dir = getattr(self.policy, "policy_dir", None)
+            if policy_dir is None:
+                raise RunnerError("OnnxPolicy is missing policy_dir; cannot verify release gate")
+            if self.action_units != self.state_units:
+                raise RunnerError(
+                    f"action_units ({self.action_units!r}) and state_units ({self.state_units!r}) "
+                    "must match under --release-gate"
+                )
+            try:
+                gate = (
+                    self.release_gate
+                    if isinstance(self.release_gate, ReleaseGate)
+                    else load_release_gate(self.release_gate)
+                )
+                verified_digest = verify_release_gate(
+                    gate,
+                    policy_dir=policy_dir,
+                    profile_id=schema.profile_id,
+                    speed_scale=self.speed_scale,
+                    unit_mode=self.action_units,
+                    action_space=manifest.action_space if isinstance(manifest, OnnxPolicyManifest) else None,
+                    fps=self.fps,
+                )
+            except ReleaseGateError as exc:
+                raise RunnerError(str(exc)) from exc
+            log.info(
+                "Release gate verified (tier=%s, profile=%s, policy_sha256=%s)",
+                gate.authorization_tier,
+                gate.profile_id,
+                verified_digest[:12],
+            )
 
     def _unit_bounds(self) -> tuple[Any, Any, Any]:
         """``(limits, closed_rad, open_rad)`` for unit conversion: LeRobot calib, else recorded, else schema."""
@@ -2175,7 +2239,60 @@ class PolicyRunner:
                 self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
                 self._log_file.close()
                 self._log_file = None
+            if self.write_shadow_evidence is not None:
+                self._write_shadow_evidence_file()
         return self.result
+
+    def _build_shadow_evidence(self) -> dict[str, Any]:
+        policy_dir = getattr(self.policy, "policy_dir", None)
+        policy_sha256: str | None = None
+        if policy_dir is not None:
+            policy_sha256 = compute_policy_digest(policy_dir)
+        violations: list[dict[str, Any]] = []
+        if not self.result.ok:
+            violations.append(
+                {
+                    "type": self.result.reason or "unknown",
+                    "detail": self.result.detail,
+                }
+            )
+        if self.result.steps <= 0:
+            violations.append({"type": "no_steps_executed", "detail": "shadow run executed 0 policy steps"})
+        if self.result.limit_clipped_frames > 0:
+            violations.append(
+                {
+                    "type": "joint_limit_clipped",
+                    "count": int(self.result.limit_clipped_frames),
+                    "detail": f"{self.result.limit_clipped_frames} shadow step(s) exceeded joint limits",
+                }
+            )
+        shadow_run_passed = bool(self.result.ok and self.result.steps > 0 and not violations)
+        profile_id = self.schema.profile_id if self.schema is not None else None
+        return {
+            "schema_version": "rebot-shadow-evidence/v1",
+            "policy": self.policy.name,
+            "policy_sha256": policy_sha256,
+            "profile_id": profile_id,
+            "canonical_profile_id": canonical_robot_id(profile_id),
+            "follower": self.result.follower,
+            "fps": self.fps,
+            "steps": int(self.result.steps),
+            "frames": int(self.result.frames),
+            "reason": self.result.reason,
+            "detail": self.result.detail,
+            "violations": violations,
+            "shadow_run_passed": shadow_run_passed,
+            "dry_run": True,
+        }
+
+    def _write_shadow_evidence_file(self) -> None:
+        assert self.write_shadow_evidence is not None
+        payload = self._build_shadow_evidence()
+        self.write_shadow_evidence.parent.mkdir(parents=True, exist_ok=True)
+        self.write_shadow_evidence.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
     def _prepare_shadow(self, stream: _ObservationStream) -> None:
         obs = stream.wait_for_observation(self.connect_timeout)
@@ -2697,6 +2814,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="EMA smoothing factor in (0.0, 1.0] for policy targets after step 0 (default 1.0 = disabled)",
     )
     p.add_argument(
+        "--release-gate",
+        help="path to rebot-release-gate/v1 JSON authorizing live OnnxPolicy execution on real hardware",
+    )
+    p.add_argument(
+        "--write-shadow-evidence",
+        help="write shadow-mode verification receipt JSON to this path (requires --dry-run)",
+    )
+    p.add_argument(
         "--i-am-at-the-arm",
         action="store_true",
         help="required when armd drives a real arm (follower not mock/sim): you watch it and can cut power",
@@ -2757,6 +2882,8 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             state_units=args.state_units,
             override_unit_mode=args.override_unit_mode,
             lerobot_calib=args.lerobot_calib,
+            release_gate=args.release_gate,
+            write_shadow_evidence=args.write_shadow_evidence,
         )
         print(
             f"policy {policy.name}"
@@ -2767,7 +2894,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
         handle(signal.SIGINT, runner.handle_signal)
         handle(signal.SIGTERM, runner.handle_signal)
         result = runner.run()
-    except (RunnerError, ValueError, ImportError, RebotError, OSError) as exc:
+    except (RunnerError, ReleaseGateError, ValueError, ImportError, RebotError, OSError) as exc:
         print(f"rebot-policy: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:  # before the stream started (loading the policy, connecting)

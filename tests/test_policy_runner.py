@@ -1711,3 +1711,392 @@ def test_lease_lost_skips_cleanup_io_reset(arm):
     other["s"].close()
     assert res.reason == "lease_lost"
     assert sent_io == [{"vacuum": True}]
+
+
+# --------------------------------------------------------------------------- P1-T1.1 / T1.2 release gate & launcher
+
+
+def _patch_real_follower_schema(
+    arm,
+    monkeypatch,
+    *,
+    follower: str = "rebot-dm",
+    profile_id: str | None = "rebot-b601dm",
+) -> None:
+    monkeypatch.setattr(arm.client, "get_safety_describe", lambda: {"device": {"follower": follower}})
+    orig_req = arm.client.request
+
+    def req_with_profile(method, path, **kwargs):
+        res = orig_req(method, path, **kwargs)
+        if path == "/api/v1/observation/schema":
+            data = res.json()
+            data["profile_id"] = profile_id
+            res.json = lambda: data  # noqa: E731
+        return res
+
+    monkeypatch.setattr(arm.client, "request", req_with_profile)
+
+
+def _patch_http_armd_real_follower_schema(
+    http_armd,
+    monkeypatch,
+    *,
+    follower: str = "rebot-dm",
+    profile_id: str | None = "rebot-b601dm",
+) -> None:
+    from http_mock import Response
+
+    orig_rest = http_armd.rest
+
+    def real_follower_rest(req):
+        if req.url.path == "/api/v1/safety/describe":
+            return Response(200, json={"device": {"follower": follower}})
+        res = orig_rest(req)
+        if req.url.path == "/api/v1/observation/schema" and res.status == 200:
+            data = json.loads(res.body.decode("utf-8"))
+            data["profile_id"] = profile_id
+            return Response(200, json=data)
+        return res
+
+    monkeypatch.setattr(http_armd, "rest", real_follower_rest)
+
+
+def _write_gate_file(
+    path: Path,
+    pol_dir: Path,
+    *,
+    tier: str = "supervised_first_run",
+    profile_id: str = "b601dm",
+    max_speed_scale: float = 0.3,
+    seeds_total: int = 10,
+    seeds_passed: int = 10,
+    min_success_rate: float = 0.9,
+    collisions: int = 0,
+    keepout_violations: int = 0,
+    calibration_verified: bool = True,
+    power_cut_witnessed: bool = True,
+    shadow_run_passed: bool = True,
+    supervised_real_run_record: dict[str, object] | None = None,
+) -> Path:
+    from rebot_companion.release_gate import RELEASE_GATE_SCHEMA_VERSION, compute_policy_digest
+
+    payload: dict[str, object] = {
+        "schema_version": RELEASE_GATE_SCHEMA_VERSION,
+        "authorization_tier": tier,
+        "policy_sha256": compute_policy_digest(pol_dir),
+        "scene_id": "pcb_inspection",
+        "tool_id": "suction",
+        "profile_id": profile_id,
+        "calibration_digest": "calib-sha256-0001",
+        "runner_config": {
+            "fps": 30,
+            "max_speed_scale": max_speed_scale,
+            "unit_mode": "rad",
+            "action_space": "joint_positions",
+        },
+        "sim_eval": {
+            "seeds_total": seeds_total,
+            "seeds_passed": seeds_passed,
+            "min_success_rate": min_success_rate,
+            "collisions": collisions,
+            "keepout_violations": keepout_violations,
+        },
+        "prerequisites": {
+            "calibration_verified": calibration_verified,
+            "power_cut_witnessed": power_cut_witnessed,
+            "shadow_run_passed": shadow_run_passed,
+        },
+    }
+    if supervised_real_run_record is not None:
+        payload["supervised_real_run_record"] = supervised_real_run_record
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_p1_supervised_first_run_release_gate_allows_live_onnx_and_blocks_tampering(arm, tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pol_dir = _scaffold_strict_onnx(
+        tmp_path,
+        name="live_pol",
+        bias=np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    _patch_real_follower_schema(arm, monkeypatch, follower="rebot-dm", profile_id="rebot-b601dm")
+    gate_path = _write_gate_file(tmp_path / "gate.json", pol_dir, tier="supervised_first_run", profile_id="b601dm")
+
+    # 1. Valid supervised_first_run gate + speed_scale <= 0.3 + --i-am-at-the-arm enters Live lifecycle
+    res = runner(
+        arm,
+        parse_policy(f"onnx:{pol_dir}"),
+        operator_present=True,
+        release_gate=gate_path,
+        speed_scale=0.3,
+        ramp_seconds=0.1,
+        max_steps=3,
+        max_seconds=3.0,
+    ).run()
+    assert res.reason == "max_steps" and res.ok
+    assert res.frames > 0 and res.parked
+    assert arm.acquires != [] and arm.servo_log != []
+
+    # Reset spy logs before negative checks
+    arm.acquires.clear()
+    arm.commands.clear()
+    arm.servo_log.clear()
+
+    # 2. Tamper model.onnx by 1 byte -> rejected BEFORE lease
+    model_path = pol_dir / "model.onnx"
+    orig_model = model_path.read_bytes()
+    tampered = bytearray(orig_model)
+    tampered[-1] ^= 0x01
+    model_path.write_bytes(bytes(tampered))
+    with pytest.raises(RunnerError, match="SHA-256 mismatch"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            speed_scale=0.3,
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+    model_path.write_bytes(orig_model)
+
+    # 3. Wrong profile_id / collisions > 0 / seeds_total < 10 / missing power_cut_witnessed / speed_scale=0.5
+    bad_profile_gate = _write_gate_file(tmp_path / "bad_prof.json", pol_dir, profile_id="so-arm101")
+    with pytest.raises(RunnerError, match="profile_id"):
+        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_profile_gate).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    bad_col_gate = _write_gate_file(tmp_path / "bad_col.json", pol_dir, collisions=1)
+    with pytest.raises(RunnerError, match="collisions"):
+        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_col_gate).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    bad_seeds_gate = _write_gate_file(tmp_path / "bad_seeds.json", pol_dir, seeds_total=9, seeds_passed=9)
+    with pytest.raises(RunnerError, match="seeds_total"):
+        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_seeds_gate).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    bad_pwr_gate = _write_gate_file(tmp_path / "bad_pwr.json", pol_dir, power_cut_witnessed=False)
+    with pytest.raises(RunnerError, match="power_cut_witnessed"):
+        runner(arm, parse_policy(f"onnx:{pol_dir}"), operator_present=True, release_gate=bad_pwr_gate).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    with pytest.raises(RunnerError, match="0.3"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=True,
+            release_gate=gate_path,
+            speed_scale=0.5,
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+    # 4. With --release-gate, missing --i-am-at-the-arm is still rejected before lease
+    with pytest.raises(RunnerError, match="i-am-at-the-arm"):
+        runner(
+            arm,
+            parse_policy(f"onnx:{pol_dir}"),
+            operator_present=False,
+            release_gate=gate_path,
+            speed_scale=0.3,
+        ).run()
+    assert arm.acquires == [] and arm.commands == [] and arm.servo_log == []
+
+
+def test_p1_production_release_gate_requires_real_run_record_and_cli_works(http_armd, tmp_path, capsys, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pol_dir = _scaffold_strict_onnx(
+        tmp_path,
+        name="prod_pol",
+        bias=np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    _patch_http_armd_real_follower_schema(http_armd, monkeypatch, follower="rebot-dm", profile_id="rebot-b601dm")
+
+    # 1. production_release without supervised_real_run_record is rejected before lease
+    bad_prod = _write_gate_file(
+        tmp_path / "bad_prod.json",
+        pol_dir,
+        tier="production_release",
+        max_speed_scale=0.5,
+        supervised_real_run_record=None,
+    )
+    rc_bad = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{pol_dir}",
+            "--release-gate",
+            str(bad_prod),
+            "--speed-scale",
+            "0.5",
+            "--i-am-at-the-arm",
+        ]
+    )
+    assert rc_bad == 1
+    assert "supervised_real_run_record" in capsys.readouterr().err
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+
+    # 2. Valid production_release passes via CLI at speed_scale=0.5
+    good_prod = _write_gate_file(
+        tmp_path / "good_prod.json",
+        pol_dir,
+        tier="production_release",
+        max_speed_scale=0.5,
+        supervised_real_run_record={"run_id": "sup-1", "operator": "qa", "passed": True},
+    )
+    rc_ok = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{pol_dir}",
+            "--release-gate",
+            str(good_prod),
+            "--speed-scale",
+            "0.5",
+            "--ramp-seconds",
+            "0.1",
+            "--max-steps",
+            "3",
+            "--max-seconds",
+            "3.0",
+            "--i-am-at-the-arm",
+        ]
+    )
+    assert rc_ok == 0
+    assert "stopped: max_steps" in capsys.readouterr().out
+    assert http_armd.acquires != [] and http_armd.servo_log != []
+
+
+def test_p1_cli_dry_run_writes_shadow_evidence_with_zero_lease_and_servo(http_armd, tmp_path, capsys, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    from rebot_companion.release_gate import compute_policy_digest
+
+    pol_dir = _scaffold_strict_onnx(tmp_path, name="shadow_pol")
+    _patch_http_armd_real_follower_schema(http_armd, monkeypatch, follower="rebot-dm", profile_id="rebot-b601dm")
+    ev_path = tmp_path / "evidence" / "shadow.json"
+
+    # 1. --write-shadow-evidence without --dry-run is rejected before lease
+    rc_live = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{pol_dir}",
+            "--write-shadow-evidence",
+            str(ev_path),
+        ]
+    )
+    assert rc_live == 1
+    assert "--dry-run" in capsys.readouterr().err
+    assert not ev_path.exists()
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+
+    # 2. --dry-run --write-shadow-evidence writes complete receipt with 0 lease / 0 servo
+    rc_shadow = main(
+        [
+            "--armd",
+            http_armd.http_url,
+            "--policy",
+            f"onnx:{pol_dir}",
+            "--dry-run",
+            "--max-steps",
+            "4",
+            "--max-seconds",
+            "5.0",
+            "--write-shadow-evidence",
+            str(ev_path),
+        ]
+    )
+    assert rc_shadow == 0
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert ev["policy_sha256"] == compute_policy_digest(pol_dir)
+    assert ev["profile_id"] == "rebot-b601dm"
+    assert ev["steps"] == 4
+    assert ev["frames"] == 0
+    assert ev["violations"] == []
+    assert ev["shadow_run_passed"] is True
+
+    # 3. Failing shadow run writes shadow_run_passed=False and non-empty violations
+    class BadOutPolicy(Policy):
+        name = "onnx:bad_out"
+        fps = 30
+
+        def select(self, obs, step, t):
+            return np.zeros(5, dtype=np.float64)
+
+    bad_ev_path = tmp_path / "evidence" / "bad_shadow.json"
+    res_bad = runner(
+        http_armd,
+        BadOutPolicy(),
+        dry_run=True,
+        max_seconds=2.0,
+        write_shadow_evidence=bad_ev_path,
+    ).run()
+    assert res_bad.reason == "bad_action"
+    assert http_armd.acquires == [] and http_armd.commands == [] and http_armd.servo_log == []
+    bad_ev = json.loads(bad_ev_path.read_text(encoding="utf-8"))
+    assert bad_ev["shadow_run_passed"] is False
+    assert bad_ev["steps"] == 0
+    assert len(bad_ev["violations"]) >= 1
+
+
+def test_t12_deploy_profile_policy_enabled_single_host_launch_spec(tmp_path: Path):
+    import ast
+
+    from rebot_companion.deploy_profile import (
+        DEPLOY_PROFILE_FORMAT,
+        DeployProfile,
+        render_main_py,
+        render_policy_launch_spec,
+    )
+
+    prof = DeployProfile(
+        format=DEPLOY_PROFILE_FORMAT,
+        robot="b601dm",
+        scene_id="level5_pcb_policy",
+        tool_id="suction",
+        poses={"scan": [0.0] * 7, "home": [0.0] * 7},
+        keepout_boxes=[],
+        motion={"speed_scale": 0.6, "linear_speed_mps": 0.04},
+        safety={},
+        program={"cycles": 3, "policy_enabled": True},
+    )
+
+    code = render_main_py(prof)
+    tree = ast.parse(code, filename="main.py", mode="exec", feature_version=(3, 8))
+    assert not any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Arm"
+        for node in ast.walk(tree)
+    )
+    assert "Arm(" not in code
+    assert "with Arm" not in code
+    assert "arm.detect" not in code
+    assert "import subprocess" not in code
+    assert not any(
+        isinstance(node, ast.Import) and any(alias.name == "subprocess" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    assert "rebot-policy" in code
+    assert "single_host_rebot_policy" in code
+
+    pol_dir = tmp_path / "my_policy"
+    gate_path = tmp_path / "gate.json"
+    spec = render_policy_launch_spec(prof, pol_dir, gate_path)
+    assert spec["python_requires"] == ">=3.10"
+    assert spec["lease_ownership"] == "single_host_rebot_policy"
+    assert spec["speed_scale"] == pytest.approx(0.3)
+    assert "--speed-scale" in spec["argv"]
+    assert "0.3" in spec["argv"]
+    assert "--release-gate" in spec["argv"]
+    assert str(gate_path) in spec["argv"]
+    assert "--i-am-at-the-arm" not in spec["argv"]
+    assert f"onnx:{pol_dir}" in spec["command"]
+    assert "--release-gate" in spec["script"]
+    assert "rebot-policy" in spec["script"]
+
+    # Live launch without release_gate_path fails closed
+    with pytest.raises(ValueError, match="release_gate_path"):
+        render_policy_launch_spec(prof, pol_dir, None)
