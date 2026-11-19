@@ -1,0 +1,1040 @@
+"""Export LeRobot v3.0 datasets and models into ``rebot-onnx-policy/v1`` packages.
+
+Provides zero-PyTorch-dependency ONNX packaging from LeRobot ``meta/info.json`` and
+``meta/stats.json``, optional PyTorch export + numerical parity verification when
+``torch`` is installed, and the ``rebot-policy-export`` CLI entry point.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import shutil
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .onnx_policy import (
+    ONNX_POLICY_FORMAT,
+    SUPPORTED_ACTION_DIMS,
+    SUPPORTED_ROBOTS,
+    SUPPORTED_UNIT_MODES,
+    OnnxPolicyManifest,
+    _parse_joint_names,
+    canonical_robot_id,
+    export_pytorch_to_onnx,
+    validate_execution_contract,
+    validate_normalization_stats,
+    validate_policy_dir,
+)
+
+DEFAULT_MAX_ABS_ERR = 1e-4
+DEFAULT_MIN_STD = 1e-6
+
+
+@dataclass(frozen=True)
+class _ContractSchema:
+    dof: int
+    joint_names: tuple[str, ...]
+    profile_id: str
+
+
+@dataclass(frozen=True)
+class DatasetMetadata:
+    """Validated metadata and normalization statistics from a LeRobot v3.0 dataset."""
+
+    fps: int
+    robot: str | None
+    unit_mode: str
+    joint_names: tuple[str, ...]
+    state_dim: int
+    action_dim: int
+    state_mean: tuple[float, ...]
+    state_std: tuple[float, ...]
+    action_mean: tuple[float, ...]
+    action_std: tuple[float, ...]
+    image_features: dict[str, dict[str, Any]]
+    codebase_version: str | None = None
+    raw_robot_hint: str | None = None
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    """Result of exporting a ``rebot-onnx-policy/v1`` policy package."""
+
+    out_dir: Path
+    manifest: OnnxPolicyManifest
+    policy_sha256: str
+    model_sha256: str
+    max_observed_err: float | None = None
+    num_samples_checked: int = 0
+
+    def __fspath__(self) -> str:
+        return str(self.out_dir)
+
+    def __truediv__(self, other: str | Path) -> Path:
+        return self.out_dir / other
+
+
+def _validate_positive_finite(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {val!r}")
+    return fval
+
+
+def _parse_fps(raw_fps: Any) -> int:
+    if isinstance(raw_fps, bool):
+        raise ValueError(f"Dataset fps must be a positive integer, got {raw_fps!r}")
+    if isinstance(raw_fps, int):
+        if raw_fps <= 0:
+            raise ValueError(f"Dataset fps must be a positive integer, got {raw_fps!r}")
+        return raw_fps
+    if isinstance(raw_fps, float):
+        if not math.isfinite(raw_fps) or raw_fps <= 0.0 or not raw_fps.is_integer():
+            raise ValueError(f"Dataset fps must be a positive integer, got {raw_fps!r}")
+        return int(raw_fps)
+    raise ValueError(f"Dataset fps must be a positive integer, got {raw_fps!r}")
+
+
+def _parse_dim_from_shape(raw_shape: Any, label: str) -> int | None:
+    if raw_shape is None:
+        return None
+    if not isinstance(raw_shape, (list, tuple)) or len(raw_shape) != 1:
+        raise ValueError(f"{label} shape must be a 1-element list [dim], got {raw_shape!r}")
+    dim = raw_shape[0]
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+        raise ValueError(f"{label} shape element must be a positive integer, got {raw_shape!r}")
+    return int(dim)
+
+
+def _extract_stats_pair(
+    stats: dict[str, Any],
+    key: str,
+    expected_dim: int,
+    *,
+    min_std: float,
+    allow_scalar_or_channel: bool = False,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    entry = stats.get(key)
+    if not isinstance(entry, dict):
+        raise ValueError(f"Dataset meta/stats.json is missing statistics for {key!r}")
+    raw_mean = entry.get("mean")
+    raw_std = entry.get("std")
+    if raw_mean is None or raw_std is None:
+        raise ValueError(f"Dataset meta/stats.json entry for {key!r} must include both 'mean' and 'std'")
+    if not isinstance(raw_mean, (list, tuple, np.ndarray)) or not isinstance(raw_std, (list, tuple, np.ndarray)):
+        raise ValueError(f"Dataset meta/stats.json mean/std for {key!r} must be sequences")
+
+    arr_mean = np.asarray(raw_mean, dtype=np.float64).reshape(-1)
+    arr_std = np.asarray(raw_std, dtype=np.float64).reshape(-1)
+
+    valid_lengths = (1, expected_dim) if allow_scalar_or_channel else (expected_dim,)
+    if arr_mean.shape[0] not in valid_lengths:
+        raise ValueError(f"{key} mean length ({arr_mean.shape[0]}) does not match expected dim ({expected_dim})")
+    if arr_std.shape[0] != arr_mean.shape[0]:
+        raise ValueError(f"{key} std length ({arr_std.shape[0]}) does not match mean length ({arr_mean.shape[0]})")
+
+    if not np.all(np.isfinite(arr_mean)):
+        raise ValueError(f"All {key} mean values must be finite")
+    if not np.all(np.isfinite(arr_std)):
+        raise ValueError(f"All {key} std values must be finite")
+    if np.any(arr_std < 0.0):
+        raise ValueError(f"All {key} std values must be non-negative (>= 0), got {arr_std.tolist()!r}")
+
+    safe_std = np.maximum(arr_std, float(min_std))
+    return (
+        tuple(float(v) for v in arr_mean.tolist()),
+        tuple(float(v) for v in safe_std.tolist()),
+    )
+
+
+def _extract_robot_from_info(info: dict[str, Any]) -> tuple[str | None, str | None]:
+    explicit_robot = info.get("robot")
+    explicit_profile = info.get("profile_id")
+    robot_type = info.get("robot_type")
+
+    canon_explicit_robot = canonical_robot_id(explicit_robot) if explicit_robot else None
+    canon_explicit_profile = canonical_robot_id(explicit_profile) if explicit_profile else None
+
+    if explicit_robot and canon_explicit_robot not in SUPPORTED_ROBOTS:
+        raise ValueError(
+            f"Unsupported dataset 'robot' {explicit_robot!r} ({canon_explicit_robot}); "
+            f"expected one of {SUPPORTED_ROBOTS}"
+        )
+    if explicit_profile and canon_explicit_profile not in SUPPORTED_ROBOTS:
+        raise ValueError(
+            f"Unsupported dataset 'profile_id' {explicit_profile!r} ({canon_explicit_profile}); "
+            f"expected one of {SUPPORTED_ROBOTS}"
+        )
+    if canon_explicit_robot and canon_explicit_profile and canon_explicit_robot != canon_explicit_profile:
+        raise ValueError(
+            f"Conflicting dataset 'robot' {explicit_robot!r} ({canon_explicit_robot}) "
+            f"and 'profile_id' {explicit_profile!r} ({canon_explicit_profile})"
+        )
+
+    if canon_explicit_robot:
+        return canon_explicit_robot, str(explicit_robot)
+    if canon_explicit_profile:
+        return canon_explicit_profile, str(explicit_profile)
+    if isinstance(robot_type, str) and robot_type.strip():
+        canon_rt = canonical_robot_id(robot_type)
+        if canon_rt in SUPPORTED_ROBOTS:
+            return canon_rt, robot_type
+        return None, robot_type
+    return None, None
+
+
+def _parse_image_hwc(feat: dict[str, Any], key: str) -> tuple[int, int, int]:
+    shape = feat.get("shape")
+    if not isinstance(shape, (list, tuple)) or len(shape) != 3:
+        raise ValueError(f"Image feature {key!r} must have a 3-element shape, got {shape!r}")
+    dims: list[int] = []
+    for d in shape:
+        if isinstance(d, bool) or not isinstance(d, int) or d <= 0:
+            raise ValueError(f"Image feature {key!r} shape elements must be positive ints, got {shape!r}")
+        dims.append(int(d))
+
+    names = feat.get("names")
+    if isinstance(names, (list, tuple)) and len(names) == 3:
+        norm_names = [str(n).strip().lower() for n in names]
+        if norm_names == ["height", "width", "channels"]:
+            return dims[0], dims[1], dims[2]
+        if norm_names == ["channels", "height", "width"]:
+            return dims[1], dims[2], dims[0]
+    if dims[2] in (1, 3, 4):
+        return dims[0], dims[1], dims[2]
+    if dims[0] in (1, 3, 4):
+        return dims[1], dims[2], dims[0]
+    raise ValueError(f"Cannot infer (height, width, channels) for image feature {key!r} with shape {shape!r}")
+
+
+def parse_lerobot_metadata_dicts(
+    info: dict[str, Any],
+    stats: dict[str, Any],
+    *,
+    min_std: float = DEFAULT_MIN_STD,
+) -> DatasetMetadata:
+    """Parse and strictly validate LeRobot v3.0 ``info`` and ``stats`` dictionaries."""
+    safe_min_std = _validate_positive_finite(min_std, "min_std")
+    if not isinstance(info, dict):
+        raise ValueError(f"meta/info.json must be a JSON object, got {type(info).__name__}")
+    if not isinstance(stats, dict):
+        raise ValueError(f"meta/stats.json must be a JSON object, got {type(stats).__name__}")
+
+    codebase_version = info.get("codebase_version")
+    if codebase_version is not None and (not isinstance(codebase_version, str) or not codebase_version.strip()):
+        raise ValueError(f"Invalid codebase_version in meta/info.json: {codebase_version!r}")
+
+    fps = _parse_fps(info.get("fps"))
+
+    if "unit_mode" not in info:
+        raise ValueError("Dataset meta/info.json is missing required 'unit_mode'")
+    unit_mode = info["unit_mode"]
+    if unit_mode not in SUPPORTED_UNIT_MODES:
+        raise ValueError(f"Dataset 'unit_mode' must be one of {SUPPORTED_UNIT_MODES}, got {unit_mode!r}")
+
+    features = info.get("features")
+    if not isinstance(features, dict):
+        raise ValueError("Dataset meta/info.json must declare a 'features' object")
+
+    state_feat = features.get("observation.state")
+    if not isinstance(state_feat, dict):
+        raise ValueError("Dataset meta/info.json features must declare 'observation.state'")
+    if "names" not in state_feat or state_feat["names"] is None:
+        raise ValueError(
+            "Dataset meta/info.json features['observation.state'] is missing required 'names' (joint_names)"
+        )
+    joint_names = _parse_joint_names(state_feat["names"], "features['observation.state']['names']")
+
+    state_shape_dim = _parse_dim_from_shape(state_feat.get("shape"), "features['observation.state']")
+    state_dim = len(joint_names)
+    if state_shape_dim is not None and state_shape_dim != state_dim:
+        raise ValueError(
+            f"features['observation.state'] shape [{state_shape_dim}] does not match "
+            f"joint_names length ({state_dim})"
+        )
+
+    action_feat = features.get("action")
+    if not isinstance(action_feat, dict):
+        raise ValueError("Dataset meta/info.json features must declare 'action'")
+    action_shape_dim = _parse_dim_from_shape(action_feat.get("shape"), "features['action']")
+    action_names_raw = action_feat.get("names")
+    if action_names_raw is not None:
+        action_names = _parse_joint_names(action_names_raw, "features['action']['names']")
+        if action_names != joint_names:
+            raise ValueError(
+                f"features['action']['names'] {list(action_names)!r} does not match "
+                f"features['observation.state']['names'] {list(joint_names)!r}"
+            )
+        action_dim = action_shape_dim if action_shape_dim is not None else len(action_names)
+        if action_dim != len(action_names):
+            raise ValueError(
+                f"features['action'] shape [{action_dim}] does not match names length ({len(action_names)})"
+            )
+    elif action_shape_dim is not None:
+        action_dim = action_shape_dim
+    else:
+        raise ValueError("features['action'] must declare 'shape' or 'names'")
+
+    if action_dim not in SUPPORTED_ACTION_DIMS:
+        raise ValueError(f"Dataset action_dim must be one of {SUPPORTED_ACTION_DIMS}, got {action_dim!r}")
+    if state_dim != action_dim:
+        raise ValueError(f"Dataset state_dim ({state_dim}) must match action_dim ({action_dim})")
+
+    state_mean, state_std = _extract_stats_pair(
+        stats, "observation.state", state_dim, min_std=safe_min_std, allow_scalar_or_channel=False
+    )
+    action_mean, action_std = _extract_stats_pair(
+        stats, "action", action_dim, min_std=safe_min_std, allow_scalar_or_channel=False
+    )
+
+    image_features: dict[str, dict[str, Any]] = {}
+    for feat_key, feat_spec in features.items():
+        if not isinstance(feat_spec, dict):
+            continue
+        if feat_key.startswith("observation.images.") or feat_spec.get("dtype") in ("video", "image"):
+            h, w, c = _parse_image_hwc(feat_spec, feat_key)
+            img_entry: dict[str, Any] = {
+                "shape_hwc": (h, w, c),
+                "dtype": str(feat_spec.get("dtype", "video")),
+            }
+            if feat_key in stats and isinstance(stats[feat_key], dict):
+                img_mean, img_std = _extract_stats_pair(
+                    stats, feat_key, c, min_std=safe_min_std, allow_scalar_or_channel=True
+                )
+                img_entry["mean"] = list(img_mean)
+                img_entry["std"] = list(img_std)
+            image_features[feat_key] = img_entry
+
+    robot, raw_robot_hint = _extract_robot_from_info(info)
+
+    return DatasetMetadata(
+        fps=fps,
+        robot=robot,
+        unit_mode=unit_mode,
+        joint_names=joint_names,
+        state_dim=state_dim,
+        action_dim=action_dim,
+        state_mean=state_mean,
+        state_std=state_std,
+        action_mean=action_mean,
+        action_std=action_std,
+        image_features=image_features,
+        codebase_version=codebase_version,
+        raw_robot_hint=raw_robot_hint,
+    )
+
+
+def load_lerobot_dataset_metadata(
+    dataset_dir: str | Path,
+    *,
+    min_std: float = DEFAULT_MIN_STD,
+) -> DatasetMetadata:
+    """Load and validate ``meta/info.json`` and ``meta/stats.json`` from a LeRobot v3.0 dataset."""
+    root = Path(dataset_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Dataset directory does not exist: {root}")
+
+    info_path = root / "meta" / "info.json"
+    if not info_path.is_file():
+        raise FileNotFoundError(f"Dataset meta/info.json not found: {info_path}")
+
+    stats_path = root / "meta" / "stats.json"
+    if not stats_path.is_file():
+        raise FileNotFoundError(f"Dataset meta/stats.json not found: {stats_path}")
+
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Failed to read {info_path}: {exc}") from exc
+
+    try:
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Failed to read {stats_path}: {exc}") from exc
+
+    return parse_lerobot_metadata_dicts(info, stats, min_std=min_std)
+
+
+def _coerce_dataset_metadata(
+    dataset_meta: DatasetMetadata | str | Path | dict[str, Any],
+    *,
+    min_std: float = DEFAULT_MIN_STD,
+) -> DatasetMetadata:
+    if isinstance(dataset_meta, DatasetMetadata):
+        if dataset_meta.unit_mode not in SUPPORTED_UNIT_MODES:
+            raise ValueError(f"unit_mode must be one of {SUPPORTED_UNIT_MODES}, got {dataset_meta.unit_mode!r}")
+        _parse_joint_names(dataset_meta.joint_names, "joint_names")
+        validate_normalization_stats(
+            {
+                "state_mean": list(dataset_meta.state_mean),
+                "state_std": list(dataset_meta.state_std),
+                "action_mean": list(dataset_meta.action_mean),
+                "action_std": list(dataset_meta.action_std),
+            },
+            state_dim=dataset_meta.state_dim,
+            action_dim=dataset_meta.action_dim,
+        )
+        return dataset_meta
+    if isinstance(dataset_meta, (str, Path)):
+        return load_lerobot_dataset_metadata(dataset_meta, min_std=min_std)
+    if isinstance(dataset_meta, dict):
+        if "info" in dataset_meta or "stats" in dataset_meta:
+            if "info" not in dataset_meta or "stats" not in dataset_meta:
+                raise ValueError("dataset_meta dict with 'info'/'stats' must provide both keys")
+            return parse_lerobot_metadata_dicts(dataset_meta["info"], dataset_meta["stats"], min_std=min_std)
+        # Treat as serialized info/stats or flat metadata mapping; require explicit unit_mode & joint_names
+        if "unit_mode" not in dataset_meta or dataset_meta["unit_mode"] not in SUPPORTED_UNIT_MODES:
+            raise ValueError(
+                f"dataset_meta must include a valid 'unit_mode' in {SUPPORTED_UNIT_MODES}, "
+                f"got {dataset_meta.get('unit_mode')!r}"
+            )
+        if "joint_names" not in dataset_meta or dataset_meta["joint_names"] is None:
+            raise ValueError("dataset_meta is missing required 'joint_names'")
+        joint_names = _parse_joint_names(dataset_meta["joint_names"], "joint_names")
+        fps = _parse_fps(dataset_meta.get("fps"))
+        action_dim = dataset_meta.get("action_dim", len(joint_names))
+        if action_dim not in SUPPORTED_ACTION_DIMS:
+            raise ValueError(f"action_dim must be one of {SUPPORTED_ACTION_DIMS}, got {action_dim!r}")
+        if len(joint_names) != action_dim:
+            raise ValueError(f"joint_names length ({len(joint_names)}) must match action_dim ({action_dim})")
+        norm = dataset_meta.get("normalization")
+        if not isinstance(norm, dict):
+            norm = {
+                "state_mean": dataset_meta.get("state_mean"),
+                "state_std": dataset_meta.get("state_std"),
+                "action_mean": dataset_meta.get("action_mean"),
+                "action_std": dataset_meta.get("action_std"),
+            }
+        safe_min_std = _validate_positive_finite(min_std, "min_std")
+        fake_stats = {
+            "observation.state": {"mean": norm.get("state_mean"), "std": norm.get("state_std")},
+            "action": {"mean": norm.get("action_mean"), "std": norm.get("action_std")},
+        }
+        state_mean, state_std = _extract_stats_pair(
+            fake_stats, "observation.state", len(joint_names), min_std=safe_min_std
+        )
+        action_mean, action_std = _extract_stats_pair(fake_stats, "action", action_dim, min_std=safe_min_std)
+        raw_robot = dataset_meta.get("robot") or dataset_meta.get("profile_id")
+        canon_robot = canonical_robot_id(raw_robot) if raw_robot else None
+        if raw_robot and canon_robot not in SUPPORTED_ROBOTS:
+            raise ValueError(f"Unsupported robot {raw_robot!r}; expected one of {SUPPORTED_ROBOTS}")
+        return DatasetMetadata(
+            fps=fps,
+            robot=canon_robot,
+            unit_mode=dataset_meta["unit_mode"],
+            joint_names=joint_names,
+            state_dim=len(joint_names),
+            action_dim=action_dim,
+            state_mean=state_mean,
+            state_std=state_std,
+            action_mean=action_mean,
+            action_std=action_std,
+            image_features=dict(dataset_meta.get("image_features") or {}),
+            raw_robot_hint=str(raw_robot) if raw_robot else None,
+        )
+    raise TypeError(f"dataset_meta must be DatasetMetadata, Path/str, or dict, got {type(dataset_meta).__name__}")
+
+
+def compute_policy_sha256(policy_dir: str | Path) -> str:
+    """Compute a deterministic SHA-256 digest over ``policy.json`` and its ``model_file``.
+
+    Delegates to :func:`rebot_companion.release_gate.compute_policy_digest` so exported
+    digests match ``rebot-release-gate/v1`` verification byte-for-byte.
+    """
+    from .release_gate import compute_policy_digest
+
+    pdir = Path(policy_dir).resolve()
+    validate_policy_dir(pdir, check_runtime=False)
+    return compute_policy_digest(pdir)
+
+
+def _resolve_image_input_spec(
+    meta: DatasetMetadata,
+    image_role: str,
+    image_layout: str,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(image_role, str) or not image_role.strip():
+        raise ValueError(f"image_role must be a non-empty string, got {image_role!r}")
+    role_clean = image_role.strip()
+    image_key = role_clean if role_clean.startswith("observation.images.") else f"observation.images.{role_clean}"
+    if image_key not in meta.image_features:
+        raise ValueError(
+            f"Requested image_role {image_role!r} ({image_key}) not found in dataset image features "
+            f"{sorted(meta.image_features)}"
+        )
+
+    layout = image_layout.upper()
+    if layout not in ("NCHW", "NHWC"):
+        raise ValueError(f"image_layout must be 'NCHW' or 'NHWC', got {image_layout!r}")
+
+    feat = meta.image_features[image_key]
+    h, w, c = feat["shape_hwc"]
+    shape = [1, c, h, w] if layout == "NCHW" else [1, h, w, c]
+    mean = list(feat.get("mean") or ([0.0] * c))
+    std = list(feat.get("std") or ([1.0] * c))
+    spec: dict[str, Any] = {
+        "name": image_key,
+        "shape": shape,
+        "dtype": "float32",
+        "layout": layout,
+        "scale": 1.0 / 255.0,
+        "mean": mean,
+        "std": std,
+    }
+    return image_key, spec
+
+
+def _check_onnx_tensor_shapes(model_path: Path, manifest: OnnxPolicyManifest) -> None:
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return
+
+    session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    in_map = {inp.name: inp.shape for inp in session.get_inputs()}
+    out_map = {out.name: out.shape for out in session.get_outputs()}
+
+    state_spec = manifest.inputs["state"]
+    state_name = state_spec["name"]
+    expected_state_dim = int(state_spec["shape"][-1])
+    state_shape = in_map.get(state_name)
+    if state_shape is not None:
+        if len(state_shape) != 2 or (isinstance(state_shape[1], int) and state_shape[1] != expected_state_dim):
+            raise ValueError(
+                f"ONNX state input {state_name!r} shape {state_shape} "
+                f"does not match expected [batch, {expected_state_dim}]"
+            )
+
+    if "image" in manifest.inputs:
+        img_spec = manifest.inputs["image"]
+        img_name = img_spec["name"]
+        expected_img_shape = [int(v) for v in img_spec["shape"]]
+        img_shape = in_map.get(img_name)
+        if img_shape is not None:
+            if len(img_shape) != 4:
+                raise ValueError(f"ONNX image input {img_name!r} must be 4D, got {img_shape}")
+            for idx in (1, 2, 3):
+                if isinstance(img_shape[idx], int) and img_shape[idx] != expected_img_shape[idx]:
+                    raise ValueError(
+                        f"ONNX image input {img_name!r} shape {img_shape} does not match expected {expected_img_shape}"
+                    )
+
+    action_spec = manifest.outputs["action"]
+    action_name = action_spec["name"]
+    expected_action_dim = int(action_spec["shape"][-1])
+    action_shape = out_map.get(action_name)
+    if action_shape is not None:
+        if len(action_shape) != 2 or (isinstance(action_shape[1], int) and action_shape[1] != expected_action_dim):
+            raise ValueError(
+                f"ONNX action output {action_name!r} shape {action_shape} does not match expected "
+                f"[batch, {expected_action_dim}]"
+            )
+
+
+def _verify_onnx_against_reference(
+    model_path: Path,
+    manifest: OnnxPolicyManifest,
+    *,
+    reference_fn: Callable[..., Any],
+    sample_states: Sequence[Sequence[float]] | np.ndarray,
+    sample_images: Sequence[Any] | np.ndarray | None,
+    max_abs_err: float,
+) -> tuple[float, int]:
+    threshold = _validate_positive_finite(max_abs_err, "max_abs_err")
+    try:
+        import onnxruntime as ort
+    except ImportError as exc:
+        raise RuntimeError(f"onnxruntime is required to verify numerical equivalence: {exc}") from exc
+
+    state_name = str(manifest.inputs["state"]["name"])
+    state_dim = int(manifest.inputs["state"]["shape"][-1])
+    action_name = str(manifest.outputs["action"]["name"])
+    action_dim = int(manifest.action_dim)
+
+    states_arr = np.asarray(sample_states, dtype=np.float32)
+    if states_arr.ndim == 1:
+        states_arr = states_arr.reshape(1, -1)
+    if states_arr.ndim != 2 or states_arr.shape[0] < 1 or states_arr.shape[1] != state_dim:
+        raise ValueError(
+            f"sample_states must have shape (N, {state_dim}) with N >= 1, got {states_arr.shape}"
+        )
+    if not np.all(np.isfinite(states_arr)):
+        raise ValueError("sample_states must contain only finite values")
+
+    n_samples = int(states_arr.shape[0])
+    has_image = "image" in manifest.inputs
+    images_arr: np.ndarray | None = None
+    img_name = ""
+    if has_image:
+        if sample_images is None:
+            raise ValueError("sample_images must be provided to verify a multimodal ONNX policy")
+        img_spec = manifest.inputs["image"]
+        img_name = str(img_spec["name"])
+        d1, d2, d3 = (int(v) for v in img_spec["shape"][1:])
+        images_arr = np.asarray(sample_images, dtype=np.float32)
+        if images_arr.ndim == 3:
+            images_arr = images_arr.reshape(1, *images_arr.shape)
+        if images_arr.shape != (n_samples, d1, d2, d3):
+            raise ValueError(
+                f"sample_images must have shape {(n_samples, d1, d2, d3)}, got {images_arr.shape}"
+            )
+        if not np.all(np.isfinite(images_arr)):
+            raise ValueError("sample_images must contain only finite values")
+
+    session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    worst_err = 0.0
+    for idx in range(n_samples):
+        state_batch = np.ascontiguousarray(states_arr[idx : idx + 1], dtype=np.float32)
+        feed: dict[str, np.ndarray] = {state_name: state_batch}
+        if has_image and images_arr is not None:
+            img_batch = np.ascontiguousarray(images_arr[idx : idx + 1], dtype=np.float32)
+            feed[img_name] = img_batch
+            ref_raw = reference_fn(state_batch, img_batch)
+        else:
+            ref_raw = reference_fn(state_batch)
+
+        ort_outs = session.run([action_name], feed)
+        ort_arr = np.asarray(ort_outs[0], dtype=np.float32)
+        ref_arr = np.asarray(ref_raw, dtype=np.float32)
+
+        if ort_arr.shape not in ((action_dim,), (1, action_dim)):
+            raise ValueError(f"ONNX output shape {ort_arr.shape} must be ({action_dim},) or (1, {action_dim})")
+        if ref_arr.shape not in ((action_dim,), (1, action_dim)):
+            raise ValueError(f"Reference output shape {ref_arr.shape} must be ({action_dim},) or (1, {action_dim})")
+
+        ort_flat = ort_arr.reshape(-1)
+        ref_flat = ref_arr.reshape(-1)
+        if not np.all(np.isfinite(ort_flat)) or not np.all(np.isfinite(ref_flat)):
+            raise ValueError(f"Non-finite output detected during numerical parity check at sample {idx}")
+
+        err = float(np.max(np.abs(ort_flat - ref_flat)))
+        worst_err = max(worst_err, err)
+        if err >= threshold:
+            raise ValueError(
+                f"ONNX numerical consistency check failed at sample {idx}: "
+                f"max_abs_err={err:.6g} >= threshold={threshold:.6g}"
+            )
+
+    return worst_err, n_samples
+
+
+def export_onnx_policy_package(
+    out_dir: str | Path,
+    onnx_bytes_or_path: bytes | bytearray | memoryview | str | Path,
+    dataset_meta: DatasetMetadata | str | Path | dict[str, Any],
+    *,
+    robot: str | None = None,
+    policy_id: str,
+    action_space: str = "joint_positions",
+    image_role: str | None = None,
+    reference_fn: Callable[..., Any] | None = None,
+    sample_states: Sequence[Sequence[float]] | np.ndarray | None = None,
+    sample_images: Sequence[Any] | np.ndarray | None = None,
+    max_abs_err: float = DEFAULT_MAX_ABS_ERR,
+    state_input_name: str = "observation.state",
+    action_output_name: str = "action",
+    image_layout: str = "NCHW",
+    description: str = "",
+    overwrite: bool = False,
+    min_std: float = DEFAULT_MIN_STD,
+) -> ExportResult:
+    """Package an ONNX model + LeRobot dataset metadata into a validated ``rebot-onnx-policy/v1`` directory.
+
+    Performs staging validation with ``validate_policy_dir`` and strict
+    ``validate_execution_contract(..., strict=True)``, plus optional ``onnxruntime``
+    numerical consistency verification against ``reference_fn``. Fails closed without
+    leaving unverified artifacts in ``out_dir``.
+    """
+    if not isinstance(policy_id, str) or not policy_id.strip():
+        raise ValueError(f"policy_id must be a non-empty string, got {policy_id!r}")
+    clean_policy_id = policy_id.strip()
+
+    if not isinstance(action_space, str) or not action_space.strip():
+        raise ValueError(f"action_space must be a non-empty string, got {action_space!r}")
+    clean_action_space = action_space.strip()
+
+    meta = _coerce_dataset_metadata(dataset_meta, min_std=min_std)
+
+    if robot is not None:
+        canon_robot = canonical_robot_id(robot)
+        if canon_robot not in SUPPORTED_ROBOTS:
+            raise ValueError(f"Unsupported robot {robot!r}; expected one of {SUPPORTED_ROBOTS}")
+        if meta.robot is not None and meta.robot in SUPPORTED_ROBOTS and canon_robot != meta.robot:
+            raise ValueError(
+                f"Requested robot {robot!r} ({canon_robot}) conflicts with dataset robot {meta.robot!r}"
+            )
+    else:
+        if meta.robot is None or meta.robot not in SUPPORTED_ROBOTS:
+            raise ValueError(
+                "robot must be specified when dataset metadata does not declare a supported robot/profile_id"
+            )
+        canon_robot = meta.robot
+
+    if isinstance(onnx_bytes_or_path, (bytes, bytearray, memoryview)):
+        onnx_bytes = bytes(onnx_bytes_or_path)
+    else:
+        src_onnx = Path(onnx_bytes_or_path).expanduser().resolve()
+        if not src_onnx.is_file():
+            raise FileNotFoundError(f"ONNX model file not found: {src_onnx}")
+        onnx_bytes = src_onnx.read_bytes()
+    if len(onnx_bytes) == 0:
+        raise ValueError("ONNX model bytes must not be empty")
+
+    if (reference_fn is None) != (sample_states is None):
+        raise ValueError("Both reference_fn and sample_states must be provided together")
+
+    inputs: dict[str, dict[str, Any]] = {
+        "state": {
+            "name": state_input_name,
+            "shape": [1, meta.state_dim],
+            "dtype": "float32",
+            "joint_names": list(meta.joint_names),
+        }
+    }
+    if image_role is not None:
+        _, img_spec = _resolve_image_input_spec(meta, image_role, image_layout)
+        inputs["image"] = img_spec
+
+    outputs: dict[str, dict[str, Any]] = {
+        "action": {
+            "name": action_output_name,
+            "shape": [1, meta.action_dim],
+            "dtype": "float32",
+        }
+    }
+
+    manifest = OnnxPolicyManifest(
+        format=ONNX_POLICY_FORMAT,
+        name=clean_policy_id,
+        robot=canon_robot,
+        fps=meta.fps,
+        action_dim=meta.action_dim,
+        unit_mode=meta.unit_mode,
+        model_file="model.onnx",
+        inputs=inputs,
+        outputs=outputs,
+        normalization={
+            "state_mean": list(meta.state_mean),
+            "state_std": list(meta.state_std),
+            "action_mean": list(meta.action_mean),
+            "action_std": list(meta.action_std),
+        },
+        description=description or f"Exported LeRobot ONNX policy {clean_policy_id}",
+        action_space=clean_action_space,
+        joint_names=meta.joint_names,
+        has_explicit_action_space=True,
+        has_explicit_unit_mode=True,
+    )
+
+    dest = Path(out_dir).expanduser().resolve()
+    if dest.exists():
+        if not dest.is_dir():
+            raise ValueError(f"out_dir exists and is not a directory: {dest}")
+        if any(dest.iterdir()) and not overwrite:
+            raise FileExistsError(f"Target directory {dest} already exists and is not empty; pass overwrite=True")
+
+    worst_err: float | None = None
+    checked = 0
+
+    with tempfile.TemporaryDirectory(prefix=".rebot-onnx-export-") as tmp_str:
+        staging = Path(tmp_str)
+        staging_model = staging / "model.onnx"
+        staging_manifest = staging / "policy.json"
+
+        staging_model.write_bytes(onnx_bytes)
+        manifest.save(staging_manifest)
+
+        validated = validate_policy_dir(staging, check_runtime=True)
+        _check_onnx_tensor_shapes(staging_model, validated)
+        schema = _ContractSchema(dof=meta.action_dim, joint_names=meta.joint_names, profile_id=canon_robot)
+        validate_execution_contract(validated, schema, follower=canon_robot, strict=True)
+
+        if reference_fn is not None and sample_states is not None:
+            worst_err, checked = _verify_onnx_against_reference(
+                staging_model,
+                validated,
+                reference_fn=reference_fn,
+                sample_states=sample_states,
+                sample_images=sample_images,
+                max_abs_err=max_abs_err,
+            )
+
+        dest_existed = dest.exists()
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            tmp_model = dest / ".model.onnx.tmp"
+            tmp_policy = dest / ".policy.json.tmp"
+            shutil.copyfile(staging_model, tmp_model)
+            shutil.copyfile(staging_manifest, tmp_policy)
+            tmp_model.replace(dest / "model.onnx")
+            tmp_policy.replace(dest / "policy.json")
+        except BaseException:
+            for leftover in (dest / ".model.onnx.tmp", dest / ".policy.json.tmp"):
+                if leftover.exists():
+                    leftover.unlink()
+            if not dest_existed:
+                shutil.rmtree(dest, ignore_errors=True)
+            raise
+
+    final_manifest = validate_policy_dir(dest, check_runtime=True)
+    validate_execution_contract(
+        final_manifest,
+        _ContractSchema(dof=meta.action_dim, joint_names=meta.joint_names, profile_id=canon_robot),
+        follower=canon_robot,
+        strict=True,
+    )
+    model_sha256 = hashlib.sha256(onnx_bytes).hexdigest()
+    policy_sha256 = compute_policy_sha256(dest)
+
+    return ExportResult(
+        out_dir=dest,
+        manifest=final_manifest,
+        policy_sha256=policy_sha256,
+        model_sha256=model_sha256,
+        max_observed_err=worst_err,
+        num_samples_checked=checked,
+    )
+
+
+def export_pytorch_policy_from_dataset(
+    model: Any,
+    dataset_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    policy_id: str,
+    robot: str | None = None,
+    action_space: str = "joint_positions",
+    image_role: str | None = None,
+    sample_states: Sequence[Sequence[float]] | np.ndarray | None = None,
+    sample_images: Sequence[Any] | np.ndarray | None = None,
+    max_abs_err: float = DEFAULT_MAX_ABS_ERR,
+    opset_version: int = 13,
+    state_input_name: str = "observation.state",
+    action_output_name: str = "action",
+    image_layout: str = "NCHW",
+    description: str = "",
+    overwrite: bool = False,
+    min_std: float = DEFAULT_MIN_STD,
+    num_random_samples: int = 8,
+    seed: int = 0,
+) -> ExportResult:
+    """Export a PyTorch model + LeRobot v3.0 dataset metadata to a validated ``rebot-onnx-policy/v1`` package.
+
+    Requires PyTorch (lazy-imported). Automatically loads ``meta/info.json`` and
+    ``meta/stats.json``, exports to ONNX via :func:`export_pytorch_to_onnx`, and
+    verifies PyTorch vs ``onnxruntime`` numerical parity within ``max_abs_err``.
+    """
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError(f"PyTorch is required for export_pytorch_policy_from_dataset: {exc}") from exc
+
+    meta = load_lerobot_dataset_metadata(dataset_dir, min_std=min_std)
+    rng = np.random.default_rng(seed)
+
+    if sample_states is None:
+        if num_random_samples < 1:
+            raise ValueError(f"num_random_samples must be >= 1, got {num_random_samples}")
+        states_arr = rng.normal(loc=0.0, scale=1.0, size=(num_random_samples, meta.state_dim)).astype(np.float32)
+    else:
+        states_arr = np.asarray(sample_states, dtype=np.float32)
+        if states_arr.ndim == 1:
+            states_arr = states_arr.reshape(1, -1)
+
+    images_arr: np.ndarray | None = None
+    input_names = [state_input_name]
+    dynamic_axes: dict[str, Any] = {
+        state_input_name: {0: "batch"},
+        action_output_name: {0: "batch"},
+    }
+
+    if image_role is not None:
+        image_key, img_spec = _resolve_image_input_spec(meta, image_role, image_layout)
+        d1, d2, d3 = (int(v) for v in img_spec["shape"][1:])
+        if sample_images is None:
+            images_arr = rng.uniform(0.0, 1.0, size=(states_arr.shape[0], d1, d2, d3)).astype(np.float32)
+        else:
+            images_arr = np.asarray(sample_images, dtype=np.float32)
+            if images_arr.ndim == 3:
+                images_arr = images_arr.reshape(1, *images_arr.shape)
+        input_names.append(image_key)
+        dynamic_axes[image_key] = {0: "batch"}
+
+    if hasattr(model, "eval") and callable(model.eval):
+        model.eval()
+
+    if images_arr is not None:
+        dummy_inputs: Any = (
+            torch.from_numpy(np.ascontiguousarray(states_arr[:1], dtype=np.float32)),
+            torch.from_numpy(np.ascontiguousarray(images_arr[:1], dtype=np.float32)),
+        )
+
+        def _torch_ref(state_batch: np.ndarray, image_batch: np.ndarray) -> np.ndarray:
+            with torch.no_grad():
+                out = model(
+                    torch.from_numpy(np.ascontiguousarray(state_batch, dtype=np.float32)),
+                    torch.from_numpy(np.ascontiguousarray(image_batch, dtype=np.float32)),
+                )
+                if isinstance(out, (tuple, list)):
+                    out = out[0]
+                return np.asarray(out.detach().cpu().numpy(), dtype=np.float32)
+    else:
+        dummy_inputs = torch.from_numpy(np.ascontiguousarray(states_arr[:1], dtype=np.float32))
+
+        def _torch_ref(state_batch: np.ndarray) -> np.ndarray:
+            with torch.no_grad():
+                out = model(torch.from_numpy(np.ascontiguousarray(state_batch, dtype=np.float32)))
+                if isinstance(out, (tuple, list)):
+                    out = out[0]
+                return np.asarray(out.detach().cpu().numpy(), dtype=np.float32)
+
+    with tempfile.TemporaryDirectory(prefix=".rebot-torch-export-") as tmp_str:
+        tmp_onnx = Path(tmp_str) / "model.onnx"
+        export_pytorch_to_onnx(
+            model,
+            dummy_inputs,
+            tmp_onnx,
+            input_names=input_names,
+            output_names=[action_output_name],
+            dynamic_axes=dynamic_axes,
+            opset_version=opset_version,
+        )
+        return export_onnx_policy_package(
+            out_dir,
+            tmp_onnx,
+            meta,
+            robot=robot,
+            policy_id=policy_id,
+            action_space=action_space,
+            image_role=image_role,
+            reference_fn=_torch_ref,
+            sample_states=states_arr,
+            sample_images=images_arr,
+            max_abs_err=max_abs_err,
+            state_input_name=state_input_name,
+            action_output_name=action_output_name,
+            image_layout=image_layout,
+            description=description,
+            overwrite=overwrite,
+            min_std=min_std,
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build argument parser for the ``rebot-policy-export`` CLI."""
+    parser = argparse.ArgumentParser(
+        prog="rebot-policy-export",
+        description="Package an ONNX model and a LeRobot v3.0 dataset into a rebot-onnx-policy/v1 directory.",
+    )
+    parser.add_argument("--onnx", required=True, help="Path to existing .onnx model file")
+    parser.add_argument("--dataset", required=True, help="Path to LeRobot v3.0 dataset directory")
+    parser.add_argument("--out", "-o", required=True, help="Output policy package directory")
+    parser.add_argument(
+        "--policy-id",
+        default=None,
+        help="Policy identifier written to policy.json (default: output directory name)",
+    )
+    parser.add_argument(
+        "--robot",
+        default=None,
+        help="Target robot id or alias (e.g. b601dm, so-arm101); required if omitted in dataset meta/info.json",
+    )
+    parser.add_argument(
+        "--action-space",
+        default="joint_positions",
+        help="Explicit action_space written to policy.json (default: joint_positions)",
+    )
+    parser.add_argument(
+        "--image-role",
+        default=None,
+        help="Optional camera role or observation.images.<role> feature key to bind from dataset",
+    )
+    parser.add_argument(
+        "--image-layout",
+        default="NCHW",
+        choices=("NCHW", "NHWC"),
+        help="Tensor layout for image input when --image-role is set (default: NCHW)",
+    )
+    parser.add_argument("--state-input-name", default="observation.state", help="ONNX state input tensor name")
+    parser.add_argument("--action-output-name", default="action", help="ONNX action output tensor name")
+    parser.add_argument("--description", default="", help="Optional human-readable policy description")
+    parser.add_argument(
+        "--min-std",
+        type=float,
+        default=DEFAULT_MIN_STD,
+        help=f"Lower-bound clamp for zero std entries in stats.json (default: {DEFAULT_MIN_STD:g})",
+    )
+    parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing non-empty output dir")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON summary including policy_sha256",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point for ``rebot-policy-export``."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    policy_id = args.policy_id if args.policy_id is not None else Path(args.out).name
+
+    try:
+        result = export_onnx_policy_package(
+            args.out,
+            args.onnx,
+            args.dataset,
+            robot=args.robot,
+            policy_id=policy_id,
+            action_space=args.action_space,
+            image_role=args.image_role,
+            state_input_name=args.state_input_name,
+            action_output_name=args.action_output_name,
+            image_layout=args.image_layout,
+            description=args.description,
+            overwrite=args.overwrite,
+            min_std=args.min_std,
+        )
+    except (FileNotFoundError, FileExistsError, ValueError, TypeError, RuntimeError) as exc:
+        print(f"rebot-policy-export: error: {exc}", file=sys.stderr)
+        return 1
+
+    summary = {
+        "out_dir": str(result.out_dir),
+        "policy_id": result.manifest.name,
+        "robot": result.manifest.robot,
+        "unit_mode": result.manifest.unit_mode,
+        "action_space": result.manifest.action_space,
+        "action_dim": result.manifest.action_dim,
+        "fps": result.manifest.fps,
+        "joint_names": list(result.manifest.joint_names or ()),
+        "policy_sha256": result.policy_sha256,
+        "model_sha256": result.model_sha256,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Exported {result.manifest.format} package '{result.manifest.name}' -> {result.out_dir}\n"
+            f"  robot={result.manifest.robot} unit_mode={result.manifest.unit_mode} "
+            f"action_space={result.manifest.action_space} fps={result.manifest.fps} "
+            f"action_dim={result.manifest.action_dim}\n"
+            f"  policy_sha256={result.policy_sha256}\n"
+            f"  model_sha256={result.model_sha256}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
