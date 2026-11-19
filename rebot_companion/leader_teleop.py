@@ -28,7 +28,13 @@ from typing import Any
 
 from rebot._http import host_url
 from rebot.client import ArmdClient, ArmSession, ObservationSchema, SERVO_MIN_RATE_HZ
-from rebot.errors import ArmConnectionError, LeaseError, RebotError, ServoRejected
+from rebot.errors import (
+    ArmConnectionError,
+    LeaseError,
+    RebotError,
+    ServoRejected,
+    format_command_rejection,
+)
 from rebot_companion import units
 
 log = logging.getLogger("rebot_companion.leader_teleop")
@@ -1429,6 +1435,10 @@ class LeaderTeleopBridge:
         try:
             try:
                 self.align_and_ramp()
+            except ServoRejected as exc:
+                self._error = exc
+                log.error("leader alignment/ramp failed: %s", format_command_rejection(exc))
+                return
             except Exception as exc:
                 self._error = exc
                 log.error("leader alignment/ramp failed: %s", exc)
@@ -1511,7 +1521,11 @@ class LeaderTeleopBridge:
                     self.session.servo(clamped_target)
                     self._last_servo_cmd = list(clamped_target)
                     self.frames_sent += 1
-                except (LeaderError, ServoRejected, LeaseError, ArmConnectionError, RebotError, OSError) as exc:
+                except ServoRejected as exc:
+                    self._error = exc
+                    log.error("servo streaming stopped: %s", format_command_rejection(exc))
+                    break
+                except (LeaderError, LeaseError, ArmConnectionError, RebotError, OSError) as exc:
                     self._error = exc
                     log.error("servo streaming stopped: %s", exc)
                     break
@@ -1716,7 +1730,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pass
             transport.close()
             if bridge is not None and bus is not None:
-                print(f"leader teleop closed: {bridge.frames_sent} frames sent, {bus.dropouts} dropouts")
+                summary = f"leader teleop closed: {bridge.frames_sent} frames sent, {bus.dropouts} dropouts"
+                if isinstance(bridge._error, ServoRejected):
+                    summary += f" (servo_rejected: {format_command_rejection(bridge._error)})"
+                print(summary)
         finally:
             for sig, prev in saved_handlers:
                 try:

@@ -72,7 +72,13 @@ from typing import Any
 import numpy as np
 
 from rebot.client import ArmdClient, ArmSession, ArmStatus, ObservationSchema
-from rebot.errors import ArmConnectionError, LeaseError, RebotError, ServoRejected
+from rebot.errors import (
+    ArmConnectionError,
+    LeaseError,
+    RebotError,
+    ServoRejected,
+    format_command_rejection,
+)
 
 from . import units
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
@@ -1494,7 +1500,7 @@ class PolicyRunner:
             if time.monotonic() >= self._deadline:
                 self.request_stop("max_seconds", f"{self.max_seconds:g} s")  # first reason wins
         except ServoRejected as exc:
-            self.request_stop("servo_rejected", str(exc))
+            self.request_stop("servo_rejected", format_command_rejection(exc))
         except LeaseError as exc:
             self.request_stop("lease_lost", str(exc))
         except ArmConnectionError as exc:

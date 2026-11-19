@@ -253,3 +253,103 @@ def test_home_and_park_fall_back_without_action_records(armd):
         with pytest.raises(ArmCommandRejected) as exc:  # no /api/v1/action/* on this armd
             s.move_pose([0.25, 0.0, 0.25])
         assert exc.value.code == "INVALID_COMMAND"
+
+
+def test_action_status_and_errors_preserve_structured_violation_details():
+    from rebot.client import ActionStatus, ServoRejected
+
+    # Legacy payload omits violation fields -> all default to None, phase preserved
+    legacy = ActionStatus.from_dict({
+        "id": 2,
+        "kind": "grasp",
+        "state": "failed",
+        "code": "NOT_HOLDING",
+        "phase": "lift",
+    })
+    assert legacy.phase == "lift"
+    assert legacy.constraint_id is None
+    assert legacy.geometry_id is None
+    assert legacy.violation_phase is None
+    assert legacy.reason is None
+
+    legacy_af = ActionFailed("NOT_HOLDING", "missed", legacy)
+    assert legacy_af.violation_details() == {}
+    assert str(legacy_af) == "NOT_HOLDING: missed"
+
+    # Structured WORKSPACE_VIOLATION payload preserves violation_phase independently from grasp phase
+    structured = ActionStatus.from_dict({
+        "id": 9,
+        "kind": "move_to",
+        "state": "failed",
+        "code": "WORKSPACE_VIOLATION",
+        "message": "target violates floor",
+        "phase": "approach",
+        "constraint_id": "floor_z",
+        "geometry_id": "end_origin",
+        "violation_phase": "sweep",
+        "reason": "end_origin z=-0.02 < 0.0",
+    })
+    assert structured.phase == "approach"
+    assert structured.constraint_id == "floor_z"
+    assert structured.geometry_id == "end_origin"
+    assert structured.violation_phase == "sweep"
+    assert structured.reason == "end_origin z=-0.02 < 0.0"
+
+    af = ActionFailed("WORKSPACE_VIOLATION", "target violates floor", structured)
+    assert af.constraint_id == "floor_z"
+    assert af.geometry_id == "end_origin"
+    assert af.violation_phase == "sweep"
+    assert af.reason == "end_origin z=-0.02 < 0.0"
+    assert af.violation_details() == {
+        "constraint_id": "floor_z",
+        "geometry_id": "end_origin",
+        "violation_phase": "sweep",
+        "reason": "end_origin z=-0.02 < 0.0",
+    }
+    assert "constraint_id=floor_z" in str(af)
+    assert "geometry_id=end_origin" in str(af)
+    assert "violation_phase=sweep" in str(af)
+    assert "reason=end_origin z=-0.02 < 0.0" in str(af)
+
+    # ArmCommandRejected & ServoRejected expose structured violation details
+    rej = ArmCommandRejected({
+        "type": "command_reject",
+        "code": "WORKSPACE_VIOLATION",
+        "message": "planned trajectory hits keepout",
+        "constraint_id": "keepout:bin_wall",
+        "geometry_id": "capsule:elbow",
+        "violation_phase": "plan",
+        "reason": "elbow capsule intersects bin_wall",
+    })
+    assert rej.constraint_id == "keepout:bin_wall"
+    assert rej.geometry_id == "capsule:elbow"
+    assert rej.violation_phase == "plan"
+    assert rej.reason == "elbow capsule intersects bin_wall"
+    assert rej.violation_details() == {
+        "constraint_id": "keepout:bin_wall",
+        "geometry_id": "capsule:elbow",
+        "violation_phase": "plan",
+        "reason": "elbow capsule intersects bin_wall",
+    }
+    assert "constraint_id=keepout:bin_wall" in str(rej)
+
+    servo_rej = ServoRejected({
+        "type": "servo_reject",
+        "code": "WORKSPACE_VIOLATION",
+        "message": "servo step rejected",
+        "constraint_id": "max_reach",
+        "geometry_id": "end_point:0",
+        "violation_phase": "servo_step",
+        "reason": "reach exceeded 0.55m",
+    })
+    assert servo_rej.violation_details() == {
+        "constraint_id": "max_reach",
+        "geometry_id": "end_point:0",
+        "violation_phase": "servo_step",
+        "reason": "reach exceeded 0.55m",
+    }
+    assert "violation_phase=servo_step" in str(servo_rej)
+
+    # Legacy ServoRejected with reason == code does not duplicate reason in str(exc)
+    legacy_servo = ServoRejected({"type": "servo_reject", "reason": "missing_generation"})
+    assert str(legacy_servo) == "missing_generation: missing_generation"

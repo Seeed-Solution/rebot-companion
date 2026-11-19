@@ -5268,3 +5268,76 @@ def test_units_load_lerobot_norm_bounds_strict_bool_string(tmp_path: Path):
     })
     with pytest.raises(ValueError, match="homing_offset mismatch"):
         units.load_lerobot_norm_bounds(calib_json, schema=schema_feetech)
+
+
+def test_leader_teleop_logs_structured_servo_violation(caplog):
+    import logging
+
+    from rebot.errors import ServoRejected
+
+    schema = ObservationSchema.from_dict({
+        "dof": 6,
+        "arm_dof": 5,
+        "gripper_joint": 5,
+        "limits": [
+            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
+            for i in range(6)
+        ],
+    })
+    obs = ArmStatus.from_dict({
+        "positions": [0.0] * 6,
+        "commanded_positions": [0.0] * 6,
+        "safety_state": "Armed",
+        "is_torqued": True,
+        "feedback_valid": True,
+        "epoch_id": 1,
+    })
+
+    # 1. ServoRejected during align_and_ramp() logs structured violation details
+    bus1 = MagicMock()
+    session1 = MagicMock()
+    session1.latest_observation.return_value = obs
+    bridge1 = LeaderTeleopBridge(bus1, session1, schema, follower="mock", fps=50, park_on_exit=False)
+    bridge1.align_and_ramp = MagicMock(
+        side_effect=ServoRejected({
+            "type": "servo_reject",
+            "code": "WORKSPACE_VIOLATION",
+            "message": "ramp violates floor",
+            "constraint_id": "floor_z",
+            "geometry_id": "end_origin",
+            "violation_phase": "braking",
+            "reason": "end_origin z < 0.0",
+        })
+    )
+    with caplog.at_level(logging.ERROR):
+        bridge1.run()
+    assert isinstance(bridge1._error, ServoRejected)
+    assert "constraint_id=floor_z" in caplog.text
+    assert "geometry_id=end_origin" in caplog.text
+    assert "violation_phase=braking" in caplog.text
+    assert "reason=end_origin z < 0.0" in caplog.text
+
+    # 2. ServoRejected during streaming loop logs structured violation details
+    caplog.clear()
+    bus2 = MagicMock()
+    session2 = MagicMock()
+    session2.latest_observation.return_value = obs
+    session2.servo.side_effect = ServoRejected({
+        "type": "servo_reject",
+        "code": "WORKSPACE_VIOLATION",
+        "message": "stream violates keepout",
+        "constraint_id": "keepout:wall",
+        "geometry_id": "capsule:elbow",
+        "violation_phase": "servo_step",
+        "reason": "elbow hit wall",
+    })
+    bridge2 = LeaderTeleopBridge(bus2, session2, schema, follower="mock", fps=50, park_on_exit=False)
+    bridge2.align_and_ramp = MagicMock()
+    bridge2.read_leader_target = MagicMock(return_value=[0.0] * 6)
+    with caplog.at_level(logging.ERROR):
+        bridge2.run()
+    assert isinstance(bridge2._error, ServoRejected)
+    assert "constraint_id=keepout:wall" in caplog.text
+    assert "geometry_id=capsule:elbow" in caplog.text
+    assert "violation_phase=servo_step" in caplog.text
+    assert "reason=elbow hit wall" in caplog.text

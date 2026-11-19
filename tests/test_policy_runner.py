@@ -301,6 +301,38 @@ def test_stop_on_servo_rejection_then_parks(arm):
     assert res.parked
 
 
+def test_stop_on_structured_servo_violation_includes_details(arm, monkeypatch):
+    from rebot.client import ArmSession, ServoRejected
+
+    real_servo = ArmSession.servo
+    calls = 0
+
+    def reject_servo(self, positions):
+        nonlocal calls
+        calls += 1
+        if calls >= 3:
+            raise ServoRejected({
+                "type": "servo_reject",
+                "code": "WORKSPACE_VIOLATION",
+                "message": "servo step violates keepout",
+                "constraint_id": "keepout:wall",
+                "geometry_id": "capsule:elbow",
+                "violation_phase": "servo_step",
+                "reason": "elbow capsule penetrated wall",
+            })
+        return real_servo(self, positions)
+
+    monkeypatch.setattr(ArmSession, "servo", reject_servo)
+    res = runner(arm, sine(), max_seconds=5).run()
+    assert res.reason == "servo_rejected"
+    assert "WORKSPACE_VIOLATION" in res.detail
+    assert "constraint_id=keepout:wall" in res.detail
+    assert "geometry_id=capsule:elbow" in res.detail
+    assert "violation_phase=servo_step" in res.detail
+    assert "reason=elbow capsule penetrated wall" in res.detail
+    assert res.parked
+
+
 def test_stop_on_policy_stall(arm):
     release = threading.Event()
 

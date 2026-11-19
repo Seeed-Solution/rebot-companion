@@ -2,7 +2,92 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Dict, Optional
+
+_VIOLATION_FIELDS = ("constraint_id", "geometry_id", "violation_phase", "reason")
+
+
+def _read_violation_field(source: Any, name: str) -> Optional[str]:
+    if source is None:
+        return None
+    val = source.get(name) if isinstance(source, dict) else getattr(source, name, None)
+    if not isinstance(val, str):
+        return None
+    return val if val else None
+
+
+def _extract_violation_details(source: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for key in _VIOLATION_FIELDS:
+        val = _read_violation_field(source, key)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def format_violation_details(
+    details: Dict[str, str],
+    *,
+    message: str = "",
+    code: str = "",
+) -> str:
+    """Format non-empty structured violation fields concisely for logs and exception text."""
+    parts = []
+    for key in _VIOLATION_FIELDS:
+        val = details.get(key)
+        if not val:
+            continue
+        if key == "reason" and val in (message, code):
+            continue
+        parts.append(f"{key}={val}")
+    return ", ".join(parts)
+
+
+def format_command_rejection(exc: BaseException) -> str:
+    """Return ``str(exc)``, ensuring structured violation details are present when available."""
+    text = str(exc)
+    details = exc.violation_details() if hasattr(exc, "violation_details") else {}
+    if not isinstance(details, dict) or not details:
+        return text
+    msg = getattr(exc, "message", "")
+    code = getattr(exc, "code", "")
+    missing = {k: v for k, v in details.items() if f"{k}={v}" not in text}
+    extra = format_violation_details(missing, message=msg, code=code)
+    return f"{text} [{extra}]" if extra else text
+
+
+class _ViolationDetailsMixin:
+    """Expose optional structured workspace violation fields on rejection/failure errors."""
+
+    _violation_source_attr: str
+    message: str
+    code: str
+    args: tuple
+
+    @property
+    def constraint_id(self) -> Optional[str]:
+        return _read_violation_field(getattr(self, self._violation_source_attr, None), "constraint_id")
+
+    @property
+    def geometry_id(self) -> Optional[str]:
+        return _read_violation_field(getattr(self, self._violation_source_attr, None), "geometry_id")
+
+    @property
+    def violation_phase(self) -> Optional[str]:
+        return _read_violation_field(getattr(self, self._violation_source_attr, None), "violation_phase")
+
+    @property
+    def reason(self) -> Optional[str]:
+        return _read_violation_field(getattr(self, self._violation_source_attr, None), "reason")
+
+    def violation_details(self) -> Dict[str, str]:
+        """Return present structured violation fields as a ``dict[str, str]``."""
+        return _extract_violation_details(getattr(self, self._violation_source_attr, None))
+
+    def _append_violation_context(self) -> None:
+        detail = format_violation_details(self.violation_details(), message=self.message, code=self.code)
+        if detail:
+            self.args = (f"{self.args[0]} [{detail}]",)
 
 
 class RebotError(Exception):
@@ -46,8 +131,10 @@ class LeaseError(RebotError):
         super().__init__(message, code)
 
 
-class ArmCommandRejected(RebotError):
+class ArmCommandRejected(_ViolationDetailsMixin, RebotError):
     """armd rejected a command (``command_reject`` / ``servo_reject``)."""
+
+    _violation_source_attr = "raw"
 
     def __init__(self, raw: dict) -> None:
         self.raw = raw
@@ -56,6 +143,7 @@ class ArmCommandRejected(RebotError):
         self.epoch_id = raw.get("epoch_id")
         code = str(raw.get("code") or raw.get("error") or raw.get("reason") or "REJECTED")
         super().__init__(str(raw.get("message") or raw.get("reason") or code), code)
+        self._append_violation_context()
 
 
 class ServoRejected(ArmCommandRejected):
@@ -82,13 +170,16 @@ class MotionTimeout(RebotError):
     code = "MOTION_TIMEOUT"
 
 
-class ActionFailed(RebotError):
+class ActionFailed(_ViolationDetailsMixin, RebotError):
     """A high-level action ended ``failed`` or ``cancelled`` (``code`` is armd's ``action.code``)."""
+
+    _violation_source_attr = "status"
 
     def __init__(self, code: str, message: str = "", status: Any = None, obs: Any = None) -> None:
         self.status = status
         self.obs = obs
         super().__init__(message, code)
+        self._append_violation_context()
 
 
 class ServoJumpError(RebotError, ValueError):
@@ -137,4 +228,6 @@ __all__ = [
     "UnloadFailed",
     "DetectorUnavailable",
     "GuardTimeout",
+    "format_violation_details",
+    "format_command_rejection",
 ]

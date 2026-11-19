@@ -245,6 +245,12 @@ def _opt_float(v: Any) -> float | None:
         return None
 
 
+def _opt_str(v: Any) -> str | None:
+    if not isinstance(v, str):
+        return None
+    return v if v else None
+
+
 def _req_int(v: Any, name: str = "value") -> int:
     if v is None or _is_bool(v):
         raise ValueError(f"{name} must be an integer, got {v!r}")
@@ -283,6 +289,10 @@ class ActionStatus:
     gripper_gap_rad: float | None = None
     settled: bool | None = None
     phase: str | None = None  # grasp only
+    constraint_id: str | None = None
+    geometry_id: str | None = None
+    violation_phase: str | None = None
+    reason: str | None = None
     stop_rad: float | None = None
     offset_rad: float | None = None
     pass_: bool | None = None
@@ -305,6 +315,10 @@ class ActionStatus:
             gripper_gap_rad=_opt_float(d.get("gripper_gap_rad")),
             settled=None if settled is None else bool(settled),
             phase=d.get("phase"),
+            constraint_id=_opt_str(d.get("constraint_id")),
+            geometry_id=_opt_str(d.get("geometry_id")),
+            violation_phase=_opt_str(d.get("violation_phase")),
+            reason=_opt_str(d.get("reason")),
             stop_rad=_opt_float(d.get("stop_rad")),
             offset_rad=_opt_float(d.get("offset_rad")),
             pass_=None if pass_val is None else bool(pass_val),

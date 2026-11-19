@@ -628,6 +628,87 @@ def test_describe_safety_geometry_and_collision_notes():
     assert "Workspace geometry:" not in d_healthy["summary"]
     assert "Collision guard:" not in d_healthy["summary"]
 
+    # P1b: geometry_coverage == "end_and_links" (both top-level and workspace) is healthy/covered
+    d_end_and_links = run_describe({
+        **base,
+        "stops": {
+            "e_stop": {"available": True},
+            "collision_protective_stop": {"available": True, "enabled": True, "calibrated": True},
+        },
+        "limits": {
+            **base["limits"],
+            "geometry_coverage": "end_and_links",
+            "camera_mount_covered": True,
+            "workspace": {"geometry_coverage": "end_and_links", "camera_mount_covered": True},
+        },
+    })
+    assert "Workspace geometry:" not in d_end_and_links["summary"]
+    assert "incomplete" not in d_end_and_links["summary"]
+
+    d_ws_end_and_links = run_describe({
+        **base,
+        "limits": {
+            **base["limits"],
+            "workspace": {"geometry_coverage": "end_and_links"},
+        },
+    })
+    assert "Workspace geometry:" not in d_ws_end_and_links["summary"]
+
+
+def test_map_exception_exposes_structured_workspace_violation_fields():
+    from rebot.client import ActionFailed, ActionStatus, ArmCommandRejected
+    from rebot_companion.mcp_server import map_exception
+
+    # ArmCommandRejected with structured violation fields
+    rej = ArmCommandRejected({
+        "code": "WORKSPACE_VIOLATION",
+        "message": "target hits keepout",
+        "constraint_id": "keepout:bin_wall",
+        "geometry_id": "camera_mount",
+        "violation_phase": "plan",
+        "reason": "camera mount inside bin_wall",
+    })
+    fail_rej = map_exception(rej)
+    assert fail_rej is not None
+    payload_rej = fail_rej.payload("Armed")
+    assert payload_rej["code"] == "WORKSPACE_VIOLATION"
+    assert payload_rej["hint"] == "choose a closer or higher target"
+    assert payload_rej["constraint_id"] == "keepout:bin_wall"
+    assert payload_rej["geometry_id"] == "camera_mount"
+    assert payload_rej["violation_phase"] == "plan"
+    assert payload_rej["reason"] == "camera mount inside bin_wall"
+
+    # ActionFailed with structured violation fields preserves action_id and hint
+    status = ActionStatus.from_dict({
+        "id": 7,
+        "kind": "move_to",
+        "state": "failed",
+        "code": "WORKSPACE_VIOLATION",
+        "message": "sweep hit floor",
+        "constraint_id": "floor_z",
+        "geometry_id": "end_origin",
+        "violation_phase": "sweep",
+        "reason": "z < 0.0",
+    })
+    af = ActionFailed("WORKSPACE_VIOLATION", "sweep hit floor", status)
+    fail_af = map_exception(af)
+    assert fail_af is not None
+    payload_af = fail_af.payload("Armed")
+    assert payload_af["code"] == "WORKSPACE_VIOLATION"
+    assert payload_af["hint"] == "choose a closer or higher target"
+    assert payload_af["action_id"] == 7
+    assert payload_af["constraint_id"] == "floor_z"
+    assert payload_af["geometry_id"] == "end_origin"
+    assert payload_af["violation_phase"] == "sweep"
+    assert payload_af["reason"] == "z < 0.0"
+
+    # Legacy ActionFailed without structured fields omits them cleanly
+    legacy_status = ActionStatus.from_dict({"id": 3, "kind": "move_to", "state": "failed", "code": "TRACKING_STALL"})
+    legacy_payload = map_exception(ActionFailed("TRACKING_STALL", "stalled", legacy_status)).payload("Armed")
+    assert legacy_payload["action_id"] == 3
+    for k in ("constraint_id", "geometry_id", "violation_phase", "reason"):
+        assert k not in legacy_payload
+
 
 @pytest.mark.asyncio
 async def test_move_to_5dof_omitted_orientation_auto_yaw():

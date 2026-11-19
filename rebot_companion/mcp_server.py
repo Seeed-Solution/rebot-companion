@@ -236,13 +236,19 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         hint = None
         if exc.code == "FAULT":
             hint = f"armd fault: {exc.message}; call clear_fault then enable"
-        return ToolFail(exc.code, exc.message, hint, action_id=exc.status.id if exc.status else None)
+        return ToolFail(
+            exc.code,
+            exc.message,
+            hint,
+            action_id=exc.status.id if exc.status else None,
+            **exc.violation_details(),
+        )
     if isinstance(exc, ArmCommandRejected):
         message = str(exc.raw.get("message") or exc.code)
         hint = None
         if exc.code == "FAULT_ACTIVE":
             hint = "the arm is faulted; check get_state.fault_reason, then clear_fault and enable"
-        return ToolFail(exc.code, message, hint)
+        return ToolFail(exc.code, message, hint, **exc.violation_details())
     if isinstance(exc, MotionTimeout):
         return ToolFail("MOTION_TIMEOUT", str(exc))
     if isinstance(exc, ArmFaultError):
@@ -934,6 +940,8 @@ class Controller:
                 ws_issues.append("incomplete coverage")
             elif gc == "end_only":
                 ws_issues.append("end-effector only (arm links not checked)")
+            elif gc in ("end_and_links", "full"):
+                pass  # full arm + end-effector geometry coverage
             if (
                 ws.get("camera_mount_covered") is False
                 or limits.get("camera_mount_covered") is False
