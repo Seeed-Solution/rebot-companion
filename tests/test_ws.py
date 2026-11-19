@@ -241,17 +241,93 @@ def test_protocol_violations_close_with_an_error_code(frame, close_code):
         ws.recv(timeout=0.1)
 
 
-def test_wss_is_refused_with_a_clear_error():
-    with pytest.raises(ValueError, match="ws:// only; armd has no TLS"):
-        _ws.connect("wss://127.0.0.1:1/api/v1/ws")
+def test_wss_uses_tls_and_fails_cleanly_when_unreachable(monkeypatch):
+    import ssl
+
+    called = {}
+    orig_create = ssl.create_default_context
+
+    def spy_ctx():
+        called["ctx"] = True
+        return orig_create()
+
+    monkeypatch.setattr(ssl, "create_default_context", spy_ctx)
+    with pytest.raises(_ws.WebSocketError):
+        _ws.connect("wss://127.0.0.1:1/api/v1/ws", timeout=0.5)
+
+    # Also test wrap_socket path with a TCP socket & SSLContext
+    class DummyTLS:
+        def wrap_socket(self, sock, server_hostname=None):
+            called["server_hostname"] = server_hostname
+            raise ssl.SSLError("certificate verify failed")
+
+    lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(1)
+    port = lsock.getsockname()[1]
+    client_sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+    peer_sock, _ = lsock.accept()
+    try:
+        monkeypatch.setattr(socket, "create_connection", lambda addr, timeout=None: client_sock)
+        monkeypatch.setattr(ssl, "create_default_context", lambda: DummyTLS())
+        with pytest.raises(_ws.WebSocketError, match="TLS handshake failed"):
+            _ws.connect("wss://robot.example:8443/api/v1/ws", timeout=0.5)
+        assert called["server_hostname"] == "robot.example"
+    finally:
+        peer_sock.close()
+        lsock.close()
 
 
-def test_https_is_refused_with_a_clear_error():
+def test_https_uses_https_connection_with_default_ssl_context(monkeypatch):
+    import http.client
+    import ssl
+
     from rebot import _http
     from rebot.errors import ArmConnectionError
 
-    with pytest.raises(ArmConnectionError, match="http:// only"):
+    with pytest.raises(ArmConnectionError):
         _http.request("GET", "https://127.0.0.1:1/api/v1/observation", timeout=0.5)
+
+    seen = {}
+
+    class FakeResp:
+        status = 200
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+
+    class FakeHTTPSConn:
+        def __init__(self, host, port=None, timeout=None, context=None):
+            seen["host"] = host
+            seen["port"] = port
+            seen["context"] = context
+
+        def request(self, method, path, body=None, headers=None):
+            seen["method"] = method
+            seen["path"] = path
+            seen["headers"] = dict(headers or {})
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            seen["closed"] = True
+
+    sentinel_ctx = object()
+    monkeypatch.setattr(ssl, "create_default_context", lambda: sentinel_ctx)
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeHTTPSConn)
+
+    res = _http.request("GET", "https://robot.example:8443/api/v1/observation?x=1", timeout=1.0)
+    assert res.status == 200
+    assert res.json() == {"ok": True}
+    assert seen["host"] == "robot.example"
+    assert seen["port"] == 8443
+    assert seen["context"] is sentinel_ctx
+    assert seen["path"] == "/api/v1/observation?x=1"
+    assert seen["closed"] is True
 
 
 def test_close_does_not_wait_out_the_send_timeout_on_a_stuck_peer():

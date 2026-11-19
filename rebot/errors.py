@@ -125,7 +125,12 @@ class LeaseError(RebotError):
     def __init__(self, message: str, reason: str = "", raw: Optional[dict] = None) -> None:
         self.reason = reason
         self.raw = raw or {}
-        code = {"controller_busy": "LEASE_BUSY", "preemption_cooldown": "PREEMPT_COOLDOWN"}.get(reason, "LEASE_LOST")
+        code = {
+            "controller_busy": "LEASE_BUSY",
+            "preemption_cooldown": "PREEMPT_COOLDOWN",
+            "OPERATOR_REQUIRED": "OPERATOR_REQUIRED",
+            "operator_required": "OPERATOR_REQUIRED",
+        }.get(reason, "LEASE_LOST")
         if reason == "not_held":
             code = "NO_LEASE"
         super().__init__(message, code)

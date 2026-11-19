@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import math
 import re
 import tempfile
@@ -17,8 +18,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rebot.client import ArmdClient, ArmSession
+from rebot._http import host_url
+from rebot.client import ArmCommandRejected, ArmdClient, ArmSession
 from rebot_companion.scenes.spec import VALID_ID_RE
+
+log = logging.getLogger(__name__)
 
 DEPLOY_PROFILE_FORMAT = "rebot-deploy-profile/v1"
 SUPPORTED_ROBOTS = ("b601dm", "so-arm101")
@@ -605,6 +609,54 @@ if __name__ == "__main__":
     return code
 
 
+def _opt_revision(payload: Any) -> int | None:
+    if isinstance(payload, dict):
+        rev = payload.get("revision")
+    else:
+        rev = getattr(payload, "revision", None)
+    if isinstance(rev, int) and not isinstance(rev, bool):
+        return rev
+    return None
+
+
+def _extract_runtime_keepout_boxes(boxes: Any) -> list[dict[str, Any]]:
+    """Extract only runtime keep-out boxes when ``source`` tags are present; preserve legacy untagged boxes."""
+    if not isinstance(boxes, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for b in boxes:
+        if not isinstance(b, dict):
+            continue
+        if "source" in b:
+            if b.get("source") != "runtime":
+                continue
+            out.append({k: b[k] for k in ("name", "min_m", "max_m") if k in b})
+        else:
+            out.append(dict(b))
+    return out
+
+
+def _poses_to_map(raw_poses: Any) -> dict[str, list[float]]:
+    out: dict[str, list[float]] = {}
+    if isinstance(raw_poses, dict):
+        pose_items = raw_poses.get("poses", raw_poses)
+        if isinstance(pose_items, dict):
+            for k, v in pose_items.items():
+                if isinstance(v, dict) and "positions" in v:
+                    out[k] = [float(x) for x in v["positions"]]
+                elif isinstance(v, (list, tuple)):
+                    out[k] = [float(x) for x in v]
+        elif isinstance(pose_items, list):
+            for p in pose_items:
+                if isinstance(p, dict) and "name" in p and "positions" in p:
+                    out[p["name"]] = [float(x) for x in p["positions"]]
+    elif isinstance(raw_poses, list):
+        for p in raw_poses:
+            if isinstance(p, dict) and "name" in p and "positions" in p:
+                out[p["name"]] = [float(x) for x in p["positions"]]
+    return out
+
+
 def apply_deploy_profile(
     profile_path_or_dict: str | Path | dict[str, Any],
     *,
@@ -616,6 +668,9 @@ def apply_deploy_profile(
     out_script: str | Path | None = None,
     clear_keepout: bool = False,
     apply_collision_guard: bool = False,
+    operator_pin: str | None = None,
+    operator_token: str | None = None,
+    allow_insecure_operator_auth: bool | None = None,
 ) -> dict[str, Any]:
     """Validate and optionally apply deploy profile poses and keepout boxes to armd."""
     if isinstance(profile_path_or_dict, (str, Path)):
@@ -634,7 +689,16 @@ def apply_deploy_profile(
         script_written = str(out_p)
 
     if client is None:
-        client = ArmdClient(base_url=f"http://{host}:{port}")
+        client = ArmdClient(
+            base_url=host_url("http", host, port),
+            operator_token=operator_token,
+            allow_insecure_operator_auth=allow_insecure_operator_auth,
+        )
+    else:
+        if operator_token is not None:
+            client.operator_token = operator_token or None
+        if allow_insecure_operator_auth is not None:
+            client.allow_insecure_operator_auth = bool(allow_insecure_operator_auth)
     warnings: list[str] = []
 
     # Fail-safe pre-reads: When apply_changes=True, DO NOT swallow pre-flight exceptions.
@@ -781,6 +845,7 @@ def apply_deploy_profile(
         backup_file = Path(tempfile.gettempdir()) / f"rebot_armd_backup_{int(time.time())}.json"
     else:
         backup_file = Path(backup_path).resolve()
+    prior_runtime_keepout = _extract_runtime_keepout_boxes(device_boxes)
     backup_file.parent.mkdir(parents=True, exist_ok=True)
     backup_file.write_text(
         json.dumps(
@@ -790,6 +855,7 @@ def apply_deploy_profile(
                 "port": port,
                 "poses": existing_poses,
                 "keepout": existing_keepout,
+                "runtime_keepout_boxes": prior_runtime_keepout,
                 "collision": existing_collision,
             },
             indent=2,
@@ -798,95 +864,301 @@ def apply_deploy_profile(
     )
 
     # Build prior poses lookup for rollback
-    prior_poses_map: dict[str, list[float]] = {}
-    if isinstance(existing_poses, dict):
-        pose_items = existing_poses.get("poses", existing_poses)
-        if isinstance(pose_items, dict):
-            for k, v in pose_items.items():
-                if isinstance(v, dict) and "positions" in v:
-                    prior_poses_map[k] = list(v["positions"])
-                elif isinstance(v, (list, tuple)):
-                    prior_poses_map[k] = list(v)
-        elif isinstance(pose_items, list):
-            for p in pose_items:
-                if isinstance(p, dict) and "name" in p and "positions" in p:
-                    prior_poses_map[p["name"]] = list(p["positions"])
-    elif isinstance(existing_poses, list):
-        for p in existing_poses:
-            if isinstance(p, dict) and "name" in p and "positions" in p:
-                prior_poses_map[p["name"]] = list(p["positions"])
+    prior_poses_map = _poses_to_map(existing_poses)
 
     prior_collision_cfg = dict(existing_collision) if isinstance(existing_collision, dict) else {}
+    keepout_preflight_rev = _opt_revision(existing_keepout)
+    poses_preflight_rev = _opt_revision(existing_poses)
+    collision_preflight_rev = _opt_revision(existing_collision)
+    keepout_rev = keepout_preflight_rev
+    poses_rev = poses_preflight_rev
+    collision_rev = collision_preflight_rev
 
-    keepout_mutated = False
+    if operator_pin is not None:
+        client.unlock_operator(operator_pin)
+
+    keepout_status = "skipped" if keepout_preserved else "not_started"
+    keepout_ack_rev: int | None = None
     poses_mutated: list[str] = []
-    collision_mutated = False
+    pose_in_flight: str | None = None
+    pose_unknown_outcome: str | None = None
+    poses_ownership_unverified = False
+    collision_status = (
+        "not_started" if (apply_collision_guard and "collision_guard_enabled" in profile.safety) else "skipped"
+    )
+    collision_ack_rev: int | None = None
 
     # Open ArmSession to mutate poses & keepout (& optionally collision guard)
     session = ArmSession(client, force=False)
     with session:
         try:
             if not keepout_preserved:
-                session.set_keepout(profile.keepout_boxes)
-                keepout_mutated = True
+                kw = {"expected_revision": keepout_rev} if keepout_rev is not None else {}
+                keepout_status = "in_flight"
+                ack = session.set_keepout(profile.keepout_boxes, **kw)
+                keepout_status = "acked"
+                keepout_ack_rev = _opt_revision(ack)
+                if keepout_ack_rev is not None:
+                    keepout_rev = keepout_ack_rev
 
             for pose_name, positions in profile.poses.items():
-                session.save_pose(pose_name, positions)
+                kw = {"expected_revision": poses_rev} if poses_rev is not None else {}
+                pose_in_flight = pose_name
+                ack = session.save_pose(pose_name, positions, **kw)
+                pose_in_flight = None
                 poses_mutated.append(pose_name)
+                pose_ack_rev = _opt_revision(ack)
+                if pose_ack_rev is not None:
+                    poses_rev = pose_ack_rev
+                elif poses_preflight_rev is not None or poses_rev is not None:
+                    # Server had a revision, yet this ACK omitted revision: break immediately so
+                    # subsequent poses are never written unlocked and rollback never overwrites.
+                    poses_rev = None
+                    poses_ownership_unverified = True
+                    raise RuntimeError(
+                        f"Pose write ACK for {pose_name!r} omitted revision while tracking revision; "
+                        "aborting further pose writes"
+                    )
 
             if apply_collision_guard and "collision_guard_enabled" in profile.safety:
-                session.set_collision_guard(
+                kw = {"expected_revision": collision_rev} if collision_rev is not None else {}
+                collision_status = "in_flight"
+                ack = session.set_collision_guard(
                     enabled=profile.safety.get("collision_guard_enabled"),
                     sensitivity=profile.safety.get("collision_sensitivity"),
+                    **kw,
                 )
-                collision_mutated = True
+                collision_status = "acked"
+                collision_ack_rev = _opt_revision(ack)
+                if collision_ack_rev is not None:
+                    collision_rev = collision_ack_rev
 
         except Exception as exc:
+            if keepout_status == "in_flight":
+                keepout_status = "unknown_outcome"
+            if pose_in_flight is not None:
+                pose_unknown_outcome = pose_in_flight
+            if collision_status == "in_flight":
+                collision_status = "unknown_outcome"
+
             rollback_actions: list[str] = []
             rollback_errors: list[str] = []
+            unresolved: list[str] = []
+            confirmed_unchanged: list[str] = []
 
-            # 1. Rollback collision guard if mutated
-            if collision_mutated and prior_collision_cfg:
+            # 1. Collision guard unknown-outcome verification or rollback
+            if collision_status == "unknown_outcome":
                 try:
-                    session.set_collision_guard(
-                        enabled=prior_collision_cfg.get("enabled"),
-                        sensitivity=prior_collision_cfg.get("sensitivity"),
-                    )
-                    rollback_actions.append("collision_guard_restored")
+                    cur_col = client.get_collision_guard()
                 except Exception as r_exc:
-                    rollback_errors.append(f"collision_guard_restore_failed({r_exc})")
-
-            # 2. Rollback poses in reverse order
-            for pose_name in reversed(poses_mutated):
-                if pose_name in prior_poses_map:
-                    try:
-                        session.save_pose(pose_name, prior_poses_map[pose_name])
-                        rollback_actions.append(f"restored_pose({pose_name})")
-                    except Exception as r_exc:
-                        rollback_errors.append(f"failed_restoring_pose({pose_name}: {r_exc})")
+                    unresolved.append(f"collision_guard(unreadable: {r_exc})")
+                else:
+                    cur_rev = _opt_revision(cur_col)
+                    same_cfg = (
+                        isinstance(cur_col, dict)
+                        and cur_col.get("enabled") == prior_collision_cfg.get("enabled")
+                        and cur_col.get("sensitivity") == prior_collision_cfg.get("sensitivity")
+                    )
+                    same_rev = collision_preflight_rev is None or cur_rev == collision_preflight_rev
+                    if same_cfg and same_rev:
+                        confirmed_unchanged.append("collision_guard_confirmed_unchanged")
+                    else:
+                        unresolved.append("collision_guard(changed_or_unverified)")
+            elif collision_status == "acked" and prior_collision_cfg:
+                if collision_preflight_rev is not None and collision_ack_rev is None:
+                    log.warning(
+                        "Collision guard write ACK omitted revision while pre-flight had revision %s; "
+                        "skipping automatic rollback (ownership unverified)",
+                        collision_preflight_rev,
+                    )
+                    unresolved.append("collision_guard(ownership_unverified: ack omitted revision)")
                 else:
                     try:
-                        session.delete_pose(pose_name)
-                        rollback_actions.append(f"deleted_added_pose({pose_name})")
+                        kw = {"expected_revision": collision_ack_rev} if collision_ack_rev is not None else {}
+                        session.set_collision_guard(
+                            enabled=prior_collision_cfg.get("enabled"),
+                            sensitivity=prior_collision_cfg.get("sensitivity"),
+                            **kw,
+                        )
+                        rollback_actions.append("collision_guard_restored")
+                    except ArmCommandRejected as r_exc:
+                        if r_exc.code == "POLICY_REVISION_MISMATCH":
+                            log.warning(
+                                "Collision guard was modified concurrently before rollback (%s); skipping overwrite",
+                                r_exc.message,
+                            )
+                            rollback_errors.append(f"collision_guard_restore_conflict({r_exc.code}: {r_exc.message})")
+                        else:
+                            rollback_errors.append(f"collision_guard_restore_failed({r_exc})")
                     except Exception as r_exc:
-                        rollback_errors.append(f"failed_deleting_pose({pose_name}: {r_exc})")
+                        rollback_errors.append(f"collision_guard_restore_failed({r_exc})")
 
-            # 3. Rollback keepout if mutated
-            if keepout_mutated:
+            # 2. Pose unknown-outcome verification & rollback of ACKed poses in reverse order
+            if pose_unknown_outcome is not None:
                 try:
-                    session.set_keepout(existing_keepout.get("boxes", []))
-                    rollback_actions.append("keepout_restored")
+                    cur_poses_raw = client.get_poses()
                 except Exception as r_exc:
-                    rollback_errors.append(f"keepout_restore_failed({r_exc})")
+                    unresolved.append(f"pose({pose_unknown_outcome}: unreadable: {r_exc})")
+                else:
+                    cur_poses_rev = _opt_revision(cur_poses_raw)
+                    cur_poses_map = _poses_to_map(cur_poses_raw)
+                    same_pose = cur_poses_map.get(pose_unknown_outcome) == prior_poses_map.get(pose_unknown_outcome)
+                    same_rev = (poses_rev is None and not poses_ownership_unverified) or cur_poses_rev == poses_rev
+                    if same_pose and same_rev:
+                        confirmed_unchanged.append(f"pose_confirmed_unchanged({pose_unknown_outcome})")
+                    else:
+                        unresolved.append(f"pose({pose_unknown_outcome}: changed_or_unverified)")
 
-            if rollback_errors:
-                rollback_note = f"partial ({', '.join(rollback_actions)}; errors: {', '.join(rollback_errors)})"
+            if poses_mutated:
+                if poses_ownership_unverified:
+                    log.warning(
+                        "Pose write ACK omitted revision while pre-flight had revision %s; "
+                        "skipping automatic pose rollback (ownership unverified)",
+                        poses_preflight_rev,
+                    )
+                    for pose_name in reversed(poses_mutated):
+                        unresolved.append(f"pose({pose_name}: ownership_unverified: ack omitted revision)")
+                else:
+                    rev_mutated = list(reversed(poses_mutated))
+                    for idx, pose_name in enumerate(rev_mutated):
+                        kw = {"expected_revision": poses_rev} if poses_rev is not None else {}
+                        if pose_name in prior_poses_map:
+                            try:
+                                ack = session.save_pose(pose_name, prior_poses_map[pose_name], **kw)
+                                rollback_actions.append(f"restored_pose({pose_name})")
+                            except ArmCommandRejected as r_exc:
+                                if r_exc.code == "POLICY_REVISION_MISMATCH":
+                                    log.warning(
+                                        "Poses were modified concurrently before rollback of %s (%s); "
+                                        "skipping overwrite",
+                                        pose_name,
+                                        r_exc.message,
+                                    )
+                                    rollback_errors.append(
+                                        f"pose_restore_conflict({pose_name}: {r_exc.code}: {r_exc.message})"
+                                    )
+                                    for rem in rev_mutated[idx + 1 :]:
+                                        unresolved.append(f"pose({rem}: skipped_after_revision_conflict)")
+                                    break
+                                rollback_errors.append(f"failed_restoring_pose({pose_name}: {r_exc})")
+                                continue
+                            except Exception as r_exc:
+                                rollback_errors.append(f"failed_restoring_pose({pose_name}: {r_exc})")
+                                continue
+                        else:
+                            try:
+                                ack = session.delete_pose(pose_name, **kw)
+                                rollback_actions.append(f"deleted_added_pose({pose_name})")
+                            except ArmCommandRejected as r_exc:
+                                if r_exc.code == "POLICY_REVISION_MISMATCH":
+                                    log.warning(
+                                        "Poses were modified concurrently before rollback deletion of %s (%s); "
+                                        "skipping overwrite",
+                                        pose_name,
+                                        r_exc.message,
+                                    )
+                                    rollback_errors.append(
+                                        f"pose_delete_conflict({pose_name}: {r_exc.code}: {r_exc.message})"
+                                    )
+                                    for rem in rev_mutated[idx + 1 :]:
+                                        unresolved.append(f"pose({rem}: skipped_after_revision_conflict)")
+                                    break
+                                rollback_errors.append(f"failed_deleting_pose({pose_name}: {r_exc})")
+                                continue
+                            except Exception as r_exc:
+                                rollback_errors.append(f"failed_deleting_pose({pose_name}: {r_exc})")
+                                continue
+
+                        rb_ack_rev = _opt_revision(ack)
+                        if rb_ack_rev is not None:
+                            poses_rev = rb_ack_rev
+                        elif poses_rev is not None:
+                            log.warning(
+                                "Pose rollback ACK for %s omitted revision while expected_revision=%s; "
+                                "stopping pose rollback (ownership unverified)",
+                                pose_name,
+                                poses_rev,
+                            )
+                            poses_rev = None
+                            poses_ownership_unverified = True
+                            for rem in rev_mutated[idx + 1 :]:
+                                unresolved.append(f"pose({rem}: ownership_unverified: ack omitted revision)")
+                            break
+
+            # 3. Keepout unknown-outcome verification or rollback (runtime boxes ONLY)
+            if keepout_status == "unknown_outcome":
+                try:
+                    cur_ko = client.get_keepout()
+                except Exception as r_exc:
+                    unresolved.append(f"keepout(unreadable: {r_exc})")
+                else:
+                    cur_rev = _opt_revision(cur_ko)
+                    cur_runtime_boxes = _extract_runtime_keepout_boxes(
+                        cur_ko.get("boxes", []) if isinstance(cur_ko, dict) else []
+                    )
+                    same_boxes = cur_runtime_boxes == prior_runtime_keepout
+                    same_rev = keepout_preflight_rev is None or cur_rev == keepout_preflight_rev
+                    if same_boxes and same_rev:
+                        confirmed_unchanged.append("keepout_confirmed_unchanged")
+                    else:
+                        unresolved.append("keepout(changed_or_unverified)")
+            elif keepout_status == "acked":
+                if keepout_preflight_rev is not None and keepout_ack_rev is None:
+                    log.warning(
+                        "Keep-out write ACK omitted revision while pre-flight had revision %s; "
+                        "skipping automatic rollback (ownership unverified)",
+                        keepout_preflight_rev,
+                    )
+                    unresolved.append("keepout(ownership_unverified: ack omitted revision)")
+                else:
+                    try:
+                        kw = {"expected_revision": keepout_ack_rev} if keepout_ack_rev is not None else {}
+                        session.set_keepout(prior_runtime_keepout, **kw)
+                        rollback_actions.append("keepout_restored")
+                    except ArmCommandRejected as r_exc:
+                        if r_exc.code == "POLICY_REVISION_MISMATCH":
+                            log.warning(
+                                "Keep-out boxes were modified concurrently before rollback (%s); skipping overwrite",
+                                r_exc.message,
+                            )
+                            rollback_errors.append(f"keepout_restore_conflict({r_exc.code}: {r_exc.message})")
+                        else:
+                            rollback_errors.append(f"keepout_restore_failed({r_exc})")
+                    except Exception as r_exc:
+                        rollback_errors.append(f"keepout_restore_failed({r_exc})")
+
+            if unresolved:
+                rollback_status = "incomplete"
+            elif rollback_errors:
+                rollback_status = "partial" if rollback_actions else "incomplete"
+            elif rollback_actions:
+                rollback_status = "success"
+            elif confirmed_unchanged:
+                rollback_status = "confirmed_unchanged"
             else:
-                rollback_note = f"success ({', '.join(rollback_actions)})" if rollback_actions else "none_needed"
+                rollback_status = "none_needed"
 
-            raise RuntimeError(
+            parts: list[str] = []
+            if rollback_actions:
+                parts.append(", ".join(rollback_actions))
+            if confirmed_unchanged:
+                parts.append("confirmed_unchanged: " + ", ".join(confirmed_unchanged))
+            if unresolved:
+                parts.append("unresolved/pending_verification: " + ", ".join(unresolved))
+            if rollback_errors:
+                parts.append("errors: " + ", ".join(rollback_errors))
+            rollback_note = f"{rollback_status} ({'; '.join(parts)})" if parts else rollback_status
+
+            err = RuntimeError(
                 f"Failed applying deploy profile mid-mutation ({exc}); rollback={rollback_note}; backup={backup_file}"
-            ) from exc
+            )
+            err.rollback_status = rollback_status  # type: ignore[attr-defined]
+            err.unresolved = list(unresolved)  # type: ignore[attr-defined]
+            err.pending_verification = list(unresolved)  # type: ignore[attr-defined]
+            err.confirmed_unchanged = list(confirmed_unchanged)  # type: ignore[attr-defined]
+            err.rollback_actions = list(rollback_actions)  # type: ignore[attr-defined]
+            err.rollback_errors = list(rollback_errors)  # type: ignore[attr-defined]
+            raise err from exc
 
     return {
         "applied": True,

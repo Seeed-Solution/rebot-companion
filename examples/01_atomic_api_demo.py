@@ -29,7 +29,15 @@ def arm_demo(url: str, move: bool) -> int:
         with arm.session() as s:  # acquires the control lease and starts the heartbeat thread
             print(f"[*] Lease generation {s.generation}")
             if obs.is_stopped:
-                print(f"[*] clear_fault: {s.clear_fault()['safety_state']}")
+                if obs.recoverable:
+                    print(f"[*] clear_fault: {s.clear_fault(obs)['safety_state']}")
+                else:
+                    reason = obs.fault_reason or obs.safety_state
+                    print(
+                        f"[!] Arm is stopped ({reason}) and is not automatically recoverable; "
+                        "check the arm and clear the fault in the web cockpit."
+                    )
+                    return 1
             s.torque(True)
             homed = s.home(duration=2.0)
             # Start from the measured home pose (J6 home is pi/2 on the B601-DM) and change joint 1 only.

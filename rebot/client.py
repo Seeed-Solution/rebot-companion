@@ -51,6 +51,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
+from urllib.parse import urlsplit
 
 from . import _http, _ws
 from ._log import _log
@@ -289,13 +290,13 @@ class ActionStatus:
     gripper_gap_rad: float | None = None
     settled: bool | None = None
     phase: str | None = None  # grasp only
+    stop_rad: float | None = None
+    offset_rad: float | None = None
+    pass_: bool | None = None
     constraint_id: str | None = None
     geometry_id: str | None = None
     violation_phase: str | None = None
     reason: str | None = None
-    stop_rad: float | None = None
-    offset_rad: float | None = None
-    pass_: bool | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> ActionStatus:
@@ -315,13 +316,13 @@ class ActionStatus:
             gripper_gap_rad=_opt_float(d.get("gripper_gap_rad")),
             settled=None if settled is None else bool(settled),
             phase=d.get("phase"),
+            stop_rad=_opt_float(d.get("stop_rad")),
+            offset_rad=_opt_float(d.get("offset_rad")),
+            pass_=None if pass_val is None else bool(pass_val),
             constraint_id=_opt_str(d.get("constraint_id")),
             geometry_id=_opt_str(d.get("geometry_id")),
             violation_phase=_opt_str(d.get("violation_phase")),
             reason=_opt_str(d.get("reason")),
-            stop_rad=_opt_float(d.get("stop_rad")),
-            offset_rad=_opt_float(d.get("offset_rad")),
-            pass_=None if pass_val is None else bool(pass_val),
         )
 
     @property
@@ -702,7 +703,25 @@ class ObservationSchema:
         )
 
 
+class PoseList(list):
+    """List of saved pose dicts returned by ``GET /api/v1/poses`` with optional ``revision``."""
+
+    def __init__(self, items: Iterable[dict] = (), *, revision: int | None = None) -> None:
+        super().__init__(items)
+        self.revision = revision
+
+
 # --------------------------------------------------------------------------- REST client
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True when ``url`` targets a loopback host (localhost, 127.0.0.1, ::1, [::1])."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    raw = url.strip()
+    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    host = (parsed.hostname or "").strip().lower()
+    return host in ("localhost", "127.0.0.1", "::1", "[::1]")
 
 
 class ArmdClient:
@@ -716,22 +735,60 @@ class ArmdClient:
         base_url: str = "http://127.0.0.1:8765",
         timeout_sec: float = 5.0,
         transport: _http.Transport | None = None,
+        operator_token: str | None = None,
+        allow_insecure_operator_auth: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self._transport = transport
+        if operator_token is None:
+            operator_token = os.environ.get("REBOT_OPERATOR_TOKEN") or None
+        self.operator_token: str | None = operator_token or None
+        if allow_insecure_operator_auth is None:
+            allow_insecure_operator_auth = (
+                os.environ.get("REBOT_ALLOW_INSECURE_OPERATOR_AUTH", "").strip().lower()
+                in ("1", "true", "yes")
+            )
+        self.allow_insecure_operator_auth: bool = bool(allow_insecure_operator_auth)
+
+    def _require_secure_operator_auth(self, url: str | None = None) -> None:
+        target = url or self.base_url
+        scheme = urlsplit(target).scheme.lower()
+        if scheme in ("http", "ws") and not _is_loopback_url(target) and not self.allow_insecure_operator_auth:
+            raise RebotError(
+                f"Refusing to send operator credentials over plaintext non-loopback transport ({target}). "
+                "Use https:// / wss://, or pass allow_insecure_operator_auth=True / "
+                "set REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1.",
+                code="INSECURE_TRANSPORT",
+            )
 
     def request(
-        self, method: str, path: str, json: Any = None, params: dict | None = None, timeout: float | None = None
+        self,
+        method: str,
+        path: str,
+        json: Any = None,
+        params: dict | None = None,
+        timeout: float | None = None,
+        headers: dict[str, str] | None = None,
     ):
         """One HTTP call to armd; returns :class:`rebot._http.HttpResponse` (any status)."""
+        full_url = f"{self.base_url}{path}"
+        has_explicit_auth = bool(headers and any(k.lower() == "authorization" for k in headers))
+        if self.operator_token or has_explicit_auth:
+            self._require_secure_operator_auth(full_url)
+        req_headers: dict[str, str] = {}
+        if self.operator_token:
+            req_headers["Authorization"] = f"Bearer {self.operator_token}"
+        if headers:
+            req_headers.update(headers)
         return _http.request(
             method,
-            f"{self.base_url}{path}",
+            full_url,
             json=json,
             params=params,
             timeout=self.timeout_sec if timeout is None else timeout,
             transport=self._transport,
+            headers=req_headers or None,
         )
 
     def _get(self, path: str, timeout: float | None = None) -> Any:
@@ -743,6 +800,68 @@ class ArmdClient:
         res = self.request("POST", path, json=json, timeout=timeout)
         res.raise_for_status()
         return res.json()
+
+    def _auth_request(
+        self, method: str, path: str, json_body: dict | None = None, timeout: float | None = None
+    ) -> dict:
+        res = self.request(method, path, json=json_body, timeout=timeout)
+        if res.status_code >= 400:
+            msg = res.text[:200].strip() or f"HTTP {res.status_code}"
+            body = _json_dict(res)
+            if body:
+                msg = str(body.get("message") or body.get("error") or msg)
+            raw_code = body.get("code") or body.get("error")
+            explicit_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
+            if res.status_code in (404, 405, 501) and not explicit_code:
+                raise UnsupportedError(f"armd does not support {path} (HTTP {res.status_code}); update rebot-armd")
+            code = explicit_code or ("INVALID_PIN" if res.status_code == 403 else "AUTH_ERROR")
+            raise ArmCommandRejected({"code": code, "message": msg, "status": res.status_code})
+        if not (200 <= res.status_code < 300):
+            raise ArmCommandRejected(
+                {
+                    "code": "INVALID_RESPONSE",
+                    "message": f"unexpected HTTP {res.status_code} from {path}",
+                    "status": res.status_code,
+                }
+            )
+        try:
+            data = res.json()
+        except ValueError:
+            raise ArmCommandRejected(
+                {
+                    "code": "INVALID_RESPONSE",
+                    "message": f"invalid JSON response from {path}",
+                    "status": res.status_code,
+                }
+            ) from None
+        if not isinstance(data, dict):
+            raise ArmCommandRejected(
+                {
+                    "code": "INVALID_RESPONSE",
+                    "message": f"expected JSON object from {path}",
+                    "status": res.status_code,
+                }
+            )
+        return dict(data)
+
+    def auth_status(self) -> dict:
+        """``GET /api/v1/auth/status`` (no lease required): ``{auth_enforced, role, expires_in_s}``."""
+        return self._auth_request("GET", "/api/v1/auth/status")
+
+    def unlock_operator(self, pin: str) -> dict:
+        """``POST /api/v1/auth/unlock`` with ``{"pin": pin}``; stores returned ``token`` on ``self.operator_token``."""
+        self._require_secure_operator_auth()
+        data = self._auth_request("POST", "/api/v1/auth/unlock", json_body={"pin": str(pin)})
+        token = data.get("token")
+        if isinstance(token, str) and token:
+            self.operator_token = token
+        return data
+
+    def lock_operator(self) -> dict:
+        """``POST /api/v1/auth/lock`` and clear ``self.operator_token``."""
+        data = self._auth_request("POST", "/api/v1/auth/lock")
+        self.operator_token = None
+        return data
 
     def get_gripper_calibration(self) -> dict:
         """``GET /api/v1/gripper/calibration`` (no lease required)."""
@@ -818,10 +937,17 @@ class ArmdClient:
             )
         return schema
 
-    def get_poses(self) -> list[dict]:
-        """``GET /api/v1/poses`` (capability ``poses``): ``[{name, positions, tcp, saved_at_ms}]``."""
+    def get_poses_state(self) -> dict:
+        """``GET /api/v1/poses`` (capability ``poses``): full payload (``{poses, revision?}``)."""
         self.require("poses", "Named poses")
-        return list((self._get("/api/v1/poses") or {}).get("poses") or [])
+        return dict(self._get("/api/v1/poses") or {})
+
+    def get_poses(self) -> PoseList:
+        """``GET /api/v1/poses`` (capability ``poses``): ``[{name, positions, tcp, saved_at_ms}]`` (with ``.revision``)."""
+        data = self.get_poses_state()
+        rev = data.get("revision")
+        poses_rev = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+        return PoseList(data.get("poses") or [], revision=poses_rev)
 
     def get_keepout(self) -> dict:
         """``GET /api/v1/workspace/keepout`` (capability ``keepout``): ``{boxes, source}``."""
@@ -1222,7 +1348,9 @@ class ArmSession:
     @property
     def ws_url(self) -> str:
         base = self.client.base_url
-        if base.startswith("http://"):
+        if base.startswith("https://"):
+            base = "wss://" + base[len("https://") :]
+        elif base.startswith("http://"):
             base = "ws://" + base[len("http://") :]
         query = f"?obs_hz={self.obs_hz}" if self.obs_hz else ""
         return f"{base}/api/v1/ws{query}"
@@ -1230,11 +1358,20 @@ class ArmSession:
     def open(self) -> ArmSession:
         if self._ws is not None:
             return self
+        ws_url = self.ws_url
+        token = getattr(self.client, "operator_token", None)
+        if token and hasattr(self.client, "_require_secure_operator_auth"):
+            self.client._require_secure_operator_auth(ws_url)
         try:
-            # Origin http://<host>:<port> equals Host, which armd's same-origin guard accepts.
-            self._ws = _ws.connect(self.ws_url, timeout=self.connect_timeout, send_timeout=self.send_timeout)
+            # Origin http(s)://<host>:<port> equals Host, which armd's same-origin guard accepts.
+            connect_kw: dict[str, Any] = {"timeout": self.connect_timeout, "send_timeout": self.send_timeout}
+            if token:
+                connect_kw["headers"] = {"Authorization": f"Bearer {token}"}
+            self._ws = _ws.connect(ws_url, **connect_kw)
+        except RebotError:
+            raise
         except Exception as exc:
-            raise ArmConnectionError(f"Cannot open {self.ws_url}: {exc}") from exc
+            raise ArmConnectionError(f"Cannot open {ws_url}: {exc}") from exc
         self._stop.clear()
         reader = threading.Thread(target=self._reader, name="armd-ws-reader", daemon=True)
         reader.start()
@@ -2058,18 +2195,28 @@ class ArmSession:
         """Raise :class:`UnsupportedError` unless armd reports ``capability``."""
         self.client.require(capability, what, self.schema())
 
-    def save_pose(self, name: str, positions: Sequence[float] | None = None) -> dict:
+    def save_pose(
+        self,
+        name: str,
+        positions: Sequence[float] | None = None,
+        expected_revision: int | None = None,
+    ) -> dict:
         """Store a named pose (default: the measured joint positions). Capability ``poses``."""
         self.require("poses", "Saving poses")
         body: dict = {"name": str(name)}
         if positions is not None:
             body["positions"] = [float(x) for x in positions]
+        if expected_revision is not None:
+            body["expected_revision"] = _req_int(expected_revision, "expected_revision")
         return self.command("/api/v1/poses/save", body)
 
-    def delete_pose(self, name: str) -> dict:
+    def delete_pose(self, name: str, expected_revision: int | None = None) -> dict:
         """Delete a named pose (``POSE_NOT_FOUND`` when unknown). Capability ``poses``."""
         self.require("poses", "Deleting poses")
-        return self.command("/api/v1/poses/delete", {"name": str(name)})
+        body: dict = {"name": str(name)}
+        if expected_revision is not None:
+            body["expected_revision"] = _req_int(expected_revision, "expected_revision")
+        return self.command("/api/v1/poses/delete", body)
 
     def move_to_pose(
         self,
@@ -2132,7 +2279,12 @@ class ArmSession:
             body["tag"] = str(tag)
         return self._action("/api/v1/action/place", body, timeout, legacy_wait=None)
 
-    def set_collision_guard(self, enabled: bool | None = None, sensitivity: str | None = None) -> dict:
+    def set_collision_guard(
+        self,
+        enabled: bool | None = None,
+        sensitivity: str | None = None,
+        expected_revision: int | None = None,
+    ) -> dict:
         """``/api/v1/safety/collision`` (capability ``collision_guard``): switch the guard or change its sensitivity."""
         self.require("collision_guard", "The collision guard")
         body: dict = {}
@@ -2140,19 +2292,26 @@ class ArmSession:
             body["enabled"] = bool(enabled)
         if sensitivity is not None:
             body["sensitivity"] = sensitivity
+        if expected_revision is not None:
+            body["expected_revision"] = _req_int(expected_revision, "expected_revision")
         return self.command("/api/v1/safety/collision", body)
 
-    def set_keepout(self, boxes: Sequence[dict]) -> dict:
+    def set_keepout(self, boxes: Sequence[dict], expected_revision: int | None = None) -> dict:
         """Replace the runtime keep-out boxes (``[{name, min_m, max_m}]``, at most 16). Capability ``keepout``."""
         self.require("keepout", "Keep-out boxes")
-        return self.command("/api/v1/workspace/keepout", {"boxes": [dict(b) for b in boxes]})
+        body: dict = {"boxes": [dict(b) for b in boxes]}
+        if expected_revision is not None:
+            body["expected_revision"] = _req_int(expected_revision, "expected_revision")
+        return self.command("/api/v1/workspace/keepout", body)
 
     def set_gripper_calibration(
         self,
         points: Sequence[Sequence[float]] | dict | None = None,
         offset_rad: float | None = None,
+        expected_revision: int | None = None,
     ) -> dict:
         """Write gripper calibration over WS (requires lease)."""
+        exp_rev = _req_int(expected_revision, "expected_revision") if expected_revision is not None else None
         body: dict = {}
         if offset_rad is not None:
             body["offset_rad"] = float(offset_rad)
@@ -2165,14 +2324,33 @@ class ArmSession:
                     "calibrated": True,
                 }
         else:
-            try:
-                cur = self.client.get_gripper_calibration()
-                jo = cur.get("jaw_opening") or (cur.get("policy") or {}).get("jaw_opening")
-            except Exception:
-                jo = None
-            if not jo:
-                jo = {"points": [[0.0, 0.0], [-5.7, 0.085]], "calibrated": False}
+            cur = self.client.get_gripper_calibration()
+            if exp_rev is not None and isinstance(cur, dict):
+                cur_rev = cur.get("revision")
+                if isinstance(cur_rev, int) and not isinstance(cur_rev, bool) and cur_rev != exp_rev:
+                    raise ArmCommandRejected(
+                        {
+                            "code": "POLICY_REVISION_MISMATCH",
+                            "message": (
+                                f"gripper calibration revision changed on device "
+                                f"(expected {exp_rev}, got {cur_rev}) before offset-only write"
+                            ),
+                        }
+                    )
+            jo = (
+                (cur.get("jaw_opening") or (cur.get("policy") or {}).get("jaw_opening"))
+                if isinstance(cur, dict)
+                else None
+            )
+            pts = jo.get("points") if isinstance(jo, dict) else None
+            if not isinstance(jo, dict) or not isinstance(pts, list) or len(pts) == 0:
+                raise RebotError(
+                    "Cannot write offset-only gripper calibration: existing jaw_opening points are missing or empty",
+                    code="MISSING_JAW_OPENING",
+                )
             body["jaw_opening"] = jo
+        if exp_rev is not None:
+            body["expected_revision"] = exp_rev
         return self.command("/api/v1/gripper/calibration", body)
 
     def _action(self, path: str, body: dict | None, timeout: float | None, legacy_wait: Any) -> ActionResult:

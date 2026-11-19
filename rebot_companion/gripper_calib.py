@@ -10,7 +10,8 @@ import sys
 import time
 from collections.abc import Sequence
 
-from rebot import Arm, ArmdClient
+from rebot import Arm, ArmCommandRejected, ArmdClient, RebotError
+from rebot._http import host_url
 
 
 def check_monotonic(points: Sequence[Sequence[float]]) -> bool:
@@ -129,6 +130,30 @@ def compute_fractions(n: int) -> list[float]:
     return [round(1.0 - i / (n - 1), 4) for i in range(n)]
 
 
+def _extract_revision(payload: object) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    rev = payload.get("revision")
+    if isinstance(rev, int) and not isinstance(rev, bool):
+        return rev
+    return None
+
+
+def _print_calib_write_error(exc: ArmCommandRejected) -> None:
+    if exc.code == "OPERATOR_REQUIRED":
+        print(
+            "\nError (OPERATOR_REQUIRED): Operator authorization is required to save gripper calibration.\n"
+            "Re-run with --operator-pin <PIN> or set REBOT_OPERATOR_TOKEN."
+        )
+    elif exc.code == "POLICY_REVISION_MISMATCH":
+        print(
+            "\nError (POLICY_REVISION_MISMATCH): Gripper calibration changed on the device during calibration.\n"
+            "Re-run rebot-gripper-calib to read the latest revision before saving."
+        )
+    else:
+        print(f"\nError ({exc.code}): {exc.message}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rebot-gripper-calib",
@@ -151,19 +176,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Perform measurements and fit without storing calibration to device",
     )
+    parser.add_argument(
+        "--operator-pin",
+        type=str,
+        default=None,
+        help="Operator PIN to unlock protected calibration writes on armd (or set REBOT_OPERATOR_TOKEN)",
+    )
+    parser.add_argument(
+        "--allow-insecure-auth",
+        action="store_true",
+        default=None,
+        help="Allow sending operator credentials over plaintext non-loopback http:// / ws://",
+    )
 
     args = parser.parse_args(argv)
 
     host = args.host or os.environ.get("REBOT_HOST") or "127.0.0.1"
-    url = f"http://{host}:8765" if "://" not in host and ":" not in host else host
+    url = host_url("http", host, 8765)
 
     print("=== reBot Gripper Calibration ===")
     print(f"Connecting to armd at {url}...")
 
     # Step 1: Connect and show current calibration & observation.gripper_zero
-    client = ArmdClient(url)
+    operator_token = os.environ.get("REBOT_OPERATOR_TOKEN") or None
+    client = ArmdClient(
+        url,
+        operator_token=operator_token,
+        allow_insecure_operator_auth=args.allow_insecure_auth,
+    )
     try:
         schema = client.get_schema()
+    except RebotError as exc:
+        print(f"\nError ({exc.code}): {exc.message or exc}")
+        return 1
     except Exception as exc:
         print(f"\nCould not fetch schema from armd: {exc}")
         return 1
@@ -184,11 +229,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy.get("zero_check_supported", False) or schema.capabilities.get("gripper_zero") is True
         )
 
+    calib_rev: int | None = None
     try:
         calib = client.get_gripper_calibration()
         print("\nCurrent calibration (GET /api/v1/gripper/calibration):")
         print(json.dumps(calib, indent=2))
+        calib_rev = _extract_revision(calib)
+    except RebotError as exc:
+        if not args.dry_run:
+            print(f"\nError ({exc.code}): {exc.message or exc}")
+            return 1
+        print(f"\nCould not fetch current calibration: {exc}")
     except Exception as exc:
+        if not args.dry_run:
+            print(f"\nError: could not fetch current calibration before write: {exc}")
+            return 1
         print(f"\nCould not fetch current calibration: {exc}")
 
     try:
@@ -208,119 +263,162 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Aborted.")
         return 0
 
-    # Step 2: Take control with Arm()
-    print("\nConnecting with control lease...")
-    chosen_offset: float | None = None
-    with Arm(host=args.host, enable=True) as arm:
-        # Step 3: Zero check
-        print("\n--- Step 1: Gripper zero check ---")
-        if zero_check_supported:
-            print("Running mechanical zero check (empty jaws)...")
-            res = arm.gripper_zero_check(store_offset=False, threshold_rad=0.10)
-            stop_rad = res.stop_rad
-            offset_rad = res.offset_rad
-            is_pass = res.passed
-            print(f"Zero check result: stop_rad={stop_rad:.4f} rad, offset_rad={offset_rad:.4f} rad, pass={is_pass}")
+    try:
+        if args.operator_pin is not None and not args.dry_run:
+            print("\nUnlocking operator session...")
+            try:
+                client.unlock_operator(args.operator_pin)
+            except ArmCommandRejected as exc:
+                print(f"\nOperator unlock failed ({exc.code}): {exc.message}")
+                return 1
 
-            if not is_pass:
+        # Step 2: Take control with Arm()
+        print("\nConnecting with control lease...")
+        chosen_offset: float | None = None
+        with Arm(
+            host=url,
+            enable=True,
+            operator_token=client.operator_token,
+            allow_insecure_operator_auth=args.allow_insecure_auth,
+        ) as arm:
+            # Step 3: Zero check
+            print("\n--- Step 1: Gripper zero check ---")
+            if zero_check_supported:
+                print("Running mechanical zero check (empty jaws)...")
+                res = arm.gripper_zero_check(store_offset=False, threshold_rad=0.10)
+                stop_rad = res.stop_rad
+                offset_rad = res.offset_rad
+                is_pass = res.passed
                 print(
-                    "WARNING: the offset exceeds 0.10 rad. Check the jaws for debris and the gripper mounting"
-                    " before storing it; armd refuses offsets beyond 0.5 rad."
+                    f"Zero check result: stop_rad={stop_rad:.4f} rad, "
+                    f"offset_rad={offset_rad:.4f} rad, pass={is_pass}"
                 )
-            ans = input("Store this offset? [y/N]: ").strip().lower()
-            if ans in ("y", "yes"):
-                chosen_offset = offset_rad
-                if args.dry_run:
-                    print("[dry-run] Skipping offset write.")
-                else:
-                    print(f"Storing offset {offset_rad:.4f} rad...")
-                    arm.set_gripper_calibration(offset_rad=chosen_offset)
-                    print("Offset stored.")
-        else:
+
+                if not is_pass:
+                    print(
+                        "WARNING: the offset exceeds 0.10 rad. Check the jaws for debris and the gripper mounting"
+                        " before storing it; armd refuses offsets beyond 0.5 rad."
+                    )
+                ans = input("Store this offset? [y/N]: ").strip().lower()
+                if ans in ("y", "yes"):
+                    chosen_offset = offset_rad
+                    if args.dry_run:
+                        print("[dry-run] Skipping offset write.")
+                    else:
+                        print(f"Storing offset {offset_rad:.4f} rad...")
+                        try:
+                            ack = arm.set_gripper_calibration(
+                                offset_rad=chosen_offset,
+                                expected_revision=calib_rev,
+                            )
+                        except ArmCommandRejected as exc:
+                            _print_calib_write_error(exc)
+                            return 1
+                        ack_rev = _extract_revision(ack)
+                        if ack_rev is not None:
+                            calib_rev = ack_rev
+                        elif calib_rev is not None:
+                            try:
+                                calib_rev = _extract_revision(arm.gripper_calibration())
+                            except Exception:
+                                pass
+                        print("Offset stored.")
+            else:
+                print(
+                    "Mechanical zero check is not supported on this arm model (zero_check_supported=False). "
+                    "Skipping to jaw opening calibration."
+                )
+
+            # Step 4: Opening table
+            print("\n--- Step 2: Jaw opening calibration ---")
+            fractions = compute_fractions(args.points)
+            raw_points: list[list[float]] = []
+            j_name = f"J{gripper_joint + 1}"
+
+            for i, frac in enumerate(fractions):
+                print(f"\nMoving gripper to fraction {frac:.2f} ({i + 1}/{len(fractions)})...")
+                arm.gripper_move(frac)
+                time.sleep(0.5)
+                st = arm.state()
+                gj_rad = st.positions[gripper_joint]
+                print(f"Position reached. Measured {j_name} = {gj_rad:.4f} rad")
+                while True:
+                    prompt = input("Caliper opening at the jaw tips in mm [number / s (skip) / q (abort)]: ").strip()
+                    status, val_mm = parse_caliper_input(prompt)
+                    if status == "ok":
+                        assert val_mm is not None
+                        opening_m = val_mm / 1000.0
+                        raw_points.append([gj_rad, opening_m])
+                        break
+                    elif status == "skip":
+                        print(f"Skipped fraction {frac:.2f}.")
+                        break
+                    elif status == "abort":
+                        print("Aborted by user.")
+                        return 0
+                    else:
+                        print("Invalid input. Enter a number in mm (0-200), 's' to skip, or 'q' to abort.")
+
+            # Step 5: Fit and validate
+            if len(raw_points) < 2:
+                print("\nError: At least 2 points are required for calibration. Aborting without storing.")
+                return 1
+
+            sorted_points = sorted(raw_points, key=lambda p: p[0])
+
+            if not check_monotonic(sorted_points):
+                print("\nError: Measured jaw openings are not strictly monotonic. Aborting without storing.")
+                return 1
+
+            try:
+                fit = fit_opening_curve(sorted_points)
+            except Exception as exc:
+                print(f"\nError during curve fitting: {exc}")
+                return 1
+
+            print("\n=== Calibration Summary Table ===")
+            print(f"{'#':<3} {f'{j_name} (rad)':<12} {'Measured (mm)':<15} {'Fitted (mm)':<15} {'Residual (mm)':<15}")
+            print("-" * 65)
+            for idx, (p, r_mm) in enumerate(zip(sorted_points, fit["residuals_mm"])):
+                gj_v, w_m = p[0], p[1]
+                w_meas_mm = w_m * 1000.0
+                w_fit_mm = (fit["slope"] * gj_v + fit["intercept"]) * 1000.0
+                print(f"{idx + 1:<3} {gj_v:<12.4f} {w_meas_mm:<15.2f} {w_fit_mm:<15.2f} {r_mm:<15.2f}")
+
+            print(f"\nMax residual: {fit['max_residual_mm']:.2f} mm")
+            if fit["warn_residual"]:
+                print(f"WARNING: Max residual ({fit['max_residual_mm']:.2f} mm) exceeds 2.0 mm!")
+
+            print(f"Max opening: {fit['max_opening_m'] * 1000.0:.1f} mm ({fit['max_opening_m']:.4f} m)")
             print(
-                "Mechanical zero check is not supported on this arm model (zero_check_supported=False). "
-                "Skipping to jaw opening calibration."
+                f"Suggested max_grasp_width_m: {fit['suggested_max_grasp_width_m'] * 1000.0:.1f} mm "
+                f"({fit['suggested_max_grasp_width_m']:.4f} m)"
             )
 
-        # Step 4: Opening table
-        print("\n--- Step 2: Jaw opening calibration ---")
-        fractions = compute_fractions(args.points)
-        raw_points: list[list[float]] = []
-        j_name = f"J{gripper_joint + 1}"
-
-        for i, frac in enumerate(fractions):
-            print(f"\nMoving gripper to fraction {frac:.2f} ({i + 1}/{len(fractions)})...")
-            arm.gripper_move(frac)
-            time.sleep(0.5)
-            st = arm.state()
-            gj_rad = st.positions[gripper_joint]
-            print(f"Position reached. Measured {j_name} = {gj_rad:.4f} rad")
-            while True:
-                prompt = input("Caliper opening at the jaw tips in mm [number / s (skip) / q (abort)]: ").strip()
-                status, val_mm = parse_caliper_input(prompt)
-                if status == "ok":
-                    assert val_mm is not None
-                    opening_m = val_mm / 1000.0
-                    raw_points.append([gj_rad, opening_m])
-                    break
-                elif status == "skip":
-                    print(f"Skipped fraction {frac:.2f}.")
-                    break
-                elif status == "abort":
-                    print("Aborted by user.")
-                    return 0
+            # Step 6: Confirm and store
+            ans = input("\nStore this calibration? [y/N]: ").strip().lower()
+            if ans in ("y", "yes"):
+                if args.dry_run:
+                    print("[dry-run] Skipping calibration write.")
                 else:
-                    print("Invalid input. Enter a number in mm (0-200), 's' to skip, or 'q' to abort.")
-
-        # Step 5: Fit and validate
-        if len(raw_points) < 2:
-            print("\nError: At least 2 points are required for calibration. Aborting without storing.")
-            return 1
-
-        sorted_points = sorted(raw_points, key=lambda p: p[0])
-
-        if not check_monotonic(sorted_points):
-            print("\nError: Measured jaw openings are not strictly monotonic. Aborting without storing.")
-            return 1
-
-        try:
-            fit = fit_opening_curve(sorted_points)
-        except Exception as exc:
-            print(f"\nError during curve fitting: {exc}")
-            return 1
-
-        print("\n=== Calibration Summary Table ===")
-        print(f"{'#':<3} {f'{j_name} (rad)':<12} {'Measured (mm)':<15} {'Fitted (mm)':<15} {'Residual (mm)':<15}")
-        print("-" * 65)
-        for idx, (p, r_mm) in enumerate(zip(sorted_points, fit["residuals_mm"])):
-            gj_v, w_m = p[0], p[1]
-            w_meas_mm = w_m * 1000.0
-            w_fit_mm = (fit["slope"] * gj_v + fit["intercept"]) * 1000.0
-            print(f"{idx + 1:<3} {gj_v:<12.4f} {w_meas_mm:<15.2f} {w_fit_mm:<15.2f} {r_mm:<15.2f}")
-
-        print(f"\nMax residual: {fit['max_residual_mm']:.2f} mm")
-        if fit["warn_residual"]:
-            print(f"WARNING: Max residual ({fit['max_residual_mm']:.2f} mm) exceeds 2.0 mm!")
-
-        print(f"Max opening: {fit['max_opening_m'] * 1000.0:.1f} mm ({fit['max_opening_m']:.4f} m)")
-        print(
-            f"Suggested max_grasp_width_m: {fit['suggested_max_grasp_width_m'] * 1000.0:.1f} mm "
-            f"({fit['suggested_max_grasp_width_m']:.4f} m)"
-        )
-
-        # Step 6: Confirm and store
-        ans = input("\nStore this calibration? [y/N]: ").strip().lower()
-        if ans in ("y", "yes"):
-            if args.dry_run:
-                print("[dry-run] Skipping calibration write.")
+                    print("Writing calibration to device...")
+                    try:
+                        arm.set_gripper_calibration(
+                            points=sorted_points,
+                            offset_rad=chosen_offset,
+                            expected_revision=calib_rev,
+                        )
+                    except ArmCommandRejected as exc:
+                        _print_calib_write_error(exc)
+                        return 1
+                    print("Calibration written. Reading back from device...")
+                    readback = arm.gripper_calibration()
+                    print(f"Device calibration:\n{json.dumps(readback, indent=2)}")
             else:
-                print("Writing calibration to device...")
-                arm.set_gripper_calibration(points=sorted_points, offset_rad=chosen_offset)
-                print("Calibration written. Reading back from device...")
-                readback = arm.gripper_calibration()
-                print(f"Device calibration:\n{json.dumps(readback, indent=2)}")
-        else:
-            print("Calibration not stored.")
+                print("Calibration not stored.")
+    except RebotError as exc:
+        print(f"\nError ({exc.code}): {exc.message or exc}")
+        return 1
 
     return 0
 

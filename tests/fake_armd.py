@@ -76,9 +76,25 @@ def q(*first: float) -> list[float]:
 
 
 class FakeArmd:
-    def __init__(self, lease_timeout: float = 0.6) -> None:
+    def __init__(self, lease_timeout: float = 0.6, operator_pin: str | None = None) -> None:
         self.lock = threading.RLock()
         self.lease_timeout = lease_timeout
+        self.operator_pin = operator_pin
+        self.operator_tokens: dict[str, float] = {}
+        self.token_ttl_s = 1800
+        self._token_seq = 0
+        self.conn_tokens: dict[int, str | None] = {}
+        self.revisions_enabled = False
+        self.poses_revision = 1
+        self.keepout_revision = 1
+        self.collision_revision = 1
+        self.gripper_calib_revision = 1
+        self.gripper_zero_cap = False
+        self.gripper_calib: dict = {
+            "offset_rad": 0.0,
+            "calibrated": False,
+            "jaw_opening": {"points": [[0.0, 0.0], [-5.7, 0.085]], "calibrated": False},
+        }
         self.frame_timeout = 0.2
         self.state = "Idle"
         self.fault: str | None = None
@@ -125,6 +141,7 @@ class FakeArmd:
         self.devplat = False
         self.place_cap = True
         self.keepout: list[dict] = []
+        self.profile_keepout: list[dict] = []
         self.poses: dict[str, dict] = {}
         self.prev_action: dict | None = None
         self.prev_action_at = 0.0
@@ -260,6 +277,8 @@ class FakeArmd:
             caps.update(speed_cap=False, residual_torques=True, tick_stats=False)
         if self.grasp_tasks_cap:
             caps["grasp_tasks"] = True
+        if self.gripper_zero_cap:
+            caps["gripper_zero"] = True
         if self.sandbox_supported and self.sandbox_honors_policy_null_clear:
             caps["sandbox_policy_clear"] = True
         return caps
@@ -352,6 +371,8 @@ class FakeArmd:
             gap = GRIP_CLOSED - self.positions[6]
             holding = contact is not None and gap >= 0.30
             self.finish_action("done", holding=holding, gripper_gap_rad=round(gap, 4), settled=True)
+        elif kind == "gripper_zero_check":
+            self.finish_action("done", stop_rad=0.02, offset_rad=0.02, settled=True, **{"pass": True})
         else:
             self.finish_action("done", settled=True)
         self.action.pop("_grasp", None)
@@ -445,6 +466,8 @@ class FakeArmd:
             cmd = body.get("command")
             if cmd not in ("open", "close", "move"):
                 return 400, "INVALID_COMMAND"
+        elif kind == "gripper_zero_check":
+            pass
         else:
             return 400, "INVALID_COMMAND"
         if self.action_reject is not None:
@@ -461,6 +484,8 @@ class FakeArmd:
             grasp = True
             contact = self.gripper_contact
             target[6] = contact + 0.15 if contact is not None else -0.05
+        elif kind == "gripper_zero_check":
+            target[6] = 0.02
         elif kind == "gripper":
             if cmd == "open":
                 target[6] = GRIP_OPEN
@@ -505,11 +530,47 @@ class FakeArmd:
             and time.monotonic() - lease["acquired_at"] < self.lease_timeout
         )
 
+    @staticmethod
+    def _extract_bearer(headers) -> str | None:
+        if not headers:
+            return None
+        auth = None
+        for k, v in headers.items():
+            if str(k).lower() == "authorization":
+                auth = v
+                break
+        if not isinstance(auth, str):
+            return None
+        parts = auth.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+        return None
+
+    def _token_remaining_s(self, token: str | None) -> int | None:
+        if not token:
+            return None
+        exp = self.operator_tokens.get(token)
+        if exp is None:
+            return None
+        rem = exp - time.monotonic()
+        if rem <= 0:
+            self.operator_tokens.pop(token, None)
+            return None
+        return max(1, int(rem))
+
+    def _conn_is_operator(self, conn: int | None) -> bool:
+        if self.operator_pin is None:
+            return True
+        if conn is None:
+            return False
+        return self._token_remaining_s(self.conn_tokens.get(conn)) is not None
+
     def handler(self, ws) -> None:
         with self.lock:
             conn = self._next_conn
             self._next_conn += 1
             self.conns[conn] = (ws, threading.Lock())
+            self.conn_tokens[conn] = self._extract_bearer(getattr(ws.request, "headers", None))
             path = ws.request.path
             self.ws_paths.append(path)
             if "obs_hz=" in path:
@@ -541,6 +602,7 @@ class FakeArmd:
         finally:
             with self.lock:
                 self.conns.pop(conn, None)
+                self.conn_tokens.pop(conn, None)
                 if local_gen and self.lease and self.lease["conn"] == conn and self.lease["generation"] == local_gen:
                     self.lease = None
                     self.stop_motion()
@@ -562,6 +624,20 @@ class FakeArmd:
             if not client_id or len(client_id) > 128:
                 return (
                     {"type": "lease_rejected", "error": "invalid_client_id", "seq": seq},
+                    local_gen,
+                    label,
+                    last_seq,
+                    last_req,
+                )
+            if msg.get("force") and not self._conn_is_operator(conn):
+                return (
+                    {
+                        "type": "lease_rejected",
+                        "error": "OPERATOR_REQUIRED",
+                        "code": "OPERATOR_REQUIRED",
+                        "message": "operator authentication required for force lease takeover",
+                        "seq": seq,
+                    },
                     local_gen,
                     label,
                     last_seq,
@@ -680,7 +756,7 @@ class FakeArmd:
             path = msg.get("path", "")
             self.commands.append(path)
             self.ack_extra = {}
-            err = self.execute(path, msg.get("body") or {})
+            err = self.execute(path, msg.get("body") or {}, conn=conn)
             if err is None:
                 return (
                     {
@@ -706,6 +782,7 @@ class FakeArmd:
                     "error": err[1],
                     "message": err[1],
                     "epoch_id": self.epoch,
+                    **(err[2] if len(err) > 2 else {}),
                 },
                 local_gen,
                 label,
@@ -774,7 +851,7 @@ class FakeArmd:
         self.state = "Moving"
         self.last_heartbeat = time.monotonic()
 
-    def execute(self, path, body):
+    def execute(self, path, body, conn: int | None = None):
         if path == "/api/v1/torque":
             enable = body.get("enable")
             if not isinstance(enable, bool):
@@ -792,6 +869,8 @@ class FakeArmd:
             self.last_heartbeat = time.monotonic()
             return None
         if path == "/api/v1/safety/clear_fault":
+            if not self._conn_is_operator(conn):
+                return 403, "OPERATOR_REQUIRED"
             if self.state in ("EStop", "Fault"):
                 self.state, self.fault = "Idle", None
                 self.collision_state, self.collision_trips = None, []
@@ -801,11 +880,33 @@ class FakeArmd:
         if path == "/api/v1/safety/collision":
             if not (self.devplat and self.collision_cap):
                 return 400, "INVALID_COMMAND"
+            if not self._conn_is_operator(conn):
+                return 403, "OPERATOR_REQUIRED"
+            if "expected_revision" in body and body["expected_revision"] != self.collision_revision:
+                return 409, "POLICY_REVISION_MISMATCH"
             self.collision_bodies.append(dict(body))
             if "enabled" in body:
                 self.collision_cfg["enabled"] = bool(body["enabled"])
             if body.get("sensitivity") in ("low", "medium", "high"):
                 self.collision_cfg["sensitivity"] = body["sensitivity"]
+            self.collision_revision += 1
+            if self.revisions_enabled or self.operator_pin is not None or "expected_revision" in body:
+                self.ack_extra["revision"] = self.collision_revision
+            return None
+        if path == "/api/v1/gripper/calibration":
+            if not self._conn_is_operator(conn):
+                return 403, "OPERATOR_REQUIRED"
+            if "expected_revision" in body and body["expected_revision"] != self.gripper_calib_revision:
+                return 409, "POLICY_REVISION_MISMATCH"
+            if "offset_rad" in body:
+                self.gripper_calib["offset_rad"] = float(body["offset_rad"])
+            if "jaw_opening" in body and isinstance(body["jaw_opening"], dict):
+                self.gripper_calib["jaw_opening"] = dict(body["jaw_opening"])
+            self.gripper_calib["calibrated"] = True
+            self.gripper_calib_revision += 1
+            if self.revisions_enabled or self.operator_pin is not None or "expected_revision" in body:
+                self.ack_extra["revision"] = self.gripper_calib_revision
+            self.ack_extra["persisted"] = True
             return None
         if path.startswith("/api/v1/action/"):
             return self.execute_action(path, body)
@@ -830,21 +931,37 @@ class FakeArmd:
         if path in ("/api/v1/poses/save", "/api/v1/poses/delete"):
             if not self.devplat:
                 return 400, "INVALID_COMMAND"
+            if not self._conn_is_operator(conn):
+                return 403, "OPERATOR_REQUIRED"
+            if "expected_revision" in body and body["expected_revision"] != self.poses_revision:
+                return 409, "POLICY_REVISION_MISMATCH", {"current_revision": self.poses_revision}
             name = body.get("name")
             if not isinstance(name, str) or not name:
                 return 400, "INVALID_COMMAND"
             if path.endswith("delete"):
-                return None if self.poses.pop(name, None) else (404, "POSE_NOT_FOUND")
-            positions = list(body.get("positions") or self.positions)
-            if len(positions) != DOF:
-                return 400, "INVALID_COMMAND"
-            self.poses[name] = {"name": name, "positions": positions, "tcp": None, "saved_at_ms": 1}
+                if not self.poses.pop(name, None):
+                    return 404, "POSE_NOT_FOUND"
+            else:
+                positions = list(body.get("positions") or self.positions)
+                if len(positions) != DOF:
+                    return 400, "INVALID_COMMAND"
+                self.poses[name] = {"name": name, "positions": positions, "tcp": None, "saved_at_ms": 1}
+            self.poses_revision += 1
+            if self.revisions_enabled or self.operator_pin is not None or "expected_revision" in body:
+                self.ack_extra["revision"] = self.poses_revision
             return None
         if path == "/api/v1/workspace/keepout":
+            if not self._conn_is_operator(conn):
+                return 403, "OPERATOR_REQUIRED"
             boxes = body.get("boxes")
             if not self.devplat or not isinstance(boxes, list) or len(boxes) > 16:
                 return 400, "INVALID_COMMAND"
+            if "expected_revision" in body and body["expected_revision"] != self.keepout_revision:
+                return 409, "POLICY_REVISION_MISMATCH"
             self.keepout = [dict(b) for b in boxes]
+            self.keepout_revision += 1
+            if self.revisions_enabled or self.operator_pin is not None or "expected_revision" in body:
+                self.ack_extra["revision"] = self.keepout_revision
             return None
         if path == "/api/v1/motion/stop":
             self.cancel_reason = "STOPPED"
@@ -886,24 +1003,70 @@ class FakeArmd:
                         ],
                     },
                 )
+            if method == "GET" and path == "/api/v1/auth/status":
+                if self.operator_pin is None:
+                    return Response(200, json={"auth_enforced": False, "role": "operator", "expires_in_s": None})
+                tok = self._extract_bearer(request.headers)
+                rem = self._token_remaining_s(tok)
+                if rem is not None:
+                    return Response(200, json={"auth_enforced": True, "role": "operator", "expires_in_s": rem})
+                return Response(200, json={"auth_enforced": True, "role": "program", "expires_in_s": None})
+            if method == "POST" and path == "/api/v1/auth/unlock":
+                body = json.loads(request.content) if request.content else {}
+                pin = body.get("pin") if isinstance(body, dict) else None
+                if self.operator_pin is not None and pin != self.operator_pin:
+                    return Response(
+                        403,
+                        json={"code": "INVALID_PIN", "error": "INVALID_PIN", "message": "Invalid operator PIN"},
+                    )
+                self._token_seq += 1
+                token = f"fake-op-token-{self._token_seq}"
+                self.operator_tokens[token] = time.monotonic() + self.token_ttl_s
+                return Response(200, json={"role": "operator", "token": token, "expires_in_s": self.token_ttl_s})
+            if method == "POST" and path == "/api/v1/auth/lock":
+                tok = self._extract_bearer(request.headers)
+                if tok:
+                    self.operator_tokens.pop(tok, None)
+                return Response(200, json={"role": "program"})
+            if method == "GET" and path == "/api/v1/gripper/calibration":
+                data = dict(self.gripper_calib)
+                if self.revisions_enabled or self.operator_pin is not None:
+                    data["revision"] = self.gripper_calib_revision
+                return Response(200, json=data)
             if method == "GET" and path == "/api/v1/poses" and self.devplat:
-                return Response(200, json={"poses": list(self.poses.values())})
+                data: dict = {"poses": list(self.poses.values())}
+                if self.revisions_enabled or self.operator_pin is not None:
+                    data["revision"] = self.poses_revision
+                return Response(200, json=data)
             if method == "GET" and path == "/api/v1/safety/collision" and self.devplat and self.collision_cap:
                 scale = {"low": 1.5, "medium": 1.0, "high": 0.7}[self.collision_cfg["sensitivity"]]
-                return Response(
-                    200,
-                    json={
-                        **self.collision_cfg,
-                        "thresholds_nm": [round(x * scale, 2) for x in [6, 6, 6, 2.5, 2.5, 2.5]],
-                    },
-                )
+                data = {
+                    **self.collision_cfg,
+                    "thresholds_nm": [round(x * scale, 2) for x in [6, 6, 6, 2.5, 2.5, 2.5]],
+                }
+                if self.revisions_enabled or self.operator_pin is not None:
+                    data["revision"] = self.collision_revision
+                return Response(200, json=data)
             if method == "GET" and path == "/api/v1/safety/describe" and self.devplat and self.describe_cap:
                 return Response(
                     200,
                     json=json.loads((pathlib.Path(__file__).parent / "fixtures" / "safety_describe.json").read_text()),
                 )
             if method == "GET" and path == "/api/v1/workspace/keepout" and self.devplat:
-                return Response(200, json={"boxes": self.keepout, "source": "runtime" if self.keepout else "profile"})
+                if self.profile_keepout:
+                    boxes = [
+                        {**b, "source": "profile"} for b in self.profile_keepout
+                    ] + [
+                        {**b, "source": "runtime"} for b in self.keepout
+                    ]
+                    source = "mixed" if self.keepout else "profile"
+                else:
+                    boxes = list(self.keepout)
+                    source = "runtime" if self.keepout else "profile"
+                data = {"boxes": boxes, "source": source}
+                if self.revisions_enabled or self.operator_pin is not None:
+                    data["revision"] = self.keepout_revision
+                return Response(200, json=data)
             if method == "GET" and path == "/api/v1/vision/mode":
                 return Response(200, json={"api_version": 2, "mode": "off", "per_request_pipelines": True})
             if method == "POST" and path == "/api/v1/detection/trigger":

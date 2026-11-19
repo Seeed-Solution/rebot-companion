@@ -52,6 +52,10 @@ _HINTS = {
     "ESTOP_ACTIVE": "cannot be reached while the E-stop is latched",
     "COLLISION_HOLD": "is refused while the arm holds after a collision; call arm.wait_until_clear() first",
     "OBJECT_HELD": "cannot run while an object is held; open the gripper first",
+    "OPERATOR_REQUIRED": "requires operator authentication; unlock with the operator PIN first",
+    "POLICY_REVISION_MISMATCH": "had a stale config revision; re-read the current configuration and retry",
+    "PERSIST_FAILED": "could not be saved to disk on armd; check device storage",
+    "SAFETY_PROFILE_INCOMPLETE": "cannot run because the safety profile is incomplete",
 }
 
 SENSITIVITIES = ("low", "medium", "high")
@@ -111,10 +115,18 @@ class Arm:
         timeout: float = 5.0,
         transport: Any = None,
         handle_sigterm: bool = True,
+        operator_token: Optional[str] = None,
+        allow_insecure_operator_auth: Optional[bool] = None,
     ) -> None:
         self.url = _base_url(host, port)
         self.park_on_exit = park_on_exit
-        self.client = ArmdClient(self.url, timeout_sec=timeout, transport=transport)
+        self.client = ArmdClient(
+            self.url,
+            timeout_sec=timeout,
+            transport=transport,
+            operator_token=operator_token,
+            allow_insecure_operator_auth=allow_insecure_operator_auth,
+        )
         self.detector = DetectionClient(self.url, transport=transport)
         self.exit_outcome: Optional[str] = None
         self._busy_until: dict = {}  # call token -> monotonic deadline of its guard exemption
@@ -131,6 +143,8 @@ class Arm:
         try:
             self.schema: ObservationSchema = self.client.get_schema()
         except RebotError as exc:
+            if exc.code == "INSECURE_TRANSPORT":
+                raise
             raise ArmConnectionError(
                 f"cannot reach armd at {self.url} ({exc.message}); check the address and that rebot-armd is running"
             ) from exc
@@ -492,13 +506,18 @@ class Arm:
         self,
         points: Optional[Union[Sequence[Sequence[float]], dict]] = None,
         offset_rad: Optional[float] = None,
+        expected_revision: Optional[int] = None,
     ) -> dict:
         """Write gripper calibration over WebSocket under the lease.
 
         points: sequence of (j7_rad, opening_m) pairs or dict.
         offset_rad: optional zero offset in radians.
+        expected_revision: optional config revision guard for optimistic concurrency.
         """
-        return self._run(lambda: self.session.set_gripper_calibration(points=points, offset_rad=offset_rad))
+        rev_kw = {"expected_revision": expected_revision} if expected_revision is not None else {}
+        return self._run(
+            lambda: self.session.set_gripper_calibration(points=points, offset_rad=offset_rad, **rev_kw)
+        )
 
     def grasp(
         self,
@@ -656,15 +675,23 @@ class Arm:
     # ---- named poses (armd capability ``poses``) -----------------------------
 
     def poses(self) -> List[dict]:
-        """Saved poses: ``[{"name", "positions", "tcp", "saved_at_ms"}]``."""
+        """Saved poses: ``[{"name", "positions", "tcp", "saved_at_ms"}]`` (also ``.revision`` when reported)."""
         return self._run(self.client.get_poses)
 
-    def save_pose(self, name: str, positions: Optional[Sequence[float]] = None) -> None:
+    def save_pose(
+        self,
+        name: str,
+        positions: Optional[Sequence[float]] = None,
+        expected_revision: Optional[int] = None,
+    ) -> None:
         """Save the current joint positions (or ``positions``) under ``name`` (letters, digits, _ and -)."""
-        self._run(lambda: self.session.save_pose(name, positions))
+        rev_kw = {"expected_revision": expected_revision} if expected_revision is not None else {}
+        self._run(lambda: self.session.save_pose(name, positions, **rev_kw))
 
-    def delete_pose(self, name: str) -> None:
-        self._run(lambda: self.session.delete_pose(name))
+    def delete_pose(self, name: str, expected_revision: Optional[int] = None) -> None:
+        """Delete a saved pose; pass ``expected_revision`` for optimistic concurrency when supported."""
+        rev_kw = {"expected_revision": expected_revision} if expected_revision is not None else {}
+        self._run(lambda: self.session.delete_pose(name, **rev_kw))
 
     def move_to_pose(
         self,
@@ -724,7 +751,12 @@ class Arm:
         """Effective guard configuration: enabled, sensitivity and the scaled thresholds (N·m)."""
         return self._run(self.client.get_collision_guard)
 
-    def set_collision_guard(self, enabled: Optional[bool] = None, sensitivity: Optional[str] = None) -> dict:
+    def set_collision_guard(
+        self,
+        enabled: Optional[bool] = None,
+        sensitivity: Optional[str] = None,
+        expected_revision: Optional[int] = None,
+    ) -> dict:
         """Switch the collision guard on/off and/or set ``sensitivity`` ("low", "medium", "high").
 
         The guard is off by default and its thresholds are uncalibrated placeholders.
@@ -733,8 +765,10 @@ class Arm:
         if sensitivity is not None and sensitivity not in SENSITIVITIES:
             raise ValueError(f"sensitivity must be one of {', '.join(SENSITIVITIES)}")
 
+        rev_kw = {"expected_revision": expected_revision} if expected_revision is not None else {}
+
         def go() -> dict:
-            self.session.set_collision_guard(enabled, sensitivity)
+            self.session.set_collision_guard(enabled, sensitivity, **rev_kw)
             return self.client.get_collision_guard()
 
         return self._run(go)
@@ -798,7 +832,14 @@ class Arm:
                 )
                 self.session.torque(True)
                 return self.session._wait_until(self.session._frames, lambda o: o.is_operational, 5.0, "torque on")
-            except (ArmCommandRejected, ActionFailed, ArmFaultError, ArmConnectionError) as exc:
+            except ArmCommandRejected as exc:
+                if exc.code in ("OPERATOR_REQUIRED", "POLICY_REVISION_MISMATCH"):
+                    raise
+                last = exc
+                obs = self.session.latest_observation() or obs
+                if obs.is_stopped and not obs.recoverable:
+                    break
+            except (ActionFailed, ArmFaultError, ArmConnectionError) as exc:
                 last = exc
                 obs = self.session.latest_observation() or obs
                 if obs.is_stopped and not obs.recoverable:

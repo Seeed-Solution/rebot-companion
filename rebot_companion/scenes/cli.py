@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rebot.errors import RebotError
+
 from .assets import DEFAULT_OSS_CDN_BASE, SceneAssetManager, prepare_asset_metadata
 from .client import SimClientError, SimSceneClient
 from .spec import (
@@ -288,6 +290,8 @@ def _cmd_apply_profile(args: argparse.Namespace) -> int:
         out_script=args.out_script,
         clear_keepout=args.clear_keepout,
         apply_collision_guard=args.apply_collision_guard,
+        operator_pin=args.operator_pin,
+        allow_insecure_operator_auth=args.allow_insecure_auth,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
@@ -426,6 +430,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Apply collision guard configuration from profile to armd",
     )
+    p_prof.add_argument(
+        "--operator-pin",
+        default=None,
+        help="Operator PIN to unlock protected safety/config mutations on armd (or set REBOT_OPERATOR_TOKEN)",
+    )
+    p_prof.add_argument(
+        "--allow-insecure-auth",
+        action="store_true",
+        default=None,
+        help="Allow sending operator credentials over plaintext non-loopback http:// / ws://",
+    )
     p_prof.set_defaults(func=_cmd_apply_profile)
 
     p_serve = sub.add_parser("playground-serve", help="Run static asset and same-origin armd reverse proxy for reBot Cyclops")
@@ -444,6 +459,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except RebotError as exc:
+        print(f"error ({exc.code}): {exc.message or exc}", file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError, SimClientError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

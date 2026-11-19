@@ -8,7 +8,7 @@ frames, fragmented or oversized control frames, bad close payloads, invalid UTF-
 connection with 1002 (1007 for UTF-8, 1009 for max_size) and raise :class:`WebSocketProtocolError`.
 
 One thread may call :meth:`WebSocket.recv` while others call :meth:`WebSocket.send`.
-``ws://`` only: armd and the camera stream serve no TLS, so ``wss://`` raises :class:`ValueError`.
+Supports ``ws://`` and ``wss://`` (via ``ssl.create_default_context()``).
 """
 
 from __future__ import annotations
@@ -109,12 +109,14 @@ class WebSocket:
     def _fill(self, deadline: Optional[float]) -> None:
         """Read more bytes into the buffer; raise WebSocketTimeout at ``deadline``."""
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-        try:
-            ready, _, _ = select.select([self.sock], [], [], remaining)
-        except (OSError, ValueError) as exc:  # socket closed by another thread
-            raise WebSocketClosed(None, "socket closed") from exc
-        if not ready:
-            raise WebSocketTimeout("no message within the timeout")
+        pending = getattr(self.sock, "pending", None)
+        if not (callable(pending) and pending() > 0):
+            try:
+                ready, _, _ = select.select([self.sock], [], [], remaining)
+            except (OSError, ValueError) as exc:  # socket closed by another thread
+                raise WebSocketClosed(None, "socket closed") from exc
+            if not ready:
+                raise WebSocketTimeout("no message within the timeout")
         try:
             chunk = self.sock.recv(65536)
         except (OSError, ValueError) as exc:
@@ -303,18 +305,18 @@ def connect(
     max_size: Optional[int] = None,
     send_timeout: float = 10.0,
 ) -> WebSocket:
-    """Open ``ws://`` ``url`` (``wss://`` raises :class:`ValueError`: armd has no TLS).
+    """Open ``ws://`` or ``wss://`` ``url`` (``wss://`` uses ``ssl.create_default_context()``).
 
-    ``origin=True`` sends ``Origin: http://<host>:<port>`` matching the ``Host`` header (armd's
+    ``origin=True`` sends ``Origin: http(s)://<host>:<port>`` matching the ``Host`` header (armd's
     same-origin check accepts that); a string sends that value; ``False`` sends none.
     """
     parts = urlsplit(url)
-    if parts.scheme == "wss":
-        raise ValueError(f"rebot supports ws:// only; armd has no TLS: {url}")
-    if parts.scheme != "ws":
-        raise ValueError(f"not a ws:// URL: {url}")
+    scheme = parts.scheme.lower()
+    if scheme not in ("ws", "wss"):
+        raise ValueError(f"not a ws:// or wss:// URL: {url}")
+    is_tls = scheme == "wss"
     host = parts.hostname or "127.0.0.1"
-    port = parts.port or 80
+    port = parts.port or (443 if is_tls else 80)
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     host_hdr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     try:
@@ -323,6 +325,14 @@ def connect(
         raise WebSocketError(f"cannot connect to {host}:{port}: {exc}") from exc
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if is_tls:
+            import ssl
+
+            ctx = ssl.create_default_context()
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            except (ssl.SSLError, OSError) as exc:
+                raise WebSocketError(f"TLS handshake failed for {host}:{port}: {exc}") from exc
         key = binascii.b2a_base64(os.urandom(16), newline=False).decode("ascii")
         lines = [
             f"GET {path} HTTP/1.1",
@@ -333,7 +343,8 @@ def connect(
             "Sec-WebSocket-Version: 13",
         ]
         if origin is True:
-            lines.append(f"Origin: http://{host_hdr}")
+            origin_scheme = "https" if is_tls else "http"
+            lines.append(f"Origin: {origin_scheme}://{host_hdr}")
         elif origin:
             lines.append(f"Origin: {origin}")
         for k, v in (headers or {}).items():
