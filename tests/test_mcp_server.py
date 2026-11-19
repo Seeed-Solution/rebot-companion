@@ -20,7 +20,7 @@ from mcp import Client  # noqa: E402
 from test_snapshot import FakeCamera, load_messages  # noqa: E402
 from websockets.sync.server import serve  # noqa: E402
 
-from rebot_companion.mcp_server import Controller, build_server  # noqa: E402
+from rebot_companion.mcp_server import Controller, ToolFail, build_instructions, build_server  # noqa: E402
 from rebot_companion.snapshot import DetectionClient, VideoGrabber  # noqa: E402
 
 TOOLS = {
@@ -43,10 +43,8 @@ TOOLS = {
     "move_to_pose",
     "place",
     "get_keepout",
-    "set_keepout",
     "recover",
     "collision_guard_status",
-    "set_collision_guard",
     "describe_safety",
     "sandbox_catalog",
     "sandbox_status",
@@ -337,7 +335,7 @@ async def test_detect_with_pipelines(make_ctrl):
 @pytest.mark.asyncio
 async def test_poses_place_keepout_tools(armd, make_ctrl):
     armd.devplat = True
-    async with Client(build_server(make_ctrl())) as c:
+    async with Client(build_server(make_ctrl(), allow_safety_config=True)) as c:
         await c.call_tool("enable", {})
         assert body(await c.call_tool("list_poses", {}))["count"] == 0
         assert body(await c.call_tool("save_pose", {"name": "bin_a"}))["saved"] == "bin_a"
@@ -412,7 +410,7 @@ async def test_recover_does_not_clear_an_estop_that_latched_after_the_check(armd
 @pytest.mark.asyncio
 async def test_collision_tools_and_state(armd, make_ctrl):
     armd.devplat = True
-    async with Client(build_server(make_ctrl())) as c:
+    async with Client(build_server(make_ctrl(), allow_safety_config=True)) as c:
         await c.call_tool("enable", {})
         assert body(await c.call_tool("get_state", {}))["collision"] is None
         assert body(await c.call_tool("collision_guard_status", {}))["enabled"] is False
@@ -430,7 +428,7 @@ async def test_collision_tools_and_state(armd, make_ctrl):
 @pytest.mark.asyncio
 async def test_recover_refuses_collision_fault(armd, make_ctrl):
     armd.devplat = True
-    async with Client(build_server(make_ctrl())) as c:
+    async with Client(build_server(make_ctrl(), allow_safety_config=True)) as c:
         await c.call_tool("enable", {})
         await c.call_tool("set_collision_guard", {"enabled": True})
         for _ in range(4):
@@ -445,7 +443,7 @@ async def test_recover_refuses_collision_fault(armd, make_ctrl):
 
 @pytest.mark.asyncio
 async def test_collision_tools_need_capability(armd, make_ctrl):
-    async with Client(build_server(make_ctrl())) as c:
+    async with Client(build_server(make_ctrl(), allow_safety_config=True)) as c:
         assert body(await c.call_tool("collision_guard_status", {}))["code"] == "UNSUPPORTED"
         assert body(await c.call_tool("set_collision_guard", {"enabled": True}))["code"] == "UNSUPPORTED"
 
@@ -459,6 +457,176 @@ async def test_describe_safety(armd, make_ctrl):
         d = body(await c.call_tool("describe_safety", {}))
     assert d["hardware"]["physical_estop"] is False
     assert "ABSENT" in d["summary"] and "WATCHDOG_TIMEOUT" in d["summary"] and "e_stop" in d["summary"]
+    assert "Workspace geometry:" not in d["summary"]
+    assert "Collision guard:" not in d["summary"]
+
+
+@pytest.mark.asyncio
+async def test_safety_config_gated_by_default(armd, make_ctrl):
+    armd.devplat = True
+    initial_box = {"name": "table", "min_m": [-0.5, -0.5, -0.2], "max_m": [0.5, 0.5, 0.0]}
+    armd.keepout = [dict(initial_box)]
+    armd.collision_cfg = {"enabled": False, "sensitivity": "medium"}
+
+    ctrl = make_ctrl()
+    assert ctrl.allow_safety_config is False
+    server = build_server(ctrl)
+    async with Client(server) as c:
+        tool_names = {t.name for t in (await c.list_tools()).tools}
+        assert "set_keepout" not in tool_names
+        assert "set_collision_guard" not in tool_names
+        assert "get_keepout" in tool_names
+        assert "collision_guard_status" in tool_names
+        assert body(await c.call_tool("get_keepout", {}))["boxes"] == [initial_box]
+        assert body(await c.call_tool("collision_guard_status", {}))["enabled"] is False
+
+    default_instr = build_instructions(False, False)
+    assert "set_keepout" not in default_instr
+    assert "set_collision_guard" not in default_instr
+    assert "read-only" in default_instr and "operator" in default_instr
+
+    with pytest.raises(ToolFail) as keepout_exc:
+        ctrl.set_keepout([{"name": "new", "min_m": [0.1, 0.1, 0.1], "max_m": [0.2, 0.2, 0.2]}])
+    assert keepout_exc.value.code == "PERMISSION_DENIED"
+    assert keepout_exc.value.hint and "operator" in keepout_exc.value.hint
+
+    with pytest.raises(ToolFail) as col_exc:
+        ctrl.set_collision_guard(True, "high")
+    assert col_exc.value.code == "PERMISSION_DENIED"
+    assert col_exc.value.hint and "operator" in col_exc.value.hint
+
+    # Verify FakeArmd state remained completely unmutated
+    assert armd.keepout == [initial_box]
+    assert armd.collision_cfg == {"enabled": False, "sensitivity": "medium"}
+
+
+@pytest.mark.asyncio
+async def test_allow_safety_config_exposes_and_allows_tools(armd, make_ctrl, monkeypatch):
+    armd.devplat = True
+    enabled_instr = build_instructions(False, False, allow_safety_config=True)
+    assert "set_keepout" in enabled_instr and "set_collision_guard" in enabled_instr
+
+    # Enabled via build_server(..., allow_safety_config=True)
+    ctrl_srv = make_ctrl()
+    async with Client(build_server(ctrl_srv, allow_safety_config=True)) as c:
+        tool_names = {t.name for t in (await c.list_tools()).tools}
+        assert {"set_keepout", "set_collision_guard"} <= tool_names
+        box = {"name": "wall", "min_m": [0.3, -0.1, 0.0], "max_m": [0.4, 0.1, 0.3]}
+        assert body(await c.call_tool("set_keepout", {"boxes": [box]}))["boxes"] == [box]
+        cfg = body(await c.call_tool("set_collision_guard", {"enabled": True, "sensitivity": "high"}))
+        assert cfg == {"enabled": True, "sensitivity": "high", "thresholds_nm": cfg["thresholds_nm"]}
+    ctrl_srv.shutdown()
+
+    # Enabled via Controller(..., allow_safety_config=True)
+    ctrl_allowed = make_ctrl(allow_safety_config=True)
+    async with Client(build_server(ctrl_allowed)) as c:
+        tool_names = {t.name for t in (await c.list_tools()).tools}
+        assert {"set_keepout", "set_collision_guard"} <= tool_names
+        assert body(await c.call_tool("set_keepout", {"boxes": []}))["boxes"] == []
+
+    # Explicit allow_safety_config=False overrides ctrl.allow_safety_config=True
+    srv_override_false = build_server(ctrl_allowed, allow_safety_config=False)
+    async with Client(srv_override_false) as c:
+        tool_names = {t.name for t in (await c.list_tools()).tools}
+        assert "set_keepout" not in tool_names
+        assert "set_collision_guard" not in tool_names
+    assert srv_override_false.instructions and "read-only" in srv_override_false.instructions
+
+    # Verify CLI --allow-safety-config wiring in main()
+    from rebot_companion import mcp_server as mod
+
+    seen: list[tuple[bool, bool | None]] = []
+
+    def fake_build_server(ctrl, allow_clear_fault=False, allow_preempt=False, allow_safety_config=None):
+        seen.append((ctrl.allow_safety_config, allow_safety_config))
+
+        class _DummyServer:
+            def run(self, _transport):
+                return None
+
+        return _DummyServer()
+
+    monkeypatch.setattr(mod.Controller, "start", lambda self: None)
+    monkeypatch.setattr(mod.Controller, "shutdown", lambda self, exc=None: None)
+    monkeypatch.setattr(mod, "build_server", fake_build_server)
+    mod.main([])
+    mod.main(["--allow-safety-config"])
+    assert seen == [(False, False), (True, True)]
+
+
+def test_describe_safety_geometry_and_collision_notes():
+    from unittest.mock import MagicMock
+
+    def run_describe(payload: dict) -> dict:
+        mock_client = MagicMock()
+        mock_client.get_safety_describe.return_value = payload
+        ctrl = Controller(mock_client, grabber=MagicMock(), detector=MagicMock())
+        return ctrl.describe_safety()
+
+    base = {
+        "stops": [{"id": "e_stop", "available": True}],
+        "faults": [{"code": "WATCHDOG_TIMEOUT", "recoverable": True}],
+        "hardware": {"physical_estop": False},
+        "limits": {"action_speed_max": {"linear_mps": 0.15, "angular_rps": 1.0}},
+    }
+
+    # Missing workspace geometry (limits.workspace is null or limits.geometry_coverage == "none")
+    d_null_ws = run_describe({
+        **base,
+        "limits": {**base["limits"], "workspace": None},
+    })
+    assert "Workspace geometry: missing." in d_null_ws["summary"]
+
+    d_none_top = run_describe({
+        **base,
+        "limits": {**base["limits"], "geometry_coverage": "none"},
+    })
+    assert "Workspace geometry: missing." in d_none_top["summary"]
+
+    # Exact armd payload: geometry_coverage="end_only", camera_mount_covered=False, calibrated=False
+    d_end_only = run_describe({
+        **base,
+        "stops": [
+            {"id": "e_stop", "available": True},
+            {"id": "collision_protective_stop", "available": True, "enabled": False, "calibrated": False},
+        ],
+        "limits": {
+            **base["limits"],
+            "geometry_coverage": "end_only",
+            "camera_mount_covered": False,
+            "workspace": {"geometry_coverage": "end_only", "camera_mount_covered": False},
+        },
+    })
+    assert "end-effector only (arm links not checked)" in d_end_only["summary"]
+    assert "camera mount not covered" in d_end_only["summary"]
+    assert "Collision guard: disabled, uncalibrated." in d_end_only["summary"]
+
+    # Workspace dict with geometry_coverage="none" (when top-level limits.geometry_coverage is absent)
+    d_ws_none = run_describe({
+        **base,
+        "limits": {
+            **base["limits"],
+            "workspace": {"geometry_coverage": "none"},
+        },
+    })
+    assert "incomplete coverage" in d_ws_none["summary"]
+
+    # Dict-keyed stops fallback + calibrated/enabled healthy fields -> no warnings
+    d_healthy = run_describe({
+        **base,
+        "stops": {
+            "e_stop": {"available": True},
+            "collision_protective_stop": {"available": True, "enabled": True, "calibrated": True},
+        },
+        "limits": {
+            **base["limits"],
+            "geometry_coverage": "full",
+            "camera_mount_covered": True,
+            "workspace": {"geometry_coverage": "full", "camera_mount_covered": True},
+        },
+    })
+    assert "Workspace geometry:" not in d_healthy["summary"]
+    assert "Collision guard:" not in d_healthy["summary"]
 
 
 @pytest.mark.asyncio

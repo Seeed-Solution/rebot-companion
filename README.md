@@ -432,7 +432,7 @@ means the frame had no marker. Markers without a `pose` are skipped.
 uv run --directory /path/to/rebot-companion --extra agent rebot-mcp \
   --armd http://192.168.42.1:8765 --camera-ws ws://192.168.42.1:8001/ \
   [--client-id rebot-mcp] [--no-auto-lease] [--decoder auto|pyav|ffmpeg] \
-  [--allow-clear-fault] [--allow-preempt] [--log-level INFO]
+  [--allow-clear-fault] [--allow-preempt] [--allow-safety-config] [--log-level INFO]
 ```
 
 ### Agent Integration (MCP Clients)
@@ -478,6 +478,7 @@ Logs go to stderr; stdout is the MCP channel.
 | `--decoder` | `auto` | `pyav`, `ffmpeg`, or `auto` (PyAV if installed) |
 | `--allow-clear-fault` | **off** | adds the `clear_fault` tool |
 | `--allow-preempt` | **off** | adds `force` to `take_control` (take control from the web cockpit) |
+| `--allow-safety-config` | **off** | adds `set_keepout` and `set_collision_guard` (default: keep-out and collision guard are read-only) |
 
 Tools:
 
@@ -499,16 +500,16 @@ Tools:
 | `move_to_pose` | `name`, `speed_scale` (0.1..1.0, default 0.5) | action result; joint-space move. Capability `poses` |
 | `place` | `pose` or `x, y, z`; `rpy_deg`, `approach_height_m` (0.08, 0.02..0.30), `release`, `retreat`, `speed_scale` (0.5), `timeout_s` | action result; lift, approach, descend, open, retreat. Capability `place` |
 | `get_keepout` | — | `{boxes[{name, min_m, max_m}], source}`; no lease needed. Capability `keepout` |
-| `set_keepout` | `boxes` (max 16) | replaces the runtime keep-out boxes (`[]` removes them). Changes the device configuration. Capability `keepout` |
+| `set_keepout` | `boxes` (max 16) | replaces the runtime keep-out boxes (`[]` removes them). Changes the device configuration; listed only with `--allow-safety-config`. Capability `keepout` |
 | `recover` | — | clears a fault armd marks recoverable (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED`) and re-enables torque; any other fault or E-stop returns `NOT_RECOVERABLE` and stays latched. Capability `fault_codes` |
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`; no lease needed. `get_state.collision` shows a stop in progress. Capability `collision_guard` |
 | `describe_safety` | — | stops, faults (with `recoverable`), speed and joint limits, timing, `hardware.physical_estop`, plus a one-line `summary`; no lease needed. Capability `safety_describe` |
-| `set_collision_guard` | `enabled`, `sensitivity` (`low`/`medium`/`high`) | switches the collision guard and/or sets its sensitivity. Changes the device configuration. Capability `collision_guard` |
+| `set_collision_guard` | `enabled`, `sensitivity` (`low`/`medium`/`high`) | switches the collision guard and/or sets its sensitivity. Changes the device configuration; listed only with `--allow-safety-config`. Capability `collision_guard` |
 | `clear_fault` | — | clear EStop or Fault; listed only with `--allow-clear-fault` |
 | `take_control` | `force` (only with `--allow-preempt`) | acquire a free lease; with `--allow-preempt`, `force=true` takes control from the web cockpit |
 | `release_control` | — | release the lease; if the arm is torqued, armd's watchdog parks it |
 
-`save_pose` and `set_keepout` write to the device (poses and keep-out files) and are registered by default.
+`save_pose` writes to the device (poses file) and is registered by default; `set_keepout` and `set_collision_guard` are hidden by default unless `--allow-safety-config` is passed.
 Tools that need a capability return `UNSUPPORTED` with the message "Update rebot-armd" when armd is older.
 `recover` never clears an E-stop or a fault armd marks not recoverable (including a `COLLISION` fault), so it does not need `--allow-clear-fault`.
 `save_pose`, `set_keepout` and `set_collision_guard` write to the device; use them when the user asks.
@@ -527,13 +528,14 @@ Lease and safety rules:
   retry does not take it over.
 - If the cockpit preempts (its confirm button), tools return `LEASE_LOST`. The server does not
   re-acquire; control comes back only through `take_control`.
-- **By default the agent cannot take control from the cockpit or clear faults**: `take_control`
-  has no `force` parameter and `clear_fault` is not listed. After an E-stop or fault, error
+- **By default the agent cannot take control from the cockpit, clear faults, or change safety configuration**: `take_control`
+  has no `force` parameter, `clear_fault` is not listed, and `set_keepout` / `set_collision_guard` are hidden (read-only). After an E-stop or fault, error
   hints tell the agent to ask a person to clear it in the web cockpit.
   - `--allow-preempt` adds `take_control(force=true)`. The server instructions tell the agent to
     use it only after the user explicitly confirms. Inside armd's cooldown it returns
     `PREEMPT_COOLDOWN` with `remaining_ms`.
   - `--allow-clear-fault` adds the `clear_fault` tool.
+  - `--allow-safety-config` adds `set_keepout` and `set_collision_guard`.
 - The cockpit takes the lease on its first control input, not when the page opens, and releases it
   after 30 s without input only while torque is off. With no cockpit holding the lease, `take_control`
   succeeds without `force`. A cockpit with torque on keeps the lease: the user turns torque off in the
@@ -989,8 +991,8 @@ arm safe to stand next to.
   (0.35 rad), the pipeline distance check, and the session's safe exit on errors.
 - Start new code with low speeds, short moves and dry runs (`--dry-run` in examples 03 and 04).
 - Do not run motion with a placeholder or unverified hand-eye calibration.
-- `--allow-preempt` and `--allow-clear-fault` let an agent take control from a person at the
-  cockpit and clear faults. They are off by default.
+- `--allow-preempt`, `--allow-clear-fault`, and `--allow-safety-config` let an agent take control from a person at the
+  cockpit, clear faults, and modify keep-out/collision-guard configuration. They are off by default.
 
 ---
 

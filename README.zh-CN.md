@@ -399,7 +399,7 @@ HTTP 超时或回复 `success: false` 时抛出 `CameraTriggerTimeout`；空列�
 uv run --directory /path/to/rebot-companion --extra agent rebot-mcp \
   --armd http://192.168.42.1:8765 --camera-ws ws://192.168.42.1:8001/ \
   [--client-id rebot-mcp] [--no-auto-lease] [--decoder auto|pyav|ffmpeg] \
-  [--allow-clear-fault] [--allow-preempt] [--log-level INFO]
+  [--allow-clear-fault] [--allow-preempt] [--allow-safety-config] [--log-level INFO]
 ```
 
 ### 接入 AI Agent 客户端
@@ -445,6 +445,7 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `--decoder` | `auto` | `pyav`、`ffmpeg`，或 `auto`（已安装 PyAV 时用 PyAV） |
 | `--allow-clear-fault` | **关** | 增加 `clear_fault` 工具 |
 | `--allow-preempt` | **关** | 给 `take_control` 增加 `force` 参数（从 Web 驾驶舱抢占控制） |
+| `--allow-safety-config` | **关** | 增加 `set_keepout` 和 `set_collision_guard` 工具（默认：禁入区与碰撞保护为只读） |
 
 工具：
 
@@ -466,16 +467,16 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `move_to_pose` | `name`、`speed_scale`（0.1..1.0，默认 0.5） | 动作结果；关节空间运动。能力 `poses` |
 | `place` | `pose` 或 `x, y, z`；`rpy_deg`、`approach_height_m`（0.08，0.02..0.30）、`release`、`retreat`、`speed_scale`（0.5）、`timeout_s` | 动作结果；抬升、接近、下降、张开、撤离。能力 `place` |
 | `get_keepout` | — | `{boxes[{name, min_m, max_m}], source}`；不需要租约。能力 `keepout` |
-| `set_keepout` | `boxes`（最多 16 个） | 替换运行时禁入区（`[]` 为清空）。会修改设备配置。能力 `keepout` |
+| `set_keepout` | `boxes`（最多 16 个） | 替换运行时禁入区（`[]` 为清空）。会修改设备配置；仅在 `--allow-safety-config` 时列出。能力 `keepout` |
 | `recover` | — | 清除 armd 标为可恢复的故障（`WATCHDOG_TIMEOUT`、`CONTROL_DEADLINE`、`HANDOVER_UNSETTLED`）并重新开启力矩；其他故障和急停返回 `NOT_RECOVERABLE` 并保持锁定。能力 `fault_codes` |
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`；不需要租约。`get_state.collision` 显示进行中的碰撞停止。能力 `collision_guard` |
 | `describe_safety` | — | 停止方式、故障（含 `recoverable`）、速度和关节限位、时序、`hardware.physical_estop`，以及一行 `summary`；不需要租约。能力 `safety_describe` |
-| `set_collision_guard` | `enabled`、`sensitivity`（`low`/`medium`/`high`） | 开关碰撞保护和/或设置灵敏度。会修改设备配置。能力 `collision_guard` |
+| `set_collision_guard` | `enabled`、`sensitivity`（`low`/`medium`/`high`） | 开关碰撞保护和/或设置灵敏度。会修改设备配置；仅在 `--allow-safety-config` 时列出。能力 `collision_guard` |
 | `clear_fault` | — | 清除 EStop 或 Fault；仅在 `--allow-clear-fault` 时列出 |
 | `take_control` | `force`（仅在 `--allow-preempt` 时） | 获取空闲租约；带 `--allow-preempt` 时，`force=true` 从 Web 驾驶舱抢占控制 |
 | `release_control` | — | 释放租约；机械臂带力矩时，armd 看门狗会将其收纳 |
 
-`save_pose` 和 `set_keepout` 会写入设备（位姿和禁入区文件），默认已注册。
+`save_pose` 会写入设备（位姿文件），默认已注册；`set_keepout` 和 `set_collision_guard` 默认隐藏，仅在传入 `--allow-safety-config` 时暴露。
 需要能力的工具在 armd 版本较旧时返回 `UNSUPPORTED`，提示 "Update rebot-armd"。
 `recover` 不会清除急停或 armd 标为不可恢复的故障（包括 `COLLISION` 故障），因此不需要 `--allow-clear-fault`。
 `save_pose`、`set_keepout` 和 `set_collision_guard` 会写入设备，用户提出时才使用。
@@ -493,11 +494,12 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 - 服务器持有租约期间，150 ms 心跳维持租约；驾驶舱的非 force 重试不会接管。
 - 如果驾驶舱抢占（其确认按钮），工具返回 `LEASE_LOST`。服务器不会重新获取；只有通过 `take_control`
   才能恢复控制。
-- **默认情况下 agent 不能从驾驶舱抢占控制，也不能清除故障**：`take_control` 没有 `force` 参数，
-  `clear_fault` 不在工具列表中。急停或故障后，错误提示会让 agent 请人在 Web 驾驶舱中清除。
+- **默认情况下 agent 不能从驾驶舱抢占控制、清除故障或修改安全配置**：`take_control` 没有 `force` 参数，
+  `clear_fault` 不在工具列表中，`set_keepout` 与 `set_collision_guard` 默认隐藏（只读）。急停或故障后，错误提示会让 agent 请人在 Web 驾驶舱中清除。
   - `--allow-preempt` 增加 `take_control(force=true)`。服务器指令要求 agent 只在用户明确确认后使用。
     在 armd 冷却期内返回 `PREEMPT_COOLDOWN` 和 `remaining_ms`。
   - `--allow-clear-fault` 增加 `clear_fault` 工具。
+  - `--allow-safety-config` 增加 `set_keepout` 和 `set_collision_guard` 工具。
 - 驾驶舱在第一次控制输入时取得租约（打开页面时不取得），仅在力矩关闭时于 30 秒无输入后释放。没有驾驶舱持有租约时，
   `take_control` 无需 `force` 即可成功。力矩开启的驾驶舱会一直持有租约：用户在驾驶舱中关闭力矩（空闲 30 秒后释放租约），
   或服务器以 `--allow-preempt` 启动。服务器持有租约时，驾驶舱进入观察者模式并显示持有者（`--client-id` 标签）。
@@ -863,7 +865,7 @@ eye_in_hand 文件都可用。没有标定文件时，两个示例使用一个�
   以及会话在出错时的安全退出。
 - 新代码先用低速、小步长和 dry run（示例 03 和 04 的 `--dry-run`）。
 - 不要用占位或未验证的手眼标定执行运动。
-- `--allow-preempt` 和 `--allow-clear-fault` 允许 agent 从驾驶舱前的人手中抢占控制并清除故障。默认关闭。
+- `--allow-preempt`、`--allow-clear-fault` 和 `--allow-safety-config` 允许 agent 从驾驶舱前的人手中抢占控制、清除故障，以及修改禁入区/碰撞保护配置。默认关闭。
 
 ---
 

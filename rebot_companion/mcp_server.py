@@ -15,10 +15,13 @@ Lease rules (rebot-armd binds actuator authority to one WebSocket lease):
 * While it holds the lease, heartbeats every 150 ms keep it; the cockpit's non-force retry
   cannot take it. If the cockpit preempts (its confirm button), tools return ``LEASE_LOST``
   and control comes back only through ``take_control``.
-* By default the agent cannot take control from the cockpit or clear faults: ``take_control``
-  only acquires a free lease and ``clear_fault`` is not exposed, so after an E-stop or fault a
-  person clears it in the web cockpit. ``--allow-preempt`` adds ``take_control(force=true)``
-  and ``--allow-clear-fault`` adds the ``clear_fault`` tool.
+* By default the agent cannot take control from the cockpit, clear faults, or change safety
+  configuration: ``take_control`` only acquires a free lease, ``clear_fault`` is not exposed (so
+  after an E-stop or fault a person clears it in the web cockpit), and ``set_keepout`` /
+  ``set_collision_guard`` are hidden (keep-out and collision guard are read-only).
+  ``--allow-preempt`` adds ``take_control(force=true)``, ``--allow-clear-fault`` adds the
+  ``clear_fault`` tool, and ``--allow-safety-config`` adds ``set_keepout`` and
+  ``set_collision_guard``.
 
 Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 """
@@ -145,17 +148,20 @@ POSE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 INSTRUCTIONS_BASE = """Controls a reBot B601-DM arm through rebot-armd, plus the wrist/scene camera.
 Coordinates: metres in the arm base frame (x forward, y left, z up); poses are of end_link.
 Use snapshot / snapshot_annotated / detect to look before moving. stop and e_stop always work.
-Named poses (list_poses, save_pose, move_to_pose) and place need a recent armd; save_pose and
-set_keepout change the device's saved configuration, so use them only when the user asks.
+Named poses (list_poses, save_pose, move_to_pose) and place need a recent armd; save_pose changes
+the device's saved configuration, so use it only when the user asks.
 recover clears only faults armd marks recoverable; a COLLISION fault is never cleared by recover.
-The collision guard (collision_guard_status, set_collision_guard) is off by default and its thresholds
-are uncalibrated placeholders. set_collision_guard changes the device's saved configuration, so use it
-only when the user asks.
+The collision guard (collision_guard_status) is off by default and its thresholds are uncalibrated
+placeholders.
 Virtual sandbox tools (sandbox_catalog, sandbox_status, upload_sandbox_pack, activate_sandbox) list, upload,
 and activate simulation scene/tool/policy packs on armd without moving a physical arm."""
 
 
-def build_instructions(allow_clear_fault: bool, allow_preempt: bool) -> str:
+def build_instructions(
+    allow_clear_fault: bool,
+    allow_preempt: bool,
+    allow_safety_config: bool = False,
+) -> str:
     lease = (
         "Control lease: the web cockpit and this server share one control lease. If a tool returns "
         "LEASE_BUSY, ask the user to release control in the cockpit"
@@ -171,10 +177,17 @@ def build_instructions(allow_clear_fault: bool, allow_preempt: bool) -> str:
         else "After an E-stop or fault, stop and ask the user to check the arm and clear the fault in the "
         "web cockpit; this server cannot clear faults. Then call enable."
     )
-    return f"{INSTRUCTIONS_BASE}\n{lease}\n{fault}"
+    safety_config = (
+        "Safety config: set_keepout and set_collision_guard change the device's saved configuration, so use "
+        "them only when the user asks."
+        if allow_safety_config
+        else "Safety config: keep-out boxes (get_keepout) and collision guard (collision_guard_status) are "
+        "read-only on this server and must be changed by the operator in the web cockpit."
+    )
+    return f"{INSTRUCTIONS_BASE}\n{lease}\n{fault}\n{safety_config}"
 
 
-INSTRUCTIONS = build_instructions(False, False)
+INSTRUCTIONS = build_instructions(False, False, False)
 
 HUMAN_CLEAR_HINT = (
     "ask the user to check the arm and clear the fault in the web cockpit (this server cannot clear faults), "
@@ -328,12 +341,14 @@ class Controller:
         client_id: str = "rebot-mcp",
         auto_lease: bool = True,
         sandbox_pack_roots: tuple[Path | str, ...] = (),
+        allow_safety_config: bool = False,
     ) -> None:
         self.client = client
         self.grabber = grabber
         self.detector = detector
         self.client_id = client_id
         self.auto_lease = auto_lease
+        self.allow_safety_config = bool(allow_safety_config)
         self._sandbox_pack_roots: tuple[Path, ...] = tuple(
             Path(r).expanduser().resolve() for r in sandbox_pack_roots if str(r).strip()
         )
@@ -846,7 +861,16 @@ class Controller:
     def get_keepout(self) -> dict:
         return self.client.get_keepout()
 
-    def set_keepout(self, boxes: list[dict]) -> dict:
+    def set_keepout(self, boxes: list[dict], *, _authorized: bool = False) -> dict:
+        if not (self.allow_safety_config or _authorized):
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "set_keepout is disabled unless --allow-safety-config is enabled",
+                hint=(
+                    "ask the operator to change keep-out boxes in the web cockpit or restart rebot-mcp "
+                    "with --allow-safety-config"
+                ),
+            )
         self.actuator().set_keepout(boxes)
         return self.client.get_keepout()
 
@@ -883,23 +907,73 @@ class Controller:
 
     def describe_safety(self) -> dict:
         d = self.client.get_safety_describe()
-        stops = [x.get("id") for x in d.get("stops") or [] if x.get("available", True)]
+        raw_stops = d.get("stops")
+        if isinstance(raw_stops, dict):
+            stops = [k for k, v in raw_stops.items() if not isinstance(v, dict) or v.get("available", True)]
+            col_stop = raw_stops.get("collision_protective_stop")
+        else:
+            stops_list = raw_stops or []
+            stops = [x.get("id") for x in stops_list if isinstance(x, dict) and x.get("available", True)]
+            col_stop = next(
+                (x for x in stops_list if isinstance(x, dict) and x.get("id") == "collision_protective_stop"),
+                None,
+            )
         faults = d.get("faults") or []
         rec = [f["code"] for f in faults if f.get("recoverable")]
         hw = d.get("hardware") or {}
-        spd = (d.get("limits") or {}).get("action_speed_max") or {}
-        d["summary"] = (
+        limits = d.get("limits") or {}
+        spd = limits.get("action_speed_max") or {}
+        notes: list[str] = []
+        if ("workspace" in limits and limits["workspace"] is None) or limits.get("geometry_coverage") == "none":
+            notes.append("Workspace geometry: missing.")
+        elif isinstance(limits.get("workspace"), dict):
+            ws = limits["workspace"]
+            gc = ws.get("geometry_coverage") if "geometry_coverage" in ws else limits.get("geometry_coverage")
+            ws_issues: list[str] = []
+            if gc == "none" or gc is False:
+                ws_issues.append("incomplete coverage")
+            elif gc == "end_only":
+                ws_issues.append("end-effector only (arm links not checked)")
+            if (
+                ws.get("camera_mount_covered") is False
+                or limits.get("camera_mount_covered") is False
+                or (isinstance(gc, dict) and gc.get("camera_mount_covered") is False)
+            ):
+                ws_issues.append("camera mount not covered")
+            if ws_issues:
+                notes.append(f"Workspace geometry: {'; '.join(ws_issues)}.")
+        if isinstance(col_stop, dict):
+            col_issues: list[str] = []
+            if col_stop.get("enabled") is False:
+                col_issues.append("disabled")
+            if col_stop.get("calibrated") is False:
+                col_issues.append("uncalibrated")
+            if col_issues:
+                notes.append(f"Collision guard: {', '.join(col_issues)}.")
+        summary = (
             f"Stops: {', '.join(stops) or 'none'}. Recoverable faults: {', '.join(rec) or 'none'} "
             f"(the other {len(faults) - len(rec)} need a person). Physical e-stop: "
             f"{'present' if hw.get('physical_estop') else 'ABSENT (software stops only)'}. "
             f"Max action speed: {spd.get('linear_mps')} m/s linear, {spd.get('angular_rps')} rad/s angular."
         )
+        if notes:
+            summary = f"{summary} {' '.join(notes)}"
+        d["summary"] = summary
         return d
 
     def collision_guard_status(self) -> dict:
         return self.client.get_collision_guard()
 
-    def set_collision_guard(self, enabled: bool | None, sensitivity: str | None) -> dict:
+    def set_collision_guard(self, enabled: bool | None, sensitivity: str | None, *, _authorized: bool = False) -> dict:
+        if not (self.allow_safety_config or _authorized):
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "set_collision_guard is disabled unless --allow-safety-config is enabled",
+                hint=(
+                    "ask the operator to change collision guard settings in the web cockpit or restart "
+                    "rebot-mcp with --allow-safety-config"
+                ),
+            )
         if enabled is None and sensitivity is None:
             raise ToolFail("INVALID_ARGUMENT", "give enabled and/or sensitivity")
         self.actuator().set_collision_guard(enabled, sensitivity)
@@ -1348,8 +1422,14 @@ def _validate_and_encode_pack(
 # --------------------------------------------------------------------------- MCP wiring
 
 
-def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preempt: bool = False) -> MCPServer:
-    server = MCPServer("rebot", instructions=build_instructions(allow_clear_fault, allow_preempt))
+def build_server(
+    ctrl: Controller,
+    allow_clear_fault: bool = False,
+    allow_preempt: bool = False,
+    allow_safety_config: bool | None = None,
+) -> MCPServer:
+    safety_config = ctrl.allow_safety_config if allow_safety_config is None else allow_safety_config
+    server = MCPServer("rebot", instructions=build_instructions(allow_clear_fault, allow_preempt, safety_config))
     motion_lock = anyio.Lock()
     activate_lock = threading.Lock()
     stop_limiter = anyio.CapacityLimiter(4)
@@ -1577,13 +1657,18 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
     async def get_keepout() -> dict:
         return await run(ctrl.get_keepout)
 
-    @tool(
-        "CONFIGURATION CHANGE: replace the runtime keep-out boxes (max 16; min_m < max_m per axis, metres, base "
-        "frame). Motions into a box fail with WORKSPACE_VIOLATION. Pass [] to remove all. Persisted on the "
-        "device. Show the user the boxes before setting them. Needs capability 'keepout'."
-    )
-    async def set_keepout(boxes: Annotated[list[KeepoutBox], Field(max_length=16)]) -> dict:
-        return await motion(ctrl.set_keepout, [b.model_dump() for b in boxes])
+    if safety_config:
+
+        @tool(
+            "CONFIGURATION CHANGE: replace the runtime keep-out boxes (max 16; min_m < max_m per axis, metres, base "
+            "frame). Motions into a box fail with WORKSPACE_VIOLATION. Pass [] to remove all. Persisted on the "
+            "device. Show the user the boxes before setting them. Needs capability 'keepout'."
+        )
+        async def set_keepout(boxes: Annotated[list[KeepoutBox], Field(max_length=16)]) -> dict:
+            return await motion(
+                functools.partial(ctrl.set_keepout, _authorized=True),
+                [b.model_dump() for b in boxes],
+            )
 
     @tool(
         "Clear a fault that armd marks recoverable (WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED) "
@@ -1609,16 +1694,22 @@ def build_server(ctrl: Controller, allow_clear_fault: bool = False, allow_preemp
     async def collision_guard_status() -> dict:
         return await run(ctrl.collision_guard_status)
 
-    @tool(
-        "CONFIGURATION CHANGE: switch the collision guard on or off and/or set its sensitivity (low, medium, "
-        "high). Persisted on the device. With the guard on, contact stops the arm; it resumes by itself when "
-        "the contact is gone and latches a COLLISION fault after repeated trips. Thresholds are uncalibrated "
-        "placeholders. Use only when the user asks. Needs capability 'collision_guard'."
-    )
-    async def set_collision_guard(
-        enabled: bool | None = None, sensitivity: Literal["low", "medium", "high"] | None = None
-    ) -> dict:
-        return await motion(ctrl.set_collision_guard, enabled, sensitivity)
+    if safety_config:
+
+        @tool(
+            "CONFIGURATION CHANGE: switch the collision guard on or off and/or set its sensitivity (low, medium, "
+            "high). Persisted on the device. With the guard on, contact stops the arm; it resumes by itself when "
+            "the contact is gone and latches a COLLISION fault after repeated trips. Thresholds are uncalibrated "
+            "placeholders. Use only when the user asks. Needs capability 'collision_guard'."
+        )
+        async def set_collision_guard(
+            enabled: bool | None = None, sensitivity: Literal["low", "medium", "high"] | None = None
+        ) -> dict:
+            return await motion(
+                functools.partial(ctrl.set_collision_guard, _authorized=True),
+                enabled,
+                sensitivity,
+            )
 
     @tool("Release the control lease (the web cockpit will acquire it automatically).")
     async def release_control() -> dict:
@@ -1728,6 +1819,14 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="let take_control(force=true) take control from the web cockpit (default: not exposed)",
     )
+    p.add_argument(
+        "--allow-safety-config",
+        action="store_true",
+        help=(
+            "expose set_keepout and set_collision_guard to the agent "
+            "(default: read-only; operator changes them in the web cockpit)"
+        ),
+    )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=args.log_level.upper(), format="%(asctime)s %(name)s %(message)s")
@@ -1747,9 +1846,15 @@ def main(argv: list[str] | None = None) -> None:
         client_id=args.client_id,
         auto_lease=not args.no_auto_lease,
         sandbox_pack_roots=pack_roots,
+        allow_safety_config=args.allow_safety_config,
     )
     ctrl.start()
-    server = build_server(ctrl, allow_clear_fault=args.allow_clear_fault, allow_preempt=args.allow_preempt)
+    server = build_server(
+        ctrl,
+        allow_clear_fault=args.allow_clear_fault,
+        allow_preempt=args.allow_preempt,
+        allow_safety_config=args.allow_safety_config,
+    )
     try:
         server.run("stdio")
     except BaseException as exc:
