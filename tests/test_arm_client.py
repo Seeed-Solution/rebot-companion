@@ -718,3 +718,29 @@ def test_arm_status_from_dict_rejects_bool_and_nan_in_vectors():
     # commanded_positions with overflow int
     with pytest.raises(ValueError, match="commanded_positions\\[0\\] must be numeric"):
         ArmStatus.from_dict({"commanded_positions": [10**400, 0.0, 0.0, 0.0, 0.0, 0.0]})
+
+
+def test_client_upload_sandbox_pack_validates_paths_ids_and_size_before_sending():
+    from rebot.client import ArmdClient
+
+    sent: list[tuple[str, str]] = []
+
+    def fail_if_called(method, url, body_bytes, headers, timeout):
+        sent.append((method, url))
+        raise AssertionError("transport must not be called for invalid sandbox upload")
+
+    client = ArmdClient("http://127.0.0.1:8765", transport=fail_if_called)
+
+    # Traversal / conflict / dotted pack_id
+    for kwargs in (
+        {"files": {"../evil.txt": "x"}},
+        {"files": {"sub": "a", "sub/child.txt": "b"}},
+        {"files": {"a/b/c/d/e/f/g/h/i.txt": "deep"}},
+        {"files": {"scene.json": "{}"}, "pack_id": "bad.id"},
+        {"files": {f"f_{i}.txt": "x" for i in range(65)}},
+        {"files": {"big.bin": b"x" * (16 * 1024 * 1024 + 1)}},
+        {"files": {"wire.bin": b"x" * (13 * 1024 * 1024)}},
+    ):
+        with pytest.raises(ValueError):
+            client.upload_sandbox_pack("scene", **kwargs)
+    assert sent == []

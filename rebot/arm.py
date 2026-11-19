@@ -56,6 +56,11 @@ _HINTS = {
 
 SENSITIVITIES = ("low", "medium", "high")
 
+
+def _tag_kw(tag: Optional[str]) -> dict:
+    """Forward ``tag`` only when provided so mocks asserting exact kwargs stay compatible."""
+    return {"tag": tag} if tag is not None else {}
+
 # Loop guard: time inside an Arm method counts as fed only up to the call's own budget plus this
 # margin (enable, command round trips). A call stuck past that trips the guard like a hung loop.
 GUARD_BUSY_MARGIN_S = 15.0
@@ -387,7 +392,9 @@ class Arm:
             if auto_yaw is False:
                 auto_yaw = None
         return self._motion(
-            lambda: self.session.move_pose(xyz, rpy=rpy, linear_speed=speed, timeout=timeout, auto_yaw=auto_yaw, tag=tag),
+            lambda: self.session.move_pose(
+                xyz, rpy=rpy, linear_speed=speed, timeout=timeout, auto_yaw=auto_yaw, **_tag_kw(tag)
+            ),
             f"target {_fmt(xyz)}",
             timeout,
         )
@@ -408,7 +415,14 @@ class Arm:
         """Move by ``(dx, dy, dz)`` metres in ``frame`` (``base``, ``tool`` or ``camera``); rotations in radians."""
         return self._motion(
             lambda: self.session.move_relative(
-                frame, (dx, dy, dz), dyaw=dyaw, dpitch=dpitch, droll=droll, linear_speed=speed, timeout=timeout, tag=tag
+                frame,
+                (dx, dy, dz),
+                dyaw=dyaw,
+                dpitch=dpitch,
+                droll=droll,
+                linear_speed=speed,
+                timeout=timeout,
+                **_tag_kw(tag),
             ),
             f"offset {_fmt((dx, dy, dz))} ({frame} frame)",
             timeout,
@@ -424,15 +438,15 @@ class Arm:
         return self._run(go, ArmSession._timeout_for(duration, None))
 
     def gripper_open(self, tag: Optional[str] = None) -> ActionResult:
-        return self._motion(lambda: self.session.gripper("open", tag=tag), "gripper open")
+        return self._motion(lambda: self.session.gripper("open", **_tag_kw(tag)), "gripper open")
 
     def gripper_close(self, grasp: bool = True, tag: Optional[str] = None) -> ActionResult:
         """Close the gripper; the result's ``holding`` tells whether something is held."""
-        return self._motion(lambda: self.session.gripper("close", grasp=grasp, tag=tag), "gripper close")
+        return self._motion(lambda: self.session.gripper("close", grasp=grasp, **_tag_kw(tag)), "gripper close")
 
     def gripper_move(self, fraction: float, tag: Optional[str] = None) -> ActionResult:
         """Open the gripper to ``fraction`` (0 closed .. 1 open)."""
-        return self._motion(lambda: self.session.gripper("move", fraction=fraction, tag=tag), "gripper move")
+        return self._motion(lambda: self.session.gripper("move", fraction=fraction, **_tag_kw(tag)), "gripper move")
 
     def gripper_zero_check(
         self,
@@ -518,7 +532,9 @@ class Arm:
         if task is not None:
             self.schema.require_grasp_tasks()
         return self._motion(
-            lambda: self.session.grasp(label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, tag=tag),
+            lambda: self.session.grasp(
+                label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **_tag_kw(tag)
+            ),
             f"grasp of '{label}'",
             timeout,
         )
@@ -620,7 +636,7 @@ class Arm:
                 retreat=retreat,
                 speed_scale=speed_scale,
                 timeout=timeout,
-                tag=tag,
+                **_tag_kw(tag),
             ),
             what,
             timeout,
@@ -659,7 +675,9 @@ class Arm:
     ) -> ActionResult:
         """Joint-space move to a saved pose; ``speed_scale`` 0.1..1.0."""
         return self._motion(
-            lambda: self.session.move_to_pose(name, speed_scale=speed_scale, timeout=timeout, tag=tag), f"pose '{name}'", timeout
+            lambda: self.session.move_to_pose(name, speed_scale=speed_scale, timeout=timeout, **_tag_kw(tag)),
+            f"pose '{name}'",
+            timeout,
         )
 
     # ---- vision --------------------------------------------------------------

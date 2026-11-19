@@ -46,6 +46,7 @@ import itertools
 import json
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -79,6 +80,66 @@ TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: the loaded vision model/depth can
 CAPABILITIES_DEVPLAT = 6  # capabilities.version with obs_rate / fault_codes / poses / keepout / ...
 _GRIPPER_UNSET = object()
 _SCHEMA_RETRY_COOLDOWN_S = 5.0
+
+SANDBOX_MAX_FILES = 64
+SANDBOX_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+SANDBOX_MAX_WIRE_BYTES = 16 * 1024 * 1024
+SANDBOX_MAX_REL_PATH_CHARS = 1024
+SANDBOX_MAX_PATH_DEPTH = 8
+SANDBOX_PACK_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+SANDBOX_PATH_SEG_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
+
+
+def validate_sandbox_rel_path(rel_raw: Any) -> str:
+    """Validate a relative path inside a sandbox pack archive."""
+    if not isinstance(rel_raw, str) or not rel_raw:
+        raise ValueError("invalid empty relative file path")
+    if len(rel_raw) > SANDBOX_MAX_REL_PATH_CHARS:
+        raise ValueError(f"relative path exceeds {SANDBOX_MAX_REL_PATH_CHARS} chars")
+    excerpt = rel_raw[:80]
+    if rel_raw.startswith("/") or "\\" in rel_raw or "\x00" in rel_raw:
+        raise ValueError(f"invalid relative file path {excerpt!r}")
+    parts = rel_raw.split("/")
+    if len(parts) > SANDBOX_MAX_PATH_DEPTH:
+        raise ValueError(f"relative path exceeds max depth {SANDBOX_MAX_PATH_DEPTH}: {excerpt!r}")
+    for seg in parts:
+        if (
+            not seg
+            or seg in (".", "..")
+            or seg.startswith(".")
+            or seg == "__pycache__"
+            or not SANDBOX_PATH_SEG_RE.fullmatch(seg)
+        ):
+            raise ValueError(f"disallowed path component {seg[:40]!r} in {excerpt!r}")
+    return rel_raw
+
+
+def check_sandbox_path_tree_conflicts(paths: Iterable[str]) -> None:
+    """Reject pack maps where a path appears as both a file and a parent directory."""
+    path_set = set(paths)
+    dir_prefixes: set[str] = set()
+    for rel in path_set:
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            dir_prefixes.add("/".join(parts[:idx]))
+    conflicts = sorted(path_set & dir_prefixes)
+    if conflicts:
+        raise ValueError(f"conflicting file and directory path {conflicts[0]!r}")
+
+
+def _encode_utf8_bounded(text: str, rel: str, remaining_bytes: int) -> bytes:
+    if len(text) > remaining_bytes:
+        raise ValueError(f"sandbox pack exceeds {SANDBOX_MAX_TOTAL_BYTES} byte limit")
+    if text.isascii():
+        return text.encode("ascii")
+    buf = bytearray()
+    chunk_chars = 65536
+    for start in range(0, len(text), chunk_chars):
+        encoded_chunk = text[start : start + chunk_chars].encode("utf-8")
+        if len(buf) + len(encoded_chunk) > remaining_bytes:
+            raise ValueError(f"sandbox pack exceeds {SANDBOX_MAX_TOTAL_BYTES} byte limit")
+        buf.extend(encoded_chunk)
+    return bytes(buf)
 
 
 @dataclass
@@ -722,13 +783,23 @@ class ArmdClient:
         """``GET /api/v1/observation/schema`` (no lease required): DOF, joint names, limits, capabilities."""
         return ObservationSchema.from_dict(self._get("/api/v1/observation/schema", timeout=timeout))
 
-    def require(self, capability: str, what: str, schema: ObservationSchema | None = None) -> ObservationSchema:
-        """Raise :class:`UnsupportedError` unless armd reports ``capability`` (capabilities version >= 6)."""
+    def require(
+        self,
+        capability: str,
+        what: str,
+        schema: ObservationSchema | None = None,
+        *,
+        min_version: int = CAPABILITIES_DEVPLAT,
+    ) -> ObservationSchema:
+        """Raise :class:`UnsupportedError` unless armd reports ``capability``."""
         schema = schema or self.get_schema()
-        if not schema.has(capability):
+        if not schema.has(capability, min_version=min_version):
+            ver_hint = (
+                f"capabilities version >= {min_version}; " if min_version > 0 else ""
+            )
             raise UnsupportedError(
-                f"{what} needs an armd that reports capability '{capability}' (capabilities version "
-                f">= {CAPABILITIES_DEVPLAT}); this armd reports version {schema.capabilities_version}. "
+                f"{what} needs an armd that reports capability '{capability}' ({ver_hint}"
+                f"this armd reports version {schema.capabilities_version}). "
                 "Update rebot-armd."
             )
         return schema
@@ -757,6 +828,228 @@ class ArmdClient:
         """``GET /api/v1/diagnostics/tick`` (capability ``tick_stats``): control-loop timing."""
         self.require("tick_stats", "Tick statistics")
         return dict(self._get("/api/v1/diagnostics/tick") or {})
+
+    # ---- sandbox management (lease-free HTTP endpoints on armd) ------------
+
+    def _sandbox_request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict | None = None,
+        timeout: float | None = None,
+        *,
+        allow_not_found: bool = False,
+        bad_request_code: str = "INVALID_SANDBOX_PACK",
+    ) -> dict:
+        res = self.request(method, path, json=json_body, timeout=timeout)
+        if res.status_code >= 400:
+            msg = res.text[:200].strip() or f"HTTP {res.status_code}"
+            body: Any = None
+            try:
+                body = res.json()
+                if isinstance(body, dict):
+                    msg = str(body.get("message") or body.get("error") or msg)
+            except ValueError:
+                pass
+            raw_code = body.get("code") if isinstance(body, dict) else None
+            explicit_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
+            if isinstance(body, dict) and "sim_url" in body:
+                upstream_code = explicit_code or ("SIM_TIMEOUT" if res.status_code == 504 else "SIM_UPSTREAM_ERROR")
+                raise ArmCommandRejected({"code": upstream_code, "message": msg, "status": res.status_code})
+            if res.status_code in (405, 501):
+                raise UnsupportedError(f"armd does not support {path} (HTTP {res.status_code}); update rebot-armd")
+            if res.status_code == 404:
+                if allow_not_found and isinstance(body, dict):
+                    if explicit_code:
+                        raise ArmCommandRejected({"code": explicit_code, "message": msg, "status": res.status_code})
+                    err_str = str(body.get("message") or body.get("error") or "").strip()
+                    if err_str and err_str.lower() not in (
+                        "not found",
+                        "404 not found",
+                        "page not found",
+                        "route not found",
+                    ):
+                        raise ArmCommandRejected(
+                            {"code": "SANDBOX_NOT_FOUND", "message": msg, "status": res.status_code}
+                        )
+                raise UnsupportedError(f"armd does not support {path} (HTTP {res.status_code}); update rebot-armd")
+            code_map = {
+                400: bad_request_code,
+                413: "SANDBOX_TOO_LARGE",
+                422: bad_request_code,
+                429: "SANDBOX_BUSY",
+                504: "SIM_TIMEOUT",
+            }
+            code = explicit_code or code_map.get(res.status_code, "SANDBOX_ERROR")
+            raise ArmCommandRejected({"code": code, "message": msg, "status": res.status_code})
+        if not (200 <= res.status_code < 300):
+            raise ArmCommandRejected(
+                {
+                    "code": "INVALID_RESPONSE",
+                    "message": f"unexpected HTTP {res.status_code} from {path}",
+                    "status": res.status_code,
+                }
+            )
+        try:
+            data = res.json()
+        except ValueError:
+            raise ArmCommandRejected(
+                {
+                    "code": "INVALID_RESPONSE",
+                    "message": f"invalid JSON response from {path}",
+                    "status": res.status_code,
+                }
+            ) from None
+        if not isinstance(data, dict):
+            raise ArmCommandRejected(
+                {
+                    "code": "INVALID_RESPONSE",
+                    "message": f"expected JSON object from {path}",
+                    "status": res.status_code,
+                }
+            )
+        return dict(data)
+
+    def get_sandbox_catalog(self) -> dict:
+        """``GET /api/v1/sandbox/catalog`` (no lease required)."""
+        return self._sandbox_request("GET", "/api/v1/sandbox/catalog", allow_not_found=False)
+
+    def get_sandbox_state(self, *, timeout: float = 15.0) -> dict:
+        """``GET /api/v1/sandbox/state`` (no lease required)."""
+        return self._sandbox_request("GET", "/api/v1/sandbox/state", timeout=timeout, allow_not_found=False)
+
+    def get_sandbox_bundle(self) -> dict:
+        """``GET /api/v1/sandbox/bundle`` (no lease required)."""
+        return self._sandbox_request("GET", "/api/v1/sandbox/bundle", allow_not_found=False)
+
+    def upload_sandbox_pack(
+        self,
+        kind: str,
+        files: dict[str, Any],
+        pack_id: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict:
+        """Upload a scene, tool, or ONNX policy pack to armd's sandbox store."""
+        import base64
+        import binascii
+
+        paths = {
+            "scene": "/api/v1/sandbox/scenes",
+            "tool": "/api/v1/sandbox/tools",
+            "policy": "/api/v1/sandbox/policies",
+        }
+        if kind not in paths:
+            raise ValueError(f"Unsupported sandbox pack kind {kind!r}; expected scene, tool, or policy")
+        if pack_id is not None:
+            if not isinstance(pack_id, str) or not SANDBOX_PACK_ID_RE.fullmatch(pack_id):
+                raise ValueError(f"Invalid pack_id {pack_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}")
+        if not isinstance(files, dict) or not (1 <= len(files) <= SANDBOX_MAX_FILES):
+            raise ValueError(f"files must be a non-empty mapping with at most {SANDBOX_MAX_FILES} entries")
+
+        validated_keys: list[str] = []
+        for rel in files:
+            validated_keys.append(validate_sandbox_rel_path(rel))
+        check_sandbox_path_tree_conflicts(validated_keys)
+
+        remaining = SANDBOX_MAX_TOTAL_BYTES
+        est_wire_bytes = 24 + (len(pack_id) + 12 if pack_id else 0)
+        encoded_files: dict[str, dict[str, str]] = {}
+        for rel, val in files.items():
+            if isinstance(val, (bytes, bytearray)):
+                if len(val) > remaining:
+                    raise ValueError(f"sandbox pack exceeds {SANDBOX_MAX_TOTAL_BYTES} byte limit")
+                raw_bytes = bytes(val)
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+            elif isinstance(val, str):
+                raw_bytes = _encode_utf8_bounded(val, rel, remaining)
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+            elif isinstance(val, dict):
+                enc = str(val.get("encoding") or "").lower()
+                data = val.get("data")
+                if enc == "base64" and isinstance(data, str):
+                    max_b64_compact = ((remaining + 2) // 3) * 4 if remaining > 0 else 0
+                    compact = data.strip()
+                    if len(compact) > max_b64_compact:
+                        raise ValueError(f"sandbox pack exceeds {SANDBOX_MAX_TOTAL_BYTES} byte limit")
+                    try:
+                        raw_bytes = base64.b64decode(compact, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        raise ValueError(f"files[{rel!r}] has invalid base64 payload: {exc}") from None
+                    if len(raw_bytes) > remaining:
+                        raise ValueError(f"sandbox pack exceeds {SANDBOX_MAX_TOTAL_BYTES} byte limit")
+                    b64 = compact
+                elif enc in ("utf8", "utf-8") and isinstance(data, str):
+                    raw_bytes = _encode_utf8_bounded(data, rel, remaining)
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                else:
+                    raise ValueError(f"Invalid wire file descriptor for {rel!r}")
+            else:
+                raise ValueError(f"Unsupported file content type for {rel!r}: {type(val).__name__}")
+            remaining -= len(raw_bytes)
+            est_wire_bytes += len(rel) + 48 + len(b64)
+            if est_wire_bytes > SANDBOX_MAX_WIRE_BYTES:
+                raise ValueError(f"serialized sandbox pack exceeds {SANDBOX_MAX_WIRE_BYTES} byte limit")
+            encoded_files[rel] = {"encoding": "base64", "data": b64}
+
+        payload: dict[str, Any] = {"files": encoded_files}
+        if pack_id:
+            payload["id"] = pack_id
+        if len(json.dumps(payload).encode("utf-8")) > SANDBOX_MAX_WIRE_BYTES:
+            raise ValueError(f"serialized sandbox pack exceeds {SANDBOX_MAX_WIRE_BYTES} byte limit")
+        return self._sandbox_request(
+            "POST",
+            paths[kind],
+            payload,
+            timeout=timeout,
+            allow_not_found=False,
+            bad_request_code="INVALID_SANDBOX_PACK",
+        )
+
+    def activate_sandbox(
+        self,
+        mode: str,
+        *,
+        scene: str | None = None,
+        tool: str | None = None,
+        policy: str | None = None,
+        seed: int | None = None,
+        auto_start_policy: bool | None = None,
+        timeout: float = 15.0,
+    ) -> dict:
+        """``POST /api/v1/sandbox/activate``: switch mode (``none`` | ``wasm`` | ``sim``) and active packs."""
+        if mode not in ("none", "wasm", "sim"):
+            raise ValueError(f"Unsupported sandbox mode {mode!r}; expected none, wasm, or sim")
+        if seed is not None:
+            if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed > (1 << 64) - 1:
+                raise ValueError(f"seed must be an unsigned 64-bit integer, got {seed!r}")
+        if policy == "":
+            schema = self.get_schema(timeout=timeout)
+            self.require("sandbox_policy_clear", "Clearing active_policy", schema=schema, min_version=0)
+        payload: dict[str, Any] = {"mode": mode}
+        if auto_start_policy is not None:
+            payload["auto_start_policy"] = bool(auto_start_policy)
+        if scene is not None:
+            payload["scene"] = str(scene)
+        if tool is not None:
+            payload["tool"] = str(tool)
+        if policy is not None:
+            payload["policy"] = None if policy == "" else str(policy)
+        if seed is not None:
+            payload["seed"] = seed
+        resp = self._sandbox_request(
+            "POST",
+            "/api/v1/sandbox/activate",
+            payload,
+            timeout=timeout,
+            allow_not_found=True,
+            bad_request_code="INVALID_ARGUMENT",
+        )
+        if policy == "":
+            if "active_policy" not in resp or resp["active_policy"] is not None:
+                raise UnsupportedError(
+                    f"armd did not clear active_policy (returned {resp.get('active_policy')!r}); update rebot-armd"
+                )
+        return resp
 
     def e_stop(self, retries: int = 2) -> dict:
         """``POST /api/v1/safety/e_stop``. Needs no lease; latches EStop and advances the epoch.
