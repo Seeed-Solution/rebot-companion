@@ -843,7 +843,7 @@ def test_rebot_zero_third_party_imports_and_py38_runtime_syntax():
                 continue
             if isinstance(node, ast.arg) and node.annotation is not None:
                 continue
-            if isinstance(node, ast.Match):
+            if isinstance(node, getattr(ast, "Match", ())):  # ast.Match exists from 3.10; on 3.8 the parse fails
                 raise AssertionError(f"Python 3.10+ match statement in {py_file}:{node.lineno}")
             # Check runtime isinstance(..., X | Y)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "isinstance":
