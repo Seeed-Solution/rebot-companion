@@ -6,6 +6,10 @@ Skipped unless ``REBOT_LIVE_ARMD`` names an armd started with the mock (or sim) 
         --episodes-dir /tmp/eps   # with ARMD_POSES / ARMD_SEQUENCES / ARMD_CALIBRATION in a scratch dir
     REBOT_LIVE_ARMD=127.0.0.1:18930 uv run --extra record pytest -q tests/test_teach_live.py -s
 
+For an armd started with ``--operator-pin <pin>``, also set ``REBOT_LIVE_PIN=<pin>``: the SDK calls unlock with
+it, ``rebot-dataset`` gets ``--operator-pin``, and a push without credentials is checked to fail with
+``OPERATOR_REQUIRED`` first.
+
 Never point it at a real arm: it moves the arm, stores poses, a sequence, two datasets and episodes on the
 device (it deletes the sequence and the poses at the end; episodes and datasets stay). The LeRobot load of
 the export runs when lerobot is importable or ``REBOT_LEROBOT_PYTHON`` names a venv python with
@@ -23,6 +27,7 @@ import time
 import pytest
 
 LIVE = os.environ.get("REBOT_LIVE_ARMD")
+PIN = os.environ.get("REBOT_LIVE_PIN") or None  # armd started with --operator-pin
 pytestmark = pytest.mark.skipif(not LIVE, reason="set REBOT_LIVE_ARMD=host:port of a mock-follower armd to run")
 
 A = [0.2, -0.3, -0.4, 0.3, 0.1, 0.5, 0.0]
@@ -47,7 +52,7 @@ def _lerobot_python():
         return os.environ.get("REBOT_LEROBOT_PYTHON") or None
 
 
-def test_teach_round_trip_against_armd(tmp_path, capsys):
+def test_teach_round_trip_against_armd(tmp_path, capsys, monkeypatch):
     pytest.importorskip("pyarrow", reason="rebot-dataset needs pyarrow (uv run --extra record)")
     from rebot import Arm, ArmCommandRejected
     from rebot.teach import gripper_step, pose_step, replay_step, wait_step
@@ -57,8 +62,11 @@ def test_teach_round_trip_against_armd(tmp_path, capsys):
     ds, ds_back = f"live-{tag}", f"live-{tag}-back"
     pa, pb = f"la_{tag}", f"lb_{tag}"
     log = lambda *a: print("  live:", *a)  # noqa: E731
+    for var in ("REBOT_OPERATOR_PIN", "REBOT_OPERATOR_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    auth_args = ["--operator-pin", PIN] if PIN else []
 
-    with Arm(LIVE) as arm:
+    with Arm(LIVE, operator_pin=PIN) as arm:
         teach = arm.capabilities.get("teach") or {}
         if not (teach.get("version", 0) >= 1 and teach.get("sequences") and teach.get("episodes")):
             pytest.skip(f"armd at {LIVE} has no capabilities.teach v1: {teach}")
@@ -134,7 +142,7 @@ def test_teach_round_trip_against_armd(tmp_path, capsys):
 
     # rebot-dataset export -> LeRobot v3.0
     out = tmp_path / "export"
-    assert dataset_main(["export", "--host", LIVE, "--dataset", ds, "--out", str(out), "--fps", "30"]) == 0
+    assert dataset_main(["export", "--host", LIVE, "--dataset", ds, "--out", str(out), "--fps", "30", *auth_args]) == 0
     printed = capsys.readouterr().out
     meta = json.loads((out / "meta" / "rebot.json").read_text())
     info_json = json.loads((out / "meta" / "info.json").read_text())
@@ -163,12 +171,17 @@ def test_teach_round_trip_against_armd(tmp_path, capsys):
         log("LeRobot load", python, json.dumps(loaded))
 
     # rebot-dataset push of the export back into the device (import; the dataset is created by the import)
-    assert dataset_main(["push", "--host", LIVE, "--dataset-dir", str(out), "--dataset", ds_back]) == 0
+    if PIN:  # without credentials armd refuses the operator-only import
+        assert dataset_main(["push", "--host", LIVE, "--dataset-dir", str(out), "--dataset", ds_back]) == 1
+        refused = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert refused and all(r.get("error") == "OPERATOR_REQUIRED" for r in refused)
+        log("push without PIN refused:", len(refused), "episodes OPERATOR_REQUIRED")
+    assert dataset_main(["push", "--host", LIVE, "--dataset-dir", str(out), "--dataset", ds_back, *auth_args]) == 0
     printed = capsys.readouterr().out
     print(printed)
     pushed = json.loads(printed.strip().splitlines()[-1])
     assert len(pushed) == 3 and all(p["id"] for p in pushed)
-    with Arm(LIVE) as arm:
+    with Arm(LIVE, operator_pin=PIN) as arm:
         back = arm.episodes(dataset=ds_back)
         assert sorted(e["id"] for e in back) == sorted(p["id"] for p in pushed)
         assert {e["source"] for e in back} == {"import"} and all(e["stale"] is False for e in back)

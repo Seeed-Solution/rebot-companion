@@ -40,6 +40,7 @@ from typing import Any
 
 import numpy as np
 
+from rebot._auth import pin_from_env
 from rebot._http import host_url
 from rebot.client import ArmdClient, ObservationSchema
 from rebot.errors import ArmCommandRejected, RebotError
@@ -481,6 +482,24 @@ def _episode_list(text: str) -> list[int]:
     return out
 
 
+def _add_operator_args(p: argparse.ArgumentParser) -> None:
+    """armd operator auth (rebot-armd >= 1.4.1 with an operator PIN): episode import is operator-only."""
+    p.add_argument(
+        "--operator-pin",
+        default=None,
+        help="armd operator PIN; operator-only calls unlock on demand (default $REBOT_OPERATOR_PIN, preferred: "
+        "a command-line value shows in the process list)",
+    )
+    p.add_argument("--operator-token", default=None, help="operator bearer token (default $REBOT_OPERATOR_TOKEN)")
+    p.add_argument(
+        "--allow-insecure-auth",
+        action="store_true",
+        default=None,
+        help="allow sending the PIN / token over plain http:// to a non-loopback host such as 192.168.42.1 "
+        "(default $REBOT_ALLOW_INSECURE_OPERATOR_AUTH)",
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rebot-dataset", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -497,6 +516,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="what to do with a sample gap > 2 frames (default split)",
     )
     ex.add_argument("--include-aborted", action="store_true", help="also export episodes with outcome aborted")
+    _add_operator_args(ex)
     pu = sub.add_parser("push", help="LeRobot dataset on this PC -> device episodes (import)")
     pu.add_argument("--host", required=True)
     pu.add_argument("--dataset-dir", required=True, help="LeRobot v3.0 dataset root")
@@ -515,8 +535,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="joint names differ from armd's but the columns are in armd's joint order",
     )
     pu.add_argument("--dry-run", action="store_true", help="convert and check only, send nothing")
+    _add_operator_args(pu)
     args = ap.parse_args(argv)
-    client = ArmdClient(armd_url(args.host), timeout_sec=10.0)
+    client = ArmdClient(
+        armd_url(args.host),
+        timeout_sec=10.0,
+        operator_token=args.operator_token,  # None: $REBOT_OPERATOR_TOKEN
+        operator_pin=args.operator_pin or pin_from_env(),
+        allow_insecure_operator_auth=args.allow_insecure_auth,  # None: $REBOT_ALLOW_INSECURE_OPERATOR_AUTH
+    )
 
     def log(msg: str) -> None:
         print(msg, file=sys.stderr)

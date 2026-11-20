@@ -912,6 +912,11 @@ uv run rebot-dataset export --host 192.168.42.1 --dataset pick --out ./pick_v1 -
 uv run rebot-dataset push --host 192.168.42.1 --dataset-dir ./pick_v1 --episodes 0,2 [--dry-run]
 ```
 
+- Episode import is operator-only on armd with an operator PIN: `push` reads `REBOT_OPERATOR_PIN` (or
+  `--operator-pin`) or `REBOT_OPERATOR_TOKEN` (`--operator-token`); over `http://192.168.42.1` add
+  `--allow-insecure-auth` (or `REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1`). Without credentials each episode
+  reports `OPERATOR_REQUIRED`.
+
 - `export` resamples each episode to `--fps` by linear interpolation between measured samples. A gap
   between samples longer than 2 frame periods splits the episode into parts (`--on-gap refuse` stops
   instead); parts shorter than 2 frames are dropped and listed under `skipped`. Episodes with outcome

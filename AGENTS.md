@@ -284,7 +284,9 @@ by stable ids; names are for display.
    stops) with `meta/rebot.json` provenance (episode ids, joint zero, profile, armd version).
    `rebot-dataset push --host 192.168.42.1 --dataset-dir ./pick_v1 --episodes 0,2` converts a PC dataset's
    episodes to rad in armd joint order (`info.json` `unit_mode`: `rad`, `deg`, `so101_norm`) and imports them;
-   armd validates them (`IMPORT_INVALID`). `--dry-run` checks without sending.
+   armd validates them (`IMPORT_INVALID`). `--dry-run` checks without sending. With an operator PIN on armd,
+   the import needs `REBOT_OPERATOR_PIN` / `--operator-pin` (or a token), plus `--allow-insecure-auth` over
+   `http://192.168.42.1` (see "Operator PIN").
 
 ## Simulation & WASM Sandbox (`rebot-scene` / `/api/v1/sandbox/*`)
 

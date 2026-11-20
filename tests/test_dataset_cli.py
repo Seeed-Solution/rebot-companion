@@ -153,6 +153,37 @@ def test_export_cli(teach_armd, tmp_path, capsys, monkeypatch):
     assert "no episodes to export" in capsys.readouterr().err
 
 
+def test_push_cli_operator_pin_and_token(teach_armd, tmp_path, capsys, monkeypatch):
+    """armd with an operator PIN refuses the import without credentials; --operator-pin / the token work."""
+    import rebot_companion.dataset_cli as cli
+
+    for var in ("REBOT_OPERATOR_PIN", "REBOT_OPERATOR_TOKEN", "REBOT_ALLOW_INSECURE_OPERATOR_AUTH"):
+        monkeypatch.delenv(var, raising=False)
+    real = cli.ArmdClient
+    monkeypatch.setattr(cli, "ArmdClient", lambda url, **kw: real(url, transport=teach_armd.transport, **kw))
+    teach_armd.operator_pin = "123456"
+    write_local(tmp_path / "ds", teach_armd.client.get_schema(), unit_mode="rad")
+    push = ["push", "--host", teach_armd.url, "--dataset-dir", str(tmp_path / "ds"), "--dataset", "mine"]
+
+    assert main(push) == 1
+    refused = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert [r["error"] for r in refused] == ["OPERATOR_REQUIRED"] and teach_armd.imports == []
+
+    assert main([*push, "--operator-pin", "123456"]) == 0
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])[0]["id"] and len(teach_armd.imports) == 1
+    assert teach_armd.unlocks == ["123456"]
+
+    token = real(teach_armd.url, transport=teach_armd.transport).unlock_operator("123456")["token"]
+    monkeypatch.setenv("REBOT_OPERATOR_TOKEN", token)
+    assert main(push) == 0 and len(teach_armd.imports) == 2  # token from the environment
+
+    monkeypatch.delenv("REBOT_OPERATOR_TOKEN")
+    remote = ["push", "--host", "192.168.42.1", "--dataset-dir", str(tmp_path / "ds"), "--operator-pin", "123456"]
+    assert main(remote) == 2  # plaintext to a non-loopback host: refused before the PIN is sent
+    assert "INSECURE_TRANSPORT" in capsys.readouterr().err
+    assert teach_armd.unlocks == ["123456", "123456"]
+
+
 def test_export_needs_teach(armd, tmp_path):
     armd.devplat = True
     from rebot import UnsupportedError

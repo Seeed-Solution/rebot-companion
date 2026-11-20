@@ -806,6 +806,10 @@ uv run rebot-dataset export --host 192.168.42.1 --dataset pick --out ./pick_v1 -
 uv run rebot-dataset push --host 192.168.42.1 --dataset-dir ./pick_v1 --episodes 0,2 [--dry-run]
 ```
 
+- armd 启用操作员 PIN 时，轨迹导入仅限操作员：`push` 读取 `REBOT_OPERATOR_PIN`（或 `--operator-pin`）或
+  `REBOT_OPERATOR_TOKEN`（`--operator-token`）；通过 `http://192.168.42.1` 连接时加 `--allow-insecure-auth`
+  （或 `REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1`）。未提供凭据时每条轨迹报告 `OPERATOR_REQUIRED`。
+
 - `export` 在实测采样之间线性插值，把每条轨迹重采样到 `--fps`。采样间隔超过 2 个帧周期时把轨迹拆成多段
   （`--on-gap refuse` 则停止导出）；不足 2 帧的段被丢弃并列在 `skipped` 中。outcome 为 `aborted` 的轨迹默认跳过
   （`--include-aborted` 导出）。写入器与 `rebot-record` 相同。`meta/rebot.json` 按输出 episode 记录：设备轨迹 id、
