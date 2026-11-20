@@ -28,6 +28,7 @@ from .errors import (
     GuardTimeout,
     LeaseError,
     MotionTimeout,
+    OperatorRequired,
     RebotError,
     ServoJumpError,
     ServoRejected,
@@ -66,6 +67,7 @@ __all__ = [
     "UnloadFailed",
     "DetectorUnavailable",
     "GuardTimeout",
+    "OperatorRequired",
     "SequenceResult",
     "Recording",
 ]

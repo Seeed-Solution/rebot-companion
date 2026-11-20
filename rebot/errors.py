@@ -116,6 +116,13 @@ class DetectorUnavailable(RebotError):
     code = "DETECTION_UNAVAILABLE"
 
 
+class OperatorRequired(RebotError):
+    """armd enforces operator unlock and refused an operator-only call (no PIN known, or the
+    session could not be renewed). The message names the action and how to provide the PIN."""
+
+    code = "OPERATOR_REQUIRED"
+
+
 class GuardTimeout(RebotError):
     """The program did not call ``Arm.feed()`` within the guard timeout; the lease was released."""
 
@@ -137,4 +144,5 @@ __all__ = [
     "UnloadFailed",
     "DetectorUnavailable",
     "GuardTimeout",
+    "OperatorRequired",
 ]

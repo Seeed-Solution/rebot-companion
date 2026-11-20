@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 from . import _http, _ws
+from ._auth import OperatorAuth, is_operator_required
 from ._log import _log
 from .errors import (
     ActionFailed,
@@ -678,6 +679,9 @@ class ArmdClient:
     """Entry point for rebot-armd. Lease-free REST calls plus :meth:`session` for control.
 
     ``transport`` replaces the HTTP layer (see :mod:`rebot._http`), e.g. an in-process fake in tests.
+    ``operator_pin``: armd's operator PIN (rebot-armd >= 1.4.1 started with one); operator-only calls then
+    unlock on demand. Without it they raise :class:`~rebot.errors.OperatorRequired`. ``auth`` shares an
+    existing :class:`~rebot._auth.OperatorAuth` (``operator_pin`` is then ignored).
     """
 
     def __init__(
@@ -685,23 +689,47 @@ class ArmdClient:
         base_url: str = "http://127.0.0.1:8765",
         timeout_sec: float = 5.0,
         transport: _http.Transport | None = None,
+        operator_pin: str | None = None,
+        auth: OperatorAuth | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self._transport = transport
+        self.auth = auth or OperatorAuth(self.base_url, pin=operator_pin, transport=transport, timeout=timeout_sec)
 
     def request(
         self, method: str, path: str, json: Any = None, params: dict | None = None, timeout: float | None = None
     ):
-        """One HTTP call to armd; returns :class:`rebot._http.HttpResponse` (any status)."""
-        return _http.request(
-            method,
-            f"{self.base_url}{path}",
-            json=json,
-            params=params,
-            timeout=self.timeout_sec if timeout is None else timeout,
-            transport=self._transport,
-        )
+        """One HTTP call to armd; returns :class:`rebot._http.HttpResponse` (any status but an
+        ``OPERATOR_REQUIRED`` 403, which unlocks once with the known PIN or raises
+        :class:`~rebot.errors.OperatorRequired`)."""
+
+        def send(headers: dict) -> _http.HttpResponse:
+            return _http.request(
+                method,
+                f"{self.base_url}{path}",
+                json=json,
+                params=params,
+                timeout=self.timeout_sec if timeout is None else timeout,
+                transport=self._transport,
+                headers=headers,
+            )
+
+        return self.auth.call(send, f"{method} {path}")
+
+    # ---- operator unlock (armd operator auth) ---------------------------------
+
+    def unlock(self, pin: str | None = None) -> dict:
+        """``POST /api/v1/auth/unlock``: start an operator session (token kept in memory only)."""
+        return self.auth.unlock(pin)
+
+    def lock(self) -> dict:
+        """``POST /api/v1/auth/lock``: end the operator session."""
+        return self.auth.lock()
+
+    def auth_status(self) -> dict:
+        """``GET /api/v1/auth/status``: ``{"auth_enforced", "role", "expires_in_s"}`` for this client."""
+        return self.auth.status()
 
     def _get(self, path: str, timeout: float | None = None) -> Any:
         res = self.request("GET", path, timeout=timeout)
@@ -867,8 +895,11 @@ class ArmdClient:
             body += content + b"\r\n"
         body += f"--{boundary}--\r\n".encode("utf-8")
         headers = {"Accept": "application/json", "Content-Type": f"multipart/form-data; boundary={boundary}"}
-        res = (self._transport or _http.default_transport)(
-            "POST", f"{self.base_url}/api/v1/episodes/import", bytes(body), headers, timeout
+        res = self.auth.call(
+            lambda auth_headers: (self._transport or _http.default_transport)(
+                "POST", f"{self.base_url}/api/v1/episodes/import", bytes(body), {**headers, **auth_headers}, timeout
+            ),
+            "POST /api/v1/episodes/import",
         )
         _raise_coded(res)
         return _json_dict(res)
@@ -1068,6 +1099,8 @@ class ArmSession:
         self._last_schema_attempt: float | None = None
         self._unload_pending = False
         self._last_servo: tuple[float, list[float]] | None = None  # (monotonic time, positions)
+        self._auth_token: str | None = None  # operator token this socket last adopted (memory only)
+        self._auth_seqs = itertools.count(1)
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -1084,7 +1117,16 @@ class ArmSession:
             return self
         try:
             # Origin http://<host>:<port> equals Host, which armd's same-origin guard accepts.
-            self._ws = _ws.connect(self.ws_url, timeout=self.connect_timeout, send_timeout=self.send_timeout)
+            # An operator token (if any) rides on the upgrade request, like armd's cockpit cookie.
+            auth = self._operator_auth()
+            token = auth.token if auth is not None else None
+            self._ws = _ws.connect(
+                self.ws_url,
+                timeout=self.connect_timeout,
+                send_timeout=self.send_timeout,
+                headers={"Authorization": f"Bearer {token}"} if token else None,
+            )
+            self._auth_token = token
         except Exception as exc:
             raise ArmConnectionError(f"Cannot open {self.ws_url}: {exc}") from exc
         self._stop.clear()
@@ -1382,6 +1424,8 @@ class ArmSession:
                 pending = self._pending.pop(("lease", msg.get("seq")), None)
             elif kind == "lease_released":
                 pending = self._pending.pop(("lease_released", 0), None)
+            elif kind == "auth_ack":
+                pending = self._pending.pop(("auth", msg.get("seq")), None)
             elif kind == "lease_lost":
                 gen = msg.get("generation")
                 if self._generation is not None and (gen is None or gen == self._generation):
@@ -1501,7 +1545,30 @@ class ArmSession:
         the command to that epoch instead of the latest one seen.
         """
         generation = self._check_lease()
-        reply = self._request(
+        auth = self._operator_auth()
+        reply = self._command_once(path, body, timeout, epoch_id, generation)
+        if auth is not None and reply.get("type") == "command_reject" and is_operator_required(403, reply):
+            # armd refused before doing anything: unlock (PIN known) and send the command once more
+            if not auth.has_pin:
+                raise auth.required(path, reply)
+            auth.unlock()
+            reply = self._command_once(path, body, timeout, epoch_id, self._check_lease())
+            if reply.get("type") == "command_reject" and is_operator_required(403, reply):
+                raise auth.required(path, reply, after_unlock=True)
+        if reply.get("type") != "command_ack":
+            if reply.get("code") == "LEASE_LOST":
+                with self._state:
+                    self._lease_lost = self._lease_lost or reply
+                    self._generation = None
+                raise LeaseError(reply.get("message", "lease lost"), reason="LEASE_LOST", raw=reply)
+            raise ArmCommandRejected(reply)
+        return reply
+
+    def _command_once(
+        self, path: str, body: dict | None, timeout: float | None, epoch_id: int | None, generation: int
+    ) -> dict:
+        self.sync_auth()
+        return self._request(
             "command",
             None,
             {
@@ -1516,13 +1583,27 @@ class ArmSession:
             timeout=timeout or self.command_timeout,
             id_field="request_id",
         )
-        if reply.get("type") != "command_ack":
-            if reply.get("code") == "LEASE_LOST":
-                with self._state:
-                    self._lease_lost = self._lease_lost or reply
-                    self._generation = None
-                raise LeaseError(reply.get("message", "lease lost"), reason="LEASE_LOST", raw=reply)
-            raise ArmCommandRejected(reply)
+
+    def _operator_auth(self) -> OperatorAuth | None:
+        auth = getattr(self.client, "auth", None)  # None for stand-in clients without operator auth
+        return auth if isinstance(auth, OperatorAuth) else None
+
+    def sync_auth(self, timeout: float | None = None) -> dict | None:
+        """Hand the client's current operator token to this socket (``{"type": "auth"}``) when it changed
+        since the socket last adopted one (unlock, re-unlock after expiry, lock). Returns the ``auth_ack``
+        or None when nothing changed."""
+        auth = self._operator_auth()
+        if auth is None:
+            return None
+        auth.ensure_fresh()
+        token = auth.token
+        if token == self._auth_token:
+            return None
+        seq = next(self._auth_seqs)
+        reply = self._request(
+            "auth", seq, {"type": "auth", "seq": seq, "token": token}, timeout=timeout or self.command_timeout
+        )
+        self._auth_token = token
         return reply
 
     # ---- actuator API --------------------------------------------------------
