@@ -5344,3 +5344,38 @@ def test_leader_teleop_logs_structured_servo_violation(caplog):
     assert "geometry_id=capsule:elbow" in caplog.text
     assert "violation_phase=servo_step" in caplog.text
     assert "reason=elbow hit wall" in caplog.text
+
+
+def test_leader_teleop_lease_client_id(monkeypatch):
+    import os
+
+    from rebot_companion import leader_teleop
+
+    mock_client = MagicMock()
+    mock_client.get_schema.return_value = ObservationSchema.from_dict({
+        "dof": 6,
+        "arm_dof": 5,
+        "gripper_joint": 5,
+        "limits": [
+            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
+            for i in range(6)
+        ],
+    })
+    mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
+    monkeypatch.setattr(leader_teleop, "ArmdClient", lambda *a, **k: mock_client)
+    monkeypatch.setattr(leader_teleop, "open_serial_transport", lambda *a, **k: MockLeaderTransport())
+    monkeypatch.setattr(leader_teleop.FeetechSerialBus, "ping_ids", lambda self, ids, *a, **k: list(ids))
+    seen = {}
+
+    def session_cls(*a, **k):
+        seen.update(k)
+        s = MagicMock()
+        s.open.side_effect = RuntimeError("stop here")
+        return s
+
+    monkeypatch.setattr(leader_teleop, "ArmSession", session_cls)
+    try:
+        leader_teleop.main(["--leader-port", "/dev/ttyUSB0", "--arm-host", "127.0.0.1"])
+    except RuntimeError:
+        pass
+    assert seen["client_id"] == f"rebot-teleop-{os.getpid()}"

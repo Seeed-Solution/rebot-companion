@@ -41,6 +41,7 @@ rebot-gripper-calib = "rebot_companion.gripper_calib:main"
 rebot-teleop-leader = "rebot_companion.leader_teleop:main"
 rebot-scene = "rebot_companion.scenes.cli:main"
 rebot-deploy = "rebot_companion.app_deploy:main"
+rebot-dataset = "rebot_companion.dataset_cli:main"
 
 [project.optional-dependencies]
 calib = [

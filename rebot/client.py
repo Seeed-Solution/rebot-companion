@@ -51,9 +51,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
-from urllib.parse import urlsplit
 
 from . import _http, _ws
+from ._auth import TOKEN_ENV, OperatorAuth, auth_reply, insecure_from_env, is_loopback_url, is_operator_required
 from ._log import _log
 from .errors import (
     ActionFailed,
@@ -79,6 +79,8 @@ SAFE_EXIT_POLICIES = ("off", "error", "always")
 ACTION_MAX_TIMEOUT_S = 60.0
 TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: the loaded vision model/depth cannot serve the grasp task
 CAPABILITIES_DEVPLAT = 6  # capabilities.version with obs_rate / fault_codes / poses / keepout / ...
+TEACH_VERSION = 1  # capabilities.teach.version with episodes / sequences / recording (teach contract v1)
+SEQUENCE_MAX_REPEAT = 100
 _GRIPPER_UNSET = object()
 _SCHEMA_RETRY_COOLDOWN_S = 5.0
 
@@ -252,6 +254,15 @@ def _opt_str(v: Any) -> str | None:
     return v if v else None
 
 
+def _opt_int(v: Any) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _req_int(v: Any, name: str = "value") -> int:
     if v is None or _is_bool(v):
         raise ValueError(f"{name} must be an integer, got {v!r}")
@@ -273,8 +284,12 @@ def _req_float(v: Any, name: str = "value") -> float:
 class ActionStatus:
     """``ArmObservation.action``: the latest high-level action (rebot-armd agent action API).
 
-    ``kind``: move_to | move_relative | gripper | joint_move | home | park.
+    ``kind``: move_to | move_relative | gripper | joint_move | home | park | sequence | ...
     ``state``: running | done | failed | cancelled; ``code`` is set for failed / cancelled.
+    Sequence runs (kind ``sequence``, capability ``teach``) also report ``step_index``, ``step_type``,
+    ``repeat_index`` and ``repeats``; ``phase`` names the step's phase; ``sequence_id`` the sequence (``id``
+    stays the numeric action id), ``failed_step`` the step index a failed run ended at and ``episodes`` the
+    ids of the episodes the run recorded so far.
     """
 
     id: int
@@ -297,6 +312,13 @@ class ActionStatus:
     geometry_id: str | None = None
     violation_phase: str | None = None
     reason: str | None = None
+    step_index: int | None = None  # sequence only
+    step_type: str | None = None
+    repeat_index: int | None = None
+    repeats: int | None = None
+    sequence_id: str | None = None
+    failed_step: int | None = None
+    episodes: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, d: dict) -> ActionStatus:
@@ -323,6 +345,13 @@ class ActionStatus:
             geometry_id=_opt_str(d.get("geometry_id")),
             violation_phase=_opt_str(d.get("violation_phase")),
             reason=_opt_str(d.get("reason")),
+            step_index=_opt_int(d.get("step_index")),
+            step_type=None if d.get("step_type") is None else str(d.get("step_type")),
+            repeat_index=_opt_int(d.get("repeat_index")),
+            repeats=_opt_int(d.get("repeats")),
+            sequence_id=None if d.get("sequence_id") is None else str(d.get("sequence_id")),
+            failed_step=_opt_int(d.get("failed_step")),
+            episodes=tuple(str(x) for x in d.get("episodes") or () if isinstance(x, str)),
         )
 
     @property
@@ -653,6 +682,21 @@ class ObservationSchema:
         """``capabilities[capability]`` is true and ``capabilities.version >= min_version``."""
         return self.capabilities_version >= min_version and self.capabilities.get(capability) is True
 
+    @property
+    def teach(self) -> dict:
+        """``capabilities.teach`` (``{"version", "episodes", "sequences"}``), empty on armd without it."""
+        t = self.capabilities.get("teach")
+        return dict(t) if isinstance(t, dict) else {}
+
+    def has_teach(self, feature: str) -> bool:
+        """``capabilities.teach.version >= 1`` and ``capabilities.teach[feature]`` is true."""
+        t = self.teach
+        try:
+            version = int(t.get("version") or 0)
+        except (TypeError, ValueError):
+            version = 0
+        return version >= TEACH_VERSION and t.get(feature) is True
+
     @classmethod
     def from_dict(cls, d: dict) -> ObservationSchema:
         dof = int(d["dof"])
@@ -714,20 +758,21 @@ class PoseList(list):
 # --------------------------------------------------------------------------- REST client
 
 
-def _is_loopback_url(url: str) -> bool:
-    """Return True when ``url`` targets a loopback host (localhost, 127.0.0.1, ::1, [::1])."""
-    if not isinstance(url, str) or not url.strip():
-        return False
-    raw = url.strip()
-    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
-    host = (parsed.hostname or "").strip().lower()
-    return host in ("localhost", "127.0.0.1", "::1", "[::1]")
+_is_loopback_url = is_loopback_url  # kept for callers of the old private name
 
 
 class ArmdClient:
     """Entry point for rebot-armd. Lease-free REST calls plus :meth:`session` for control.
 
     ``transport`` replaces the HTTP layer (see :mod:`rebot._http`), e.g. an in-process fake in tests.
+    Operator auth (rebot-armd >= 1.4.1 started with an operator PIN): ``operator_token`` (default
+    ``$REBOT_OPERATOR_TOKEN``) is sent as ``Authorization: Bearer``; :meth:`unlock_operator` obtains one from
+    the PIN. ``operator_pin`` additionally unlocks on demand: an ``OPERATOR_REQUIRED`` refusal or an expired
+    token unlocks once and the call is sent again; without a token or PIN such calls raise
+    :class:`~rebot.errors.OperatorRequired`. Credentials are refused over plaintext ``http://`` to a
+    non-loopback host (``INSECURE_TRANSPORT``) unless ``allow_insecure_operator_auth`` (default
+    ``$REBOT_ALLOW_INSECURE_OPERATOR_AUTH``). ``auth`` shares an existing :class:`~rebot._auth.OperatorAuth`
+    (the one token store; ``operator_pin`` and ``allow_insecure_operator_auth`` are then its own).
     """
 
     def __init__(
@@ -737,30 +782,47 @@ class ArmdClient:
         transport: _http.Transport | None = None,
         operator_token: str | None = None,
         allow_insecure_operator_auth: bool | None = None,
+        operator_pin: str | None = None,
+        auth: OperatorAuth | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self._transport = transport
         if operator_token is None:
-            operator_token = os.environ.get("REBOT_OPERATOR_TOKEN") or None
-        self.operator_token: str | None = operator_token or None
+            operator_token = os.environ.get(TOKEN_ENV) or None
         if allow_insecure_operator_auth is None:
-            allow_insecure_operator_auth = (
-                os.environ.get("REBOT_ALLOW_INSECURE_OPERATOR_AUTH", "").strip().lower()
-                in ("1", "true", "yes")
-            )
-        self.allow_insecure_operator_auth: bool = bool(allow_insecure_operator_auth)
+            allow_insecure_operator_auth = insecure_from_env()
+        # One token store for REST, the WS sessions and the detector (``auth`` shares an existing one).
+        self.auth = auth or OperatorAuth(
+            self.base_url,
+            pin=operator_pin,
+            transport=transport,
+            timeout=timeout_sec,
+            allow_insecure=bool(allow_insecure_operator_auth),
+        )
+        if operator_token:
+            self.auth.token = operator_token
+
+    @property
+    def operator_token(self) -> str | None:
+        """The operator token sent as ``Authorization: Bearer`` (from ``operator_token``, the environment or
+        an unlock); None when not unlocked or expired. Assigning adopts a token obtained elsewhere."""
+        return self.auth.token
+
+    @operator_token.setter
+    def operator_token(self, value: str | None) -> None:
+        self.auth.token = value or None
+
+    @property
+    def allow_insecure_operator_auth(self) -> bool:
+        return self.auth.allow_insecure
+
+    @allow_insecure_operator_auth.setter
+    def allow_insecure_operator_auth(self, value: bool) -> None:
+        self.auth.allow_insecure = bool(value)
 
     def _require_secure_operator_auth(self, url: str | None = None) -> None:
-        target = url or self.base_url
-        scheme = urlsplit(target).scheme.lower()
-        if scheme in ("http", "ws") and not _is_loopback_url(target) and not self.allow_insecure_operator_auth:
-            raise RebotError(
-                f"Refusing to send operator credentials over plaintext non-loopback transport ({target}). "
-                "Use https:// / wss://, or pass allow_insecure_operator_auth=True / "
-                "set REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1.",
-                code="INSECURE_TRANSPORT",
-            )
+        self.auth.require_secure(url)
 
     def request(
         self,
@@ -771,25 +833,52 @@ class ArmdClient:
         timeout: float | None = None,
         headers: dict[str, str] | None = None,
     ):
-        """One HTTP call to armd; returns :class:`rebot._http.HttpResponse` (any status)."""
+        """One HTTP call to armd; returns :class:`rebot._http.HttpResponse` (any status but an
+        ``OPERATOR_REQUIRED`` 403, which unlocks once with the known PIN or raises
+        :class:`~rebot.errors.OperatorRequired`). The operator token rides as ``Authorization: Bearer``."""
         full_url = f"{self.base_url}{path}"
         has_explicit_auth = bool(headers and any(k.lower() == "authorization" for k in headers))
-        if self.operator_token or has_explicit_auth:
-            self._require_secure_operator_auth(full_url)
-        req_headers: dict[str, str] = {}
-        if self.operator_token:
-            req_headers["Authorization"] = f"Bearer {self.operator_token}"
-        if headers:
-            req_headers.update(headers)
-        return _http.request(
-            method,
-            full_url,
-            json=json,
-            params=params,
-            timeout=self.timeout_sec if timeout is None else timeout,
-            transport=self._transport,
-            headers=req_headers or None,
-        )
+
+        def send(auth_headers: dict) -> _http.HttpResponse:
+            req_headers: dict[str, str] = dict(auth_headers)
+            if headers:
+                req_headers.update(headers)
+            return _http.request(
+                method,
+                full_url,
+                json=json,
+                params=params,
+                timeout=self.timeout_sec if timeout is None else timeout,
+                transport=self._transport,
+                headers=req_headers or None,
+            )
+
+        return self.auth.call(send, f"{method} {path}", url=full_url, extra_auth=has_explicit_auth)
+
+    def _auth_request(
+        self, method: str, path: str, json_body: dict | None = None, timeout: float | None = None
+    ) -> dict:
+        res = self.request(method, path, json=json_body, timeout=timeout)
+        return auth_reply(res, path)
+
+    # ---- operator unlock (armd operator auth) ---------------------------------
+
+    def auth_status(self) -> dict:
+        """``GET /api/v1/auth/status`` (no lease required): ``{auth_enforced, role, expires_in_s}``."""
+        return self._auth_request("GET", "/api/v1/auth/status")
+
+    def unlock_operator(self, pin: str | None = None) -> dict:
+        """``POST /api/v1/auth/unlock`` with ``{"pin": pin}``; stores returned ``token`` on ``self.operator_token``.
+
+        ``pin`` defaults to ``operator_pin`` given to the client (and replaces it when given)."""
+        return self.auth.unlock(pin)
+
+    def lock_operator(self) -> dict:
+        """``POST /api/v1/auth/lock`` and clear ``self.operator_token``."""
+        return self.auth.lock()
+
+    unlock = unlock_operator  # short aliases
+    lock = lock_operator
 
     def _get(self, path: str, timeout: float | None = None) -> Any:
         res = self.request("GET", path, timeout=timeout)
@@ -800,68 +889,6 @@ class ArmdClient:
         res = self.request("POST", path, json=json, timeout=timeout)
         res.raise_for_status()
         return res.json()
-
-    def _auth_request(
-        self, method: str, path: str, json_body: dict | None = None, timeout: float | None = None
-    ) -> dict:
-        res = self.request(method, path, json=json_body, timeout=timeout)
-        if res.status_code >= 400:
-            msg = res.text[:200].strip() or f"HTTP {res.status_code}"
-            body = _json_dict(res)
-            if body:
-                msg = str(body.get("message") or body.get("error") or msg)
-            raw_code = body.get("code") or body.get("error")
-            explicit_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
-            if res.status_code in (404, 405, 501) and not explicit_code:
-                raise UnsupportedError(f"armd does not support {path} (HTTP {res.status_code}); update rebot-armd")
-            code = explicit_code or ("INVALID_PIN" if res.status_code == 403 else "AUTH_ERROR")
-            raise ArmCommandRejected({"code": code, "message": msg, "status": res.status_code})
-        if not (200 <= res.status_code < 300):
-            raise ArmCommandRejected(
-                {
-                    "code": "INVALID_RESPONSE",
-                    "message": f"unexpected HTTP {res.status_code} from {path}",
-                    "status": res.status_code,
-                }
-            )
-        try:
-            data = res.json()
-        except ValueError:
-            raise ArmCommandRejected(
-                {
-                    "code": "INVALID_RESPONSE",
-                    "message": f"invalid JSON response from {path}",
-                    "status": res.status_code,
-                }
-            ) from None
-        if not isinstance(data, dict):
-            raise ArmCommandRejected(
-                {
-                    "code": "INVALID_RESPONSE",
-                    "message": f"expected JSON object from {path}",
-                    "status": res.status_code,
-                }
-            )
-        return dict(data)
-
-    def auth_status(self) -> dict:
-        """``GET /api/v1/auth/status`` (no lease required): ``{auth_enforced, role, expires_in_s}``."""
-        return self._auth_request("GET", "/api/v1/auth/status")
-
-    def unlock_operator(self, pin: str) -> dict:
-        """``POST /api/v1/auth/unlock`` with ``{"pin": pin}``; stores returned ``token`` on ``self.operator_token``."""
-        self._require_secure_operator_auth()
-        data = self._auth_request("POST", "/api/v1/auth/unlock", json_body={"pin": str(pin)})
-        token = data.get("token")
-        if isinstance(token, str) and token:
-            self.operator_token = token
-        return data
-
-    def lock_operator(self) -> dict:
-        """``POST /api/v1/auth/lock`` and clear ``self.operator_token``."""
-        data = self._auth_request("POST", "/api/v1/auth/lock")
-        self.operator_token = None
-        return data
 
     def get_gripper_calibration(self) -> dict:
         """``GET /api/v1/gripper/calibration`` (no lease required)."""
@@ -936,6 +963,106 @@ class ArmdClient:
                 "Update rebot-armd."
             )
         return schema
+
+    def require_teach(self, feature: str, what: str, schema: ObservationSchema | None = None) -> ObservationSchema:
+        """Raise :class:`UnsupportedError` unless armd reports ``capabilities.teach`` v1 with ``feature``."""
+        schema = schema or self.get_schema()
+        if not schema.has_teach(feature):
+            raise UnsupportedError(
+                f"{what} needs an armd that reports capability 'teach' (version >= {TEACH_VERSION}, "
+                f"'{feature}': true); this armd reports {schema.teach or 'no teach capability'}. Update rebot-armd."
+            )
+        return schema
+
+    def _teach_get(self, path: str, params: dict | None = None, timeout: float | None = None) -> Any:
+        """GET a teach route; an error reply with a ``code`` raises :class:`ArmCommandRejected`."""
+        res = self.request("GET", path, params=params, timeout=timeout)
+        _raise_coded(res)
+        return res
+
+    # ---- teach v1: sequences, episodes, datasets (REST, no lease) -------------
+
+    def get_sequences(self, schema: ObservationSchema | None = None) -> list[dict]:
+        """``GET /api/v1/sequences``: ``[{id, name, description, steps, created_at, updated_at, rev}]``."""
+        self.require_teach("sequences", "Sequences", schema)
+        data = self._teach_get("/api/v1/sequences").json() or {}
+        return list(data.get("sequences") or []) if isinstance(data, dict) else list(data)
+
+    def get_sequence(self, sequence_id: str, schema: ObservationSchema | None = None) -> dict:
+        """``GET /api/v1/sequences/<id>`` (``SEQUENCE_NOT_FOUND`` when unknown)."""
+        self.require_teach("sequences", "Sequences", schema)
+        data = self._teach_get(f"/api/v1/sequences/{_path_id(sequence_id)}").json() or {}
+        return dict(data.get("sequence") or data) if isinstance(data, dict) else {}
+
+    def get_episodes(
+        self,
+        dataset: str | None = None,
+        limit: int | None = None,
+        before: str | None = None,
+        schema: ObservationSchema | None = None,
+    ) -> list[dict]:
+        """``GET /api/v1/episodes``: sidecars (id, dataset, task, source, outcome, duration_s, ...) + ``stale``."""
+        self.require_teach("episodes", "Episodes", schema)
+        params: dict = {}
+        if dataset is not None:
+            params["dataset"] = str(dataset)
+        if limit is not None:
+            params["limit"] = int(limit)
+        if before is not None:
+            params["before"] = str(before)
+        data = self._teach_get("/api/v1/episodes", params=params or None).json() or {}
+        return list(data.get("episodes") or []) if isinstance(data, dict) else list(data)
+
+    def get_episode(self, episode_id: str, schema: ObservationSchema | None = None) -> dict:
+        """``GET /api/v1/episodes/<id>``: the episode's sidecar."""
+        self.require_teach("episodes", "Episodes", schema)
+        data = self._teach_get(f"/api/v1/episodes/{_path_id(episode_id)}").json() or {}
+        return dict(data.get("episode") or data) if isinstance(data, dict) else {}
+
+    def get_episode_data(
+        self, episode_id: str, timeout: float = 60.0, schema: ObservationSchema | None = None
+    ) -> bytes:
+        """``GET /api/v1/episodes/<id>/data``: the episode's parquet file (bytes)."""
+        self.require_teach("episodes", "Episodes", schema)
+        return self._teach_get(f"/api/v1/episodes/{_path_id(episode_id)}/data", timeout=timeout).body
+
+    def get_datasets(self, schema: ObservationSchema | None = None) -> list[dict]:
+        """``GET /api/v1/datasets``: ``[{name, episodes, duration_s, bytes}]``."""
+        self.require_teach("episodes", "Datasets", schema)
+        data = self._teach_get("/api/v1/datasets").json() or {}
+        return list(data.get("datasets") or []) if isinstance(data, dict) else list(data)
+
+    def import_episode(self, parquet: bytes, sidecar: dict, timeout: float = 60.0) -> dict:
+        """``POST /api/v1/episodes/import`` (multipart: ``parquet`` + ``sidecar``): ``{id}``.
+
+        armd validates joint names/order, units (rad), finite values, soft limits, length and the capture-time
+        joint zero; a refusal raises :class:`ArmCommandRejected` with code ``IMPORT_INVALID`` (``raw["reason"]``).
+        """
+        self.require_teach("episodes", "Importing episodes")
+        boundary = "rebot-" + os.urandom(12).hex()
+        name = str(sidecar.get("id") or "episode")
+        parts = [
+            ("parquet", f"{name}.parquet", "application/octet-stream", bytes(parquet)),
+            ("sidecar", f"{name}.json", "application/json", json.dumps(sidecar, allow_nan=False).encode("utf-8")),
+        ]
+        body = bytearray()
+        for field_name, filename, ctype, content in parts:
+            body += (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: {ctype}\r\n\r\n"
+            ).encode("utf-8")
+            body += content + b"\r\n"
+        body += f"--{boundary}--\r\n".encode("utf-8")
+        headers = {"Accept": "application/json", "Content-Type": f"multipart/form-data; boundary={boundary}"}
+        res = self.auth.call(
+            lambda auth_headers: (self._transport or _http.default_transport)(
+                "POST", f"{self.base_url}/api/v1/episodes/import", bytes(body), {**headers, **auth_headers}, timeout
+            ),
+            "POST /api/v1/episodes/import",
+            url=f"{self.base_url}/api/v1/episodes/import",
+        )
+        _raise_coded(res)
+        return _json_dict(res)
 
     def get_poses_state(self) -> dict:
         """``GET /api/v1/poses`` (capability ``poses``): full payload (``{poses, revision?}``)."""
@@ -1219,6 +1346,25 @@ def _dry_run_tuple(data: dict) -> tuple[bool, str | None, str | None]:
     return bool(data.get("reachable", False)), data.get("code"), data.get("message")
 
 
+def _path_id(value: str) -> str:
+    """An id for a URL path segment (ULIDs are 26 Crockford base32 characters)."""
+    text = str(value)
+    if not text or any(not (c.isalnum() or c in "-_") for c in text):
+        raise ValueError(f"invalid id {value!r}")
+    return text
+
+
+def _raise_coded(res: Any) -> None:
+    """Raise :class:`ArmCommandRejected` for an error reply with a ``code``; other errors as HTTP errors."""
+    if res.ok:
+        return
+    data = _json_dict(res)
+    code = data.get("code") or data.get("error")
+    if code:
+        raise ArmCommandRejected({**data, "code": code, "status": res.status})
+    res.raise_for_status()
+
+
 def _json_dict(response: Any) -> dict:
     try:
         data = response.json()
@@ -1342,6 +1488,8 @@ class ArmSession:
         self._last_schema_attempt: float | None = None
         self._unload_pending = False
         self._last_servo: tuple[float, list[float]] | None = None  # (monotonic time, positions)
+        self._auth_token: str | None = None  # operator token this socket last adopted (memory only)
+        self._auth_seqs = itertools.count(1)
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -1368,6 +1516,7 @@ class ArmSession:
             if token:
                 connect_kw["headers"] = {"Authorization": f"Bearer {token}"}
             self._ws = _ws.connect(ws_url, **connect_kw)
+            self._auth_token = token
         except RebotError:
             raise
         except Exception as exc:
@@ -1667,6 +1816,8 @@ class ArmSession:
                 pending = self._pending.pop(("lease", msg.get("seq")), None)
             elif kind == "lease_released":
                 pending = self._pending.pop(("lease_released", 0), None)
+            elif kind == "auth_ack":
+                pending = self._pending.pop(("auth", msg.get("seq")), None)
             elif kind == "lease_lost":
                 gen = msg.get("generation")
                 if self._generation is not None and (gen is None or gen == self._generation):
@@ -1786,7 +1937,30 @@ class ArmSession:
         the command to that epoch instead of the latest one seen.
         """
         generation = self._check_lease()
-        reply = self._request(
+        auth = self._operator_auth()
+        reply = self._command_once(path, body, timeout, epoch_id, generation)
+        if auth is not None and reply.get("type") == "command_reject" and is_operator_required(403, reply):
+            # armd refused before doing anything: unlock (PIN known) and send the command once more
+            if not auth.has_pin:
+                raise auth.required(path, reply)
+            auth.unlock()
+            reply = self._command_once(path, body, timeout, epoch_id, self._check_lease())
+            if reply.get("type") == "command_reject" and is_operator_required(403, reply):
+                raise auth.required(path, reply, after_unlock=True)
+        if reply.get("type") != "command_ack":
+            if reply.get("code") == "LEASE_LOST":
+                with self._state:
+                    self._lease_lost = self._lease_lost or reply
+                    self._generation = None
+                raise LeaseError(reply.get("message", "lease lost"), reason="LEASE_LOST", raw=reply)
+            raise ArmCommandRejected(reply)
+        return reply
+
+    def _command_once(
+        self, path: str, body: dict | None, timeout: float | None, epoch_id: int | None, generation: int
+    ) -> dict:
+        self.sync_auth()
+        return self._request(
             "command",
             None,
             {
@@ -1801,13 +1975,59 @@ class ArmSession:
             timeout=timeout or self.command_timeout,
             id_field="request_id",
         )
-        if reply.get("type") != "command_ack":
-            if reply.get("code") == "LEASE_LOST":
-                with self._state:
-                    self._lease_lost = self._lease_lost or reply
-                    self._generation = None
-                raise LeaseError(reply.get("message", "lease lost"), reason="LEASE_LOST", raw=reply)
-            raise ArmCommandRejected(reply)
+
+    def _store_revision(self, get_path: str) -> int | None:
+        """``revision`` of the store behind ``get_path`` (armd's GET reply), or None when armd reports none."""
+        res = self.client.request("GET", get_path)
+        if not res.ok:
+            return None
+        rev = _json_dict(res).get("revision")
+        return rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else None
+
+    def config_write(self, path: str, body: dict, get_path: str) -> dict:
+        """A persisted configuration write with optimistic concurrency.
+
+        armd with operator auth requires ``expected_revision`` on config writes (poses, keep-out, collision
+        guard, gripper calibration; optional for sequences). The current revision is read from ``get_path``
+        and sent; on ``POLICY_REVISION_MISMATCH`` (someone else wrote meanwhile) it is read again and the write
+        sent once more. When the GET reply has no ``revision`` (older armd) the field is omitted. A caller's own
+        ``expected_revision`` in ``body`` is sent unchanged and not retried.
+        """
+        if "expected_revision" in body:
+            return self.command(path, body)
+        rev = self._store_revision(get_path)
+        if rev is None:
+            return self.command(path, body)
+        try:
+            return self.command(path, {**body, "expected_revision": rev})
+        except ArmCommandRejected as exc:
+            if exc.code != "POLICY_REVISION_MISMATCH":
+                raise
+        rev = self._store_revision(get_path)
+        return self.command(path, body if rev is None else {**body, "expected_revision": rev})
+
+    def _operator_auth(self) -> OperatorAuth | None:
+        auth = getattr(self.client, "auth", None)  # None for stand-in clients without operator auth
+        return auth if isinstance(auth, OperatorAuth) else None
+
+    def sync_auth(self, timeout: float | None = None) -> dict | None:
+        """Hand the client's current operator token to this socket (``{"type": "auth"}``) when it changed
+        since the socket last adopted one (unlock, re-unlock after expiry, lock). Returns the ``auth_ack``
+        or None when nothing changed."""
+        auth = self._operator_auth()
+        if auth is None:
+            return None
+        auth.ensure_fresh()
+        token = auth.token
+        if token == self._auth_token:
+            return None
+        if token:
+            auth.require_secure(self.ws_url)
+        seq = next(self._auth_seqs)
+        reply = self._request(
+            "auth", seq, {"type": "auth", "seq": seq, "token": token}, timeout=timeout or self.command_timeout
+        )
+        self._auth_token = token
         return reply
 
     # ---- actuator API --------------------------------------------------------
@@ -2208,7 +2428,7 @@ class ArmSession:
             body["positions"] = [float(x) for x in positions]
         if expected_revision is not None:
             body["expected_revision"] = _req_int(expected_revision, "expected_revision")
-        return self.command("/api/v1/poses/save", body)
+        return self.config_write("/api/v1/poses/save", body, "/api/v1/poses")
 
     def delete_pose(self, name: str, expected_revision: int | None = None) -> dict:
         """Delete a named pose (``POSE_NOT_FOUND`` when unknown). Capability ``poses``."""
@@ -2216,7 +2436,7 @@ class ArmSession:
         body: dict = {"name": str(name)}
         if expected_revision is not None:
             body["expected_revision"] = _req_int(expected_revision, "expected_revision")
-        return self.command("/api/v1/poses/delete", body)
+        return self.config_write("/api/v1/poses/delete", body, "/api/v1/poses")
 
     def move_to_pose(
         self,
@@ -2294,7 +2514,7 @@ class ArmSession:
             body["sensitivity"] = sensitivity
         if expected_revision is not None:
             body["expected_revision"] = _req_int(expected_revision, "expected_revision")
-        return self.command("/api/v1/safety/collision", body)
+        return self.config_write("/api/v1/safety/collision", body, "/api/v1/safety/collision")
 
     def set_keepout(self, boxes: Sequence[dict], expected_revision: int | None = None) -> dict:
         """Replace the runtime keep-out boxes (``[{name, min_m, max_m}]``, at most 16). Capability ``keepout``."""
@@ -2302,7 +2522,7 @@ class ArmSession:
         body: dict = {"boxes": [dict(b) for b in boxes]}
         if expected_revision is not None:
             body["expected_revision"] = _req_int(expected_revision, "expected_revision")
-        return self.command("/api/v1/workspace/keepout", body)
+        return self.config_write("/api/v1/workspace/keepout", body, "/api/v1/workspace/keepout")
 
     def set_gripper_calibration(
         self,
@@ -2351,9 +2571,150 @@ class ArmSession:
             body["jaw_opening"] = jo
         if exp_rev is not None:
             body["expected_revision"] = exp_rev
-        return self.command("/api/v1/gripper/calibration", body)
+        return self.config_write("/api/v1/gripper/calibration", body, "/api/v1/gripper/calibration")
 
-    def _action(self, path: str, body: dict | None, timeout: float | None, legacy_wait: Any) -> ActionResult:
+    # ---- teach v1 (capability ``teach``) ------------------------------------
+
+    def require_teach(self, feature: str, what: str) -> None:
+        """Raise :class:`UnsupportedError` unless armd reports ``capabilities.teach`` v1 with ``feature``."""
+        self.client.require_teach(feature, what, self.schema())
+
+    def save_sequence(
+        self,
+        name: str,
+        steps: Sequence[dict],
+        description: str | None = None,
+        sequence_id: str | None = None,
+        rev: int | None = None,
+    ) -> dict:
+        """``/api/v1/sequences/save``: create (no ``sequence_id``) or replace a sequence; returns it.
+
+        ``rev`` (the stored revision) makes armd refuse with ``SEQUENCE_CONFLICT`` when the sequence changed
+        meanwhile. Unknown pose / episode ids are refused with ``SEQUENCE_REF_MISSING``.
+        """
+        self.require_teach("sequences", "Saving sequences")
+        body: dict = {"name": str(name), "steps": [dict(st) for st in steps]}
+        if description is not None:
+            body["description"] = str(description)
+        if sequence_id is not None:
+            body["id"] = str(sequence_id)
+        if rev is not None:
+            body["rev"] = int(rev)
+        ack = self.config_write("/api/v1/sequences/save", body, "/api/v1/sequences")
+        seq = ack.get("sequence")
+        return dict(seq) if isinstance(seq, dict) else ack
+
+    def delete_sequence(self, sequence_id: str) -> dict:
+        """``/api/v1/sequences/delete``."""
+        self.require_teach("sequences", "Deleting sequences")
+        return self.config_write("/api/v1/sequences/delete", {"id": str(sequence_id)}, "/api/v1/sequences")
+
+    def run_sequence(
+        self,
+        sequence_id: str,
+        repeat: int = 1,
+        record: dict | None = None,
+        from_step: int = 0,
+        single_step: bool = False,
+        allow_stale: bool = False,
+        tag: str | None = None,
+        timeout: float | None = None,
+        on_progress: Callable[[ActionStatus], None] | None = None,
+        on_ack: Callable[[dict, float], None] | None = None,
+    ) -> ActionResult:
+        """``/api/v1/action/run_sequence``: one parent action (kind ``sequence``) for the whole run.
+
+        The default timeout is ``2 * expected_duration_s + 5`` (armd's upper bound) without the 60 s cap of
+        single actions. ``on_progress`` is called with each new action record of this run; ``on_ack`` with
+        the ack and the timeout in use.
+        """
+        self.require_teach("sequences", "Running sequences")
+        repeat = int(repeat)
+        if not 1 <= repeat <= SEQUENCE_MAX_REPEAT:
+            raise ValueError(f"repeat must be within 1..{SEQUENCE_MAX_REPEAT}")
+        if int(from_step) < 0:
+            raise ValueError("from_step must be >= 0")
+        body: dict = {"id": str(sequence_id), "repeat": repeat}
+        if from_step:
+            body["from_step"] = int(from_step)
+        if single_step:
+            body["single_step"] = True
+        if allow_stale:
+            body["allow_stale"] = True
+        if record is not None:
+            rec = {k: v for k, v in dict(record).items() if v is not None}
+            if not rec.get("dataset"):
+                raise ValueError("record needs a dataset, e.g. record={'dataset': 'default', 'task': 'pick'}")
+            body["record"] = rec
+        if tag is not None:
+            body["tag"] = str(tag)
+        return self._action(
+            "/api/v1/action/run_sequence",
+            body,
+            timeout,
+            legacy_wait=None,
+            timeout_cap=None,
+            on_progress=on_progress,
+            on_ack=on_ack,
+        )
+
+    def record_start(self, dataset: str | None = None, task: str | None = None, source: str | None = None) -> dict:
+        """``/api/v1/record/start``: this connection owns the recording (``RECORDER_BUSY`` while another runs).
+
+        Returns ``{recording_id, owner}``. The recording is discarded 5 s after this connection closes.
+        """
+        self.require_teach("episodes", "Recording")
+        body: dict = {}
+        if dataset is not None:
+            body["dataset"] = str(dataset)
+        if task is not None:
+            body["task"] = str(task)
+        if source is not None:
+            body["source"] = str(source)
+        return self.command("/api/v1/record/start", body)
+
+    def record_stop(self, save: bool = True, outcome: str | None = None) -> dict:
+        """``/api/v1/record/stop``: ``{episode}`` when saved, ``{discarded: true}`` otherwise (owner only)."""
+        self.require_teach("episodes", "Recording")
+        body: dict = {"save": bool(save)}
+        if outcome is not None:
+            body["outcome"] = str(outcome)
+        return self.command("/api/v1/record/stop", body)
+
+    def create_dataset(self, name: str, description: str | None = None) -> dict:
+        """``/api/v1/datasets/create`` (``DATASET_EXISTS`` when the name is taken). Recording and sequence runs
+        with ``record`` need an existing dataset (``DATASET_NOT_FOUND``); an import creates its dataset."""
+        self.require_teach("episodes", "Creating datasets")
+        body: dict = {"name": str(name)}
+        if description is not None:
+            body["description"] = str(description)
+        return self.command("/api/v1/datasets/create", body)
+
+    def update_episode(self, episode_id: str, task: str | None = None, dataset: str | None = None) -> dict:
+        """``/api/v1/episodes/update``: change an episode's task or dataset."""
+        self.require_teach("episodes", "Editing episodes")
+        body: dict = {"id": str(episode_id)}
+        if task is not None:
+            body["task"] = str(task)
+        if dataset is not None:
+            body["dataset"] = str(dataset)
+        return self.command("/api/v1/episodes/update", body)
+
+    def delete_episode(self, episode_id: str) -> dict:
+        """``/api/v1/episodes/delete`` (``IN_USE`` while a sequence references it)."""
+        self.require_teach("episodes", "Deleting episodes")
+        return self.command("/api/v1/episodes/delete", {"id": str(episode_id)})
+
+    def _action(
+        self,
+        path: str,
+        body: dict | None,
+        timeout: float | None,
+        legacy_wait: Any,
+        timeout_cap: float | None = ACTION_MAX_TIMEOUT_S,
+        on_progress: Callable[[ActionStatus], None] | None = None,
+        on_ack: Callable[[dict, float], None] | None = None,
+    ) -> ActionResult:
         t0 = time.monotonic()
         ack: dict = {}
 
@@ -2364,7 +2725,10 @@ class ArmSession:
         action_id = ack.get("action_id")
         expected = ack.get("expected_duration_s")
         if timeout is None:
-            timeout = min(2.0 * float(expected) + 5.0, ACTION_MAX_TIMEOUT_S) if expected else ACTION_MAX_TIMEOUT_S
+            cap = math.inf if timeout_cap is None else timeout_cap
+            timeout = min(2.0 * float(expected) + 5.0, cap) if expected else ACTION_MAX_TIMEOUT_S
+        if on_ack is not None:
+            on_ack(dict(ack), float(timeout))
         if not isinstance(action_id, int):
             if legacy_wait is None:
                 try:
@@ -2380,6 +2744,8 @@ class ArmSession:
             prev = o.previous_action
             if a is not None and a.id > action_id and prev is not None and prev.id == action_id and prev.terminal:
                 a = prev  # replaced (or observations decimated by obs_hz): armd keeps it for 2 s
+            if on_progress is not None and a is not None and a.id == action_id:
+                on_progress(a)
             if a is not None and a.id == action_id and a.terminal:
                 if a.state != "done":
                     raise ActionFailed(a.code or a.state.upper(), a.message or "", a, o)

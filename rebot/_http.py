@@ -464,6 +464,7 @@ def request(
     transport: Optional[Transport] = None,
     headers: Optional[Dict[str, str]] = None,
 ) -> HttpResponse:
+    """``headers`` are added to every request (e.g. ``Authorization``); they are never logged."""
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
     req_headers = {"Accept": "application/json"}

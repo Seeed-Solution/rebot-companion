@@ -23,6 +23,12 @@ Lease rules (rebot-armd binds actuator authority to one WebSocket lease):
   ``clear_fault`` tool, and ``--allow-safety-config`` adds ``set_keepout`` and
   ``set_collision_guard``.
 
+Operator PIN (armd started with one, rebot-armd >= 1.4.1): operator-only calls (detection trigger, pose
+saves, calibration, ...) need an operator session. ``--operator-pin`` or ``$REBOT_OPERATOR_PIN`` (preferred:
+a command-line value is visible in the process list) gives the server the PIN; it unlocks on demand and
+keeps the token in memory. No tool unlocks, locks or reveals the PIN: the model never sees it. Without a
+PIN those tools return ``OPERATOR_REQUIRED``.
+
 Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 """
 
@@ -54,6 +60,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field, StrictInt
 from scipy.spatial.transform import Rotation
 
+from rebot._auth import PIN_ENV, pin_from_env
 from rebot.client import (
     SANDBOX_MAX_FILES,
     SANDBOX_MAX_TOTAL_BYTES,
@@ -79,7 +86,8 @@ from rebot.detection import (
     DetectorUnavailable,
     parse_detections,
 )
-from rebot.errors import RebotError, UnsupportedError
+from rebot.errors import OperatorRequired, RebotError, UnsupportedError
+from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
 from .onnx_policy import validate_policy_dir
@@ -143,7 +151,9 @@ HINTS = {
     "COLLISION_HOLD": "the arm is holding after a collision; wait until get_state shows collision.active false, "
     "then retry",
     "OPERATOR_REQUIRED": "this operation requires operator authentication; restart rebot-mcp with --operator-token "
-    "(or set REBOT_OPERATOR_TOKEN) after obtaining an operator token",
+    "(or set REBOT_OPERATOR_TOKEN) after obtaining an operator token, or with --operator-pin / REBOT_OPERATOR_PIN "
+    "set (it unlocks on demand); otherwise ask the user to do the step in the web cockpit. Do not ask the user "
+    "for the PIN",
     "POLICY_REVISION_MISMATCH": (
         "configuration changed concurrently on armd; re-read the current configuration and retry"
     ),
@@ -151,6 +161,17 @@ HINTS = {
     "SAFETY_PROFILE_INCOMPLETE": (
         "safety profile on armd is incomplete; check robot safety configuration before retrying"
     ),
+    "SEQUENCE_NOT_FOUND": "call list_sequences; sequences are created in the web cockpit or with the SDK",
+    "SEQUENCE_REF_MISSING": "a step references a pose or episode that no longer exists; "
+    "fix the sequence in the cockpit",
+    "DATA_STALE": "a pose or episode was taught before the joint zero changed; ask the user to check it in the "
+    "cockpit. Pass allow_stale=true only after the user confirmed it",
+    "CALIBRATION_CHANGED": "the calibration changed during the run; check get_state and start again",
+    "PLAN_STALE": "the workspace or arm state changed during the run; check get_state and start again",
+    "IN_USE": "a sequence references it; remove the reference first",
+    "RECORDER_BUSY": "another client is recording; ask the user to stop that recording first",
+    "RECORDER_NOT_OWNER": "only the client that started the recording can stop it",
+    "IMPORT_INVALID": "armd refused the episode; see reason",
 }
 
 POSE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -164,7 +185,10 @@ recover clears only faults armd marks recoverable; a COLLISION fault is never cl
 The collision guard (collision_guard_status) is off by default and its thresholds are uncalibrated
 placeholders.
 Virtual sandbox tools (sandbox_catalog, sandbox_status, upload_sandbox_pack, activate_sandbox) list, upload,
-and activate simulation scene/tool/policy packs on armd without moving a physical arm."""
+and activate simulation scene/tool/policy packs on armd without moving a physical arm.
+Sequences (list_sequences, run_sequence) and episodes (list_episodes) need armd capability 'teach'.
+run_sequence moves the arm through every step: check the steps and speeds with list_sequences, keep the
+first run of a sequence at speed_scale <= 0.5, and make sure the user is at the arm."""
 
 
 def build_instructions(
@@ -230,6 +254,7 @@ HUMAN_CLEAR_HINT = (
     "ask the user to check the arm and clear the fault in the web cockpit (this server cannot clear faults), "
     "then call enable"
 )
+OPERATOR_HINT = HINTS["OPERATOR_REQUIRED"]
 HUMAN_RELEASE_HINT = (
     "the web cockpit or another client holds control; ask the user to release it in the cockpit, then call take_control"
 )
@@ -269,6 +294,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         return exc
     if isinstance(exc, UnsupportedError):
         return ToolFail("UNSUPPORTED", str(exc))
+    if isinstance(exc, OperatorRequired):
+        return ToolFail("OPERATOR_REQUIRED", exc.message, OPERATOR_HINT)
     if isinstance(exc, ActionFailed):
         hint = None
         if exc.code == "FAULT":
@@ -285,6 +312,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         hint = None
         if exc.code == "FAULT_ACTIVE":
             hint = "the arm is faulted; check get_state.fault_reason, then clear_fault and enable"
+        elif exc.code in ("INVALID_PIN", "RATE_LIMITED"):
+            hint = f"the operator PIN configured for rebot-mcp was refused; ask the user to check ${PIN_ENV}"
         return ToolFail(exc.code, message, hint, **exc.violation_details())
     if isinstance(exc, MotionTimeout):
         return ToolFail("MOTION_TIMEOUT", str(exc))
@@ -1103,6 +1132,87 @@ class Controller:
         )
         return self._action_dict(res)
 
+    # ---- teach v1 (capability teach) -----------------------------------------
+
+    def list_sequences(self) -> dict:
+        seqs = self.client.get_sequences()
+        out = []
+        for sq in seqs:
+            steps = sq.get("steps") or []
+            speeds = [float(st["speed_scale"]) for st in steps if st.get("type") == "pose" and "speed_scale" in st]
+            out.append(
+                {
+                    "id": sq.get("id"),
+                    "name": sq.get("name"),
+                    "description": sq.get("description", ""),
+                    "rev": sq.get("rev"),
+                    "steps": steps,
+                    "max_speed_scale": max(speeds) if speeds else None,
+                }
+            )
+        return {"count": len(out), "sequences": out}
+
+    def run_sequence(
+        self,
+        sequence: str,
+        repeat: int,
+        from_step: int,
+        single_step: bool,
+        allow_stale: bool,
+        record_dataset: str | None,
+        record_task: str | None,
+        timeout_s: float | None,
+    ) -> dict:
+        seqs = self.client.get_sequences()
+        found = [sq for sq in seqs if sq.get("id") == sequence] or [sq for sq in seqs if sq.get("name") == sequence]
+        if not found:
+            raise ToolFail("SEQUENCE_NOT_FOUND", f"no sequence named or with id '{sequence}'")
+        seq = found[0]
+        record = None
+        if record_dataset is not None:
+            record = {"dataset": record_dataset, "task": record_task}
+        elif record_task is not None:
+            raise ToolFail("INVALID_ARGUMENT", "record_task needs record_dataset")
+        result = SequenceResult(seq, repeat)
+        s = self.actuator()
+        t0 = time.monotonic()
+        try:
+            res = s.run_sequence(
+                seq["id"],
+                repeat=repeat,
+                record=record,
+                from_step=from_step,
+                single_step=single_step,
+                allow_stale=allow_stale,
+                timeout=timeout_s,
+                on_progress=lambda a: result._progress(a, time.monotonic()),
+            )
+        except ActionFailed as exc:
+            if exc.status is not None:
+                result._progress(exc.status, time.monotonic())
+            fail = map_exception(exc)
+            fail.extra.update(sequence_id=result.sequence_id, failed_step=result.failed_step, steps_seen=result.steps)
+            raise fail from None
+        result.ok = True
+        result.duration_s = time.monotonic() - t0
+        if res.action is not None:
+            result._progress(res.action, time.monotonic())
+        out = self._action_dict(res)
+        out.update(
+            sequence_id=result.sequence_id,
+            name=result.name,
+            repeats=repeat,
+            steps_seen=result.steps,
+            expected_duration_s=res.ack.get("expected_duration_s"),
+        )
+        return out
+
+    def list_episodes(self, dataset: str | None, limit: int) -> dict:
+        eps = self.client.get_episodes(dataset=dataset, limit=limit)
+        keys = ("id", "dataset", "task", "source", "outcome", "recorded_at", "duration_s", "frames", "stale",
+                "sequence_id", "repeat_index")
+        return {"count": len(eps), "episodes": [{k: e.get(k) for k in keys if k in e} for e in eps]}
+
     def get_keepout(self) -> dict:
         return self.client.get_keepout()
 
@@ -1213,6 +1323,17 @@ class Controller:
         )
         if notes:
             summary = f"{summary} {' '.join(notes)}"
+        # armd 1.4.1: gripper force cap (limits.gripper + stop gripper_force_limit) and the effective floor
+        grip = limits.get("gripper") if isinstance(limits.get("gripper"), dict) else None
+        if grip and grip.get("max_close_torque_nm") is not None:
+            summary += f" Gripper close torque capped at {grip['max_close_torque_nm']} Nm (stop gripper_force_limit)."
+        ws = limits.get("workspace") if isinstance(limits.get("workspace"), dict) else None
+        floor = ws.get("effective_floor_z_m", ws.get("floor_z_m")) if ws else None
+        if floor is not None:
+            src = ws.get("floor_source")
+            summary += f" Floor z = {floor} m" + (f" ({src})." if src else ".")
+        if "operator_auth_enforced" in hw:
+            summary += f" Operator unlock enforced: {'yes' if hw['operator_auth_enforced'] else 'no'}."
         d["summary"] = summary
         return d
 
@@ -1853,6 +1974,24 @@ def build_server(
         return await run(ctrl.list_poses)
 
     @tool(
+        "Saved sequences: {count, sequences[{id, name, steps, max_speed_scale, rev}]}. Steps: pose (pose_id, "
+        "speed_scale, gripper keep|pose), gripper (open|close|move), wait (s), replay (episode_id). No lease needed. "
+        "Needs armd capability 'teach'."
+    )
+    async def list_sequences() -> dict:
+        return await run(ctrl.list_sequences)
+
+    @tool(
+        "Recorded episodes on the device, newest first: {count, episodes[{id, dataset, task, source, outcome, "
+        "duration_s, frames, stale}]}. No lease needed. Needs armd capability 'teach'."
+    )
+    async def list_episodes(
+        dataset: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 50,
+    ) -> dict:
+        return await run(ctrl.list_episodes, dataset, limit)
+
+    @tool(
         "Keep-out boxes the arm must not enter: {boxes[{name, min_m, max_m}], source}. "
         "No lease needed. Needs capability 'keepout'."
     )
@@ -1997,6 +2136,36 @@ def build_server(
         @tool("Joint-space move to a saved pose; speed_scale 0.1..1.0 of the planned speed. Blocks until done.")
         async def move_to_pose(name: str, speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5) -> dict:
             return await motion(ctrl.move_to_pose, name, speed_scale)
+
+        @tool(
+            "Run a saved sequence (by name or id) as one action; blocks until it ends. Any failing step, stop, "
+            "collision, fault or lease loss ends the whole run (the error names failed_step). Check the steps and "
+            "max_speed_scale with list_sequences first; the first run of a sequence needs max_speed_scale <= 0.5 "
+            "and the user at the arm. repeat 1..100; from_step / single_step run part of it. record_dataset records "
+            "one device episode per repeat. allow_stale=true runs poses/episodes taught before a joint zero change: "
+            "only after the user checked them."
+        )
+        async def run_sequence(
+            sequence: str,
+            repeat: Annotated[int, Field(ge=1, le=100)] = 1,
+            from_step: Annotated[int, Field(ge=0, le=199)] = 0,
+            single_step: bool = False,
+            allow_stale: bool = False,
+            record_dataset: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
+            record_task: Annotated[str | None, Field(max_length=200)] = None,
+            timeout_s: Annotated[float | None, Field(gt=0, le=7200)] = None,
+        ) -> dict:
+            return await motion(
+                ctrl.run_sequence,
+                sequence,
+                repeat,
+                from_step,
+                single_step,
+                allow_stale,
+                record_dataset,
+                record_task,
+                timeout_s,
+            )
 
         @tool(
             "Put the held object down: lift, move above the target, descend, open the gripper, retreat. Target: "
@@ -2192,6 +2361,12 @@ def main(argv: list[str] | None = None) -> None:
         help="operator bearer token for protected maintenance/safety commands (or set REBOT_OPERATOR_TOKEN)",
     )
     p.add_argument(
+        "--operator-pin",
+        default=None,
+        help=f"armd operator PIN: operator-only calls unlock on demand (default ${PIN_ENV}; prefer the environment "
+        "variable, a command-line value shows in the process list). Not exposed to the agent.",
+    )
+    p.add_argument(
         "--allow-insecure-auth",
         action="store_true",
         default=None,
@@ -2199,6 +2374,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args(argv)
+    pin = args.operator_pin or pin_from_env()
     logging.basicConfig(stream=sys.stderr, level=args.log_level.upper(), format="%(asctime)s %(name)s %(message)s")
 
     cli_roots = []
@@ -2217,14 +2393,16 @@ def main(argv: list[str] | None = None) -> None:
     effective_allow_preempt = args.allow_preempt and (not args.read_only)
     effective_allow_safety_config = args.allow_safety_config and (not args.read_only)
 
+    client = ArmdClient(
+        args.armd,
+        operator_token=operator_token,
+        allow_insecure_operator_auth=args.allow_insecure_auth,
+        operator_pin=pin,
+    )
     ctrl = Controller(
-        ArmdClient(
-            args.armd,
-            operator_token=operator_token,
-            allow_insecure_operator_auth=args.allow_insecure_auth,
-        ),
+        client,
         VideoGrabber(args.camera_ws, backend=args.decoder),
-        DetectionClient(args.armd),
+        DetectionClient(args.armd, auth=client.auth),
         client_id=args.client_id,
         auto_lease=effective_auto_lease,
         sandbox_pack_roots=pack_roots,

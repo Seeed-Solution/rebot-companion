@@ -28,12 +28,14 @@ from .errors import (
     GuardTimeout,
     LeaseError,
     MotionTimeout,
+    OperatorRequired,
     RebotError,
     ServoJumpError,
     ServoRejected,
     UnloadFailed,
     UnsupportedError,
 )
+from .teach import Recording, SequenceResult
 
 __all__ = [
     "Arm",
@@ -65,4 +67,7 @@ __all__ = [
     "UnloadFailed",
     "DetectorUnavailable",
     "GuardTimeout",
+    "OperatorRequired",
+    "SequenceResult",
+    "Recording",
 ]

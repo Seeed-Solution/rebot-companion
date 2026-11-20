@@ -49,3 +49,4 @@ jobs:
           uv run --python 3.8 --no-project --with pytest --with "websockets>=12"
           python -m pytest -q -p no:cacheprovider
           tests/test_ws.py tests/test_arm_facade.py tests/test_arm_client.py tests/test_arm_actions.py
+          tests/test_operator_auth.py tests/test_config_revision.py

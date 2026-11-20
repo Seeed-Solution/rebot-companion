@@ -55,6 +55,7 @@ Python SDK and stdio [MCP](https://modelcontextprotocol.io) server bridging **Se
 - [Gripper calibration](#gripper-calibration)
 - [Camera intrinsics](#camera-intrinsics)
 - [Record a LeRobot dataset](#record-a-lerobot-dataset)
+- [Teach: sequences and device recordings](#teach-sequences-and-device-recordings)
 - [Run a learned policy](#run-a-learned-policy)
 - [Examples](#examples)
 - [Safety](#safety)
@@ -230,7 +231,8 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 
 | Method | What it does |
 |---|---|
-| `Arm(host=None, port=None, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True)` | connect, take the control lease, turn torque on |
+| `Arm(host=None, port=None, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True, operator_token=None, allow_insecure_operator_auth=None, operator_pin=None)` | connect, take the control lease, turn torque on; `operator_token` defaults to `$REBOT_OPERATOR_TOKEN`, `operator_pin` to `$REBOT_OPERATOR_PIN` |
+| `unlock(pin=None)` (alias `unlock_operator`), `lock()` (alias `lock_operator`), `auth_status()` | operator session on armd (see [Operator PIN](#operator-pin)) |
 | `home()`, `park()` | move home; move to the resting pose and turn torque off (the next motion turns torque on again) |
 | `move_to(xyz, rpy=None, speed=None)` | straight-line move of the gripper; `rpy` in radians, `speed` in m/s |
 | `move_relative(dx, dy, dz, frame="base", droll, dpitch, dyaw, speed)` | relative move in the `base`, `tool` or `camera` frame |
@@ -250,6 +252,7 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the collision guard, set `"low"`/`"medium"`/`"high"`, read its configuration (capability `collision_guard`) |
 | `recover(max_attempts=1)` | clear a fault that armd marks recoverable, then torque on |
 | `guard(timeout_s)`, `feed()` | release control when the main loop stops calling `feed()` |
+| `sequences()`, `save_sequence(name, steps)`, `run_sequence(name, repeat=1, record=None)`, `record(dataset, task)`, `episodes(dataset)` | sequences, device recordings and episodes (capability `teach`; see [Teach](#teach-sequences-and-device-recordings)) |
 
 Starting points: `examples/templates/sort_by_label.py` (YOLO detection, grasp, place into bins chosen by
 label) and `examples/templates/demo_wave.py` (tour of three taught poses). Building a program with an AI
@@ -274,6 +277,33 @@ Behaviour:
   version 6 (`poses`, `obs_rate`, `fault_codes`). Against older armd the pose methods raise
   `UnsupportedError` (`code == "UNSUPPORTED"`), `obs_hz` is not sent (armd then sends every
   control tick), and `recover()` does not clear faults.
+
+### Operator PIN
+
+rebot-armd 1.4.1 (rc10 and later) can enforce an operator PIN. Operator-only calls then fail with
+`OperatorRequired` (code `OPERATOR_REQUIRED`) until the program unlocks: `detect()`, `save_pose` /
+`delete_pose`, sequence saves, keep-out, collision guard and gripper calibration writes, recording,
+episode import, and clearing a latched E-stop.
+
+- The PIN is set in the reCamera console: rebot-teleop settings, group **Operator Access**.
+- Scripts read it from `REBOT_OPERATOR_PIN`; `Arm()` unlocks on the first operator-only call and once
+  more after the session expires. The token stays in memory; the SDK does not log it. `lock()` ends the
+  session; a PIN given only to `unlock(pin)` is then forgotten, a configured `operator_pin` /
+  `REBOT_OPERATOR_PIN` keeps unlocking on demand.
+- A token works instead of the PIN: `REBOT_OPERATOR_TOKEN` (or `operator_token=`);
+  `ArmdClient.unlock_operator(pin)` returns one. Token and PIN share one session.
+- The SDK does not send the PIN or token over plain `http://` to a host other than `127.0.0.1` /
+  `localhost`; it raises `INSECURE_TRANSPORT` instead. A PC driving the arm at `http://192.168.42.1`
+  opts in with `REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1` (or `allow_insecure_operator_auth=True`); the PIN
+  and token then cross the USB link unencrypted. Programs on the device use `127.0.0.1` and need no opt-in.
+- Do not write the PIN into scripts.
+
+```bash
+# on a PC, arm on the USB link
+REBOT_HOST=192.168.42.1 REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1 REBOT_OPERATOR_PIN=<pin> python3 main.py
+# on the device
+REBOT_OPERATOR_PIN=<pin> python3 main.py
+```
 
 What was checked:
 
@@ -302,6 +332,7 @@ rebot-companion/
 │   ├── client.py               # rebot-armd client (REST reads + WebSocket lease session + actions)
 │   ├── detection.py            # detections through armd's detector proxy
 │   ├── errors.py               # RebotError and subclasses
+│   ├── teach.py                # sequence step helpers, SequenceResult, Recording (capability teach)
 │   ├── _ws.py                  # minimal RFC 6455 WebSocket client
 │   └── _http.py                # JSON over urllib
 ├── rebot_companion/            # SDK (numpy / scipy)
@@ -310,6 +341,7 @@ rebot-companion/
 │   ├── snapshot.py             # JPEG snapshots from the H.264 stream + detection overlay
 │   ├── units.py                # rad <-> so101_norm <-> deg bidirectional unit conversions
 │   ├── lerobot_recorder.py     # LeRobot v3.0 dataset recorder (rebot-record)
+│   ├── dataset_cli.py          # device episodes <-> LeRobot v3.0 export / push (rebot-dataset)
 │   ├── policy_runner.py        # LeRobot / scripted policy -> armd servo stream (rebot-policy)
 │   ├── leader_teleop.py        # PC-side USB leader bridge -> armd servo (rebot-teleop-leader)
 │   ├── mcp_server.py           # stdio MCP server (rebot-mcp)
@@ -476,7 +508,7 @@ Logs go to stderr; stdout is the MCP channel.
 | `--camera-ws` | `ws://192.168.42.1:8001/` | camera H.264 stream for snapshots |
 | `--client-id` | `rebot-mcp` | lease label shown to other clients |
 | `--no-auto-lease` | off | do not acquire the lease until `take_control` |
-| `--read-only` | **off** | expose only the 12 read-only / `grasp_dry_run` / `e_stop` tools; never acquire a lease (highest precedence) |
+| `--read-only` | **off** | expose only the 14 read-only / `grasp_dry_run` / `e_stop` tools; never acquire a lease (highest precedence) |
 | `--sim-only` | **off** | refuse motion, torque, lease, config writes (including `save_pose`), and sandbox upload/activate unless `safety_describe.device.follower` is `mock` or `sim` (overrides `--allow-real-arm`) |
 | `--allow-real-arm` | **off** | allow motion, lease, and write tools on real or unknown followers (overridden by `--read-only` and `--sim-only`) |
 | `--decoder` | `auto` | `pyav`, `ffmpeg`, or `auto` (PyAV if installed) |
@@ -485,7 +517,8 @@ Logs go to stderr; stdout is the MCP channel.
 | `--allow-preempt` | **off** | adds `force` to `take_control` (ignored under `--read-only`) |
 | `--allow-safety-config` | **off** | adds `set_keepout` and `set_collision_guard` (ignored under `--read-only`) |
 | `--operator-token` | `None` | operator bearer token for protected commands (or `REBOT_OPERATOR_TOKEN`) |
-| `--allow-insecure-auth` | `None` | allow sending operator credentials over plaintext non-loopback `http://` / `ws://` |
+| `--operator-pin` | `None` | operator PIN; operator-only calls unlock on demand (or `REBOT_OPERATOR_PIN`, preferred: a command-line value shows in the process list) |
+| `--allow-insecure-auth` | `None` | allow sending operator credentials over plaintext non-loopback `http://` / `ws://` (needed for `--armd http://192.168.42.1:8765` with a PIN or token) |
 
 Tools:
 
@@ -513,6 +546,9 @@ Tools:
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`; no lease needed. `get_state.collision` shows a stop in progress. Capability `collision_guard` |
 | `describe_safety` | — | stops, faults (with `recoverable`), speed and joint limits, timing, `hardware.physical_estop`, plus a one-line `summary`; no lease needed. Capability `safety_describe` |
 | `set_collision_guard` | `enabled`, `sensitivity` (`low`/`medium`/`high`) | switches the collision guard and/or sets its sensitivity. Changes the device configuration; listed only with `--allow-safety-config`. Capability `collision_guard` |
+| `list_sequences` | — | `{count, sequences[{id, name, description, steps, rev, max_speed_scale}]}`; no lease needed. Capability `teach` |
+| `run_sequence` | `sequence` (name or id), `repeat` (1..100), `from_step`, `single_step`, `allow_stale` (false), `record_dataset`, `record_task`, `timeout_s` | action result + `steps_seen`; on failure the error has `failed_step`. Capability `teach` |
+| `list_episodes` | `dataset`, `limit` (50, 1..500) | `{count, episodes[{id, dataset, task, source, outcome, duration_s, frames, stale, ...}]}`; no lease needed. Capability `teach` |
 | `clear_fault` | — | clear EStop or Fault; listed only with `--allow-clear-fault` |
 | `take_control` | `force` (only with `--allow-preempt`) | acquire a free lease; with `--allow-preempt`, `force=true` takes control from the web cockpit |
 | `release_control` | — | release the lease; if the arm is torqued, armd's watchdog parks it |
@@ -526,6 +562,12 @@ Tools that need a capability return `UNSUPPORTED` with the message "Update rebot
 `recover` never clears an E-stop or a fault armd marks not recoverable (including a `COLLISION` fault), so it does not need `--allow-clear-fault`.
 `save_pose`, `set_keepout` and `set_collision_guard` write to the device; use them when the user asks.
 
+Operator PIN: when armd enforces one, pass it with `--operator-pin` or `$REBOT_OPERATOR_PIN` (a
+command-line value shows in the process list). The server unlocks on demand; no tool unlocks, locks or
+shows the PIN. Without it, operator-only tools (`detect`, `save_pose`, ...) return `OPERATOR_REQUIRED`.
+Against `http://192.168.42.1` add `--allow-insecure-auth` (or `REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1`);
+on the device (`127.0.0.1`) it is not needed.
+
 Collision guard: with the guard on, contact makes armd stop the arm and hold it. Running actions fail with `COLLISION`, motion commands are refused with `COLLISION_HOLD`, and the arm resumes by itself when the contact is gone. After repeated trips within a minute armd latches a `COLLISION` fault that a person clears in the cockpit. The guard is off by default and its thresholds are uncalibrated placeholders (not measured on a real arm). Both example templates wait with `wait_until_clear()` and retry the step once.
 
 The limits in the table (speed ≤ 0.15 m/s, step ≤ 0.30 m, rotation ≤ 90 deg) are checked by
@@ -534,7 +576,7 @@ the server's input schema before a call reaches armd; armd applies its own limit
 Lease and safety rules:
 
 - **Mode precedence**: `--read-only` > `--sim-only` > `--allow-real-arm`.
-  - `--read-only`: registers only the 12 read-only, `grasp_dry_run`, and `e_stop` tools; never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
+  - `--read-only`: registers only the 14 read-only, `grasp_dry_run`, and `e_stop` tools; never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
   - `--sim-only`: even when combined with `--allow-real-arm`, refuses motion, torque, lease acquisition/preemption, configuration writes (including `save_pose`), and `upload_sandbox_pack`/`activate_sandbox` unless `safety_describe.device.follower` is `mock` or `sim`.
   - Default (without `--allow-real-arm`): allows motion, lease acquisition, and write tools only when `safety_describe.device.follower` is `mock` or `sim`; real or unknown followers are restricted to read-only tools + `e_stop` with zero lease calls, re-verified at startup, lazy load, reconnect, and tool dispatch. `sandbox_mode` (`"wasm"` / `"sim"`) is never used as follower identity.
 - At startup the server tries a non-force lease (skipped under `--read-only`, `--no-auto-lease`, or when the follower check refuses). If the web cockpit or another client holds it,
@@ -568,7 +610,10 @@ Errors come back as `isError` results whose text is JSON `{code, message, hint, 
 codes include `PERMISSION_DENIED`, `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE`, `ESTOP_ACTIVE`, `FAULT_ACTIVE`,
 `NOT_ARMED`, `WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
 `MOTION_TIMEOUT` (stop was sent), `TRACKING_STALL`, `STOPPED`, `SUPERSEDED`, `BUSY`,
-`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`.
+`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, `OPERATOR_REQUIRED`,
+`INVALID_PIN`, and for sequences
+`SEQUENCE_NOT_FOUND`, `SEQUENCE_REF_MISSING`, `DATA_STALE`, `CALIBRATION_CHANGED`, `PLAN_STALE`,
+`IN_USE`, `RECORDER_BUSY`, `RECORDER_NOT_OWNER`.
 
 Snapshots wait for the next IDR frame on the camera stream (default timeout 6 s), decoded with
 PyAV or, without it, the `ffmpeg` binary. Box positions are normalised to the image; they are
@@ -812,6 +857,83 @@ camera frame. Run on spark (Linux aarch64, 2026-11-11, rebot-armd b3ff997): one 
 `--no-prompt` gave 91 rows, a 1280x720 `observation.images.recamera` video, 0 late ticks and 45
 camera repeats. The stream is also decoded with rebot-companion's `snapshot` decoder in
 rebot-armd's `sim/mujoco/tests/test_camera.py`.
+
+---
+
+## Teach: sequences and device recordings
+
+Needs armd with capability `teach` (version 1). The device stores three kinds of joint-space data and
+references them by stable ids (names are for display):
+
+| Object | What | Stored on the device |
+|---|---|---|
+| Pose | one named joint configuration | `poses.json` (now with an `id`) |
+| Sequence | ordered steps: `pose`, `gripper`, `wait`, `replay` (max 200) | `sequences.json` |
+| Episode | measured joint samples with armd-monotonic timestamps, one file per recording | `episodes/<id>.parquet` + `<id>.json` sidecar |
+
+A pose or episode that a sequence references cannot be deleted (`IN_USE`). After a joint zero change
+armd marks taught poses and recorded episodes stale and refuses them (`DATA_STALE`) unless the run
+passes `allow_stale`.
+
+```python
+from rebot import Arm
+from rebot.teach import gripper_step, pose_step, wait_step
+
+with Arm() as arm:
+    arm.save_sequence("pick_demo", [
+        pose_step("scan", speed_scale=0.3),   # pose name -> pose_id when saved
+        gripper_step("open"),
+        wait_step(1.0),
+        pose_step("bin_a", speed_scale=0.3),
+    ])
+    arm.create_dataset("pick")                # recording needs an existing dataset (else DATASET_NOT_FOUND)
+    res = arm.run_sequence("pick_demo", repeat=3, record={"dataset": "pick", "task": "pick the cup"})
+    print(res.steps)                          # [{repeat_index, step_index, step_type, phase, t_s}, ...]
+    print(res.episodes)                       # ids of the episodes recorded by the run
+
+    with arm.record(dataset="pick", task="wave") as rec:   # saved on exit, discarded on an exception
+        arm.move_to_pose("wave_1", speed_scale=0.3)
+    print(rec.episode_id, len(arm.episodes(dataset="pick")))
+```
+
+`run_sequence` is one armd action (kind `sequence`): a failing step, stop, collision, fault, E-stop or
+lease loss ends the whole run, also during a wait. It raises `ActionFailed` whose `result.failed_step`
+names the step (armd's `failed_step`). The SDK waits up to `2 * expected_duration_s + 5` (armd's upper bound), without the 60 s
+cap of single actions. With `record`, the run owns the recorder and stores one episode per repeat; an
+aborted repeat's episode is discarded. `arm.record()` owns the recorder for this program; another
+recording gives `RECORDER_BUSY`.
+
+`rebot-dataset` (needs the `record` extra, not lerobot) moves episodes between the device and the PC:
+
+```bash
+# device dataset -> LeRobot v3.0 dataset (state/action, rad)
+uv run rebot-dataset export --host 192.168.42.1 --dataset pick --out ./pick_v1 --fps 30
+# PC LeRobot dataset -> device episodes (replayable, usable as replay steps)
+uv run rebot-dataset push --host 192.168.42.1 --dataset-dir ./pick_v1 --episodes 0,2 [--dry-run]
+```
+
+- `export` resamples each episode to `--fps` by linear interpolation between measured samples. A gap
+  between samples longer than 2 frame periods splits the episode into parts (`--on-gap refuse` stops
+  instead); parts shorter than 2 frames are dropped and listed under `skipped`. Episodes with outcome
+  `aborted` are skipped unless `--include-aborted`. The writer is the one `rebot-record` uses.
+  `meta/rebot.json` records per output episode: device episode id, part, joint zero offsets and
+  revision, profile id, armd version, source, task, stale flag.
+- `push` reads `meta/info.json` `unit_mode` (`rad`, `deg`, `so101_norm`; `--units` overrides) and the
+  recorded `normalization_bounds`, converts to rad, matches the feature names against armd's
+  `joint_names` (reorders a permutation; other names need `--assume-armd-order`), checks soft limits
+  locally and POSTs `/api/v1/episodes/import` (multipart `parquet` + `sidecar`). armd validates again and
+  refuses with `IMPORT_INVALID` and a `reason`. Joint zero provenance from an export is sent along.
+
+Verified (`tests/test_teach_sdk.py`, `tests/test_dataset_cli.py`, fake armd implementing the teach
+contract): every SDK call, step order and progress, stop during a wait, lease loss, `DATA_STALE`,
+one episode per repeat, discard of an aborted repeat, export round trip, gap split / refuse, push
+unit conversion and joint reordering. The exported dataset loads with `LeRobotDataset` in lerobot
+0.6.1 and 0.7.0 (runs when `REBOT_LEROBOT_PYTHON` is set). Not yet run against a real armd with teach
+support.
+
+Lease client ids (the cockpit shows the holder): `rebot.Arm` `rebot-app-<name>` with
+`REBOT_APP_NAME` set, else `rebot-<pid>`; `rebot-policy` `rebot-policy-<pid>`; `rebot-teleop-leader`
+`rebot-teleop-<pid>`; `rebot-mcp` `rebot-mcp` (`--client-id`).
 
 ---
 

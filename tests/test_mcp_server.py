@@ -51,6 +51,9 @@ TOOLS = {
     "sandbox_status",
     "upload_sandbox_pack",
     "activate_sandbox",
+    "list_sequences",
+    "run_sequence",
+    "list_episodes",
 }
 
 
@@ -380,6 +383,58 @@ async def test_new_tools_report_old_armd(armd, make_ctrl):
         ):
             err = body(await c.call_tool(tool, args))
             assert err["code"] == "UNSUPPORTED" and "Update rebot-armd" in err["message"], tool
+
+
+@pytest.mark.asyncio
+async def test_sequence_and_episode_tools(armd, make_ctrl):
+    armd.devplat = True
+    armd.teach = True
+    armd.wait_scale = 0.3
+    async with Client(build_server(make_ctrl())) as c:
+        await c.call_tool("enable", {})
+        assert body(await c.call_tool("list_sequences", {})) == {"count": 0, "sequences": []}
+        assert body(await c.call_tool("save_pose", {"name": "scan"}))["saved"] == "scan"
+        pose_id = armd.poses["scan"]["id"]
+        armd.sequences["01J00000000000000000000500"] = {
+            "id": "01J00000000000000000000500",
+            "name": "demo",
+            "description": "",
+            "steps": [{"type": "pose", "pose_id": pose_id, "speed_scale": 0.4, "gripper": "keep"},
+                      {"type": "wait", "s": 1.0}],
+            "rev": 1,
+        }
+        seqs = body(await c.call_tool("list_sequences", {}))
+        assert seqs["count"] == 1 and seqs["sequences"][0]["max_speed_scale"] == 0.4
+        armd.datasets.add("pick")  # created in the cockpit (armd refuses a recording into a missing dataset)
+        r = await c.call_tool("run_sequence", {"sequence": "demo", "repeat": 2, "record_dataset": "pick"})
+        assert not r.is_error, r.content
+        r = body(r)
+        assert r["kind"] == "sequence" and r["state"] == "done" and r["repeats"] == 2
+        assert [(st["repeat_index"], st["step_index"]) for st in r["steps_seen"]] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+        sent = armd.action_bodies[-1]
+        assert sent == ("/api/v1/action/run_sequence",
+                        {"id": "01J00000000000000000000500", "repeat": 2, "record": {"dataset": "pick"}})
+        eps = body(await c.call_tool("list_episodes", {"dataset": "pick"}))
+        assert eps["count"] == 2 and {e["source"] for e in eps["episodes"]} == {"sequence"}
+        assert body(await c.call_tool("run_sequence", {"sequence": "nope"}))["code"] == "SEQUENCE_NOT_FOUND"
+        armd.stale_ids.add(pose_id)
+        err = body(await c.call_tool("run_sequence", {"sequence": "demo"}))
+        assert err["code"] == "DATA_STALE" and "allow_stale" in err["hint"]
+        armd.stale_ids.clear()
+        armd.sequence_fail = (1, "STOPPED")
+        err = body(await c.call_tool("run_sequence", {"sequence": "demo"}))
+        assert err["code"] == "STOPPED" and err["failed_step"]["step_index"] == 1
+        assert err["sequence_id"] == "01J00000000000000000000500"
+        assert (await c.call_tool("run_sequence", {"sequence": "demo", "repeat": 101})).is_error
+
+
+@pytest.mark.asyncio
+async def test_sequence_tools_need_teach(armd, make_ctrl):
+    armd.devplat = True
+    async with Client(build_server(make_ctrl())) as c:
+        for tool, args in (("list_sequences", {}), ("run_sequence", {"sequence": "a"}), ("list_episodes", {})):
+            err = body(await c.call_tool(tool, args))
+            assert err["code"] == "UNSUPPORTED" and "teach" in err["message"], tool
 
 
 @pytest.mark.asyncio
@@ -1515,6 +1570,8 @@ READ_ONLY_TOOLS = {
     "collision_guard_status",
     "sandbox_catalog",
     "sandbox_status",
+    "list_sequences",
+    "list_episodes",
     "e_stop",
 }
 
@@ -2145,3 +2202,77 @@ async def test_get_state_environment_refreshes_on_device_switch(armd, camera_url
         follower_ref["profile_id"] = "sim_override_v3"
         st_d = body(await c.call_tool("get_state", {}))
         assert st_d["environment"]["profile_id"] == "sim_override_v3"
+
+
+@pytest.mark.asyncio
+async def test_describe_safety_gripper_force_and_floor(armd, make_ctrl, monkeypatch):
+    import pathlib
+
+    d = json.loads((pathlib.Path(__file__).parent / "fixtures" / "safety_describe.json").read_text())
+    d["limits"]["gripper"] = {"joint": 6, "max_close_torque_nm": 1.2, "contact_torque_nm": 0.4}
+    d["limits"]["workspace"].update({"effective_floor_z_m": 0.012, "floor_source": "calibrated_table"})
+    d["stops"].append({"id": "gripper_force_limit", "effect": "hold_gripper_at_measured_position"})
+    d["hardware"]["operator_auth_enforced"] = True
+    armd.devplat = True
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: json.loads(json.dumps(d)))
+    async with Client(build_server(make_ctrl())) as c:
+        out = body(await c.call_tool("describe_safety", {}))
+    assert out["limits"]["gripper"]["max_close_torque_nm"] == 1.2  # passed through
+    assert out["limits"]["workspace"]["effective_floor_z_m"] == 0.012
+    s = out["summary"]
+    assert "gripper_force_limit" in s and "1.2 Nm" in s
+    assert "Floor z = 0.012 m (calibrated_table)" in s and "Operator unlock enforced: yes" in s
+
+
+@pytest.mark.asyncio
+async def test_operator_required_without_pin_and_unlock_with_pin(armd, camera_url):
+    from rebot.client import ArmdClient
+
+    armd.devplat = True
+    armd.operator_pin = "123456"
+    for pin, expect_saved in ((None, False), ("123456", True)):
+        client = ArmdClient(armd.url, transport=armd.transport, operator_pin=pin)
+        ctrl = Controller(
+            client,
+            VideoGrabber(camera_url, backend="auto"),
+            DetectionClient(armd.url, transport=detector_transport(), auth=client.auth),
+            client_id="rebot-mcp",
+        )
+        ctrl.start()
+        try:
+            async with Client(build_server(ctrl)) as c:
+                names = {t.name for t in (await c.list_tools()).tools}
+                assert not any("unlock" in n or "operator" in n or n == "lock" for n in names)
+                await c.call_tool("enable", {})
+                r = body(await c.call_tool("save_pose", {"name": "bin_a"}))
+        finally:
+            ctrl.shutdown()
+        if expect_saved:
+            assert r["saved"] == "bin_a"
+        else:
+            assert r["code"] == "OPERATOR_REQUIRED" and "Do not ask the user for the PIN" in r["hint"]
+            assert "123456" not in json.dumps(r)
+
+
+def test_main_operator_pin_from_flag_and_env(monkeypatch):
+    import rebot_companion.mcp_server as m
+
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_controller(client, grabber, detector, **kw):
+        seen.append((client.auth.has_pin, detector.auth is client.auth))
+        raise Stop
+
+    monkeypatch.setattr(m, "Controller", fake_controller)
+    monkeypatch.setattr(m, "VideoGrabber", lambda *a, **k: None)
+    monkeypatch.delenv("REBOT_OPERATOR_PIN", raising=False)
+    for argv in (["--operator-pin", "1"], []):
+        with pytest.raises(Stop):
+            m.main(argv)
+    monkeypatch.setenv("REBOT_OPERATOR_PIN", "2")
+    with pytest.raises(Stop):
+        m.main([])
+    assert seen == [(True, True), (False, True), (True, True)]

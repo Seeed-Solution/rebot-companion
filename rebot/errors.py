@@ -212,6 +212,25 @@ class DetectorUnavailable(RebotError):
     code = "DETECTION_UNAVAILABLE"
 
 
+class OperatorRequired(ArmCommandRejected):
+    """armd enforces operator unlock and refused an operator-only call (no operator token or PIN known,
+    or the session could not be renewed). The message names the action and how to unlock.
+
+    A subclass of :class:`ArmCommandRejected` with code ``OPERATOR_REQUIRED``, so handlers written for
+    armd's ``OPERATOR_REQUIRED`` rejection keep working."""
+
+    code = "OPERATOR_REQUIRED"
+
+    def __init__(self, message: Any = "", raw: Optional[dict] = None) -> None:
+        if isinstance(message, dict):  # constructed like ArmCommandRejected(raw)
+            raw, message = message, str(message.get("message") or "")
+        payload = dict(raw or {})
+        payload["code"] = "OPERATOR_REQUIRED"
+        payload.setdefault("status", 403)
+        payload["message"] = str(message or payload.get("message") or "operator unlock is required")
+        super().__init__(payload)
+
+
 class GuardTimeout(RebotError):
     """The program did not call ``Arm.feed()`` within the guard timeout; the lease was released."""
 
@@ -233,6 +252,7 @@ __all__ = [
     "UnloadFailed",
     "DetectorUnavailable",
     "GuardTimeout",
+    "OperatorRequired",
     "format_violation_details",
     "format_command_rejection",
 ]

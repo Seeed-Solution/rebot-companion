@@ -164,9 +164,9 @@ def test_expected_revision_match_mismatch_and_omission(armd):
     armd.execute = spy_execute
 
     with armd.client.session(client_id="rev") as s:
-        # 1. Omitted when None
+        # 1. None: the current revision is read from the store and sent
         ack0 = s.set_keepout([{"name": "b0", "min_m": [0.0, 0.0, 0.0], "max_m": [0.1, 0.1, 0.1]}])
-        assert "expected_revision" not in sent_bodies[-1][1]
+        assert sent_bodies[-1][1]["expected_revision"] == 1  # None: the SDK sends the store's current revision
         assert ack0["revision"] == 2
 
         # 2. Keepout match & mismatch
@@ -199,7 +199,7 @@ def test_expected_revision_match_mismatch_and_omission(armd):
             s.set_gripper_calibration(offset_rad=0.02, expected_revision=1)
         assert exc_cal.value.code == "POLICY_REVISION_MISMATCH"
 
-        # 5. Poses GET exposes revision; save_pose / delete_pose omit when None, match & mismatch when set
+        # 5. Poses GET exposes revision; save_pose / delete_pose send the current one when None, check it when set
         poses_state0 = armd.client.get_poses_state()
         assert poses_state0 == {"poses": [], "revision": 1}
         poses0 = armd.client.get_poses()
@@ -208,7 +208,7 @@ def test_expected_revision_match_mismatch_and_omission(armd):
         assert poses0.revision == 1
 
         ack_p0 = s.save_pose("pose_compat", [0.1, 0.0, 0.0, 0.0, 0.0, 1.57, 0.0])
-        assert "expected_revision" not in sent_bodies[-1][1]
+        assert sent_bodies[-1][1]["expected_revision"] == 1  # None: the SDK sends the store's current revision
         assert ack_p0["revision"] == 2
 
         ack_p1 = s.save_pose("pose_rev", [0.2, 0.0, 0.0, 0.0, 0.0, 1.57, 0.0], expected_revision=2)
@@ -221,7 +221,7 @@ def test_expected_revision_match_mismatch_and_omission(armd):
         assert exc_pose_save.value.raw.get("current_revision") == 3
 
         ack_d0 = s.delete_pose("pose_compat")
-        assert "expected_revision" not in sent_bodies[-1][1]
+        assert sent_bodies[-1][1]["expected_revision"] == 3  # None: the SDK sends the store's current revision
         assert ack_d0["revision"] == 4
 
         with pytest.raises(ArmCommandRejected) as exc_pose_del:
@@ -258,7 +258,7 @@ def test_arm_facade_poses_revision_and_passthrough(auth_armd):
 
         arm.save_pose("p_compat", [0.1, 0.0, 0.0, 0.0, 0.0, 1.57, 0.0])
         assert sent_bodies[-1][0] == "/api/v1/poses/save"
-        assert "expected_revision" not in sent_bodies[-1][1]
+        assert sent_bodies[-1][1]["expected_revision"] == 1  # None: the SDK sends the store's current revision
 
         after_compat = arm.poses()
         assert after_compat.revision == 2
@@ -274,7 +274,7 @@ def test_arm_facade_poses_revision_and_passthrough(auth_armd):
 
         arm.delete_pose("p_compat")
         assert sent_bodies[-1][0] == "/api/v1/poses/delete"
-        assert "expected_revision" not in sent_bodies[-1][1]
+        assert sent_bodies[-1][1]["expected_revision"] == 3  # None: the SDK sends the store's current revision
 
         arm.delete_pose("p_checked", expected_revision=4)
         assert sent_bodies[-1][0] == "/api/v1/poses/delete"

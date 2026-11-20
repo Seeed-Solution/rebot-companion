@@ -2622,3 +2622,10 @@ def test_t12_deploy_profile_policy_enabled_single_host_launch_spec(tmp_path: Pat
         recorded = args_log.read_text(encoding="utf-8").splitlines()
         assert "--i-am-at-the-arm" in recorded
         assert "--shadow-evidence" in recorded
+
+
+def test_lease_client_id(arm):
+    runner(arm, SinePolicy(0, 0.05, 1.0), max_seconds=0.2).run()
+    assert arm.acquires[-1][0] == f"rebot-policy-{os.getpid()}"
+    runner(arm, SinePolicy(0, 0.05, 1.0), max_seconds=0.2, client_id="my-policy").run()
+    assert arm.acquires[-1][0] == "my-policy"
