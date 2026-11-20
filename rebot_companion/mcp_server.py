@@ -1605,10 +1605,26 @@ class Controller:
         }
 
     def stop_onboard_policy(self) -> dict[str, Any]:
-        """Stop an active on-board policy run via /api/v1/action/policy/stop."""
-        self._require_control_allowed("stop_onboard_policy")
+        """Stop an active on-board policy run via /api/v1/action/policy/stop.
+
+        Stopping is always allowed: no sim/mock follower check (it never starts motion), only the lease this
+        server holds. A run that another client started needs that client, the web cockpit or e_stop."""
+        if self.read_only:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "stop_onboard_policy is disabled in --read-only mode (this server holds no lease)",
+                hint="use e_stop, or stop the policy in the web cockpit",
+            )
         self._require_policy_runtime_cap()
-        s = self.actuator()
+        with self._lock:
+            s = self.session
+            if s is None or not s.has_lease or s.closed_reason:
+                raise ToolFail(
+                    "NO_LEASE",
+                    "this server does not hold the control lease, so no policy run of its own is active",
+                    hint="a run started by another client stops from that client or the web cockpit; "
+                    "e_stop always works",
+                )
         stopped = s.stop_policy()
         try:
             obs = s.wait_for_observation(timeout=0.5)
@@ -1626,12 +1642,7 @@ class Controller:
             return
         s = self.session
         if s is not None and getattr(s, "has_lease", False):
-            if not self._control_still_allowed():
-                log.warning("skipping policy stop after cancellation: follower check refused control")
-                with self._lock:
-                    self._close_session_silent(s)
-                return
-            try:
+            try:  # stopping needs no follower check: it never starts motion
                 s.stop_policy()
             except Exception as exc:
                 log.warning("policy stop after cancellation failed: %s", exc)
@@ -2346,6 +2357,15 @@ def build_server(
         async def stop() -> dict:
             return await anyio.to_thread.run_sync(ctrl.stop, abandon_on_cancel=True, limiter=stop_limiter)
 
+        @tool(
+            "Stop an active on-board policy run of this server on armd (/api/v1/action/policy/stop). Works while "
+            "run_onboard_policy is running and on any follower; it never starts motion."
+        )
+        async def stop_onboard_policy() -> dict:
+            return await anyio.to_thread.run_sync(
+                ctrl.stop_onboard_policy, abandon_on_cancel=True, limiter=stop_limiter
+            )
+
         @tool("Turn torque on (arm holds its pose). Rejected while E-stopped or faulted.")
         async def enable() -> dict:
             return await motion(ctrl.enable)
@@ -2560,15 +2580,6 @@ def build_server(
             fps: Annotated[float | None, Field(gt=0, le=120.0)] = None,
         ) -> dict:
             return await policy_motion(ctrl.run_onboard_policy, policy_id, mode, max_seconds, fps)
-
-        @tool(
-            "Stop an active on-board policy run on armd (/api/v1/action/policy/stop). "
-            "Works while run_onboard_policy is running."
-        )
-        async def stop_onboard_policy() -> dict:
-            return await anyio.to_thread.run_sync(
-                ctrl.stop_onboard_policy, abandon_on_cancel=True, limiter=stop_limiter
-            )
 
     return server
 

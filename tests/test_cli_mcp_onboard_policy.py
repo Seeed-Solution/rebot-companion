@@ -571,9 +571,10 @@ async def test_mcp_strict_mode_allowlist_real_arm_gate_and_unsupported(
         assert res_real.is_error is True
         assert _body(res_real)["code"] == "PERMISSION_DENIED"
 
+        # stopping has no follower check; without a lease of its own there is nothing of ours to stop
         res_stop = await c.call_tool("stop_onboard_policy", {})
         assert res_stop.is_error is True
-        assert _body(res_stop)["code"] == "PERMISSION_DENIED"
+        assert _body(res_stop)["code"] == "NO_LEASE"
 
     combined_armd.follower = None
     res_unk = await Client(build_server(ctrl_default)).__aenter__()
@@ -886,3 +887,43 @@ def test_sandbox_client_unlocks_with_pin_and_guards_plaintext(monkeypatch):
         "http://192.168.42.1:8765", operator_token="tok", allow_insecure_operator_auth=True, transport=t
     )
     assert ok.activate("sim") == {"mode": "sim"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_stop_onboard_policy_on_a_real_follower(combined_armd: CombinedPolicyArmd, camera_url: str) -> None:
+    """stop_onboard_policy is registered like stop and works when armd reports a real follower (default
+    sim-guarded mode, no --allow-real-arm): it only stops, while run_onboard_policy stays refused."""
+    ctrl = Controller(
+        combined_armd.client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(combined_armd.url, transport=detector_transport()),
+        auto_lease=True,
+        allow_real_arm=False,
+    )
+    ctrl.start()
+    try:
+        async with Client(build_server(ctrl)) as c:
+            names = {t.name for t in (await c.list_tools()).tools}
+            assert {"stop", "stop_onboard_policy"} <= names
+            # a run of this server is active (started while armd reported the mock follower) ...
+            combined_armd.auto_complete_after_s = None
+            combined_armd.step_count = 5
+            run_task = asyncio.create_task(
+                c.call_tool("run_onboard_policy", {"policy_id": "pol_real", "mode": "shadow", "max_seconds": 5.0})
+            )
+            for _ in range(50):
+                if any(p == "/api/v1/action/policy/start" for p, _ in combined_armd.commands):
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.05)
+            # ... then armd reports a real follower: starting is refused, stopping still works
+            combined_armd.follower = "so-arm101"
+            stop_res = await c.call_tool("stop_onboard_policy", {})
+            assert not stop_res.is_error, stop_res.content
+            assert _body(stop_res)["stopped"] is True
+            assert any(p == "/api/v1/action/policy/stop" for p, _ in combined_armd.commands)
+            assert _body(await run_task)["stop_reason"] == "STOPPED"
+            refused = await c.call_tool("run_onboard_policy", {"policy_id": "pol_real", "mode": "shadow"})
+            assert _body(refused)["code"] == "PERMISSION_DENIED"
+    finally:
+        ctrl.shutdown()
