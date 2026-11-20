@@ -551,3 +551,77 @@ async def test_move_to_5dof_omitted_orientation_auto_yaw():
     assert kwargs.get("rpy")[0] == pytest.approx(0.15)
     assert kwargs.get("rpy")[1] == pytest.approx(-0.25)
     assert kwargs.get("rpy")[2] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_describe_safety_gripper_force_and_floor(armd, make_ctrl, monkeypatch):
+    import pathlib
+
+    d = json.loads((pathlib.Path(__file__).parent / "fixtures" / "safety_describe.json").read_text())
+    d["limits"]["gripper"] = {"joint": 6, "max_close_torque_nm": 1.2, "contact_torque_nm": 0.4}
+    d["limits"]["workspace"].update({"effective_floor_z_m": 0.012, "floor_source": "calibrated_table"})
+    d["stops"].append({"id": "gripper_force_limit", "effect": "hold_gripper_at_measured_position"})
+    d["hardware"]["operator_auth_enforced"] = True
+    armd.devplat = True
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: json.loads(json.dumps(d)))
+    async with Client(build_server(make_ctrl())) as c:
+        out = body(await c.call_tool("describe_safety", {}))
+    assert out["limits"]["gripper"]["max_close_torque_nm"] == 1.2  # passed through
+    assert out["limits"]["workspace"]["effective_floor_z_m"] == 0.012
+    s = out["summary"]
+    assert "gripper_force_limit" in s and "1.2 Nm" in s
+    assert "Floor z = 0.012 m (calibrated_table)" in s and "Operator unlock enforced: yes" in s
+
+
+@pytest.mark.asyncio
+async def test_operator_required_without_pin_and_unlock_with_pin(armd, camera_url):
+    from rebot.client import ArmdClient
+
+    armd.devplat = True
+    armd.operator_pin = "123456"
+    for pin, expect_saved in ((None, False), ("123456", True)):
+        client = ArmdClient(armd.url, transport=armd.transport, operator_pin=pin)
+        ctrl = Controller(
+            client,
+            VideoGrabber(camera_url, backend="auto"),
+            DetectionClient(armd.url, transport=detector_transport(), auth=client.auth),
+            client_id="rebot-mcp",
+        )
+        ctrl.start()
+        try:
+            async with Client(build_server(ctrl)) as c:
+                names = {t.name for t in (await c.list_tools()).tools}
+                assert not any("unlock" in n or "operator" in n or n == "lock" for n in names)
+                await c.call_tool("enable", {})
+                r = body(await c.call_tool("save_pose", {"name": "bin_a"}))
+        finally:
+            ctrl.shutdown()
+        if expect_saved:
+            assert r["saved"] == "bin_a"
+        else:
+            assert r["code"] == "OPERATOR_REQUIRED" and "Do not ask the user for the PIN" in r["hint"]
+            assert "123456" not in json.dumps(r)
+
+
+def test_main_operator_pin_from_flag_and_env(monkeypatch):
+    import rebot_companion.mcp_server as m
+
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_controller(client, grabber, detector, **kw):
+        seen.append((client.auth.has_pin, detector.auth is client.auth))
+        raise Stop
+
+    monkeypatch.setattr(m, "Controller", fake_controller)
+    monkeypatch.setattr(m, "VideoGrabber", lambda *a, **k: None)
+    monkeypatch.delenv("REBOT_OPERATOR_PIN", raising=False)
+    for argv in (["--operator-pin", "1"], []):
+        with pytest.raises(Stop):
+            m.main(argv)
+    monkeypatch.setenv("REBOT_OPERATOR_PIN", "2")
+    with pytest.raises(Stop):
+        m.main([])
+    assert seen == [(True, True), (False, True), (True, True)]

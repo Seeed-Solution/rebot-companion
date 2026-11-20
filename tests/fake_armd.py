@@ -42,6 +42,11 @@ High-level actions follow the contract in rebot-armd
   episodes (REST list / sidecar / parquet data, import, update, delete, ``IN_USE``), datasets.
   Knobs: ``sequence_fail = (step_index, code)``, ``stale_ids`` (pose / episode ids that are stale),
   ``wait_scale`` (wait steps take ``s * wait_scale``).
+* Operator auth (``operator_pin = "<pin>"``, rebot-armd rc11 ``src/auth.rs``, ``src/api/mod.rs``
+  ``require_operator``, ``src/api/ws.rs`` ``check_operator_privilege`` / ``auth``): ``/api/v1/auth/{unlock,lock,
+  status}``; ``Authorization: Bearer`` on REST and the WS upgrade; ``{"type":"auth","token"}`` -> ``auth_ack``.
+  ``OP_REST`` / ``OP_WS`` paths answer 403 / ``command_reject`` ``OPERATOR_REQUIRED`` without a live session.
+  ``auth_routes = False``: an armd without the auth routes (404). Clearing ``op_sessions`` expires every token.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import os
 import pathlib
 import threading
 import time
@@ -70,6 +76,18 @@ SERVO_JUMP = 0.35
 TICK = 0.02  # 50 Hz like armd's default control_frequency_hz
 GRIP_OPEN = -5.7  # GripperPolicy::rebot_dm open_rad
 GRIP_CLOSED = 0.0
+
+
+OP_REST = {"/api/v1/detection/trigger", "/api/v1/episodes/import", "/api/v1/vision/subscribe"}
+OP_WS = {
+    "/api/v1/poses/save",
+    "/api/v1/poses/delete",
+    "/api/v1/sequences/save",
+    "/api/v1/sequences/delete",
+    "/api/v1/workspace/keepout",
+    "/api/v1/safety/collision",
+    "/api/v1/gripper/calibration",
+}
 
 
 def q(*first: float) -> list[float]:
@@ -166,6 +184,70 @@ class FakeArmd:
         self._cur_conn: int | None = None
         self._stop = threading.Event()
         self._next_conn = 1
+        # operator auth (off while operator_pin is None)
+        self.operator_pin: str | None = None
+        self.auth_routes = True
+        self.op_ttl_s = 1800
+        self.op_sessions: dict[str, float] = {}  # token -> monotonic expiry
+        self.conn_tokens: dict[int, str | None] = {}
+        self.unlocks: list[str] = []  # PINs tried
+        self.auth_msgs: list[dict] = []  # WS auth messages (token replaced by "<set>" / None)
+        self.rest_auth: list[tuple[str, str, str | None]] = []  # (method, path, Authorization header)
+        self.op_rejects: list[str] = []  # paths refused with OPERATOR_REQUIRED
+
+    # ---- operator auth -----------------------------------------------------
+    def is_operator(self, token: str | None) -> bool:
+        if self.operator_pin is None:
+            return True
+        now = time.monotonic()
+        self.op_sessions = {t: e for t, e in self.op_sessions.items() if e > now}
+        return token is not None and token in self.op_sessions
+
+    @staticmethod
+    def bearer(value: str | None) -> str | None:
+        if value and value[:7].lower() == "bearer " and value[7:].strip():
+            return value[7:].strip()
+        return None
+
+    def op_status(self, token: str | None) -> dict:
+        if self.operator_pin is None:
+            return {"auth_enforced": False, "role": "operator", "expires_in_s": None}
+        if self.is_operator(token):
+            left = max(1, int(self.op_sessions[token] - time.monotonic() + 0.999))
+            return {"auth_enforced": True, "role": "operator", "expires_in_s": left}
+        return {"auth_enforced": True, "role": "program", "expires_in_s": None}
+
+    def op_required(self, path: str) -> dict:
+        self.op_rejects.append(path)
+        return {
+            "error": "operator_required",
+            "code": "OPERATOR_REQUIRED",
+            "message": f"Operator unlock is required for {path}",
+        }
+
+    def rest_auth_routes(self, request: Request, token: str | None) -> Response | None:
+        path, method = request.url.path, request.method
+        if not path.startswith("/api/v1/auth/"):
+            return None
+        if not self.auth_routes:
+            return Response(404)
+        if method == "POST" and path == "/api/v1/auth/unlock":
+            pin = (json.loads(request.content) if request.content else {}).get("pin")
+            self.unlocks.append(pin)
+            if self.operator_pin is None:
+                return Response(200, json={"role": "operator", "token": None, "expires_in_s": None})
+            if pin != self.operator_pin:
+                err = {"error": "invalid_pin", "code": "INVALID_PIN", "message": "Invalid operator PIN"}
+                return Response(403, json=err)
+            tok = os.urandom(32).hex()
+            self.op_sessions[tok] = time.monotonic() + self.op_ttl_s
+            return Response(200, json={"role": "operator", "token": tok, "expires_in_s": self.op_ttl_s})
+        if method == "POST" and path == "/api/v1/auth/lock":
+            self.op_sessions.pop(token or "", None)
+            return Response(200, json={"role": "program"})
+        if method == "GET" and path == "/api/v1/auth/status":
+            return Response(200, json=self.op_status(token))
+        return Response(404)
 
     # ---- simulation --------------------------------------------------------
     def observation(self) -> dict:
@@ -528,6 +610,7 @@ class FakeArmd:
             self.conns[conn] = (ws, threading.Lock())
             path = ws.request.path
             self.ws_paths.append(path)
+            self.conn_tokens[conn] = self.bearer(ws.request.headers.get("Authorization"))
             if "obs_hz=" in path:
                 self.conn_hz[conn] = (int(path.split("obs_hz=")[1].split("&")[0]), 0.0)
             if self.obs_hz_cap:  # an armd that sends observations at a lower rate than requested
@@ -564,6 +647,12 @@ class FakeArmd:
                     self.stop_motion()
 
     def handle(self, conn, msg, kind, local_gen, label, last_seq, last_req):
+        if kind == "auth":
+            tok = msg.get("token") if isinstance(msg.get("token"), str) and msg.get("token") else None
+            self.conn_tokens[conn] = tok
+            self.auth_msgs.append({**msg, "token": "<set>" if tok else None})
+            st = self.op_status(tok)
+            return {"type": "auth_ack", "seq": msg.get("seq"), **st}, local_gen, label, last_seq, last_req
         if kind in ("estop", "e_stop"):
             self.do_estop()
             return (
@@ -696,6 +785,15 @@ class FakeArmd:
                 )
             last_req = rid
             path = msg.get("path", "")
+            if path in OP_WS and not self.is_operator(self.conn_tokens.get(conn)):
+                return (
+                    {"type": "command_reject", "request_id": rid, "status": 403, **self.op_required(path),
+                     "epoch_id": self.epoch},
+                    local_gen,
+                    label,
+                    last_seq,
+                    last_req,
+                )
             self.commands.append(path)
             self.ack_extra = {}
             self._cur_client, self._cur_conn = label, conn
@@ -1222,6 +1320,13 @@ class FakeArmd:
     def rest(self, request: Request) -> Response:
         path, method = request.url.path, request.method
         with self.lock:
+            token = self.bearer(request.headers.get("authorization"))
+            self.rest_auth.append((method, path, request.headers.get("authorization")))
+            auth_reply = self.rest_auth_routes(request, token)
+            if auth_reply is not None:
+                return auth_reply
+            if path in OP_REST and method == "POST" and not self.is_operator(token):
+                return Response(403, json=self.op_required(path))
             if method == "GET" and path == "/api/v1/observation":
                 return Response(200, json=self.observation())
             if method == "GET" and path == "/api/v1/observation/schema":
