@@ -28,6 +28,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple, Union
 
+from ._auth import pin_from_env
 from ._http import host_url
 from ._log import _log
 from .client import ACTION_MAX_TIMEOUT_S, ActionResult, ArmdClient, ArmSession, ArmStatus, ObservationSchema
@@ -105,6 +106,10 @@ class Arm:
     parks and releases control (the device app runner stops apps with SIGTERM); the previous
     handler is restored on :meth:`close` (after a close on another thread it takes over SIGTERM
     until a main-thread close reinstalls it).
+    ``operator_pin``: armd's operator PIN, default ``$REBOT_OPERATOR_PIN``. When armd enforces operator
+    unlock, operator-only calls (``detect``, ``save_pose``, ...) unlock on demand with it; without a PIN
+    they raise :class:`~rebot.errors.OperatorRequired`. Read it from the environment; never write it
+    into the script.
     """
 
     def __init__(
@@ -119,11 +124,13 @@ class Arm:
         timeout: float = 5.0,
         transport: Any = None,
         handle_sigterm: bool = True,
+        operator_pin: Optional[str] = None,
     ) -> None:
         self.url = _base_url(host, port)
         self.park_on_exit = park_on_exit
-        self.client = ArmdClient(self.url, timeout_sec=timeout, transport=transport)
-        self.detector = DetectionClient(self.url, transport=transport)
+        pin = operator_pin if operator_pin is not None else pin_from_env()
+        self.client = ArmdClient(self.url, timeout_sec=timeout, transport=transport, operator_pin=pin)
+        self.detector = DetectionClient(self.url, transport=transport, auth=self.client.auth)
         self.exit_outcome: Optional[str] = None
         self._busy_until: dict = {}  # call token -> monotonic deadline of its guard exemption
         self._busy_ids = iter(range(1, 1 << 62))
@@ -902,6 +909,31 @@ class Arm:
             return sorted(out, key=lambda d: -d.score)
 
         return self._run(go)
+
+    # ---- operator unlock -------------------------------------------------------
+
+    def unlock(self, pin: Optional[str] = None) -> dict:
+        """Start an operator session on armd (``pin`` defaults to ``operator_pin`` / ``$REBOT_OPERATOR_PIN``).
+
+        Returns ``{"role", "expires_in_s", "auth_enforced"}``; the token stays in memory. A wrong PIN raises
+        ``ArmCommandRejected`` with code ``INVALID_PIN``. Calling it is optional when a PIN is configured:
+        operator-only calls unlock on demand.
+        """
+        out = self.client.unlock(pin)
+        if self.session._ws is not None:
+            self.session.sync_auth()
+        return out
+
+    def lock(self) -> dict:
+        """End the operator session; operator-only calls then need :meth:`unlock` again."""
+        out = self.client.lock()
+        if self.session._ws is not None:
+            self.session.sync_auth()
+        return out
+
+    def auth_status(self) -> dict:
+        """``{"auth_enforced", "role", "expires_in_s"}``: ``role`` is ``"operator"`` while unlocked."""
+        return self.client.auth_status()
 
     def safety(self) -> dict:
         """What armd can and cannot do for safety (capability ``safety_describe``).
