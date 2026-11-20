@@ -762,6 +762,38 @@ def _build_multimodal_linear_onnx_bytes(
     return model
 
 
+def resolve_scaffold_joint_names(
+    joint_names: Sequence[str] | None,
+    host: str | None,
+    action_dim: int,
+    *,
+    transport: Any = None,
+) -> tuple[str, ...]:
+    """``joint_names`` for a scaffolded policy: given explicitly, or read from armd's observation schema."""
+    if joint_names is not None and host is not None:
+        raise ValueError("pass either joint_names or host, not both")
+    source = "joint_names"
+    if joint_names is None:
+        if host is None:
+            raise ValueError(
+                "joint_names is required for a policy package (armd refuses one without them): pass "
+                "joint_names=[...] in armd's joint order, or host=<armd address> to read them from "
+                "GET /api/v1/observation/schema (rebot-scene init --kind policy --host / --joint-names)"
+            )
+        from rebot._http import host_url
+        from rebot.client import ArmdClient
+
+        url = host_url("http", host, 8765)
+        joint_names = ArmdClient(url, transport=transport).get_schema().joint_names
+        source = f"armd at {url}"
+        if not joint_names:
+            raise ValueError(f"{source} reports no joint_names in its observation schema")
+    names = _parse_joint_names(list(joint_names), "joint_names")
+    if len(names) != action_dim:
+        raise ValueError(f"{source} gives {len(names)} joint names, but action_dim is {action_dim}")
+    return names
+
+
 def scaffold_onnx_policy(
     target_dir: str | Path,
     policy_id: str,
@@ -770,8 +802,16 @@ def scaffold_onnx_policy(
     include_image: bool = False,
     overwrite: bool = False,
     image_layout: str = "NCHW",
+    *,
+    joint_names: Sequence[str] | None = None,
+    host: str | None = None,
+    transport: Any = None,
 ) -> Path:
     """Scaffold a new valid ONNX policy package directory with ``policy.json`` and ``model.onnx``.
+
+    ``policy.json`` always carries ``joint_names`` (armd rc12 refuses a policy without them): pass them
+    (armd's joint order, as in ``GET /api/v1/observation/schema``) or ``host`` to read them from that armd.
+    Without either, or with a count other than ``action_dim``, it raises ``ValueError``.
 
     Args:
         target_dir: Directory where the policy package will be created.
@@ -781,10 +821,14 @@ def scaffold_onnx_policy(
         include_image: Whether to wire a wrist camera image input into the manifest and model.
         overwrite: Whether to overwrite existing files if target_dir exists.
         image_layout: Tensor layout for the image input ("NCHW" or "NHWC").
+        joint_names: Joint names in armd's order, one per action dimension.
+        host: armd address (``192.168.42.1``, ``host:port`` or a URL) to read ``joint_names`` from instead.
+        transport: HTTP transport for ``host`` (tests).
 
     Returns:
         The Path to the created policy directory.
     """
+    names = resolve_scaffold_joint_names(joint_names, host, action_dim, transport=transport)
     dest = Path(target_dir).resolve()
     if dest.exists() and not overwrite:
         raise FileExistsError(f"Target directory {dest} already exists and overwrite is False")
@@ -837,6 +881,7 @@ def scaffold_onnx_policy(
         outputs=outputs,
         normalization={},
         description=f"Scaffolded ONNX policy {policy_id}",
+        joint_names=names,
     )
     manifest.save(dest / "policy.json")
 

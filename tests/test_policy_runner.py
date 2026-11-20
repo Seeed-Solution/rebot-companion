@@ -1177,12 +1177,15 @@ def _scaffold_strict_onnx(
 ) -> Path:
     from rebot_companion.onnx_policy import build_linear_onnx_bytes, scaffold_onnx_policy
 
-    pol_dir = scaffold_onnx_policy(tmp_path / name, policy_id=name, action_dim=action_dim, robot=robot)
+    names = list(joint_names or [f"joint_{i + 1}" for i in range(action_dim)])
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / name, policy_id=name, action_dim=action_dim, robot=robot, joint_names=names
+    )
     p_json = pol_dir / "policy.json"
     data = json.loads(p_json.read_text(encoding="utf-8"))
     data["unit_mode"] = unit_mode
     data["action_space"] = "joint_positions"
-    data["inputs"]["state"]["joint_names"] = joint_names or [f"joint_{i + 1}" for i in range(action_dim)]
+    data["inputs"]["state"]["joint_names"] = names
     if with_io:
         data["outputs"]["io"] = {
             "name": "action",

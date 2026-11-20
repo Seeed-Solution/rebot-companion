@@ -920,7 +920,7 @@ rebot-scene list                                  # 列出内置场景（coffee_
 rebot-scene info pcb_suction                      # 查看任务阶段、参考位姿、禁入区与资产状态
 rebot-scene init ./my_scene --kind scene          # 生成自定义场景模板 (scene.json + world.xml)
 rebot-scene init ./my_gripper --kind tool         # 生成自定义夹爪模板 (tool.json + tool.xml)
-rebot-scene init ./my_policy --kind policy        # 生成 ONNX 策略模板 (policy.json + model.onnx)
+rebot-scene init ./my_policy --kind policy --host 127.0.0.1:8080  # 生成 ONNX 策略模板；joint_names 从 armd 读取（或 --joint-names j1,...）
 rebot-scene validate ./my_policy
 rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080   # armd 启用操作员 PIN 时：--operator-pin / $REBOT_OPERATOR_PIN
 rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy my_policy

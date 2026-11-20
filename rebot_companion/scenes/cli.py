@@ -127,7 +127,25 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
         raw_dir = Path(args.target_dir).expanduser().resolve()
         pid = args.id or raw_dir.name or "custom_policy"
-        dest = scaffold_onnx_policy(raw_dir, policy_id=pid, overwrite=args.force)
+        if args.joint_names is not None and args.host is not None:
+            raise ValueError("pass either --joint-names or --host, not both")
+        if args.joint_names is not None:
+            names = [n.strip() for n in args.joint_names.split(",")]
+        elif args.host is not None:
+            from rebot.client import ArmdClient
+
+            from ..dataset_cli import armd_url
+
+            names = list(ArmdClient(armd_url(args.host)).get_schema().joint_names)
+        else:
+            raise ValueError(
+                "init --kind policy needs the arm's joint names for policy.json: pass --host <armd address> "
+                "to read them from armd, or --joint-names j1,j2,... in armd's joint order"
+            )
+        robot = args.robot or ("so-arm101" if len(names) == 6 else "b601dm")
+        dest = scaffold_onnx_policy(
+            raw_dir, policy_id=pid, action_dim=len(names), robot=robot, overwrite=args.force, joint_names=names
+        )
         print(f"Created custom policy pack in {dest}")
         print(f"Upload to armd sandbox with: rebot-scene upload {dest}")
         return 0
@@ -409,6 +427,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--kind", choices=("scene", "tool", "policy"), default="scene")
     p_init.add_argument("--id", default=None, help="Pack identifier")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing starter files")
+    p_init.add_argument(
+        "--host", default=None, help="policy: armd address to read joint_names from (192.168.42.1, host:port, URL)"
+    )
+    p_init.add_argument("--joint-names", default=None, help="policy: comma-separated joint names in armd's order")
+    p_init.add_argument(
+        "--robot", default=None, help="policy: robot id (default b601dm for 7 joints, so-arm101 for 6)"
+    )
     p_init.set_defaults(func=_cmd_init)
 
     p_val = sub.add_parser("validate", help="Validate a custom scene, tool, or ONNX policy directory")

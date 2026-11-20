@@ -44,6 +44,12 @@ needs_mcp = pytest.mark.skipif(Controller is None, reason="needs the agent extra
 # --------------------------------------------------------------------------- units.py tests
 
 
+def _joint_names(n: int) -> list[str]:
+    """Joint names for a scaffolded policy (policy.json requires them)."""
+    return [f"joint_{i + 1}" for i in range(n)]
+
+
+
 def test_units_rad_passthrough():
     vals = [0.1, -0.5, 1.2, -2.0, 0.0, 0.7]
     assert units.from_armd(vals, "rad") == vals
@@ -4130,7 +4136,12 @@ def test_onnx_policy_unit_mode_omitted_so_arm_vs_7dof(tmp_path: Path):
     from rebot_companion.policy_runner import OnnxPolicy
     from rebot_companion.units import resolve_unit_mode
 
-    pol_dir = scaffold_onnx_policy(tmp_path / "onnx_no_unit", policy_id="no_unit", action_dim=6)
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "onnx_no_unit",
+        policy_id="no_unit",
+        action_dim=6,
+        joint_names=_joint_names(6),
+    )
     p_json = pol_dir / "policy.json"
     data = json.loads(p_json.read_text(encoding="utf-8"))
     data.pop("unit_mode", None)  # omit unit_mode

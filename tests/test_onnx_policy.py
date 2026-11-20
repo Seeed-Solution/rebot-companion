@@ -26,6 +26,12 @@ from rebot_companion.onnx_policy import (
 from rebot_companion.policy_runner import OnnxPolicy, Policy, PolicyRunner, RunnerError
 
 
+def _joint_names(n: int) -> list[str]:
+    """Joint names for a scaffolded policy (policy.json requires them)."""
+    return [f"joint_{i + 1}" for i in range(n)]
+
+
+
 def test_validate_normalization_stats_paired():
     # Only state_mean provided -> raises ValueError
     with pytest.raises(ValueError, match="Both state_mean and state_std must be provided together"):
@@ -98,7 +104,12 @@ def test_validate_normalization_stats_finite_and_positive():
 
 def test_onnx_policy_normalization_applied_and_shape_mismatch(tmp_path: Path):
     pytest.importorskip("onnxruntime")
-    pol_dir = scaffold_onnx_policy(tmp_path / "norm_pol", policy_id="norm_pol", action_dim=7)
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "norm_pol",
+        policy_id="norm_pol",
+        action_dim=7,
+        joint_names=_joint_names(7),
+    )
 
     # Update policy.json to include normalization
     manifest_dict = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
@@ -136,7 +147,12 @@ def test_onnx_policy_normalization_applied_and_shape_mismatch(tmp_path: Path):
 
 
 def test_manifest_validation_rejects_invalid_normalization(tmp_path: Path):
-    pol_dir = scaffold_onnx_policy(tmp_path / "bad_norm", policy_id="bad_norm", action_dim=7)
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "bad_norm",
+        policy_id="bad_norm",
+        action_dim=7,
+        joint_names=_joint_names(7),
+    )
     manifest_dict = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
     manifest_dict["normalization"] = {
         "state_mean": [0.0] * 7,
@@ -337,6 +353,7 @@ def test_onnx_policy_nhwc_image_preprocessing(tmp_path: Path):
         action_dim=7,
         include_image=True,
         image_layout="NHWC",
+        joint_names=_joint_names(7),
     )
 
     manifest_dict = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
@@ -646,7 +663,7 @@ def test_robot_aliases_and_strict_execution_contract():
 
 def test_onnx_policy_select_validates_full_outputs_before_io_mutation(tmp_path: Path):
     pytest.importorskip("onnxruntime")
-    pol_dir = scaffold_onnx_policy(tmp_path / "io_pol", policy_id="io_pol", action_dim=7)
+    pol_dir = scaffold_onnx_policy(tmp_path / "io_pol", policy_id="io_pol", action_dim=7, joint_names=_joint_names(7))
 
     # Construct OnnxPolicy with mocked session so we can inject exact outputs
     class FakeSession:
@@ -734,7 +751,13 @@ def test_onnx_policy_rejects_2x3_action_for_6dof_and_missing_io_name(tmp_path: P
         OnnxPolicyManifest.from_dict(d_empty_io)
 
     # (2, 3) output on a 6-DOF OnnxPolicy must be rejected BEFORE reshape(-1) could turn it into 6 values
-    pol_dir = scaffold_onnx_policy(tmp_path / "pol_6dof", policy_id="pol_6dof", action_dim=6, robot="so-arm101")
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "pol_6dof",
+        policy_id="pol_6dof",
+        action_dim=6,
+        robot="so-arm101",
+        joint_names=_joint_names(6),
+    )
     pol = OnnxPolicy(pol_dir)
 
     class FakeSession2x3:
@@ -781,3 +804,51 @@ def test_manifest_roundtrip_preserves_omitted_fields_and_strict_cannot_be_disabl
     assert m4.has_explicit_unit_mode is False
     with pytest.raises(ValueError, match="unit_mode"):
         validate_execution_contract(m4, schema, follower="rebot-dm", strict=False)
+
+
+# ---- scaffold joint_names (armd rc12 refuses a policy.json without them) ---------------------------------
+
+
+def test_scaffold_requires_joint_names_or_host(tmp_path):
+    with pytest.raises(ValueError, match="joint_names is required"):
+        scaffold_onnx_policy(tmp_path / "p0", policy_id="p0", action_dim=7)
+    assert not (tmp_path / "p0").exists()  # nothing written
+    with pytest.raises(ValueError, match="gives 6 joint names, but action_dim is 7"):
+        scaffold_onnx_policy(tmp_path / "p1", policy_id="p1", action_dim=7, joint_names=[f"j{i}" for i in range(6)])
+    with pytest.raises(ValueError, match="either joint_names or host"):
+        scaffold_onnx_policy(tmp_path / "p2", policy_id="p2", joint_names=["a"] * 7, host="127.0.0.1")
+    names = [f"j{i}" for i in range(7)]
+    pol = scaffold_onnx_policy(tmp_path / "p3", policy_id="p3", joint_names=names)
+    data = json.loads((pol / "policy.json").read_text(encoding="utf-8"))
+    assert data["joint_names"] == names
+    assert OnnxPolicyManifest.from_dict(data).joint_names == tuple(names)
+
+
+def test_scaffold_reads_joint_names_from_armd(tmp_path, armd):
+    names = list(armd.client.get_schema().joint_names)
+    assert len(names) == 7
+    pol = scaffold_onnx_policy(tmp_path / "p", policy_id="p", action_dim=7, host=armd.url, transport=armd.transport)
+    assert json.loads((pol / "policy.json").read_text(encoding="utf-8"))["joint_names"] == names
+    with pytest.raises(ValueError, match=r"armd at .* gives 7 joint names, but action_dim is 6"):
+        scaffold_onnx_policy(tmp_path / "q", policy_id="q", action_dim=6, host=armd.url, transport=armd.transport)
+
+
+def test_scene_cli_init_policy_joint_names(tmp_path, armd, monkeypatch, capsys):
+    import rebot.client as rc
+    from rebot_companion.scenes.cli import main as scene_cli_main
+
+    assert scene_cli_main(["init", str(tmp_path / "none"), "--kind", "policy"]) == 1
+    captured = capsys.readouterr()
+    assert "--host" in captured.err + captured.out and "--joint-names" in captured.err + captured.out
+    assert not (tmp_path / "none").exists()
+
+    real = rc.ArmdClient
+    monkeypatch.setattr(rc, "ArmdClient", lambda url, **kw: real(url, transport=armd.transport, **kw))
+    assert scene_cli_main(["init", str(tmp_path / "h"), "--kind", "policy", "--host", armd.url]) == 0
+    data = json.loads((tmp_path / "h" / "policy.json").read_text(encoding="utf-8"))
+    assert data["joint_names"] == list(armd.client.get_schema().joint_names) and data["action_dim"] == 7
+
+    six = "a,b,c,d,e,g"
+    assert scene_cli_main(["init", str(tmp_path / "s"), "--kind", "policy", "--joint-names", six]) == 0
+    data = json.loads((tmp_path / "s" / "policy.json").read_text(encoding="utf-8"))
+    assert data["joint_names"] == six.split(",") and data["action_dim"] == 6 and data["robot"] == "so-arm101"

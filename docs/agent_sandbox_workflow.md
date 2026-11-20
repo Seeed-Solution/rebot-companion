@@ -112,14 +112,14 @@ Optional keys:
 - Virtual tool I/O output under `outputs["io"]`: `{"name": "io", "channels": ["vacuum"], "threshold": 0.5}`.
 
 Helpers in `rebot_companion.onnx_policy`:
-- `scaffold_onnx_policy(target_dir, policy_id, action_dim=7, include_image=False)`: generates a valid `policy.json` + identity linear `model.onnx` using Python stdlib + `numpy` only (no `torch`/`onnx` required).
+- `scaffold_onnx_policy(target_dir, policy_id, action_dim=7, include_image=False, *, joint_names=None, host=None)`: needs `joint_names` (or `host` to read them from armd) and generates a valid `policy.json` + identity linear `model.onnx` using Python stdlib + `numpy` only (no `torch`/`onnx` required).
 - `export_pytorch_to_onnx(model, dummy_inputs, output_path, input_names=..., output_names=...)`: exports trained PyTorch policies via lazy `import torch` (`opset_version=13`).
 - `validate_policy_dir(path)`: validates manifest schema, file bounds, and `onnxruntime.InferenceSession` tensor names.
 
 CLI commands:
 
 ```bash
-rebot-scene init ./policies/pcb_demo --kind policy --id pcb_demo
+rebot-scene init ./policies/pcb_demo --kind policy --id pcb_demo --host 127.0.0.1:8080  # or --joint-names j1,...
 rebot-scene validate ./policies/pcb_demo
 ```
 

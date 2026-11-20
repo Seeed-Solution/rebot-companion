@@ -1068,7 +1068,7 @@ rebot-scene list                                  # built-in scenes (coffee_kios
 rebot-scene info pcb_suction                      # stages, suggested poses, keepout & assets
 rebot-scene init ./my_scene --kind scene          # starter scene.json + world.xml
 rebot-scene init ./my_gripper --kind tool         # starter tool.json + tool.xml
-rebot-scene init ./my_policy --kind policy        # starter rebot-onnx-policy/v1 (policy.json + model.onnx)
+rebot-scene init ./my_policy --kind policy --host 127.0.0.1:8080  # starter rebot-onnx-policy/v1; joint_names from armd (or --joint-names j1,...)
 rebot-scene validate ./my_policy
 rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080   # with an operator PIN on armd: --operator-pin / $REBOT_OPERATOR_PIN
 rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy my_policy

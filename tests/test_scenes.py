@@ -36,6 +36,12 @@ from rebot_companion.scenes.cli import main as scene_cli_main
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _joint_names(n: int) -> list[str]:
+    """Joint names for a scaffolded policy (policy.json requires them)."""
+    return [f"joint_{i + 1}" for i in range(n)]
+
+
+
 def test_builtin_coffee_kiosk_and_wide_cup_gripper_manifests():
     packs = list_builtin_packs()
     scene_ids = {s["id"] for s in packs["scenes"]}
@@ -362,7 +368,12 @@ def test_onnx_policy_scaffold_validate_and_runner(tmp_path: Path):
     )
     from rebot_companion.policy_runner import OnnxPolicy, parse_policy
 
-    pol_dir = scaffold_onnx_policy(tmp_path / "linear_pol", policy_id="linear_pol", action_dim=7)
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "linear_pol",
+        policy_id="linear_pol",
+        action_dim=7,
+        joint_names=_joint_names(7),
+    )
     manifest = validate_policy_dir(pol_dir)
     assert manifest.name == "linear_pol"
     assert manifest.action_dim == 7
@@ -381,7 +392,13 @@ def test_onnx_policy_scaffold_validate_and_runner(tmp_path: Path):
     assert out is not None and np.allclose(out, x * 0.5 + 0.1, atol=1e-5)
 
     # Multimodal policy scaffold (state + wrist image)
-    mm_dir = scaffold_onnx_policy(tmp_path / "mm_pol", policy_id="mm_pol", action_dim=7, include_image=True)
+    mm_dir = scaffold_onnx_policy(
+        tmp_path / "mm_pol",
+        policy_id="mm_pol",
+        action_dim=7,
+        include_image=True,
+        joint_names=_joint_names(7),
+    )
     mm_pol = parse_policy(str(mm_dir))
     assert isinstance(mm_pol, OnnxPolicy)
     assert mm_pol.image_key == "observation.images.wrist"
@@ -455,7 +472,9 @@ def test_armd_sandbox_client_and_cli_subcommands(tmp_path: Path, capsys: pytest.
     try:
         scene_dir = scaffold_pack(tmp_path / "sc1", kind="scene", pack_id="sc1")
         pol_dir = tmp_path / "pol1"
-        assert scene_cli_main(["init", str(pol_dir), "--kind", "policy", "--id", "pol1"]) == 0
+        assert scene_cli_main(
+            ["init", str(pol_dir), "--kind", "policy", "--id", "pol1", "--joint-names", ",".join(_joint_names(7))]
+        ) == 0
         assert scene_cli_main(["validate", str(pol_dir)]) == 0
         assert scene_cli_main(["upload", str(scene_dir), "--id", "sc1", "--armd-url", armd_url]) == 0
         assert scene_cli_main(["upload", str(pol_dir), "--armd-url", armd_url]) == 0

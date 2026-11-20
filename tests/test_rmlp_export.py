@@ -44,6 +44,12 @@ from rebot_companion.rmlp_export import (
 )
 
 
+def _joint_names(n: int) -> list[str]:
+    """Joint names for a scaffolded policy (policy.json requires them)."""
+    return [f"joint_{i + 1}" for i in range(n)]
+
+
+
 def _encode_float_attr(name: str, val: float) -> bytes:
     # AttributeProto: name=1, f=2 (wire 5), type=20 (FLOAT=1)
     return (
@@ -503,7 +509,13 @@ def test_rejects_unsupported_ops_dynamic_shapes_external_data_and_limits() -> No
 
 def test_export_rmlp_for_policy_dir_preserves_onnx_and_returns_provenance(tmp_path: Path) -> None:
     """End-to-end directory export preserves model.onnx, decodes cleanly, and returns provenance."""
-    pol_dir = scaffold_onnx_policy(tmp_path / "mlp_pol", policy_id="mlp_pol", action_dim=7, robot="b601dm")
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "mlp_pol",
+        policy_id="mlp_pol",
+        action_dim=7,
+        robot="b601dm",
+        joint_names=_joint_names(7),
+    )
 
     rng = np.random.default_rng(99)
     w1 = rng.normal(0.0, 0.3, size=(7, 16)).astype(np.float32)
@@ -584,7 +596,13 @@ def test_eval_rmlp_numpy_matches_armd_accumulation_order_cancellation() -> None:
 
 def test_export_rmlp_protects_symlinked_policy_json(tmp_path: Path) -> None:
     """Symlinked policy.json targets inside policy_dir cannot be overwritten via out_name."""
-    pol_dir = scaffold_onnx_policy(tmp_path / "sym_pol", policy_id="sym_pol", action_dim=4, robot="b601dm")
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "sym_pol",
+        policy_id="sym_pol",
+        action_dim=4,
+        robot="b601dm",
+        joint_names=_joint_names(4),
+    )
     real_policy = pol_dir / "real_policy.json"
     policy_link = pol_dir / "policy.json"
     real_policy.write_bytes(policy_link.read_bytes())
@@ -827,7 +845,13 @@ def test_export_requested_verification_without_ort_keeps_existing_output(
 ) -> None:
     import rebot_companion.rmlp_export as rmlp_mod
 
-    pol_dir = scaffold_onnx_policy(tmp_path / "pol", policy_id="pol", action_dim=7, robot="b601dm")
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / "pol",
+        policy_id="pol",
+        action_dim=7,
+        robot="b601dm",
+        joint_names=_joint_names(7),
+    )
     w = np.eye(7, dtype=np.float32)
     (pol_dir / "model.onnx").write_bytes(
         _wrap_onnx_model(

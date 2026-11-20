@@ -33,6 +33,12 @@ from rebot_companion.release_gate import (
 )
 
 
+def _joint_names(n: int) -> list[str]:
+    """Joint names for a scaffolded policy (policy.json requires them)."""
+    return [f"joint_{i + 1}" for i in range(n)]
+
+
+
 def _make_strict_policy_dir(
     tmp_path: Path,
     *,
@@ -43,7 +49,13 @@ def _make_strict_policy_dir(
     fps: int = 30,
     bias: np.ndarray | None = None,
 ) -> Path:
-    pol_dir = scaffold_onnx_policy(tmp_path / name, policy_id=name, action_dim=action_dim, robot=robot)
+    pol_dir = scaffold_onnx_policy(
+        tmp_path / name,
+        policy_id=name,
+        action_dim=action_dim,
+        robot=robot,
+        joint_names=_joint_names(action_dim),
+    )
     p_json = pol_dir / "policy.json"
     data = json.loads(p_json.read_text(encoding="utf-8"))
     data["fps"] = fps

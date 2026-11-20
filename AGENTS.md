@@ -293,7 +293,9 @@ by stable ids; names are for display.
 See [`docs/agent_sandbox_workflow.md`](docs/agent_sandbox_workflow.md). Quick commands for
 non-realtime training (`SimEnv`), built-in `pcb_suction`, custom packs, and browser preview:
 
-- Scaffold/validate: `rebot-scene init <dir> --kind scene|tool|policy`, `rebot-scene validate <dir>`.
+- Scaffold/validate: `rebot-scene init <dir> --kind scene|tool|policy`, `rebot-scene validate <dir>`. A policy
+  scaffold needs the arm's joint names for `policy.json`: `--host <armd>` reads them from armd, or
+  `--joint-names j1,j2,...` in armd's order; armd refuses a policy without them.
 - Upload & activate on `armd`: `rebot-scene upload <dir>` (`POST /api/v1/sandbox/{scenes,tools,policies}`),
   `rebot-scene activate --mode wasm|sim|none [--scene pcb_suction --tool suction --policy <id>]`,
   `rebot-scene status`. Browser sandbox runs on `?sim=wasm` (or active `mode="wasm"`) via
