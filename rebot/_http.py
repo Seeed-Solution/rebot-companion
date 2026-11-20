@@ -333,12 +333,16 @@ def request(
     params: Optional[Dict[str, Any]] = None,
     timeout: float = 5.0,
     transport: Optional[Transport] = None,
+    headers: Optional[Dict[str, str]] = None,
 ) -> HttpResponse:
+    """``headers`` are added to every request (e.g. ``Authorization``); they are never logged."""
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
-    headers = {"Accept": "application/json"}
+    hdrs = {"Accept": "application/json"}
     body = None
     if json is not None:
         body = _json.dumps(json).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    return (transport or default_transport)(method, url, body, headers, timeout)
+        hdrs["Content-Type"] = "application/json"
+    if headers:
+        hdrs.update(headers)
+    return (transport or default_transport)(method, url, body, hdrs, timeout)
