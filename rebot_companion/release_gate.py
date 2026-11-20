@@ -275,19 +275,22 @@ def compute_policy_bundle_digest_bytes(
     model_bytes: bytes,
     model_rel_posix: str = "model.onnx",
     *,
-    reject_external_onnx: bool = False,
+    reject_external_onnx: bool | None = None,
 ) -> str:
     """Compute a deterministic NUL-separated SHA-256 digest over ``policy.json`` and model bytes.
 
     Matches ``armd``'s ``manifest.rs`` policy bundle digest for ``.onnx``, ``.rmlp``, and
     ``.mlp.json`` artifacts without forcing ONNX protobuf scanning on non-ONNX artifacts.
+    When ``reject_external_onnx`` is ``None`` (the default), external ONNX tensor data is
+    rejected automatically for ``.onnx`` files while ``.rmlp`` and ``.mlp.json`` remain exempt.
     """
     if not isinstance(policy_json_bytes, (bytes, bytearray)) or not policy_json_bytes:
         raise ReleaseGateError("policy.json bytes must be non-empty")
     if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
         raise ReleaseGateError("model bytes must be non-empty")
     rel = _require_non_empty_str(model_rel_posix, "model_rel_posix")
-    if reject_external_onnx and rel.lower().endswith(".onnx"):
+    should_reject = rel.lower().endswith(".onnx") if reject_external_onnx is None else bool(reject_external_onnx)
+    if should_reject:
         reject_external_onnx_data(bytes(model_bytes))
 
     h = hashlib.sha256()

@@ -160,15 +160,21 @@ def _validate_policy_artifact_bytes(
     model_bytes: bytes,
     *,
     check_onnx_runtime: bool = True,
+    manifest_dict: dict[str, Any] | None = None,
 ) -> None:
     """Validate a policy model artifact dispatched by file extension."""
     from ..onnx_policy import validate_policy_dir
-    from ..rmlp_export import decode_rmlp_bytes
+    from ..rmlp_export import validate_rmlp_against_manifest
 
     low = model_rel_posix.lower()
     if low.endswith(".rmlp"):
         validate_policy_dir(policy_dir, check_runtime=False)
-        decode_rmlp_bytes(model_bytes)
+        raw_manifest = (
+            manifest_dict
+            if manifest_dict is not None
+            else json.loads((policy_dir / "policy.json").read_text(encoding="utf-8"))
+        )
+        validate_rmlp_against_manifest(model_bytes, raw_manifest)
         return
     if low.endswith(".mlp.json"):
         validate_policy_dir(policy_dir, check_runtime=False)
@@ -280,9 +286,9 @@ class ArmdSandboxClient:
         from ..release_gate import compute_policy_bundle_digest_bytes
         from ..rmlp_export import (
             _is_ort_available,
-            decode_rmlp_bytes,
             encode_rmlp_bytes,
             extract_mlp_from_onnx_bytes,
+            validate_rmlp_against_manifest,
             verify_onnx_rmlp_equivalence,
         )
 
@@ -335,14 +341,14 @@ class ArmdSandboxClient:
             validate_policy_dir(root, check_runtime=True)
             artifact = extract_mlp_from_onnx_bytes(model_bytes)
             rmlp_bytes = encode_rmlp_bytes(artifact)
-            decode_rmlp_bytes(rmlp_bytes)
+            staged_manifest = dict(raw_manifest)
+            staged_manifest["model_file"] = "model.rmlp"
+            validate_rmlp_against_manifest(rmlp_bytes, staged_manifest)
             if verify_ort and _is_ort_available():
                 verify_onnx_rmlp_equivalence(model_bytes, rmlp_bytes)
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 staged_dir = Path(tmpdir)
-                staged_manifest = dict(raw_manifest)
-                staged_manifest["model_file"] = "model.rmlp"
                 staged_policy_bytes = (
                     json.dumps(staged_manifest, indent=2, ensure_ascii=False) + "\n"
                 ).encode("utf-8")
@@ -359,7 +365,9 @@ class ArmdSandboxClient:
                     (staged_dir / "release_gate.json").write_bytes(gate_bytes)
                     upload_files["release_gate.json"] = gate_bytes
         else:
-            _validate_policy_artifact_bytes(root, model_rel_posix, model_bytes, check_onnx_runtime=True)
+            _validate_policy_artifact_bytes(
+                root, model_rel_posix, model_bytes, check_onnx_runtime=True, manifest_dict=raw_manifest
+            )
             upload_files = dict(raw_files)
             if gate_bytes is not None:
                 _verify_release_gate_bytes(gate_bytes, policy_json_bytes, model_bytes, model_rel_posix)
