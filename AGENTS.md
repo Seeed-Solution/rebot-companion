@@ -196,6 +196,7 @@ enforces it.
 | `GuardTimeout` | the script stopped calling `feed()` and control was released | fix the loop, restart the script |
 | `CONNECTION` | armd not reachable | check `REBOT_HOST` and that armd is running |
 | `OPERATOR_REQUIRED` | armd enforces operator unlock and no PIN is known (or it was refused after an unlock) | set `REBOT_OPERATOR_PIN` (see "Operator PIN"); do not hard-code it |
+| `POLICY_REVISION_MISMATCH` | another client changed the same stored configuration (poses, keep-out, collision guard, gripper calibration, sequences) twice while this write was retried | read the current state again (`list_poses`, ...) and decide with the user; do not loop |
 | `INVALID_PIN`, `RATE_LIMITED` | the PIN was wrong; repeated failures make armd wait up to 30 s | ask the user to check the PIN; do not loop |
 | `SEQUENCE_NOT_FOUND` | no sequence with that name or id | `sequences()`; create it in the cockpit or with `save_sequence` when the user asks |
 | `SEQUENCE_REF_MISSING` | a step references a pose or episode that does not exist (`raw["step"]`) | teach the pose / record the episode, or fix the step |
