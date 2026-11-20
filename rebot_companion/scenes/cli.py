@@ -169,10 +169,8 @@ def _cmd_export_rmlp(args: argparse.Namespace) -> int:
     ort_verified = max_abs_diff is not None
     if ort_verified:
         ort_msg = f"verified (max_abs_diff={max_abs_diff:.6g})"
-    elif args.no_verify_ort:
+    else:  # a requested check that cannot run raises before the file is written
         ort_msg = "skipped (--no-verify-ort)"
-    else:
-        ort_msg = "skipped (onnxruntime not installed)"
 
     payload = {**res, "ort_verified": ort_verified, "ort_verification": ort_msg}
     if args.json:
@@ -443,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rmlp.add_argument(
         "--no-verify-ort",
         action="store_true",
-        help="Skip onnxruntime numerical equivalence check",
+        help="Skip the onnxruntime numerical equivalence check (without it, a missing onnxruntime is an error)",
     )
     p_rmlp.add_argument("--json", action="store_true", help="Output JSON")
     p_rmlp.set_defaults(func=_cmd_export_rmlp)

@@ -750,3 +750,98 @@ def test_extract_accepts_broadcast_1x1_bias_for_multi_output_layer() -> None:
     art_gemm = extract_mlp_from_onnx_bytes(onnx_gemm)
     np.testing.assert_allclose(art_gemm.layers[0].bias, np.full((4,), 0.5, dtype=np.float32))
     np.testing.assert_allclose(eval_rmlp_numpy(art_gemm, x), (x @ w + 0.5).astype(np.float32), atol=1e-6)
+
+
+def test_boundary_probe_inputs_cover_zeros_and_range_endpoints() -> None:
+    from rebot_companion.rmlp_export import boundary_probe_inputs
+
+    rad = boundary_probe_inputs({"unit_mode": "rad", "inputs": {"state": {"shape": [1, 7]}}}, 7)
+    assert rad.dtype == np.float32 and rad.shape[1] == 7
+    assert np.any(np.all(rad == 0.0, axis=1))  # zeros
+    assert np.any(np.all(np.isclose(rad, -np.pi), axis=1)) and np.any(np.all(np.isclose(rad, np.pi), axis=1))
+    for i in range(7):  # each joint alone at both endpoints
+        for end in (-np.pi, np.pi):
+            want = np.zeros(7, dtype=np.float32)
+            want[i] = end
+            assert np.any(np.all(np.isclose(rad, want), axis=1))
+    assert rad.shape[0] <= 3 + 2 * 7
+
+    norm = {
+        "unit_mode": "so101_norm",
+        "inputs": {"state": {"shape": [1, 6]}},
+        "normalization": {"state_mean": [0.0] * 5 + [50.0], "state_std": [50.0] * 5 + [25.0]},
+    }
+    probes = boundary_probe_inputs(norm, 8)  # two extra inputs beyond the state stay 0
+    assert probes.shape[1] == 8 and np.all(probes[:, 6:] == 0.0)
+    assert np.any(np.all(np.isclose(probes[:, :6], [-2.0] * 5 + [-2.0]), axis=1))  # arm -100, gripper 0
+    assert np.any(np.all(np.isclose(probes[:, :6], [2.0] * 5 + [2.0]), axis=1))  # arm 100, gripper 100
+
+
+def test_verify_checks_extra_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Extra probe rows go through ORT too; a mismatch that only shows at an endpoint is caught."""
+    w = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    t_w = _make_tensor("W", w)
+    onnx_bytes = _wrap_onnx_model(
+        nodes=[_make_node("MatMul", ["x", "W"], ["y"], "mm")],
+        initializers=[t_w],
+        inputs=[_make_value_info("x", 1, [1, 2])],
+        outputs=[_make_value_info("y", 1, [1, 2])],
+    )
+    rmlp_bytes = extract_mlp_from_onnx_bytes(onnx_bytes).to_rmlp_bytes()
+    seen: list[np.ndarray] = []
+    fake_ort = types.ModuleType("onnxruntime")
+
+    class _Port:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _Session:
+        def __init__(self, model_bytes: bytes, providers: Any = None) -> None:
+            pass
+
+        def get_inputs(self) -> list[_Port]:
+            return [_Port("x")]
+
+        def get_outputs(self) -> list[_Port]:
+            return [_Port("y")]
+
+        def run(self, out_names: list[str], feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            x = feed["x"]
+            seen.append(x.copy())
+            y = x @ w
+            return [np.where(np.abs(x) >= 3.0, y + 1.0, y).astype(np.float32)]  # wrong only near +-pi
+
+    fake_ort.InferenceSession = _Session  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    assert verify_onnx_rmlp_equivalence(onnx_bytes, rmlp_bytes, num_samples=2, seed=1) <= 1e-6
+    from rebot_companion.rmlp_export import boundary_probe_inputs
+
+    with pytest.raises(RmlpExportError, match="equivalence check failed"):
+        verify_onnx_rmlp_equivalence(onnx_bytes, rmlp_bytes, num_samples=2, extra_samples=boundary_probe_inputs({}, 2))
+    with pytest.raises(RmlpExportError, match="extra_samples"):
+        verify_onnx_rmlp_equivalence(onnx_bytes, rmlp_bytes, extra_samples=np.zeros((1, 3)))
+
+
+def test_export_requested_verification_without_ort_keeps_existing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rebot_companion.rmlp_export as rmlp_mod
+
+    pol_dir = scaffold_onnx_policy(tmp_path / "pol", policy_id="pol", action_dim=7, robot="b601dm")
+    w = np.eye(7, dtype=np.float32)
+    (pol_dir / "model.onnx").write_bytes(
+        _wrap_onnx_model(
+            nodes=[_make_node("MatMul", ["observation.state", "W"], ["action"], "mm")],
+            initializers=[_make_tensor("W", w)],
+            inputs=[_make_value_info("observation.state", 1, [1, 7])],
+            outputs=[_make_value_info("action", 1, [1, 7])],
+        )
+    )
+    (pol_dir / "model.rmlp").write_bytes(b"previous artifact")
+    monkeypatch.setattr(rmlp_mod, "_is_ort_available", lambda: False)
+    with pytest.raises(RmlpExportError, match="onnxruntime is not installed"):
+        export_rmlp_for_policy_dir(pol_dir)
+    assert (pol_dir / "model.rmlp").read_bytes() == b"previous artifact"
+    prov = export_rmlp_for_policy_dir(pol_dir, verify_ort=False)  # explicit opt-out still exports
+    assert prov["max_abs_diff"] is None
+    assert (pol_dir / "model.rmlp").read_bytes() != b"previous artifact"

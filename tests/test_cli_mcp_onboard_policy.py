@@ -437,14 +437,15 @@ def test_cli_export_rmlp_truthfully_reports_ort_verification(
     assert "skipped (--no-verify-ort)" in out_a["ort_verification"]
     assert len(decode_rmlp_bytes((pol_dir / "out_a.rmlp").read_bytes())) == 1
 
-    # Case 2: ORT unavailable -> ort_verified: false, explicit skipped message
+    # Case 2: verification requested but ORT unavailable -> error before the output is (re)written
     import rebot_companion.rmlp_export as rmlp_mod
 
     monkeypatch.setattr(rmlp_mod, "_is_ort_available", lambda: False)
-    assert scene_cli_main(["export-rmlp", str(pol_dir), "--out", "out_b.rmlp", "--json"]) == 0
-    out_b = json.loads(capsys.readouterr().out)
-    assert out_b["ort_verified"] is False
-    assert out_b["ort_verification"] == "skipped (onnxruntime not installed)"
+    (pol_dir / "out_b.rmlp").write_bytes(b"previous artifact")
+    assert scene_cli_main(["export-rmlp", str(pol_dir), "--out", "out_b.rmlp", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert "onnxruntime is not installed" in captured.err + captured.out
+    assert (pol_dir / "out_b.rmlp").read_bytes() == b"previous artifact"
 
     # Case 3: ORT available -> ort_verified: true with numeric max_abs_diff
     monkeypatch.setattr(rmlp_mod, "_is_ort_available", lambda: True)

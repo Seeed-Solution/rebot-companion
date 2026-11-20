@@ -8,6 +8,7 @@ Converts pure-MLP ONNX models (``MatMul`` + optional ``Add``, or ``Gemm``, with 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import struct
@@ -1053,8 +1054,12 @@ def verify_onnx_rmlp_equivalence(
     num_samples: int = 8,
     atol: float = 1e-5,
     seed: int = 0,
+    extra_samples: np.ndarray | Sequence[Sequence[float]] | None = None,
 ) -> float:
-    """Cross-check ``onnxruntime`` vs :func:`eval_rmlp_numpy` on deterministic random samples."""
+    """Cross-check ``onnxruntime`` vs :func:`eval_rmlp_numpy` on deterministic random samples.
+
+    ``extra_samples`` (shape ``(n, in_dim)``, model input space) are checked as well, e.g.
+    :func:`boundary_probe_inputs` (zeros and joint / gripper range endpoints)."""
     if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
         raise RmlpExportError(f"num_samples must be >= 1, got {num_samples!r}")
     if isinstance(atol, bool) or not isinstance(atol, (int, float)) or not math.isfinite(atol) or atol <= 0.0:
@@ -1083,6 +1088,14 @@ def verify_onnx_rmlp_equivalence(
 
     rng = np.random.default_rng(seed)
     samples = rng.normal(loc=0.0, scale=1.0, size=(num_samples, in_dim)).astype(np.float32)
+    if extra_samples is not None:
+        extra = np.asarray(extra_samples, dtype=np.float32)
+        if extra.ndim != 2 or extra.shape[1] != in_dim:
+            raise RmlpExportError(f"extra_samples must have shape (n, {in_dim}), got {extra.shape}")
+        if not np.all(np.isfinite(extra)):
+            raise RmlpExportError("extra_samples must be finite")
+        samples = np.concatenate([samples, extra], axis=0)
+    num_samples = int(samples.shape[0])
 
     max_abs_diff = 0.0
     for idx in range(num_samples):
@@ -1103,12 +1116,79 @@ def verify_onnx_rmlp_equivalence(
     return max_abs_diff
 
 
+def boundary_probe_inputs(manifest: dict[str, Any] | None, in_dim: int) -> np.ndarray:
+    """Deterministic edge-case inputs for the equivalence check, in model input space.
+
+    Rows: zeros; the normalized raw-zero state; every state dimension at its low and high range
+    endpoint together; each dimension alone at its low / high endpoint (others at the normalized zero).
+    Ranges follow the manifest's ``unit_mode`` (``so101_norm``: arm joints ``[-100, 100]``, gripper (last
+    state dimension) ``[0, 100]``; ``rad``: ``[-pi, pi]``, the fallback joint range of
+    :mod:`rebot_companion.units`) and are normalized with ``normalization.state_mean`` / ``state_std``
+    when present. Inputs beyond the state dimensions stay 0. At most ``3 + 2 * state_dim`` rows.
+    """
+    if isinstance(in_dim, bool) or not isinstance(in_dim, int) or in_dim < 1:
+        raise RmlpExportError(f"in_dim must be >= 1, got {in_dim!r}")
+    m = manifest if isinstance(manifest, dict) else {}
+    state_dim = in_dim
+    shape = ((m.get("inputs") or {}).get("state") or {}).get("shape") if isinstance(m.get("inputs"), dict) else None
+    if isinstance(shape, (list, tuple)) and shape and isinstance(shape[-1], int) and shape[-1] > 0:
+        state_dim = min(int(shape[-1]), in_dim)
+    if m.get("unit_mode") == "so101_norm":
+        lo = np.full(state_dim, -100.0)
+        hi = np.full(state_dim, 100.0)
+        lo[-1] = 0.0  # gripper openness
+    else:
+        lo = np.full(state_dim, -math.pi)
+        hi = np.full(state_dim, math.pi)
+    raw_zero = np.zeros(state_dim)
+    norm = m.get("normalization") if isinstance(m.get("normalization"), dict) else {}
+    mean, std = norm.get("state_mean"), norm.get("state_std")
+
+    def to_model(v: np.ndarray) -> np.ndarray:
+        out = np.zeros(in_dim)
+        if isinstance(mean, (list, tuple)) and isinstance(std, (list, tuple)) and len(mean) == len(std) >= state_dim:
+            mu = np.asarray(mean[:state_dim], dtype=np.float64)
+            sd = np.asarray(std[:state_dim], dtype=np.float64)
+            sd = np.where(np.abs(sd) > 1e-12, sd, 1.0)
+            v = (v - mu) / sd
+        out[:state_dim] = v
+        return out
+
+    rows = [np.zeros(in_dim), to_model(raw_zero), to_model(lo), to_model(hi)]
+    for i in range(state_dim):
+        for end in (lo, hi):
+            v = raw_zero.copy()
+            v[i] = end[i]
+            rows.append(to_model(v))
+    out = np.asarray(rows, dtype=np.float32)
+    # drop duplicate rows (e.g. zeros twice without normalization) to keep the check cheap
+    _, idx = np.unique(out, axis=0, return_index=True)
+    return out[np.sort(idx)]
+
+
 def _is_ort_available() -> bool:
     try:
         import onnxruntime  # noqa: F401
     except ImportError:
         return False
     return True
+
+
+def require_ort_for_verification() -> None:
+    """Raise :class:`RmlpExportError` when ONNX Runtime is missing for a requested equivalence check."""
+    if not _is_ort_available():
+        raise RmlpExportError(
+            "ONNX/RMLP equivalence verification was requested but onnxruntime is not installed; "
+            "install it (uv sync --extra onnx) or pass --no-verify-ort / verify_ort=False to skip the check"
+        )
+
+
+def _manifest_dict(policy_json_bytes: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(policy_json_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _write_bytes_atomic(target: Path, payload: bytes) -> None:
@@ -1154,13 +1234,21 @@ def export_rmlp_for_policy_dir(
     if target_path in (model_path.resolve(), policy_json_path.resolve()):
         raise RmlpExportError(f"out_name {out_name!r} must not overwrite {target_path.name}")
 
+    if verify_ort:
+        require_ort_for_verification()
+
     artifact = extract_mlp_from_onnx_bytes(onnx_bytes)
     rmlp_bytes = artifact.to_rmlp_bytes()
     decode_rmlp_bytes(rmlp_bytes)
 
     max_abs_diff: float | None = None
-    if verify_ort and _is_ort_available():
-        max_abs_diff = verify_onnx_rmlp_equivalence(onnx_bytes, rmlp_bytes)
+    if verify_ort:
+        # every check runs before the output file is replaced
+        max_abs_diff = verify_onnx_rmlp_equivalence(
+            onnx_bytes,
+            rmlp_bytes,
+            extra_samples=boundary_probe_inputs(_manifest_dict(_pj_bytes), artifact.input_dim),
+        )
 
     _write_bytes_atomic(target_path, rmlp_bytes)
 
@@ -1187,10 +1275,12 @@ __all__ = [
     "RmlpArtifact",
     "RmlpExportError",
     "RmlpLayer",
+    "boundary_probe_inputs",
     "decode_rmlp_bytes",
     "encode_rmlp_bytes",
     "eval_rmlp_numpy",
     "export_rmlp_for_policy_dir",
     "extract_mlp_from_onnx_bytes",
+    "require_ort_for_verification",
     "verify_onnx_rmlp_equivalence",
 ]

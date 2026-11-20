@@ -319,10 +319,11 @@ class ArmdSandboxClient:
         from ..onnx_policy import OnnxPolicyManifest, validate_policy_dir
         from ..release_gate import compute_policy_bundle_digest_bytes
         from ..rmlp_export import (
-            _is_ort_available,
+            boundary_probe_inputs,
             decode_rmlp_bytes,
             encode_rmlp_bytes,
             extract_mlp_from_onnx_bytes,
+            require_ort_for_verification,
             verify_onnx_rmlp_equivalence,
         )
 
@@ -372,12 +373,18 @@ class ArmdSandboxClient:
                 raise ValueError(
                     f"export_rmlp=True requires an ONNX model_file, got {model_rel_posix!r}"
                 )
+            if verify_ort:
+                require_ort_for_verification()  # before anything is staged or uploaded
             validate_policy_dir(root, check_runtime=True)
             artifact = extract_mlp_from_onnx_bytes(model_bytes)
             rmlp_bytes = encode_rmlp_bytes(artifact)
             decode_rmlp_bytes(rmlp_bytes)
-            if verify_ort and _is_ort_available():
-                verify_onnx_rmlp_equivalence(model_bytes, rmlp_bytes)
+            if verify_ort:
+                verify_onnx_rmlp_equivalence(
+                    model_bytes,
+                    rmlp_bytes,
+                    extra_samples=boundary_probe_inputs(raw_manifest, artifact.input_dim),
+                )
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 staged_dir = Path(tmpdir)
