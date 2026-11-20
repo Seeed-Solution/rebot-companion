@@ -91,6 +91,8 @@ from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
 from .onnx_policy import validate_policy_dir
+from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
+from .rmlp_export import RmlpExportError, decode_rmlp_bytes
 from .scenes.spec import (
     list_builtin_packs,
     validate_scene_dir,
@@ -113,6 +115,8 @@ _SCHEMA_RETRY_COOLDOWN_S = 5.0
 MAX_STEP_M = 0.30
 MAX_ROT_DEG = 90.0
 SIM_FOLLOWERS = frozenset({"mock", "sim"})
+ONBOARD_POLICY_MODES = frozenset({"shadow", "live_sim"})
+MAX_ONBOARD_POLICY_SECONDS = 300.0
 
 # Tool argument types (module level: annotations are evaluated from module globals).
 Speed = Annotated[float | None, Field(gt=0, le=MAX_LINEAR_MPS, description="linear speed, m/s (default 0.05)")]
@@ -1442,6 +1446,196 @@ class Controller:
     def sandbox_status(self) -> dict:
         return self.client.get_sandbox_state()
 
+    def policy_runtime_status(self) -> dict[str, Any]:
+        """Read lease-free schema capabilities.policy_runtime and current obs.policy."""
+        sch = self.client.get_schema()
+        self._schema = sch
+        self._schema_is_fallback = False
+        self._last_schema_attempt = None
+        pr = sch.policy_runtime()
+        supported = isinstance(pr, dict) and pr.get("enabled") is True
+        caps = (
+            {
+                "enabled": bool(pr.get("enabled") is True),
+                "backends": list(pr.get("backends") or []),
+                "inputs": list(pr.get("inputs") or []),
+                "modes": list(pr.get("modes") or []),
+            }
+            if isinstance(pr, dict)
+            else {"enabled": False, "backends": [], "inputs": [], "modes": []}
+        )
+        obs = self.observation()
+        raw_pol = obs.policy if isinstance(getattr(obs, "policy", None), dict) else {}
+        policy = {
+            "active": bool(raw_pol.get("active", False)) if raw_pol else False,
+            "action_id": raw_pol.get("action_id"),
+            "policy_id": raw_pol.get("policy_id"),
+            "artifact_digest": raw_pol.get("artifact_digest"),
+            "backend": raw_pol.get("backend"),
+            "mode": raw_pol.get("mode"),
+            "steps": raw_pol.get("steps"),
+            "last_input_age_ms": raw_pol.get("last_input_age_ms"),
+            "last_vision_age_ms": raw_pol.get("last_vision_age_ms"),
+            "vision_frame_id": raw_pol.get("vision_frame_id"),
+            "stop_reason": raw_pol.get("stop_reason"),
+        }
+        return {
+            "supported": supported,
+            "capabilities": caps,
+            "policy": policy,
+        }
+
+    def _require_policy_runtime_cap(self, mode: str | None = None) -> dict[str, Any]:
+        sch = self.client.get_schema()
+        self._schema = sch
+        self._schema_is_fallback = False
+        self._last_schema_attempt = None
+        pr = sch.policy_runtime()
+        if not isinstance(pr, dict) or pr.get("enabled") is not True:
+            raise UnsupportedError("armd does not have policy-runtime enabled")
+        if mode is not None:
+            modes = pr.get("modes")
+            if isinstance(modes, (list, tuple)) and mode not in modes:
+                raise UnsupportedError(f"armd policy-runtime does not support mode {mode!r}")
+        return pr
+
+    def run_onboard_policy(
+        self,
+        policy_id: str,
+        mode: str = "shadow",
+        max_seconds: float = 10.0,
+        fps: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run an uploaded policy on armd in 'shadow' or 'live_sim' mode."""
+        if not isinstance(policy_id, str) or not policy_id.strip():
+            raise ToolFail("INVALID_ARGUMENT", "policy_id must be a non-empty string")
+        if not isinstance(mode, str) or mode not in ONBOARD_POLICY_MODES:
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"unsupported on-board policy mode {mode!r}; MCP only allows 'shadow' or 'live_sim'",
+                hint="real-arm live execution ('live' / 'live_gated') is disabled in rebot-mcp; "
+                "use rebot-policy CLI instead",
+            )
+        if (
+            isinstance(max_seconds, bool)
+            or not isinstance(max_seconds, (int, float))
+            or not math.isfinite(max_seconds)
+        ):
+            raise ToolFail("INVALID_ARGUMENT", f"max_seconds must be a finite number, got {max_seconds!r}")
+        max_s = float(max_seconds)
+        if not (0.0 < max_s <= MAX_ONBOARD_POLICY_SECONDS):
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"max_seconds must be in (0, {MAX_ONBOARD_POLICY_SECONDS}], got {max_seconds!r}",
+            )
+        fps_val: float | None = None
+        if fps is not None:
+            if (
+                isinstance(fps, bool)
+                or not isinstance(fps, (int, float))
+                or not math.isfinite(fps)
+                or float(fps) <= 0.0
+            ):
+                raise ToolFail("INVALID_ARGUMENT", f"fps must be a positive finite number, got {fps!r}")
+            fps_val = float(fps)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolFail("CANCELLED", "policy run cancelled before start")
+        self._require_control_allowed("run_onboard_policy")
+        self._require_policy_runtime_cap(mode)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolFail("CANCELLED", "policy run cancelled before start")
+        s = self.actuator()
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolFail("CANCELLED", "policy run cancelled before start")
+        handle = s.start_policy(policy_id, mode=mode, max_seconds=max_s, fps=fps_val)
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                s.stop_policy(handle)
+            except Exception as exc:
+                log.warning("policy stop after start race cancellation failed: %s", exc)
+                with self._lock:
+                    self._close_session_silent(s)
+            raise ToolFail("CANCELLED", "policy run cancelled during start")
+        try:
+            res = s.wait_policy(handle)
+        except ActionFailed as exc:
+            obs = exc.obs
+            pol = obs.policy if obs is not None and isinstance(obs.policy, dict) else {}
+            act = exc.status
+            stop_reason = pol.get("stop_reason") or exc.code
+            raise ToolFail(
+                exc.code,
+                exc.message,
+                action_id=act.id if act is not None else handle.action_id,
+                status=act.state if act is not None else "failed",
+                policy_id=pol.get("policy_id") or handle.policy_id,
+                mode=pol.get("mode") or handle.mode,
+                artifact_digest=pol.get("artifact_digest") or handle.artifact_digest,
+                stop_reason=stop_reason,
+                steps=pol.get("steps"),
+                completed_by_time_limit=False,
+                **exc.violation_details(),
+            ) from exc
+
+        pol = res.status.policy if isinstance(res.status.policy, dict) else {}
+        act = res.action
+        stop_reason = pol.get("stop_reason") or (act.code if act is not None else None)
+        completed_by_time_limit = stop_reason == "MAX_SECONDS"
+        note = (
+            "Policy reached the max_seconds time limit; this does not indicate semantic task completion."
+            if completed_by_time_limit
+            else "Policy run finished."
+        )
+        return {
+            "status": act.state if act is not None else "done",
+            "action_id": act.id if act is not None else handle.action_id,
+            "policy_id": pol.get("policy_id") or handle.policy_id,
+            "mode": pol.get("mode") or handle.mode,
+            "artifact_digest": pol.get("artifact_digest") or handle.artifact_digest,
+            "backend": pol.get("backend") or handle.backend,
+            "stop_reason": stop_reason,
+            "steps": pol.get("steps"),
+            "duration_s": _r(res.duration_s, 3),
+            "completed_by_time_limit": completed_by_time_limit,
+            "note": note,
+            "safety_state": res.status.safety_state,
+            "is_torqued": res.status.is_torqued,
+        }
+
+    def stop_onboard_policy(self) -> dict[str, Any]:
+        """Stop an active on-board policy run via /api/v1/action/policy/stop."""
+        self._require_control_allowed("stop_onboard_policy")
+        self._require_policy_runtime_cap()
+        s = self.actuator()
+        stopped = s.stop_policy()
+        try:
+            obs = s.wait_for_observation(timeout=0.5)
+        except Exception:
+            obs = self.observation()
+        raw_pol = obs.policy if obs is not None and isinstance(getattr(obs, "policy", None), dict) else None
+        return {
+            "stopped": bool(stopped),
+            "policy": dict(raw_pol) if raw_pol is not None else None,
+            "safety_state": obs.safety_state if obs is not None else None,
+        }
+
+    def stop_policy_quiet(self) -> None:
+        if self.read_only:
+            return
+        s = self.session
+        if s is not None and getattr(s, "has_lease", False):
+            if not self._control_still_allowed():
+                log.warning("skipping policy stop after cancellation: follower check refused control")
+                with self._lock:
+                    self._close_session_silent(s)
+                return
+            try:
+                s.stop_policy()
+            except Exception as exc:
+                log.warning("policy stop after cancellation failed: %s", exc)
+
     def upload_sandbox_pack(
         self,
         kind: str,
@@ -1751,24 +1945,25 @@ def _validate_and_encode_pack(
     else:
         manifest_id = ""
 
+    outer_pack_id = pack_id
     if pack_id is not None:
         if manifest_id and manifest_id != pack_id:
             raise ToolFail(
                 "INVALID_ARGUMENT",
                 f"pack_id {pack_id!r} conflicts with {manifest_name} id {manifest_id!r}",
             )
-        if not manifest_id:
+        if not manifest_id and kind != "policy":
             meta = {**meta, "id": pack_id}
             decoded[manifest_name] = json.dumps(meta).encode("utf-8")
         eff_id = pack_id
+        outer_pack_id = pack_id
     elif kind == "policy":
         raw_name = meta.get("name")
         if manifest_id:
             eff_id = manifest_id
         elif isinstance(raw_name, str) and _ARMD_PACK_ID_RE.fullmatch(raw_name):
             eff_id = raw_name
-            meta = {**meta, "id": eff_id}
-            decoded[manifest_name] = json.dumps(meta).encode("utf-8")
+            outer_pack_id = eff_id
         else:
             raise ToolFail(
                 "INVALID_ARGUMENT",
@@ -1792,10 +1987,41 @@ def _validate_and_encode_pack(
             raise ToolFail("INVALID_ARGUMENT", f"missing referenced tool_xml file {tool_key!r}")
     elif kind == "policy":
         model_key = meta.get("model_file", "model.onnx")
-        if not isinstance(model_key, str) or model_key not in decoded:
+        if not isinstance(model_key, str):
             raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
+        model_rel = _validate_rel_path(model_key)
+        if model_rel not in decoded:
+            raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
+        model_bytes = decoded[model_rel]
+        if model_rel.lower().endswith(".rmlp"):
+            try:
+                decode_rmlp_bytes(model_bytes)
+            except RmlpExportError as exc:
+                raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+        elif model_rel.lower().endswith(".mlp.json"):
+            try:
+                mlp_obj = json.loads(model_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ToolFail("INVALID_ARGUMENT", f"invalid {model_rel}: {exc}") from None
+            if not isinstance(mlp_obj, dict):
+                raise ToolFail("INVALID_ARGUMENT", f"{model_rel} must be a JSON object")
+        if "release_gate.json" in decoded:
+            try:
+                gate_data = json.loads(decoded["release_gate.json"].decode("utf-8"))
+                gate = ReleaseGate.from_dict(gate_data)
+                actual_digest = compute_policy_bundle_digest_bytes(
+                    decoded["policy.json"], model_bytes, model_rel
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ReleaseGateError) as exc:
+                raise ToolFail("INVALID_ARGUMENT", f"invalid release_gate.json: {exc}") from None
+            if gate.policy_sha256 != actual_digest:
+                raise ToolFail(
+                    "INVALID_ARGUMENT",
+                    f"release_gate.json policy_sha256 ({gate.policy_sha256}) does not match "
+                    f"policy bundle digest ({actual_digest})",
+                )
 
-    est_wire_bytes = 24 + (len(pack_id) + 12 if pack_id else 0)
+    est_wire_bytes = 24 + (len(outer_pack_id) + 12 if outer_pack_id else 0)
     for rel_path, content_bytes in decoded.items():
         est_wire_bytes += len(rel_path) + 48 + ((len(content_bytes) + 2) // 3) * 4
     if est_wire_bytes > _SANDBOX_MAX_WIRE_BYTES:
@@ -1830,11 +2056,11 @@ def _validate_and_encode_pack(
         for rel_path, content_bytes in sorted(decoded.items())
     }
     wire_payload: dict[str, Any] = {"files": wire_files}
-    if pack_id:
-        wire_payload["id"] = pack_id
+    if outer_pack_id:
+        wire_payload["id"] = outer_pack_id
     if len(json.dumps(wire_payload).encode("utf-8")) > _SANDBOX_MAX_WIRE_BYTES:
         raise ToolFail("INVALID_ARGUMENT", f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit")
-    return wire_files, pack_id
+    return wire_files, outer_pack_id
 
 
 # --------------------------------------------------------------------------- MCP wiring
@@ -1883,6 +2109,25 @@ def build_server(
             except anyio.get_cancelled_exc_class():
                 with anyio.CancelScope(shield=True):
                     await anyio.to_thread.run_sync(ctrl.stop_quiet, limiter=stop_limiter)
+                raise
+
+    async def policy_motion(fn: Callable[..., Any], *args: Any) -> Any:
+        if motion_lock.locked():
+            raise ToolFail("BUSY", "another motion or policy tool call is running")
+        async with motion_lock:
+            cancel_event = threading.Event()
+            try:
+                return await anyio.to_thread.run_sync(
+                    lambda: fn(*args, cancel_event=cancel_event),
+                    abandon_on_cancel=True,
+                )
+            except anyio.get_cancelled_exc_class():
+                cancel_event.set()
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(ctrl.stop_policy_quiet, limiter=stop_limiter)
+                raise
+            except BaseException:
+                cancel_event.set()
                 raise
 
     def tool(description: str, **kw: Any):
@@ -2027,6 +2272,13 @@ def build_server(
     )
     async def sandbox_status() -> dict:
         return await run(ctrl.sandbox_status)
+
+    @tool(
+        "Read armd on-board policy runtime capabilities (backends, inputs, modes) and live policy execution "
+        "status from observation. No lease needed."
+    )
+    async def policy_runtime_status() -> dict:
+        return await run(ctrl.policy_runtime_status)
 
     if not is_read_only:
 
@@ -2296,6 +2548,27 @@ def build_server(
             except BaseException:
                 cancelled.set()
                 raise
+
+        @tool(
+            "Run an uploaded policy on armd in 'shadow' (no actuation) or 'live_sim' (simulator only) mode, "
+            "bounded by max_seconds (<= 300s). Real-arm live modes ('live', 'live_gated') are disabled in MCP."
+        )
+        async def run_onboard_policy(
+            policy_id: str,
+            mode: str = "shadow",
+            max_seconds: Annotated[float, Field(gt=0, le=MAX_ONBOARD_POLICY_SECONDS)] = 10.0,
+            fps: Annotated[float | None, Field(gt=0, le=120.0)] = None,
+        ) -> dict:
+            return await policy_motion(ctrl.run_onboard_policy, policy_id, mode, max_seconds, fps)
+
+        @tool(
+            "Stop an active on-board policy run on armd (/api/v1/action/policy/stop). "
+            "Works while run_onboard_policy is running."
+        )
+        async def stop_onboard_policy() -> dict:
+            return await anyio.to_thread.run_sync(
+                ctrl.stop_onboard_policy, abandon_on_cancel=True, limiter=stop_limiter
+            )
 
     return server
 

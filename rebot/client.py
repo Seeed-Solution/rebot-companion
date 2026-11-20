@@ -217,6 +217,12 @@ def _checked_finite_float(
     return vf
 
 
+def _validate_wait_timeout(timeout_s: Optional[float]) -> Optional[float]:
+    if timeout_s is None:
+        return None
+    return _checked_finite_float(timeout_s, "timeout_s", positive=True)
+
+
 def _checked_float_seq(raw: Any, name: str) -> list[float]:
     if raw is None:
         return []
@@ -407,6 +413,40 @@ class ActionResult:
         return self.action is None or self.action.state == "done"
 
 
+@dataclass
+class PolicyHandle:
+    """Handle for an on-board policy run started via :meth:`ArmSession.start_policy`."""
+
+    action_id: int
+    policy_id: str
+    artifact_digest: str
+    backend: str
+    mode: str
+    max_seconds: Optional[float] = None
+    fps: Optional[float] = None
+    _session: Optional[ArmSession] = field(default=None, repr=False, compare=False)
+    _arm: Any = field(default=None, repr=False, compare=False)
+    _ack: dict = field(default_factory=dict, repr=False, compare=False)
+    _started_at: float = field(default_factory=time.monotonic, repr=False, compare=False)
+    _frames_at_ack: int = field(default=0, repr=False, compare=False)
+
+    def wait(self, timeout_s: Optional[float] = None) -> ActionResult:
+        """Block until this policy run reaches a terminal state."""
+        if self._arm is not None:
+            return self._arm.wait_policy(self, timeout_s=timeout_s)
+        if self._session is None:
+            raise ArmConnectionError("PolicyHandle is not bound to an active session")
+        return self._session.wait_policy(self, timeout_s=timeout_s)
+
+    def stop(self) -> bool:
+        """Request a clean stop of this policy run."""
+        if self._arm is not None:
+            return self._arm.stop_policy(self)
+        if self._session is None:
+            raise ArmConnectionError("PolicyHandle is not bound to an active session")
+        return self._session.stop_policy(self)
+
+
 def _checked_float_vec(raw: Any, expected_len: int) -> list[float] | None:
     if raw is None or not isinstance(raw, (list, tuple)):
         return None
@@ -540,6 +580,7 @@ class ArmStatus:
     gripper_zero: dict | None = None  # capability gripper_zero: {"state", "j7", "offset_rad"}
     tcp: TcpPose | None = None
     gripper: GripperStatus | None = None
+    policy: Optional[dict] = None
 
     @classmethod
     def from_dict(cls, d: dict) -> ArmStatus:
@@ -599,6 +640,7 @@ class ArmStatus:
             gripper_zero=dict(d["gripper_zero"]) if isinstance(d.get("gripper_zero"), dict) else None,
             tcp=tcp,
             gripper=gripper,
+            policy=dict(d["policy"]) if isinstance(d.get("policy"), dict) else None,
         )
 
     @property
@@ -696,6 +738,11 @@ class ObservationSchema:
         except (TypeError, ValueError):
             version = 0
         return version >= TEACH_VERSION and t.get(feature) is True
+
+    def policy_runtime(self) -> Optional[dict]:
+        """Return ``capabilities.policy_runtime`` dict when present, else None."""
+        pr = self.capabilities.get("policy_runtime")
+        return dict(pr) if isinstance(pr, dict) else None
 
     @classmethod
     def from_dict(cls, d: dict) -> ObservationSchema:
@@ -1490,6 +1537,9 @@ class ArmSession:
         self._last_servo: tuple[float, list[float]] | None = None  # (monotonic time, positions)
         self._auth_token: str | None = None  # operator token this socket last adopted (memory only)
         self._auth_seqs = itertools.count(1)
+        self._policy_lock = threading.RLock()
+        self._active_policy_handle: Optional[PolicyHandle] = None
+        self._policy_start_in_flight: bool = False
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -2764,6 +2814,291 @@ class ArmSession:
             record = obs.previous_action
         return ActionResult(record, obs, ack, time.monotonic() - t0)
 
+    # ---- on-board policy runtime (/api/v1/action/policy/*) ------------------
+
+    def start_policy(
+        self,
+        policy_id: str,
+        *,
+        mode: str = "shadow",
+        fps: Optional[float] = None,
+        max_seconds: Optional[float] = None,
+        i_am_at_the_arm: bool = False,
+        release_gate: Optional[dict] = None,
+        load_timeout_s: float = 15.0,
+        tag: Optional[str] = None,
+    ) -> PolicyHandle:
+        """Start an uploaded on-board policy on armd and return a :class:`PolicyHandle`.
+
+        ``mode`` is forwarded literally (never rewritten). If waiting for the ``start``
+        ACK times out or is interrupted before ACK receipt, sends ``/api/v1/action/policy/stop``
+        with a bounded timeout to cancel any pending load; if cancel cannot be confirmed,
+        closes the session to drop the lease and raises :class:`ArmConnectionError`.
+        """
+        if not isinstance(policy_id, str) or not policy_id.strip():
+            raise ValueError("policy_id must be a non-empty string")
+        if not isinstance(mode, str) or not mode.strip():
+            raise ValueError("mode must be a non-empty string")
+        if not isinstance(i_am_at_the_arm, bool):
+            raise ValueError(f"i_am_at_the_arm must be a bool, got {type(i_am_at_the_arm).__name__}")
+        if release_gate is not None and not isinstance(release_gate, dict):
+            raise ValueError(f"release_gate must be a dict or None, got {type(release_gate).__name__}")
+        load_timeout = _checked_finite_float(load_timeout_s, "load_timeout_s", positive=True)
+
+        body: dict[str, Any] = {
+            "policy_id": policy_id,
+            "mode": mode,
+        }
+        if fps is not None:
+            body["fps"] = _checked_finite_float(fps, "fps", positive=True)
+        if max_seconds is not None:
+            body["max_seconds"] = _checked_finite_float(max_seconds, "max_seconds", positive=True)
+        if i_am_at_the_arm:
+            body["i_am_at_the_arm"] = True
+        if release_gate is not None:
+            body["release_gate"] = dict(release_gate)
+        if tag is not None:
+            body["tag"] = str(tag)
+
+        with self._policy_lock:
+            self._check_lease()
+            with self._state:
+                if self._closed_reason is not None:
+                    raise ArmConnectionError(self._closed_reason)
+            self._policy_start_in_flight = True
+            t0 = time.monotonic()
+            try:
+                try:
+                    ack = self.command("/api/v1/action/policy/start", body, timeout=load_timeout)
+                except BaseException as exc:
+                    if isinstance(exc, (ArmCommandRejected, LeaseError)):
+                        raise
+                    cancel_confirmed = False
+                    try:
+                        self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
+                        cancel_confirmed = True
+                    except BaseException as cancel_exc:
+                        _log.warning("policy start cancel failed: %s", cancel_exc)
+                    if cancel_confirmed:
+                        self._active_policy_handle = None
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        raise ArmConnectionError(
+                            f"policy start outcome was unknown ({exc}); cancel stop sent and confirmed"
+                        ) from exc
+                    try:
+                        self.close()
+                    except BaseException:
+                        self._shutdown()
+                    raise ArmConnectionError(
+                        f"policy start outcome was unknown ({exc}); cancel failed and session was closed"
+                    ) from exc
+            finally:
+                self._policy_start_in_flight = False
+
+            action_id = ack.get("action_id")
+            if not isinstance(action_id, int) or isinstance(action_id, bool):
+                try:
+                    self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
+                except BaseException as cancel_exc:
+                    _log.warning("policy start cancel after malformed ACK failed: %s", cancel_exc)
+                    self._active_policy_handle = None
+                    try:
+                        self.close()
+                    except BaseException:
+                        self._shutdown()
+                    raise ArmConnectionError(
+                        "armd returned a malformed /api/v1/action/policy/start ACK (missing valid action_id); "
+                        f"cancellation could not be confirmed ({cancel_exc}) and the session was closed"
+                    ) from cancel_exc
+                self._active_policy_handle = None
+                raise ArmdError("armd accepted /api/v1/action/policy/start but returned no action_id; stop sent")
+
+            with self._state:
+                frames_at_ack = self._frames
+
+            ack_max_seconds = _opt_float(ack.get("max_seconds")) if "max_seconds" in ack else body.get("max_seconds")
+            ack_fps = _opt_float(ack.get("fps")) if "fps" in ack else body.get("fps")
+            handle = PolicyHandle(
+                action_id=action_id,
+                policy_id=str(ack.get("policy_id") or policy_id),
+                artifact_digest=str(ack.get("artifact_digest") or ""),
+                backend=str(ack.get("backend") or ""),
+                mode=str(ack.get("mode") or mode),
+                max_seconds=ack_max_seconds,
+                fps=ack_fps,
+                _session=self,
+                _ack=dict(ack),
+                _started_at=t0,
+                _frames_at_ack=frames_at_ack,
+            )
+            self._active_policy_handle = handle
+            return handle
+
+    def stop_policy(self, handle: Optional[PolicyHandle] = None, *, timeout_s: float = 4.0) -> bool:
+        """Stop the active on-board policy via ``/api/v1/action/policy/stop``.
+
+        When ``handle`` is given and a newer policy run is active, returns ``False`` without
+        stopping the newer run.
+        """
+        stop_timeout = _checked_finite_float(timeout_s, "timeout_s", positive=True)
+        with self._policy_lock:
+            if handle is not None:
+                if handle._session is not None and handle._session is not self:
+                    return False
+                if (
+                    self._active_policy_handle is not None
+                    and handle.action_id != self._active_policy_handle.action_id
+                ):
+                    return False
+            ack = self.command("/api/v1/action/policy/stop", {}, timeout=stop_timeout)
+            stopped = bool(ack.get("stopped", False))
+            if stopped and (
+                handle is None
+                or self._active_policy_handle is None
+                or handle.action_id == self._active_policy_handle.action_id
+            ):
+                self._active_policy_handle = None
+            return stopped
+
+    def wait_policy(self, handle: PolicyHandle, *, timeout_s: Optional[float] = None) -> ActionResult:
+        """Wait for a policy run identified by ``handle.action_id`` to reach a terminal state."""
+        if not isinstance(handle, PolicyHandle):
+            raise TypeError(f"handle must be a PolicyHandle, got {type(handle).__name__}")
+        if getattr(handle, "_session", None) is not self:
+            raise ValueError("PolicyHandle belongs to a different ArmSession")
+        validated_timeout = _validate_wait_timeout(timeout_s)
+        if validated_timeout is not None:
+            budget = validated_timeout
+        elif handle.max_seconds is not None:
+            budget = float(handle.max_seconds) + 10.0
+        else:
+            budget = ACTION_MAX_TIMEOUT_S
+
+        action_id = handle.action_id
+        t0 = handle._started_at
+        deadline = time.monotonic() + budget
+        terminal_obs: Optional[ArmStatus] = None
+        terminal_record: Optional[ActionStatus] = None
+        timed_out = False
+        lease_lost_info: Optional[dict] = None
+        last_obs: Optional[ArmStatus] = None
+
+        def _check_obs(o: ArmStatus, frames: int) -> Optional[tuple[ActionStatus, ArmStatus]]:
+            a = o.action
+            prev = o.previous_action
+            if a is not None and a.id > action_id and prev is not None and prev.id == action_id and prev.terminal:
+                a = prev
+            if a is not None and a.id == action_id and a.terminal:
+                if a.state != "done":
+                    raise ActionFailed(a.code or a.state.upper(), a.message or "", a, o)
+                return a, o
+            if a is not None and a.id > action_id:
+                raise ActionFailed("SUPERSEDED", f"replaced by {a.kind} action {a.id}", None, o)
+            if o.is_stopped and (frames > handle._frames_at_ack or (a is not None and a.id == action_id)):
+                code = "ESTOP_ACTIVE" if o.e_stopped else (o.fault_code or "FAULT")
+                raise ActionFailed(code, o.fault_reason or "", a if a is not None and a.id == action_id else None, o)
+            return None
+
+        try:
+            with self._state:
+                while True:
+                    obs = self._obs
+                    last_obs = obs
+                    if obs is not None:
+                        matched = _check_obs(obs, self._frames)
+                        if matched is not None:
+                            terminal_record, terminal_obs = matched
+                            break
+                    if self._closed_reason:
+                        raise ArmConnectionError(self._closed_reason)
+                    if self._lease_lost is not None:
+                        lease_lost_info = dict(self._lease_lost)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    self._state.wait(min(remaining, 0.1))
+        except BaseException:
+            with self._policy_lock:
+                if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                    self._active_policy_handle = None
+            raise
+
+        if lease_lost_info is not None:
+            with self._policy_lock:
+                if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                    self._active_policy_handle = None
+            msg = str(lease_lost_info.get("message") or lease_lost_info.get("reason") or "control lease lost")
+            raise ActionFailed("LEASE_LOST", msg, None, last_obs)
+
+        if timed_out:
+            try:
+                self.stop_policy(handle, timeout_s=2.0)
+            except BaseException as exc:
+                _log.warning("policy stop on wait timeout failed: %s", exc)
+                with self._policy_lock:
+                    if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                        self._active_policy_handle = None
+                try:
+                    self.close()
+                except BaseException:
+                    self._shutdown()
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                raise ArmConnectionError(
+                    f"Timed out after {budget:.1f}s waiting for policy action {action_id} to finish; "
+                    f"stop could not be confirmed ({exc}) and the session was closed"
+                ) from exc
+            with self._policy_lock:
+                if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                    self._active_policy_handle = None
+            rec = (
+                last_obs.action
+                if last_obs is not None and last_obs.action is not None and last_obs.action.id == action_id
+                else None
+            )
+            raise ActionFailed(
+                "POLICY_WAIT_TIMEOUT",
+                f"Timed out after {budget:.1f}s waiting for policy action {action_id} to finish",
+                rec,
+                last_obs,
+            )
+
+        with self._policy_lock:
+            if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                self._active_policy_handle = None
+        assert terminal_obs is not None
+        return ActionResult(terminal_record, terminal_obs, dict(handle._ack), time.monotonic() - t0)
+
+    def run_policy(
+        self,
+        policy_id: str,
+        *,
+        mode: str = "shadow",
+        fps: Optional[float] = None,
+        max_seconds: Optional[float] = None,
+        i_am_at_the_arm: bool = False,
+        release_gate: Optional[dict] = None,
+        load_timeout_s: float = 15.0,
+        timeout_s: Optional[float] = None,
+        tag: Optional[str] = None,
+    ) -> ActionResult:
+        """Start an on-board policy and block until it reaches a terminal state."""
+        _validate_wait_timeout(timeout_s)
+        handle = self.start_policy(
+            policy_id,
+            mode=mode,
+            fps=fps,
+            max_seconds=max_seconds,
+            i_am_at_the_arm=i_am_at_the_arm,
+            release_gate=release_gate,
+            load_timeout_s=load_timeout_s,
+            tag=tag,
+        )
+        return self.wait_policy(handle, timeout_s=timeout_s)
+
     def servo(self, positions: Sequence[float]) -> None:
         """Send one streaming servo frame (no reply on success).
 
@@ -2948,6 +3283,7 @@ __all__ = [
     "GripperStatus",
     "ActionStatus",
     "ActionResult",
+    "PolicyHandle",
     "ActionFailed",
     "ObservationSchema",
     "JointLimit",

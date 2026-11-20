@@ -14,6 +14,7 @@ from .client import (
     GripperStatus,
     JointLimit,
     ObservationSchema,
+    PolicyHandle,
     SafeExitOutcome,
     TcpPose,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "GripperStatus",
     "ActionStatus",
     "ActionResult",
+    "PolicyHandle",
     "ObservationSchema",
     "JointLimit",
     "SafeExitOutcome",

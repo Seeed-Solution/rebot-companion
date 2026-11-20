@@ -113,14 +113,12 @@ class SimSceneClient:
 DEFAULT_ARMD_HTTP_URL = "http://127.0.0.1:8765"
 
 
-def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
-    """Encode all files under `pack_dir` for JSON upload to /api/v1/sandbox/*."""
-    import base64
-
+def _collect_pack_raw_bytes(pack_dir: str | Path) -> dict[str, bytes]:
+    """Read all eligible files under `pack_dir` once as raw bytes (rejecting escaping symlinks)."""
     root = Path(pack_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Pack directory does not exist: {root}")
-    out: dict[str, str] = {}
+    out: dict[str, bytes] = {}
     for p in sorted(root.rglob("*")):
         if p.is_symlink():
             try:
@@ -133,11 +131,20 @@ def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
             p.resolve().relative_to(root)
         except ValueError:
             raise ValueError(f"Symlink {p} resolves outside pack directory {root}") from None
-        rel = p.relative_to(root).as_posix()
-        if any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(root).parts):
+        rel_path = p.relative_to(root)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_path.parts):
             continue
-        raw = p.read_bytes()
-        if p.suffix.lower() in {".json", ".xml", ".txt", ".md"}:
+        out[rel_path.as_posix()] = p.read_bytes()
+    return out
+
+
+def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
+    """Encode all files under `pack_dir` for JSON upload to /api/v1/sandbox/*."""
+    import base64
+
+    out: dict[str, str] = {}
+    for rel, raw in _collect_pack_raw_bytes(pack_dir).items():
+        if Path(rel).suffix.lower() in {".json", ".xml", ".txt", ".md"}:
             try:
                 out[rel] = raw.decode("utf-8")
                 continue
@@ -145,6 +152,56 @@ def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
                 pass
         out[rel] = "base64:" + base64.b64encode(raw).decode("ascii")
     return out
+
+
+def _validate_policy_artifact_bytes(
+    policy_dir: Path,
+    model_rel_posix: str,
+    model_bytes: bytes,
+    *,
+    check_onnx_runtime: bool = True,
+) -> None:
+    """Validate a policy model artifact dispatched by file extension."""
+    from ..onnx_policy import validate_policy_dir
+    from ..rmlp_export import decode_rmlp_bytes
+
+    low = model_rel_posix.lower()
+    if low.endswith(".rmlp"):
+        validate_policy_dir(policy_dir, check_runtime=False)
+        decode_rmlp_bytes(model_bytes)
+        return
+    if low.endswith(".mlp.json"):
+        validate_policy_dir(policy_dir, check_runtime=False)
+        try:
+            parsed = json.loads(model_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON in {model_rel_posix}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{model_rel_posix} must contain a JSON object")
+        return
+    validate_policy_dir(policy_dir, check_runtime=check_onnx_runtime)
+
+
+def _verify_release_gate_bytes(
+    gate_bytes: bytes,
+    policy_json_bytes: bytes,
+    model_bytes: bytes,
+    model_rel_posix: str,
+) -> None:
+    """Parse ``rebot-release-gate/v1`` bytes and verify its policy digest matches verbatim."""
+    from ..release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
+
+    try:
+        gate_data = json.loads(gate_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReleaseGateError(f"Invalid JSON in release gate: {exc}") from exc
+    gate = ReleaseGate.from_dict(gate_data)
+    actual_digest = compute_policy_bundle_digest_bytes(policy_json_bytes, model_bytes, model_rel_posix)
+    if gate.policy_sha256 != actual_digest:
+        raise ReleaseGateError(
+            f"Release gate policy_sha256 ({gate.policy_sha256}) does not match "
+            f"policy bundle digest ({actual_digest})"
+        )
 
 
 class ArmdSandboxClient:
@@ -207,12 +264,112 @@ class ArmdSandboxClient:
             payload["id"] = pack_id
         return self._request("POST", "/api/v1/sandbox/tools", payload)
 
-    def upload_policy(self, policy_dir: str | Path, *, pack_id: str | None = None) -> dict[str, Any]:
-        from ..onnx_policy import validate_policy_dir
+    def upload_policy(
+        self,
+        policy_dir: str | Path,
+        *,
+        pack_id: str | None = None,
+        export_rmlp: bool = False,
+        verify_ort: bool = True,
+        release_gate_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        import base64
+        import tempfile
+
+        from ..onnx_policy import OnnxPolicyManifest, validate_policy_dir
+        from ..release_gate import compute_policy_bundle_digest_bytes
+        from ..rmlp_export import (
+            _is_ort_available,
+            decode_rmlp_bytes,
+            encode_rmlp_bytes,
+            extract_mlp_from_onnx_bytes,
+            verify_onnx_rmlp_equivalence,
+        )
 
         root = Path(policy_dir).expanduser().resolve()
-        manifest = validate_policy_dir(root)
-        payload: dict[str, Any] = {"id": pack_id or manifest.name, "files": _collect_pack_files(root)}
+        raw_files = _collect_pack_raw_bytes(root)
+        if "policy.json" not in raw_files:
+            raise FileNotFoundError(f"Policy manifest not found: {root / 'policy.json'}")
+        policy_json_bytes = raw_files["policy.json"]
+        try:
+            raw_manifest = json.loads(policy_json_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON in {root / 'policy.json'}: {exc}") from exc
+        if not isinstance(raw_manifest, dict):
+            raise ValueError(f"{root / 'policy.json'} must contain a JSON object")
+
+        manifest = OnnxPolicyManifest.from_dict(raw_manifest)
+        raw_manifest_id = raw_manifest.get("id")
+        if raw_manifest_id is not None and not isinstance(raw_manifest_id, str):
+            raise ValueError(f"policy.json id must be a string, got {type(raw_manifest_id).__name__}")
+        manifest_id = raw_manifest_id.strip() if isinstance(raw_manifest_id, str) else ""
+        if pack_id is not None and manifest_id and pack_id != manifest_id:
+            raise ValueError(f"pack_id {pack_id!r} conflicts with policy.json id {manifest_id!r}")
+        effective_id = pack_id or manifest_id or manifest.name
+
+        model_path = (root / manifest.model_file).resolve()
+        try:
+            model_rel_posix = model_path.relative_to(root).as_posix()
+        except ValueError:
+            raise ValueError(f"model_file {manifest.model_file!r} resolves outside policy dir {root}") from None
+        if model_rel_posix not in raw_files:
+            raise FileNotFoundError(f"Model file declared in manifest not found: {model_path}")
+        model_bytes = raw_files[model_rel_posix]
+        if not model_bytes:
+            raise ValueError(f"Model file is empty: {model_path}")
+
+        gate_bytes: bytes | None = None
+        if release_gate_path is not None:
+            gate_file = Path(release_gate_path).expanduser().resolve()
+            if not gate_file.is_file():
+                raise FileNotFoundError(f"Release gate file does not exist: {gate_file}")
+            gate_bytes = gate_file.read_bytes()
+        elif "release_gate.json" in raw_files:
+            gate_bytes = raw_files["release_gate.json"]
+
+        if export_rmlp:
+            if not model_rel_posix.lower().endswith(".onnx"):
+                raise ValueError(
+                    f"export_rmlp=True requires an ONNX model_file, got {model_rel_posix!r}"
+                )
+            validate_policy_dir(root, check_runtime=True)
+            artifact = extract_mlp_from_onnx_bytes(model_bytes)
+            rmlp_bytes = encode_rmlp_bytes(artifact)
+            decode_rmlp_bytes(rmlp_bytes)
+            if verify_ort and _is_ort_available():
+                verify_onnx_rmlp_equivalence(model_bytes, rmlp_bytes)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                staged_dir = Path(tmpdir)
+                staged_manifest = dict(raw_manifest)
+                staged_manifest["model_file"] = "model.rmlp"
+                staged_policy_bytes = (
+                    json.dumps(staged_manifest, indent=2, ensure_ascii=False) + "\n"
+                ).encode("utf-8")
+                (staged_dir / "policy.json").write_bytes(staged_policy_bytes)
+                (staged_dir / "model.rmlp").write_bytes(rmlp_bytes)
+
+                compute_policy_bundle_digest_bytes(staged_policy_bytes, rmlp_bytes, "model.rmlp")
+                upload_files: dict[str, bytes] = {
+                    "policy.json": staged_policy_bytes,
+                    "model.rmlp": rmlp_bytes,
+                }
+                if gate_bytes is not None:
+                    _verify_release_gate_bytes(gate_bytes, staged_policy_bytes, rmlp_bytes, "model.rmlp")
+                    (staged_dir / "release_gate.json").write_bytes(gate_bytes)
+                    upload_files["release_gate.json"] = gate_bytes
+        else:
+            _validate_policy_artifact_bytes(root, model_rel_posix, model_bytes, check_onnx_runtime=True)
+            upload_files = dict(raw_files)
+            if gate_bytes is not None:
+                _verify_release_gate_bytes(gate_bytes, policy_json_bytes, model_bytes, model_rel_posix)
+                upload_files["release_gate.json"] = gate_bytes
+
+        encoded_files = {
+            rel: {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
+            for rel, content in sorted(upload_files.items())
+        }
+        payload: dict[str, Any] = {"id": effective_id, "files": encoded_files}
         return self._request("POST", "/api/v1/sandbox/policies", payload)
 
     def activate(

@@ -31,7 +31,16 @@ from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple, Uni
 from ._auth import pin_from_env
 from ._http import host_url
 from ._log import _log
-from .client import ACTION_MAX_TIMEOUT_S, ActionResult, ArmdClient, ArmSession, ArmStatus, ObservationSchema
+from .client import (
+    ACTION_MAX_TIMEOUT_S,
+    ActionResult,
+    ArmdClient,
+    ArmSession,
+    ArmStatus,
+    ObservationSchema,
+    PolicyHandle,
+    _checked_finite_float,
+)
 from .detection import PIPELINES, Detection, DetectionClient, parse_detections
 from .errors import (
     ActionFailed,
@@ -62,9 +71,51 @@ _HINTS = {
     "POLICY_REVISION_MISMATCH": "had a stale config revision; re-read the current configuration and retry",
     "PERSIST_FAILED": "could not be saved to disk on armd; check device storage",
     "SAFETY_PROFILE_INCOMPLETE": "cannot run because the safety profile is incomplete",
+    "OPERATOR_CONFIRMATION_REQUIRED": (
+        "requires explicit operator confirmation (i_am_at_the_arm=True) for live hardware execution"
+    ),
+    "RELEASE_GATE_REQUIRED": "requires a valid release_gate artifact for live policy execution",
+    "RELEASE_GATE_INVALID": (
+        "had an invalid or mismatched release_gate artifact; "
+        "regenerate and verify it against the current policy and calibration"
+    ),
+    "POLICY_SIM_ONLY": "cannot run on live hardware because this policy is restricted to simulation",
+    "FEEDBACK_UNCONFIRMED": "cannot run because actuator feedback is missing or unconfirmed",
+    "VISION_STALE": "stopped because the camera frame is stale; check that the camera/detector stream is active",
+    "VISION_GENERATION_CHANGED": "stopped because the camera stream generation changed (restarted or switched)",
+    "VISION_GENERATION_MISSING": "stopped because the vision observation is missing a stream generation",
+    "VISION_TIMESTAMP_MISSING": "stopped because the vision observation is missing a timestamp",
+    "VISION_SYNC_SKEW": "stopped because camera and joint state timestamps are out of sync",
+    "VISION_UNAVAILABLE": "cannot run because the required vision stream is unavailable",
+    "TARGET_LOST": "stopped because the tracked target was lost",
+    "JUMP_LIMIT": "stopped because the policy output exceeded the joint jump safety limit",
+    "STEP_LIMIT": "stopped because the policy output exceeded the per-step joint delta limit",
+    "UNSUPPORTED_BACKEND": "requires a policy backend that this armd build does not support",
+    "INVALID_POLICY": "failed validation because the policy package or configuration is invalid",
+    "POLICY_LOAD_FAILED": "failed to load the policy artifact on armd",
 }
 
 SENSITIVITIES = ("low", "medium", "high")
+
+
+def _call_with_hints(fn: Callable[[], Any], what: str) -> Any:
+    try:
+        return fn()
+    except ArmCommandRejected as exc:
+        hint = _HINTS.get(exc.code)
+        if hint:
+            msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
+            raw = dict(exc.raw, message=msg)
+            raise type(exc)(raw) from None
+        raise
+    except ActionFailed as exc:
+        if exc.code == "COLLISION":
+            raise ActionFailed("COLLISION", _collision_message(exc), exc.status, exc.obs) from None
+        hint = _HINTS.get(exc.code)
+        if hint:
+            msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
+            raise ActionFailed(exc.code, msg, exc.status, exc.obs) from None
+        raise
 
 
 def _tag_kw(tag: Optional[str]) -> dict:
@@ -393,18 +444,7 @@ class Arm:
     def _motion(self, fn: Callable[[], ActionResult], what: str, timeout: Optional[float] = None) -> ActionResult:
         def go() -> ActionResult:
             self._ready()
-            try:
-                return fn()
-            except ArmCommandRejected as exc:
-                hint = _HINTS.get(exc.code)
-                if hint:
-                    raw = dict(exc.raw, message=f"{what} {hint} ({exc.message})")
-                    raise type(exc)(raw) from None
-                raise
-            except ActionFailed as exc:
-                if exc.code == "COLLISION":
-                    raise ActionFailed("COLLISION", _collision_message(exc), exc.status, exc.obs) from None
-                raise
+            return _call_with_hints(fn, what)
 
         return self._run(go, ACTION_MAX_TIMEOUT_S if timeout is None else timeout)
 
@@ -999,6 +1039,143 @@ class Arm:
         limits), ``timing``, ``hardware`` (``physical_estop``, ``notes``), ``device``.
         """
         return self._run(self.client.get_safety_describe)
+
+    # ---- on-board policy runtime ---------------------------------------------
+
+    def policy_runtime_capabilities(self) -> Optional[dict]:
+        """Return ``capabilities.policy_runtime`` from armd's schema, or None."""
+        schema = getattr(self, "schema", None) or getattr(self, "_schema", None)
+        if schema is None and hasattr(self, "session"):
+            schema = getattr(self.session, "_schema", None)
+        if schema is None:
+            return None
+        return schema.policy_runtime()
+
+    def _require_policy_runtime(self, mode: str) -> dict:
+        pr = self.policy_runtime_capabilities()
+        if not isinstance(pr, dict) or pr.get("enabled") is not True:
+            raise UnsupportedError("armd does not have policy-runtime enabled")
+        modes = pr.get("modes")
+        if isinstance(modes, (list, tuple)) and mode in ("shadow", "live_sim") and mode not in modes:
+            raise UnsupportedError(f"armd policy-runtime does not support mode {mode!r}")
+        return pr
+
+    def start_policy(
+        self,
+        policy_id: str,
+        *,
+        mode: str = "shadow",
+        fps: Optional[float] = None,
+        max_seconds: Optional[float] = None,
+        i_am_at_the_arm: bool = False,
+        release_gate: Optional[dict] = None,
+        load_timeout_s: float = 15.0,
+        tag: Optional[str] = None,
+    ) -> PolicyHandle:
+        """Start an uploaded on-board policy on armd and return a :class:`PolicyHandle`.
+
+        ``shadow`` mode does not enable torque or move the arm.
+        """
+        self._require_policy_runtime(mode)
+        load_budget = _checked_finite_float(load_timeout_s, "load_timeout_s", positive=True)
+        handle = self._run(
+            lambda: _call_with_hints(
+                lambda: self.session.start_policy(
+                    policy_id,
+                    mode=mode,
+                    fps=fps,
+                    max_seconds=max_seconds,
+                    i_am_at_the_arm=i_am_at_the_arm,
+                    release_gate=release_gate,
+                    load_timeout_s=load_budget,
+                    tag=tag,
+                ),
+                f"policy '{policy_id}'",
+            ),
+            budget=load_budget,
+        )
+        handle._arm = self
+        return handle
+
+    def wait_policy(
+        self,
+        handle: PolicyHandle,
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> ActionResult:
+        """Wait for a started on-board policy run to reach a terminal state."""
+        if timeout_s is not None:
+            wait_budget = _checked_finite_float(timeout_s, "timeout_s", positive=True)
+        elif handle.max_seconds is not None:
+            wait_budget = float(handle.max_seconds) + 10.0
+        else:
+            wait_budget = ACTION_MAX_TIMEOUT_S
+        return self._run(
+            lambda: _call_with_hints(
+                lambda: self.session.wait_policy(handle, timeout_s=timeout_s),
+                f"policy '{handle.policy_id}'",
+            ),
+            budget=wait_budget,
+        )
+
+    def stop_policy(
+        self,
+        handle: Optional[PolicyHandle] = None,
+        *,
+        timeout_s: float = 4.0,
+    ) -> bool:
+        """Stop the active on-board policy run without auto-enabling torque."""
+        stop_budget = _checked_finite_float(timeout_s, "timeout_s", positive=True)
+        return self._run(
+            lambda: _call_with_hints(
+                lambda: self.session.stop_policy(handle, timeout_s=stop_budget),
+                "stop policy",
+            ),
+            budget=stop_budget,
+        )
+
+    def run_policy(
+        self,
+        policy_id: str,
+        *,
+        mode: str = "shadow",
+        fps: Optional[float] = None,
+        max_seconds: Optional[float] = None,
+        i_am_at_the_arm: bool = False,
+        release_gate: Optional[dict] = None,
+        load_timeout_s: float = 15.0,
+        timeout_s: Optional[float] = None,
+        tag: Optional[str] = None,
+    ) -> ActionResult:
+        """Start an on-board policy and block until it finishes.
+
+        ``shadow`` mode does not enable torque or move the arm.
+        """
+        self._require_policy_runtime(mode)
+        load_budget = _checked_finite_float(load_timeout_s, "load_timeout_s", positive=True)
+        if timeout_s is not None:
+            wait_budget = _checked_finite_float(timeout_s, "timeout_s", positive=True)
+        elif max_seconds is not None:
+            wait_budget = _checked_finite_float(max_seconds, "max_seconds", positive=True) + 10.0
+        else:
+            wait_budget = ACTION_MAX_TIMEOUT_S
+        return self._run(
+            lambda: _call_with_hints(
+                lambda: self.session.run_policy(
+                    policy_id,
+                    mode=mode,
+                    fps=fps,
+                    max_seconds=max_seconds,
+                    i_am_at_the_arm=i_am_at_the_arm,
+                    release_gate=release_gate,
+                    load_timeout_s=load_budget,
+                    timeout_s=timeout_s,
+                    tag=tag,
+                ),
+                f"policy '{policy_id}'",
+            ),
+            budget=load_budget + wait_budget,
+        )
 
     # ---- collision guard (capability collision_guard) ------------------------
 

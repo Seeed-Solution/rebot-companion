@@ -54,6 +54,9 @@ TOOLS = {
     "list_sequences",
     "run_sequence",
     "list_episodes",
+    "policy_runtime_status",
+    "run_onboard_policy",
+    "stop_onboard_policy",
 }
 
 
@@ -1572,6 +1575,7 @@ READ_ONLY_TOOLS = {
     "sandbox_status",
     "list_sequences",
     "list_episodes",
+    "policy_runtime_status",
     "e_stop",
 }
 
