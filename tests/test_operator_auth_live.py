@@ -10,7 +10,8 @@ follower and an operator PIN, and ``REBOT_LIVE_OPAUTH_PIN`` holds that PIN, e.g.
     REBOT_LIVE_OPAUTH_ARMD=127.0.0.1:18941 REBOT_LIVE_OPAUTH_PIN=123456 \\
         uv run pytest -q tests/test_operator_auth_live.py
 
-Never point it at a real arm: it enables torque and stores (then deletes) a pose. The detector URL should
+Never point it at a real arm: it enables torque, stores (then deletes) a pose and rewrites the keep-out boxes
+and collision guard sensitivity with their current values. The detector URL should
 point nowhere so the trigger answers 502 once the operator check has passed.
 """
 
@@ -57,31 +58,41 @@ def test_operator_only_calls_without_pin():
         assert "/api/v1/poses/save" in ei.value.message
 
 
-def _save_pose(arm: Arm) -> None:
-    # armd with operator auth also requires ``expected_revision`` on pose writes (Arm.save_pose does not
-    # send it yet), so this sends the WS command directly with the current revision.
-    rev = arm.client.request("GET", "/api/v1/poses").json()["revision"]
-    arm.session.command("/api/v1/poses/save", {"name": POSE, "expected_revision": rev})
-
-
-def _delete_pose(arm: Arm) -> None:
-    rev = arm.client.request("GET", "/api/v1/poses").json()["revision"]
-    arm.session.command("/api/v1/poses/delete", {"name": POSE, "expected_revision": rev})
-
-
 def test_operator_only_calls_with_pin():
     with Arm(LIVE, park_on_exit=False, operator_pin=PIN) as arm:
-        _save_pose(arm)  # WS: command_reject OPERATOR_REQUIRED -> unlock -> auth -> retry
+        # WS: command_reject OPERATOR_REQUIRED -> unlock -> auth -> retry, with expected_revision from GET
+        arm.save_pose(POSE)
         assert POSE in {p["name"] for p in arm.poses()}
         st = arm.auth_status()
         assert st["role"] == "operator" and st["expires_in_s"] > 0
         # REST trigger passes armd's operator check; the detector itself is unreachable (502)
         with pytest.raises(DetectorUnavailable):
             arm.detect()
-        _delete_pose(arm)
+        arm.delete_pose(POSE)
         arm.lock()
         assert arm.auth_status()["role"] == "program"
         # the PIN is still known: the next operator-only call unlocks again
-        _save_pose(arm)
-        _delete_pose(arm)
+        arm.save_pose(POSE)
+        arm.save_pose(POSE)  # overwrite: the revision moved, read again
+        arm.delete_pose(POSE)
         assert POSE not in {p["name"] for p in arm.poses()}
+
+
+def test_config_writes_with_pin():
+    with Arm(LIVE, park_on_exit=False, operator_pin=PIN) as arm:
+        before = arm.session.client.request("GET", "/api/v1/workspace/keepout").json()
+        arm.session.set_keepout(list(b for b in before.get("boxes", []) if b.get("source") == "runtime"))
+        if arm.schema.has("collision_guard"):  # the mock follower reports no collision guard
+            cfg = arm.collision_guard()
+            arm.set_collision_guard(sensitivity=cfg.get("sensitivity", "medium"))  # same value: no change
+        after = arm.session.client.request("GET", "/api/v1/workspace/keepout").json()
+        assert after["revision"] >= before["revision"]
+
+
+def test_stale_expected_revision_is_refused():
+    with Arm(LIVE, park_on_exit=False, operator_pin=PIN) as arm:
+        rev = arm.client.request("GET", "/api/v1/poses").json()["revision"]
+        with pytest.raises(ArmCommandRejected) as ei:
+            body = {"name": POSE, "expected_revision": rev + 100}
+            arm.session.config_write("/api/v1/poses/save", body, "/api/v1/poses")
+        assert ei.value.code == "POLICY_REVISION_MISMATCH"
