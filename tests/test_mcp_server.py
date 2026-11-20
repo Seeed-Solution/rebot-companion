@@ -51,6 +51,9 @@ TOOLS = {
     "sandbox_status",
     "upload_sandbox_pack",
     "activate_sandbox",
+    "policy_runtime_status",
+    "run_onboard_policy",
+    "stop_onboard_policy",
 }
 
 
@@ -1515,6 +1518,7 @@ READ_ONLY_TOOLS = {
     "collision_guard_status",
     "sandbox_catalog",
     "sandbox_status",
+    "policy_runtime_status",
     "e_stop",
 }
 

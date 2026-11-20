@@ -1225,7 +1225,7 @@ class FakeArmd:
             }[kind]
             if pid in reserved:
                 return Response(400, json={"error": f"Cannot overwrite reserved builtin {kind[:-1]} '{pid}'"})
-            disk_id = str(meta.get("id") or (meta.get("name") if kind == "policies" else "") or pid).strip()
+            disk_id = pid
             entry = {
                 **meta,
                 "id": disk_id,

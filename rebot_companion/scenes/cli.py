@@ -146,12 +146,42 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         args.kind == "auto" and ((p.is_dir() and (p / "policy.json").is_file()) or p.name == "policy.json")
     ):
         from ..onnx_policy import validate_policy_dir
+        from .client import _validate_policy_artifact_bytes
 
-        manifest = validate_policy_dir(p.parent if p.is_file() else p)
+        pol_dir = p.parent if p.is_file() else p
+        manifest = validate_policy_dir(pol_dir, check_runtime=False)
+        model_path = (pol_dir / manifest.model_file).resolve()
+        model_rel = model_path.relative_to(pol_dir).as_posix()
+        _validate_policy_artifact_bytes(pol_dir, model_rel, model_path.read_bytes(), check_onnx_runtime=True)
         print(f"OK [policy] {manifest.name}")
         return 0
     kind, pack = _load_pack(args.path, kind=args.kind)
     print(f"OK [{kind}] {pack.id if hasattr(pack, 'id') else pack['id']}")
+    return 0
+
+
+def _cmd_export_rmlp(args: argparse.Namespace) -> int:
+    from ..rmlp_export import export_rmlp_for_policy_dir
+
+    verify_ort = not args.no_verify_ort
+    res = export_rmlp_for_policy_dir(args.policy_dir, out_name=args.out, verify_ort=verify_ort)
+    max_abs_diff = res.get("max_abs_diff")
+    ort_verified = max_abs_diff is not None
+    if ort_verified:
+        ort_msg = f"verified (max_abs_diff={max_abs_diff:.6g})"
+    elif args.no_verify_ort:
+        ort_msg = "skipped (--no-verify-ort)"
+    else:
+        ort_msg = "skipped (onnxruntime not installed)"
+
+    payload = {**res, "ort_verified": ort_verified, "ort_verification": ort_msg}
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Exported RMLP: {res['rmlp_file']} ({res['num_layers']} layers, {res['input_dim']} -> {res['output_dim']})")
+    print(f"  rmlp_sha256:        {res['rmlp_sha256']}")
+    print(f"  source_onnx_sha256: {res['source_onnx_sha256']}")
+    print(f"  ort_verified:       {ort_verified} ({ort_msg})")
     return 0
 
 
@@ -173,11 +203,20 @@ def _cmd_upload(args: argparse.Namespace) -> int:
             raise ValueError(f"Could not detect scene.json, tool.json, or policy.json in {p}")
     client = ArmdSandboxClient(base_url=args.armd_url)
     if kind == "policy":
-        res = client.upload_policy(p, pack_id=args.id)
-    elif kind == "tool":
-        res = client.upload_tool(p, pack_id=args.id)
+        res = client.upload_policy(
+            p,
+            pack_id=args.id,
+            export_rmlp=args.export_rmlp,
+            verify_ort=not args.no_verify_ort,
+            release_gate_path=args.release_gate,
+        )
     else:
-        res = client.upload_scene(p, pack_id=args.id)
+        if args.export_rmlp or args.release_gate is not None:
+            raise ValueError("--export-rmlp and --release-gate are only supported for policy packs")
+        if kind == "tool":
+            res = client.upload_tool(p, pack_id=args.id)
+        else:
+            res = client.upload_scene(p, pack_id=args.id)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
 
@@ -355,12 +394,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--kind", choices=("auto", "scene", "tool", "policy"), default="auto")
     p_val.set_defaults(func=_cmd_validate)
 
-    p_up = sub.add_parser("upload", help="Upload a validated scene, tool, or ONNX policy pack to armd sandbox")
+    p_up = sub.add_parser("upload", help="Upload a validated scene, tool, or ONNX/RMLP policy pack to armd sandbox")
     p_up.add_argument("path", help="Path to local scene, tool, or policy directory")
     p_up.add_argument("--kind", choices=("auto", "scene", "tool", "policy"), default="auto")
     p_up.add_argument("--id", default=None, help="Override uploaded pack identifier")
+    p_up.add_argument("--export-rmlp", action="store_true", help="Stage ONNX->RMLP conversion before uploading policy")
+    p_up.add_argument(
+        "--no-verify-ort",
+        action="store_true",
+        help="Skip onnxruntime numerical equivalence verification during --export-rmlp",
+    )
+    p_up.add_argument(
+        "--release-gate",
+        default=None,
+        help="Path to rebot-release-gate/v1 JSON to verify against final policy digest and upload",
+    )
     p_up.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
     p_up.set_defaults(func=_cmd_upload)
+
+    p_rmlp = sub.add_parser("export-rmlp", help="Convert an ONNX MLP policy directory to RMLP\\x01 binary format")
+    p_rmlp.add_argument("policy_dir", help="Path to local policy directory containing policy.json")
+    p_rmlp.add_argument("--out", default="model.rmlp", help="Relative output filename inside policy_dir")
+    p_rmlp.add_argument(
+        "--no-verify-ort",
+        action="store_true",
+        help="Skip onnxruntime numerical equivalence check",
+    )
+    p_rmlp.add_argument("--json", action="store_true", help="Output JSON")
+    p_rmlp.set_defaults(func=_cmd_export_rmlp)
 
     p_act = sub.add_parser("activate", help="Switch active sandbox mode/scene/tool/policy on armd")
     p_act.add_argument("--mode", choices=("none", "wasm", "sim"), required=True, help="Target sandbox runtime mode")
@@ -443,7 +504,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prof.set_defaults(func=_cmd_apply_profile)
 
-    p_serve = sub.add_parser("playground-serve", help="Run static asset and same-origin armd reverse proxy for reBot Cyclops")
+    p_serve = sub.add_parser(
+        "playground-serve",
+        help="Run static asset and same-origin armd reverse proxy for reBot Cyclops",
+    )
     p_serve.add_argument("--static-dir", required=True, help="Static build directory")
     p_serve.add_argument("--armd-url", default="http://127.0.0.1:8765", help="Upstream armd URL")
     p_serve.add_argument("--host", default="127.0.0.1", help="Proxy listening host")
@@ -455,6 +519,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from ..release_gate import ReleaseGateError
+    from ..rmlp_export import RmlpExportError
+
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -462,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     except RebotError as exc:
         print(f"error ({exc.code}): {exc.message or exc}", file=sys.stderr)
         return 1
-    except (FileNotFoundError, ValueError, SimClientError) as exc:
+    except (FileNotFoundError, ValueError, SimClientError, ReleaseGateError, RmlpExportError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

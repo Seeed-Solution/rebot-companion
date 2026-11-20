@@ -270,18 +270,25 @@ def _resolve_policy_dir_files(policy_dir: str | Path) -> tuple[Path, Path, bytes
     return dir_path, policy_json_path, policy_json_bytes, model_rel_posix, model_path, model_bytes
 
 
-def compute_policy_digest_from_bytes(
+def compute_policy_bundle_digest_bytes(
     policy_json_bytes: bytes,
     model_bytes: bytes,
     model_rel_posix: str = "model.onnx",
+    *,
+    reject_external_onnx: bool = False,
 ) -> str:
-    """Compute a deterministic SHA-256 digest from in-memory ``policy.json`` and ONNX bytes."""
+    """Compute a deterministic NUL-separated SHA-256 digest over ``policy.json`` and model bytes.
+
+    Matches ``armd``'s ``manifest.rs`` policy bundle digest for ``.onnx``, ``.rmlp``, and
+    ``.mlp.json`` artifacts without forcing ONNX protobuf scanning on non-ONNX artifacts.
+    """
     if not isinstance(policy_json_bytes, (bytes, bytearray)) or not policy_json_bytes:
         raise ReleaseGateError("policy.json bytes must be non-empty")
     if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
-        raise ReleaseGateError("ONNX model bytes must be non-empty")
+        raise ReleaseGateError("model bytes must be non-empty")
     rel = _require_non_empty_str(model_rel_posix, "model_rel_posix")
-    reject_external_onnx_data(bytes(model_bytes))
+    if reject_external_onnx and rel.lower().endswith(".onnx"):
+        reject_external_onnx_data(bytes(model_bytes))
 
     h = hashlib.sha256()
     for rel_name, content in (("policy.json", bytes(policy_json_bytes)), (rel, bytes(model_bytes))):
@@ -291,6 +298,18 @@ def compute_policy_digest_from_bytes(
         h.update(b"\x00")
         h.update(content)
     return h.hexdigest()
+
+
+def compute_policy_digest_from_bytes(
+    policy_json_bytes: bytes,
+    model_bytes: bytes,
+    model_rel_posix: str = "model.onnx",
+) -> str:
+    """Compute a deterministic SHA-256 digest from in-memory ``policy.json`` and ONNX bytes."""
+    if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
+        raise ReleaseGateError("ONNX model bytes must be non-empty")
+    reject_external_onnx_data(bytes(model_bytes))
+    return compute_policy_bundle_digest_bytes(policy_json_bytes, model_bytes, model_rel_posix)
 
 
 def load_immutable_onnx_snapshot(policy_dir: str | Path) -> tuple[Path, bytes, str, bytes, str]:
