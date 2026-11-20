@@ -20,6 +20,12 @@ Lease rules (rebot-armd binds actuator authority to one WebSocket lease):
   person clears it in the web cockpit. ``--allow-preempt`` adds ``take_control(force=true)``
   and ``--allow-clear-fault`` adds the ``clear_fault`` tool.
 
+Operator PIN (armd started with one, rebot-armd >= 1.4.1): operator-only calls (detection trigger, pose
+saves, calibration, ...) need an operator session. ``--operator-pin`` or ``$REBOT_OPERATOR_PIN`` (preferred:
+a command-line value is visible in the process list) gives the server the PIN; it unlocks on demand and
+keeps the token in memory. No tool unlocks, locks or reveals the PIN: the model never sees it. Without a
+PIN those tools return ``OPERATOR_REQUIRED``.
+
 Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 """
 
@@ -43,6 +49,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, Field
 from scipy.spatial.transform import Rotation
 
+from rebot._auth import PIN_ENV, pin_from_env
 from rebot.client import (
     ActionFailed,
     ActionResult,
@@ -62,7 +69,7 @@ from rebot.detection import (
     DetectorUnavailable,
     parse_detections,
 )
-from rebot.errors import UnsupportedError
+from rebot.errors import OperatorRequired, UnsupportedError
 from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
@@ -173,6 +180,10 @@ HUMAN_CLEAR_HINT = (
     "ask the user to check the arm and clear the fault in the web cockpit (this server cannot clear faults), "
     "then call enable"
 )
+OPERATOR_HINT = (
+    "armd requires operator unlock for this step and this server has no operator PIN; ask the user to do the "
+    f"step in the web cockpit, or to restart rebot-mcp with ${PIN_ENV} set. Do not ask the user for the PIN"
+)
 HUMAN_RELEASE_HINT = (
     "the web cockpit or another client holds control; ask the user to release it in the cockpit, then call take_control"
 )
@@ -212,6 +223,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         return exc
     if isinstance(exc, UnsupportedError):
         return ToolFail("UNSUPPORTED", str(exc))
+    if isinstance(exc, OperatorRequired):
+        return ToolFail("OPERATOR_REQUIRED", exc.message, OPERATOR_HINT)
     if isinstance(exc, ActionFailed):
         hint = None
         if exc.code == "FAULT":
@@ -222,6 +235,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         hint = None
         if exc.code == "FAULT_ACTIVE":
             hint = "the arm is faulted; check get_state.fault_reason, then clear_fault and enable"
+        elif exc.code in ("INVALID_PIN", "RATE_LIMITED"):
+            hint = f"the operator PIN configured for rebot-mcp was refused; ask the user to check ${PIN_ENV}"
         return ToolFail(exc.code, message, hint)
     if isinstance(exc, MotionTimeout):
         return ToolFail("MOTION_TIMEOUT", str(exc))
@@ -948,13 +963,26 @@ class Controller:
         faults = d.get("faults") or []
         rec = [f["code"] for f in faults if f.get("recoverable")]
         hw = d.get("hardware") or {}
-        spd = (d.get("limits") or {}).get("action_speed_max") or {}
-        d["summary"] = (
+        limits = d.get("limits") or {}
+        spd = limits.get("action_speed_max") or {}
+        summary = (
             f"Stops: {', '.join(stops) or 'none'}. Recoverable faults: {', '.join(rec) or 'none'} "
             f"(the other {len(faults) - len(rec)} need a person). Physical e-stop: "
             f"{'present' if hw.get('physical_estop') else 'ABSENT (software stops only)'}. "
             f"Max action speed: {spd.get('linear_mps')} m/s linear, {spd.get('angular_rps')} rad/s angular."
         )
+        # armd 1.4.1: gripper force cap (limits.gripper + stop gripper_force_limit) and the effective floor
+        grip = limits.get("gripper") if isinstance(limits.get("gripper"), dict) else None
+        if grip and grip.get("max_close_torque_nm") is not None:
+            summary += f" Gripper close torque capped at {grip['max_close_torque_nm']} Nm (stop gripper_force_limit)."
+        ws = limits.get("workspace") if isinstance(limits.get("workspace"), dict) else None
+        floor = ws.get("effective_floor_z_m", ws.get("floor_z_m")) if ws else None
+        if floor is not None:
+            src = ws.get("floor_source")
+            summary += f" Floor z = {floor} m" + (f" ({src})." if src else ".")
+        if "operator_auth_enforced" in hw:
+            summary += f" Operator unlock enforced: {'yes' if hw['operator_auth_enforced'] else 'no'}."
+        d["summary"] = summary
         return d
 
     def collision_guard_status(self) -> dict:
@@ -1345,14 +1373,22 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="let take_control(force=true) take control from the web cockpit (default: not exposed)",
     )
+    p.add_argument(
+        "--operator-pin",
+        default=None,
+        help=f"armd operator PIN for operator-only calls (default ${PIN_ENV}; prefer the environment variable, "
+        "a command-line value shows in the process list). Not exposed to the agent.",
+    )
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args(argv)
+    pin = args.operator_pin or pin_from_env()
     logging.basicConfig(stream=sys.stderr, level=args.log_level.upper(), format="%(asctime)s %(name)s %(message)s")
 
+    client = ArmdClient(args.armd, operator_pin=pin)
     ctrl = Controller(
-        ArmdClient(args.armd),
+        client,
         VideoGrabber(args.camera_ws, backend=args.decoder),
-        DetectionClient(args.armd),
+        DetectionClient(args.armd, auth=client.auth),
         client_id=args.client_id,
         auto_lease=not args.no_auto_lease,
     )
