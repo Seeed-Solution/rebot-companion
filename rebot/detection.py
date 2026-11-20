@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 from . import _http
+from ._auth import OperatorAuth
 from ._log import _log
 from .errors import DetectorUnavailable, RebotError
 
@@ -478,10 +479,15 @@ class DetectionClient:
         armd_url: str = "http://192.168.42.1:8765",
         timeout: float = 3.0,
         transport: _http.Transport | None = None,
+        auth: OperatorAuth | None = None,
+        operator_pin: str | None = None,
     ) -> None:
         self.base_url = armd_url.rstrip("/")
         self.timeout = timeout
         self._transport = transport
+        # The trigger (and writes to inference / mask focus / vision mode) are operator-only on armd with
+        # an operator PIN; share the ArmdClient's session (``auth=client.auth``) to unlock once for both.
+        self.auth = auth or OperatorAuth(self.base_url, pin=operator_pin, transport=transport, timeout=timeout)
         self.trigger_supported: bool | None = None  # None until the first trigger call
         # perception API 2 (rebot-vision >= 1.3): triggers run the pipelines they name
         self.pipelines_supported: bool | None = None  # None until probed
@@ -490,7 +496,12 @@ class DetectionClient:
         # armd waits wait_ms (capped at 5000) + 2 s for the upstream.
         timeout = self.timeout + min(max(wait_ms, 0), 5000) / 1000.0 + 2.0
         try:
-            res = _http.request(method, f"{self.base_url}{path}", timeout=timeout, transport=self._transport, **kw)
+            res = self.auth.call(
+                lambda headers: _http.request(
+                    method, f"{self.base_url}{path}", timeout=timeout, transport=self._transport, headers=headers, **kw
+                ),
+                f"{method} {path}",
+            )
         except _http.HttpError as exc:
             raise DetectorUnavailable(f"armd detection proxy unreachable: {exc}") from exc
         if res.status_code == 502:
