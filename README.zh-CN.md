@@ -875,7 +875,7 @@ eye_in_hand 文件都可用。没有标定文件时，两个示例使用一个�
 uv sync --all-extras
 uv run ruff check && uv run ruff format --check
 uv run pytest -q
-node tools/gen_web_fixtures.mjs ../rebot-armd/src/api/index.html   # 重新生成 JS 参考值
+node tools/gen_web_fixtures.mjs ../rebot-armd-public/src/api/index.html   # 重新生成 JS 参考值
 ```
 
 测试使用进程内的模拟对象（armd：`tests/fake_armd.py`）和录制的数据，不需要硬件。CI

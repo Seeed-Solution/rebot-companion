@@ -1018,7 +1018,7 @@ arm safe to stand next to.
 uv sync --all-extras
 uv run ruff check && uv run ruff format --check
 uv run pytest -q
-node tools/gen_web_fixtures.mjs ../rebot-armd/src/api/index.html   # regenerate JS reference values
+node tools/gen_web_fixtures.mjs ../rebot-armd-public/src/api/index.html   # regenerate JS reference values
 ```
 
 The tests use in-process fakes (armd: `tests/fake_armd.py`) and recorded fixtures; they need no

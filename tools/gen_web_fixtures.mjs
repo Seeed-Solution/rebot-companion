@@ -1,9 +1,9 @@
 // Regenerate the JS reference values used by tests/test_kinematics.py and tests/test_calibration.py.
 // Evaluates the real code blocks from the rebot-armd Web cockpit (IK.fk, IK.solve, solveRigid).
-// Usage: node tools/gen_web_fixtures.mjs [path/to/rebot-armd/src/api/index.html]
+// Usage: node tools/gen_web_fixtures.mjs [path/to/rebot-armd-public/src/api/index.html]
 import fs from 'node:fs';
 
-const path = process.argv[2] || '../rebot-armd/src/api/index.html';
+const path = process.argv[2] || '../rebot-armd-public/src/api/index.html';
 const html = fs.readFileSync(path, 'utf8');
 const cut = (a, b) => {
   const i = html.indexOf(a), j = html.indexOf(b, i);
@@ -11,7 +11,9 @@ const cut = (a, b) => {
   return html.slice(i, j);
 };
 const ikSrc = cut('/* IK-BEGIN */', '/* IK-END */');
-const rigidSrc = cut('function maxEigVec4(A)', '// freshest marker');
+const rigidSrc = html.includes('/* CALIB-MATH-BEGIN */')
+  ? cut('/* CALIB-MATH-BEGIN */', '/* CALIB-MATH-END */')
+  : cut('function maxEigVec4(A)', '// freshest marker');
 // eslint-disable-next-line no-new-func
 const lib = new Function(`${ikSrc}\n${rigidSrc}\nreturn { IK, solveRigid };`)();
 
