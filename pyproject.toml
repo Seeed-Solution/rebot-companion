@@ -40,6 +40,7 @@ rebot-policy-export = "rebot_companion.policy_export:main"
 rebot-gripper-calib = "rebot_companion.gripper_calib:main"
 rebot-teleop-leader = "rebot_companion.leader_teleop:main"
 rebot-scene = "rebot_companion.scenes.cli:main"
+rebot-deploy = "rebot_companion.app_deploy:main"
 
 [project.optional-dependencies]
 calib = [
