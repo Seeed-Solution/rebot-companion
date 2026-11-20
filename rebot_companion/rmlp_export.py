@@ -1264,6 +1264,35 @@ def export_rmlp_for_policy_dir(
     }
 
 
+def validate_rmlp_against_manifest(
+    rmlp_bytes: bytes | bytearray | memoryview,
+    manifest_dict: dict[str, Any],
+) -> list[RmlpLayer]:
+    """Decode ``rmlp_bytes`` and verify input/output dimensions against ``policy.json``."""
+    layers = decode_rmlp_bytes(rmlp_bytes)
+    if not isinstance(manifest_dict, dict):
+        raise ValueError(f"policy.json manifest must be a dict, got {type(manifest_dict).__name__}")
+    raw_action_dim = manifest_dict.get("action_dim")
+    if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
+        raise ValueError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
+    action_dim = int(raw_action_dim)
+    vision_cfg = manifest_dict.get("vision")
+    vision_dim = 6 if isinstance(vision_cfg, dict) and vision_cfg.get("layout") == "top1_box_norm_v1" else 0
+    expected_in = action_dim + vision_dim
+    actual_in = layers[0].in_dim
+    actual_out = layers[-1].out_dim
+    if actual_in != expected_in:
+        raise ValueError(
+            f"RMLP input_dim ({actual_in}) does not match policy.json expected input dim "
+            f"({expected_in} = action_dim {action_dim} + vision_dim {vision_dim})"
+        )
+    if actual_out != action_dim:
+        raise ValueError(
+            f"RMLP output_dim ({actual_out}) does not match policy.json action_dim ({action_dim})"
+        )
+    return layers
+
+
 __all__ = [
     "CONVERTER_VERSION",
     "MAX_DIM",
@@ -1282,5 +1311,6 @@ __all__ = [
     "export_rmlp_for_policy_dir",
     "extract_mlp_from_onnx_bytes",
     "require_ort_for_verification",
+    "validate_rmlp_against_manifest",
     "verify_onnx_rmlp_equivalence",
 ]

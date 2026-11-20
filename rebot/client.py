@@ -1546,6 +1546,7 @@ class ArmSession:
         self._policy_lock = threading.RLock()
         self._active_policy_handle: Optional[PolicyHandle] = None
         self._policy_start_in_flight: bool = False
+        self._policy_stop_seq: int = 0
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -2871,75 +2872,105 @@ class ArmSession:
             with self._state:
                 if self._closed_reason is not None:
                     raise ArmConnectionError(self._closed_reason)
+            if self._policy_start_in_flight:
+                raise ArmCommandRejected(
+                    {"code": "MOTION_BUSY", "message": "policy start is already in flight on this session"}
+                )
             self._policy_start_in_flight = True
+            start_stop_seq = self._policy_stop_seq
             t0 = time.monotonic()
-            try:
-                try:
-                    ack = self.command("/api/v1/action/policy/start", body, timeout=load_timeout)
-                except BaseException as exc:
-                    if isinstance(exc, (ArmCommandRejected, LeaseError)):
-                        raise
-                    cancel_confirmed = False
-                    try:
-                        self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
-                        cancel_confirmed = True
-                    except BaseException as cancel_exc:
-                        _log.warning("policy start cancel failed: %s", cancel_exc)
-                    if cancel_confirmed:
-                        self._active_policy_handle = None
-                        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                            raise
-                        raise ArmConnectionError(
-                            f"policy start outcome was unknown ({exc}); cancel stop sent and confirmed"
-                        ) from exc
-                    try:
-                        self.close()
-                    except BaseException:
-                        self._shutdown()
-                    raise ArmConnectionError(
-                        f"policy start outcome was unknown ({exc}); cancel failed and session was closed"
-                    ) from exc
-            finally:
+
+        try:
+            ack = self.command("/api/v1/action/policy/start", body, timeout=load_timeout)
+        except BaseException as exc:
+            with self._policy_lock:
                 self._policy_start_in_flight = False
-
-            action_id = ack.get("action_id")
-            if not isinstance(action_id, int) or isinstance(action_id, bool):
-                try:
-                    self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
-                except BaseException as cancel_exc:
-                    _log.warning("policy start cancel after malformed ACK failed: %s", cancel_exc)
+            if isinstance(exc, (ArmCommandRejected, LeaseError)):
+                raise
+            cancel_confirmed = False
+            try:
+                self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
+                cancel_confirmed = True
+            except BaseException as cancel_exc:
+                _log.warning("policy start cancel failed: %s", cancel_exc)
+            if cancel_confirmed:
+                with self._policy_lock:
                     self._active_policy_handle = None
-                    try:
-                        self.close()
-                    except BaseException:
-                        self._shutdown()
-                    raise ArmConnectionError(
-                        "armd returned a malformed /api/v1/action/policy/start ACK (missing valid action_id); "
-                        f"cancellation could not be confirmed ({cancel_exc}) and the session was closed"
-                    ) from cancel_exc
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                raise ArmConnectionError(
+                    f"policy start outcome was unknown ({exc}); cancel stop sent and confirmed"
+                ) from exc
+            try:
+                self.close()
+            except BaseException:
+                self._shutdown()
+            raise ArmConnectionError(
+                f"policy start outcome was unknown ({exc}); cancel failed and session was closed"
+            ) from exc
+
+        cancelled_by_stop = False
+        action_id = ack.get("action_id")
+        with self._policy_lock:
+            self._policy_start_in_flight = False
+            if self._policy_stop_seq != start_stop_seq:
+                cancelled_by_stop = True
                 self._active_policy_handle = None
-                raise ArmdError("armd accepted /api/v1/action/policy/start but returned no action_id; stop sent")
+            elif isinstance(action_id, int) and not isinstance(action_id, bool):
+                with self._state:
+                    frames_at_ack = self._frames
+                ack_max_seconds = _opt_float(ack.get("max_seconds")) if "max_seconds" in ack else body.get("max_seconds")
+                ack_fps = _opt_float(ack.get("fps")) if "fps" in ack else body.get("fps")
+                handle = PolicyHandle(
+                    action_id=action_id,
+                    policy_id=str(ack.get("policy_id") or policy_id),
+                    artifact_digest=str(ack.get("artifact_digest") or ""),
+                    backend=str(ack.get("backend") or ""),
+                    mode=str(ack.get("mode") or mode),
+                    max_seconds=ack_max_seconds,
+                    fps=ack_fps,
+                    _session=self,
+                    _ack=dict(ack),
+                    _started_at=t0,
+                    _frames_at_ack=frames_at_ack,
+                )
+                self._active_policy_handle = handle
+                return handle
 
-            with self._state:
-                frames_at_ack = self._frames
+        if cancelled_by_stop:
+            try:
+                self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
+            except BaseException as cancel_exc:
+                _log.warning("policy start cancel after concurrent stop_policy failed: %s", cancel_exc)
+                try:
+                    self.close()
+                except BaseException:
+                    self._shutdown()
+                if isinstance(cancel_exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                raise ArmConnectionError(
+                    f"policy start was cancelled by stop_policy(), but cancel stop failed ({cancel_exc}); "
+                    "session was closed"
+                ) from cancel_exc
+            raise ActionFailed("STOPPED", "Policy start was cancelled by stop_policy()")
 
-            ack_max_seconds = _opt_float(ack.get("max_seconds")) if "max_seconds" in ack else body.get("max_seconds")
-            ack_fps = _opt_float(ack.get("fps")) if "fps" in ack else body.get("fps")
-            handle = PolicyHandle(
-                action_id=action_id,
-                policy_id=str(ack.get("policy_id") or policy_id),
-                artifact_digest=str(ack.get("artifact_digest") or ""),
-                backend=str(ack.get("backend") or ""),
-                mode=str(ack.get("mode") or mode),
-                max_seconds=ack_max_seconds,
-                fps=ack_fps,
-                _session=self,
-                _ack=dict(ack),
-                _started_at=t0,
-                _frames_at_ack=frames_at_ack,
-            )
-            self._active_policy_handle = handle
-            return handle
+        try:
+            self.command("/api/v1/action/policy/stop", {}, timeout=2.0)
+        except BaseException as cancel_exc:
+            _log.warning("policy start cancel after malformed ACK failed: %s", cancel_exc)
+            with self._policy_lock:
+                self._active_policy_handle = None
+            try:
+                self.close()
+            except BaseException:
+                self._shutdown()
+            raise ArmConnectionError(
+                "armd returned a malformed /api/v1/action/policy/start ACK (missing valid action_id); "
+                f"cancellation could not be confirmed ({cancel_exc}) and the session was closed"
+            ) from cancel_exc
+        with self._policy_lock:
+            self._active_policy_handle = None
+        raise ArmdError("armd accepted /api/v1/action/policy/start but returned no action_id; stop sent")
 
     def stop_policy(self, handle: Optional[PolicyHandle] = None, *, timeout_s: float = 4.0) -> bool:
         """Stop the active on-board policy via ``/api/v1/action/policy/stop``.
@@ -2957,15 +2988,19 @@ class ArmSession:
                     and handle.action_id != self._active_policy_handle.action_id
                 ):
                     return False
-            ack = self.command("/api/v1/action/policy/stop", {}, timeout=stop_timeout)
-            stopped = bool(ack.get("stopped", False))
-            if stopped and (
-                handle is None
-                or self._active_policy_handle is None
-                or handle.action_id == self._active_policy_handle.action_id
-            ):
-                self._active_policy_handle = None
-            return stopped
+            self._policy_stop_seq += 1
+
+        ack = self.command("/api/v1/action/policy/stop", {}, timeout=stop_timeout)
+        stopped = bool(ack.get("stopped", False))
+        if stopped:
+            with self._policy_lock:
+                if (
+                    handle is None
+                    or self._active_policy_handle is None
+                    or handle.action_id == self._active_policy_handle.action_id
+                ):
+                    self._active_policy_handle = None
+        return stopped
 
     def wait_policy(self, handle: PolicyHandle, *, timeout_s: Optional[float] = None) -> ActionResult:
         """Wait for a policy run identified by ``handle.action_id`` to reach a terminal state."""
@@ -3026,7 +3061,25 @@ class ArmSession:
                         timed_out = True
                         break
                     self._state.wait(min(remaining, 0.1))
-        except BaseException:
+        except ActionFailed:
+            with self._policy_lock:
+                if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                    self._active_policy_handle = None
+            raise
+        except ArmConnectionError:
+            with self._policy_lock:
+                if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
+                    self._active_policy_handle = None
+            raise
+        except BaseException as exc:
+            try:
+                self.stop_policy(handle, timeout_s=2.0)
+            except BaseException as stop_exc:
+                _log.warning("policy stop on wait interruption (%s) failed: %s", type(exc).__name__, stop_exc)
+                try:
+                    self.close()
+                except BaseException:
+                    self._shutdown()
             with self._policy_lock:
                 if self._active_policy_handle is not None and self._active_policy_handle.action_id == action_id:
                     self._active_policy_handle = None

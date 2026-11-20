@@ -88,6 +88,8 @@ class FakePolicyServer:
         # Fault / timing injection hooks
         self.start_reject: tuple[str, str] | None = None
         self.start_delay_s: float = 0.0
+        self.async_start_delay: bool = False
+        self.start_received = threading.Event()
         self.drop_start_ack: bool = False
         self.omit_start_action_id: bool = False
         self.stop_delay_s: float = 0.0
@@ -262,73 +264,81 @@ class FakePolicyServer:
             return
 
         if path == "/api/v1/action/policy/start":
-            if self.start_delay_s > 0:
-                time.sleep(self.start_delay_s)
-            if self.drop_start_ack:
-                return
-            if self.omit_start_action_id:
-                ws.send(
-                    json.dumps(
-                        {
-                            "type": "command_ack",
-                            "request_id": req_id,
-                            "epoch_id": self.epoch_id,
-                            "policy_id": str(body["policy_id"]),
-                            "mode": str(body["mode"]),
-                        }
+            self.start_received.set()
+
+            def _complete_start() -> None:
+                if self.start_delay_s > 0:
+                    time.sleep(self.start_delay_s)
+                if self.drop_start_ack:
+                    return
+                if self.omit_start_action_id:
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "command_ack",
+                                "request_id": req_id,
+                                "epoch_id": self.epoch_id,
+                                "policy_id": str(body["policy_id"]),
+                                "mode": str(body["mode"]),
+                            }
+                        )
                     )
-                )
-                return
-            if self.start_reject is not None:
-                code, message = self.start_reject
-                ws.send(
-                    json.dumps(
-                        {
-                            "type": "command_reject",
-                            "request_id": req_id,
-                            "code": code,
-                            "message": message,
-                            "epoch_id": self.epoch_id,
-                        }
+                    return
+                if self.start_reject is not None:
+                    code, message = self.start_reject
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "command_reject",
+                                "request_id": req_id,
+                                "code": code,
+                                "message": message,
+                                "epoch_id": self.epoch_id,
+                            }
+                        )
                     )
-                )
+                    return
+                with self.lock:
+                    aid = self.next_action_id
+                    self.next_action_id += 1
+                    pid = str(body["policy_id"])
+                    mode = str(body["mode"])
+                    if self.action is not None:
+                        self.previous_action = dict(self.action)
+                    self.action = {
+                        "id": aid,
+                        "kind": "policy",
+                        "state": "running",
+                        "started_at": time.monotonic(),
+                    }
+                    self.policy_state = {
+                        "active": True,
+                        "policy_id": pid,
+                        "mode": mode,
+                        "stop_reason": None,
+                    }
+                    ack = {
+                        "type": "command_ack",
+                        "request_id": req_id,
+                        "epoch_id": self.epoch_id,
+                        "action_id": aid,
+                        "policy_id": pid,
+                        "artifact_digest": "sha256:deadbeef",
+                        "backend": "rmlp",
+                        "mode": mode,
+                        "max_seconds": body.get("max_seconds"),
+                        "fps": body.get("fps") or 30.0,
+                    }
+                ws.send(json.dumps(ack))
+                self.push_obs()
+                if self.on_start is not None:
+                    self.on_start(aid, dict(body))
+                self._schedule_completion(aid, pid, mode)
+
+            if self.async_start_delay and self.start_delay_s > 0:
+                threading.Thread(target=_complete_start, daemon=True).start()
                 return
-            with self.lock:
-                aid = self.next_action_id
-                self.next_action_id += 1
-                pid = str(body["policy_id"])
-                mode = str(body["mode"])
-                if self.action is not None:
-                    self.previous_action = dict(self.action)
-                self.action = {
-                    "id": aid,
-                    "kind": "policy",
-                    "state": "running",
-                    "started_at": time.monotonic(),
-                }
-                self.policy_state = {
-                    "active": True,
-                    "policy_id": pid,
-                    "mode": mode,
-                    "stop_reason": None,
-                }
-                ack = {
-                    "type": "command_ack",
-                    "request_id": req_id,
-                    "epoch_id": self.epoch_id,
-                    "action_id": aid,
-                    "policy_id": pid,
-                    "artifact_digest": "sha256:deadbeef",
-                    "backend": "rmlp",
-                    "mode": mode,
-                    "max_seconds": body.get("max_seconds"),
-                    "fps": body.get("fps") or 30.0,
-                }
-            ws.send(json.dumps(ack))
-            self.push_obs()
-            if self.on_start is not None:
-                self.on_start(aid, dict(body))
-            self._schedule_completion(aid, pid, mode)
+            _complete_start()
             return
 
         if path == "/api/v1/action/policy/stop":
@@ -786,6 +796,98 @@ def test_wait_policy_rejects_foreign_handle_without_touching_state(policy_server
         assert s1._active_policy_handle is h1
         assert len(policy_server.commands) == cmds_before
         assert h1.stop() is True
+
+
+def test_stop_policy_completes_immediately_while_start_ack_is_pending(policy_server):
+    policy_server.auto_complete_after_s = None
+    policy_server.async_start_delay = True
+    policy_server.start_delay_s = 0.5
+    policy_server.start_received.clear()
+
+    with policy_server.client.session(client_id="stop-during-start", safe_exit="off") as s:
+        start_exc: list[BaseException] = []
+        concurrent_exc: list[BaseException] = []
+
+        def run_start() -> None:
+            try:
+                s.start_policy("pol_pending", mode="shadow")
+            except BaseException as exc:
+                start_exc.append(exc)
+
+        t = threading.Thread(target=run_start, daemon=True)
+        t.start()
+        assert policy_server.start_received.wait(timeout=2.0)
+
+        # Concurrent start_policy on the same session must fail fast with MOTION_BUSY
+        try:
+            s.start_policy("pol_concurrent", mode="shadow")
+        except BaseException as exc:
+            concurrent_exc.append(exc)
+        assert len(concurrent_exc) == 1
+        assert isinstance(concurrent_exc[0], ArmCommandRejected)
+        assert concurrent_exc[0].code == "MOTION_BUSY"
+
+        # stop_policy() must NOT block behind the 500 ms start ACK
+        t0 = time.monotonic()
+        stopped = s.stop_policy()
+        elapsed = time.monotonic() - t0
+        assert stopped is False  # server had not yet finished starting
+        assert elapsed < 0.15
+
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert len(start_exc) == 1
+        assert isinstance(start_exc[0], ActionFailed)
+        assert start_exc[0].code == "STOPPED"
+        assert s._active_policy_handle is None
+        assert s._policy_start_in_flight is False
+        assert policy_server.action is not None
+        assert policy_server.action["state"] == "cancelled"
+        stop_cmds = [p for p, _ in policy_server.commands if p == "/api/v1/action/policy/stop"]
+        assert len(stop_cmds) == 2
+
+
+def test_wait_policy_keyboard_interrupt_stops_and_closes_when_stop_fails(policy_server, monkeypatch):
+    policy_server.auto_complete_after_s = None
+
+    # 1. Stop succeeds on KeyboardInterrupt -> sends /policy/stop, clears handle, keeps session open
+    with policy_server.client.session(client_id="wait-kb-ok", safe_exit="off") as s:
+        handle = s.start_policy("pol_kb_wait", mode="shadow")
+        policy_server.commands.clear()
+
+        def interrupt_wait(_timeout: float | None = None) -> bool:
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(s._state, "wait", interrupt_wait)
+        with pytest.raises(KeyboardInterrupt):
+            s.wait_policy(handle, timeout_s=5.0)
+
+        assert [p for p, _ in policy_server.commands] == ["/api/v1/action/policy/stop"]
+        assert s._active_policy_handle is None
+        assert s._ws is not None
+        assert s.has_lease
+
+    # 2. Stop fails on KeyboardInterrupt -> attempts /policy/stop, closes session, drops lease, re-raises
+    policy_server.fail_stop_command = True
+    s2 = policy_server.client.session(client_id="wait-kb-fail", safe_exit="off").open()
+    try:
+        handle2 = s2.start_policy("pol_kb_wait_fail", mode="shadow")
+        policy_server.commands.clear()
+
+        def interrupt_wait2(_timeout: float | None = None) -> bool:
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(s2._state, "wait", interrupt_wait2)
+        with pytest.raises(KeyboardInterrupt):
+            s2.wait_policy(handle2, timeout_s=5.0)
+
+        assert [p for p, _ in policy_server.commands] == ["/api/v1/action/policy/stop"]
+        assert s2._active_policy_handle is None
+        assert s2._ws is None
+        assert not s2.has_lease
+    finally:
+        policy_server.fail_stop_command = False
+        s2.close()
 
 
 # ---- 6. Loop guard integration ---------------------------------------------

@@ -20,6 +20,7 @@ pytest.importorskip("mcp")
 
 from mcp import Client  # noqa: E402
 from test_mcp_server import detector_transport  # noqa: E402
+from test_release_gate import _make_external_data_onnx_bytes  # noqa: E402
 from test_sdk_onboard_policy import FakePolicyServer  # noqa: E402
 from test_snapshot import FakeCamera, load_messages  # noqa: E402
 from websockets.sync.server import serve  # noqa: E402
@@ -35,7 +36,9 @@ from rebot_companion.release_gate import (  # noqa: E402
     compute_policy_digest_from_bytes,
 )
 from rebot_companion.rmlp_export import (  # noqa: E402
+    RmlpActivation,
     RmlpExportError,
+    RmlpLayer,
     decode_rmlp_bytes,
     encode_rmlp_bytes,
     extract_mlp_from_onnx_bytes,
@@ -926,4 +929,284 @@ async def test_mcp_stop_onboard_policy_on_a_real_follower(combined_armd: Combine
             refused = await c.call_tool("run_onboard_policy", {"policy_id": "pol_real", "mode": "shadow"})
             assert _body(refused)["code"] == "PERMISSION_DENIED"
     finally:
+        ctrl.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 4. Regression tests: external ONNX default rejection, RMLP dims, MCP telemetry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_external_onnx_tensor_data_rejected_by_default_in_digest_and_upload(
+    armd: Any, camera_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pj_bytes = _make_manifest_bytes(name="ext_pol", model_file="model.onnx")
+    ext_onnx = _make_external_data_onnx_bytes()
+
+    # 1. compute_policy_bundle_digest_bytes rejects external ONNX by default for .onnx
+    with pytest.raises(ReleaseGateError, match="EXTERNAL"):
+        compute_policy_bundle_digest_bytes(pj_bytes, ext_onnx, "model.onnx")
+
+    # Non-ONNX (.rmlp) remains exempt from protobuf scanning
+    rmlp_bytes = encode_rmlp_bytes(extract_mlp_from_onnx_bytes(_make_linear_onnx()))
+    pj_rmlp = _make_manifest_bytes(name="rmlp_ok", model_file="model.rmlp")
+    rmlp_digest = compute_policy_bundle_digest_bytes(pj_rmlp, rmlp_bytes, "model.rmlp")
+    assert len(rmlp_digest) == 64
+
+    # 2. CLI upload_policy with release_gate.json rejects external ONNX before HTTP POST
+    pol_dir = tmp_path / "ext_pol_dir"
+    pol_dir.mkdir()
+    (pol_dir / "policy.json").write_bytes(pj_bytes)
+    (pol_dir / "model.onnx").write_bytes(ext_onnx)
+    raw_digest = compute_policy_bundle_digest_bytes(pj_bytes, ext_onnx, "model.onnx", reject_external_onnx=False)
+    gate_bytes = _make_release_gate_bytes(raw_digest)
+    (pol_dir / "release_gate.json").write_bytes(gate_bytes)
+
+    posts: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        ArmdSandboxClient,
+        "_request",
+        lambda self, method, path, body=None: posts.append(body or {}) or {"id": "ext_pol"},
+    )
+    cli_client = ArmdSandboxClient("http://127.0.0.1:8765")
+    with pytest.raises(ReleaseGateError, match="EXTERNAL"):
+        cli_client.upload_policy(pol_dir)
+    assert posts == []
+
+    # 3. MCP upload_sandbox_pack with release_gate.json rejects external ONNX
+    armd.devplat = True
+    ctrl = Controller(
+        armd.client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=False,
+    )
+    async with Client(build_server(ctrl)) as c:
+        res = await c.call_tool(
+            "upload_sandbox_pack",
+            {
+                "kind": "policy",
+                "files": {
+                    "policy.json": pj_bytes.decode("utf-8"),
+                    "model.onnx": "base64:" + base64.b64encode(ext_onnx).decode("ascii"),
+                    "release_gate.json": gate_bytes.decode("utf-8"),
+                },
+            },
+        )
+        assert res.is_error is True
+        err = _body(res)
+        assert err["code"] == "INVALID_ARGUMENT"
+        assert "EXTERNAL" in err["message"]
+
+
+@pytest.mark.asyncio
+async def test_rmlp_dimension_mismatch_rejected_by_cli_and_mcp(
+    armd: Any, camera_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pol_dir = tmp_path / "dim_mismatch_pol"
+    pol_dir.mkdir()
+    pj_bytes = _make_manifest_bytes(name="dim_mismatch_pol", model_file="model.rmlp")
+    bad_rmlp = encode_rmlp_bytes(
+        [RmlpLayer(7, 6, RmlpActivation.NONE, np.zeros((6, 7), dtype=np.float32), np.zeros(6, dtype=np.float32))]
+    )
+    (pol_dir / "policy.json").write_bytes(pj_bytes)
+    (pol_dir / "model.rmlp").write_bytes(bad_rmlp)
+
+    # 1. CLI validate rejects out_dim=6 vs action_dim=7
+    assert scene_cli_main(["validate", str(pol_dir)]) == 1
+
+    # 2. CLI upload_policy rejects before HTTP POST
+    posts: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        ArmdSandboxClient,
+        "_request",
+        lambda self, method, path, body=None: posts.append(body or {}) or {"id": "dim_mismatch_pol"},
+    )
+    cli_client = ArmdSandboxClient("http://127.0.0.1:8765")
+    with pytest.raises(ValueError, match="output_dim \\(6\\).*action_dim \\(7\\)"):
+        cli_client.upload_policy(pol_dir)
+    assert posts == []
+
+    # 3. MCP upload_sandbox_pack rejects out_dim=6 vs action_dim=7
+    armd.devplat = True
+    ctrl = Controller(
+        armd.client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=False,
+    )
+    async with Client(build_server(ctrl)) as c:
+        res = await c.call_tool(
+            "upload_sandbox_pack",
+            {
+                "kind": "policy",
+                "files": {
+                    "policy.json": pj_bytes.decode("utf-8"),
+                    "model.rmlp": "base64:" + base64.b64encode(bad_rmlp).decode("ascii"),
+                },
+            },
+        )
+        assert res.is_error is True
+        err = _body(res)
+        assert err["code"] == "INVALID_ARGUMENT"
+        assert "output_dim (6)" in err["message"]
+        assert "action_dim (7)" in err["message"]
+
+        # 4. Vision layout top1_box_norm_v1 requires in_dim = action_dim + 6 = 13
+        pj_vis = json.loads(pj_bytes.decode("utf-8"))
+        pj_vis["vision"] = {"layout": "top1_box_norm_v1"}
+        pj_vis_bytes = json.dumps(pj_vis).encode("utf-8")
+        rmlp_7x7 = encode_rmlp_bytes(
+            [RmlpLayer(7, 7, RmlpActivation.NONE, np.eye(7, dtype=np.float32), np.zeros(7, dtype=np.float32))]
+        )
+        (pol_dir / "policy.json").write_bytes(pj_vis_bytes)
+        (pol_dir / "model.rmlp").write_bytes(rmlp_7x7)
+        assert scene_cli_main(["validate", str(pol_dir)]) == 1
+        res_vis_bad = await c.call_tool(
+            "upload_sandbox_pack",
+            {
+                "kind": "policy",
+                "files": {
+                    "policy.json": pj_vis_bytes.decode("utf-8"),
+                    "model.rmlp": "base64:" + base64.b64encode(rmlp_7x7).decode("ascii"),
+                },
+            },
+        )
+        assert res_vis_bad.is_error is True
+        assert "13" in _body(res_vis_bad)["message"]
+
+        # Matching 13 -> 7 RMLP passes CLI validate and MCP upload
+        w13 = np.zeros((7, 13), dtype=np.float32)
+        rmlp_13x7 = encode_rmlp_bytes(
+            [RmlpLayer(13, 7, RmlpActivation.NONE, w13, np.zeros(7, dtype=np.float32))]
+        )
+        (pol_dir / "model.rmlp").write_bytes(rmlp_13x7)
+        assert scene_cli_main(["validate", str(pol_dir)]) == 0
+        res_vis_ok = await c.call_tool(
+            "upload_sandbox_pack",
+            {
+                "kind": "policy",
+                "files": {
+                    "policy.json": pj_vis_bytes.decode("utf-8"),
+                    "model.rmlp": "base64:" + base64.b64encode(rmlp_13x7).decode("ascii"),
+                },
+            },
+        )
+        assert not res_vis_ok.is_error, res_vis_ok.content
+
+
+@pytest.mark.asyncio
+async def test_mcp_run_onboard_policy_does_not_mix_newer_policy_telemetry(
+    combined_armd: CombinedPolicyArmd, camera_url: str
+) -> None:
+    combined_armd.auto_complete_after_s = None
+    ctrl = Controller(
+        combined_armd.client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(combined_armd.url, transport=detector_transport()),
+        auto_lease=True,
+    )
+    ctrl.start()
+    try:
+        # 1. Success path: previous_action matches handle.action_id while status.policy belongs to a newer action
+        def supersede_done(aid: int, _body: dict[str, Any]) -> None:
+            def worker() -> None:
+                with combined_armd.lock:
+                    combined_armd.previous_action = {
+                        "id": aid,
+                        "kind": "policy",
+                        "state": "done",
+                        "code": None,
+                        "message": None,
+                        "started_at": 1.0,
+                        "finished_at": 2.0,
+                    }
+                    combined_armd.action = {
+                        "id": aid + 1,
+                        "kind": "policy",
+                        "state": "running",
+                        "started_at": 2.0,
+                    }
+                    combined_armd.policy_state = {
+                        "action_id": aid + 1,
+                        "active": True,
+                        "policy_id": "newer_pol",
+                        "mode": "live_sim",
+                        "artifact_digest": "sha256:newer",
+                        "backend": "onnx",
+                        "steps": 999,
+                        "stop_reason": "MAX_SECONDS",
+                    }
+                combined_armd.push_obs()
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        combined_armd.on_start = supersede_done
+        async with Client(build_server(ctrl)) as c:
+            res_ok = await c.call_tool(
+                "run_onboard_policy",
+                {"policy_id": "older_pol", "mode": "shadow", "max_seconds": 2.0},
+            )
+            assert not res_ok.is_error, res_ok.content
+            d_ok = _body(res_ok)
+            assert d_ok["action_id"] == 10
+            assert d_ok["policy_id"] == "older_pol"
+            assert d_ok["mode"] == "shadow"
+            assert d_ok["artifact_digest"] == "sha256:deadbeef"
+            assert d_ok["backend"] == "rmlp"
+            assert d_ok["steps"] is None
+            assert d_ok["stop_reason"] is None
+            assert d_ok["completed_by_time_limit"] is False
+
+            # 2. Failure path: previous_action failed while status.policy belongs to a newer action
+            def supersede_fail(aid: int, _body: dict[str, Any]) -> None:
+                def worker() -> None:
+                    with combined_armd.lock:
+                        combined_armd.previous_action = {
+                            "id": aid,
+                            "kind": "policy",
+                            "state": "failed",
+                            "code": "JUMP_LIMIT",
+                            "message": "joint jump",
+                            "started_at": 1.0,
+                            "finished_at": 2.0,
+                        }
+                        combined_armd.action = {
+                            "id": aid + 1,
+                            "kind": "policy",
+                            "state": "running",
+                            "started_at": 2.0,
+                        }
+                        combined_armd.policy_state = {
+                            "action_id": aid + 1,
+                            "active": True,
+                            "policy_id": "newer_pol_2",
+                            "mode": "live_sim",
+                            "artifact_digest": "sha256:newer2",
+                            "backend": "onnx",
+                            "steps": 888,
+                            "stop_reason": "MAX_SECONDS",
+                        }
+                    combined_armd.push_obs()
+
+                threading.Thread(target=worker, daemon=True).start()
+
+            combined_armd.on_start = supersede_fail
+            res_fail = await c.call_tool(
+                "run_onboard_policy",
+                {"policy_id": "older_fail", "mode": "shadow", "max_seconds": 2.0},
+            )
+            assert res_fail.is_error is True
+            d_fail = _body(res_fail)
+            assert d_fail["code"] == "JUMP_LIMIT"
+            assert d_fail["action_id"] == 11
+            assert d_fail["policy_id"] == "older_fail"
+            assert d_fail["mode"] == "shadow"
+            assert d_fail["artifact_digest"] == "sha256:deadbeef"
+            assert d_fail["stop_reason"] == "JUMP_LIMIT"
+            assert d_fail["steps"] is None
+            assert d_fail["completed_by_time_limit"] is False
+    finally:
+        combined_armd.on_start = None
         ctrl.shutdown()

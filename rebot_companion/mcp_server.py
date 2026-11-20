@@ -92,7 +92,7 @@ from rebot.teach import SequenceResult
 from . import calibration, kinematics, units
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
-from .rmlp_export import RmlpExportError, decode_rmlp_bytes
+from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
 from .scenes.spec import (
     list_builtin_packs,
     validate_scene_dir,
@@ -1562,26 +1562,32 @@ class Controller:
             res = s.wait_policy(handle)
         except ActionFailed as exc:
             obs = exc.obs
-            pol = obs.policy if obs is not None and isinstance(obs.policy, dict) else {}
+            raw_pol = obs.policy if obs is not None and isinstance(obs.policy, dict) else None
+            pol = raw_pol if (raw_pol is not None and raw_pol.get("action_id") == handle.action_id) else None
             act = exc.status
-            stop_reason = pol.get("stop_reason") or exc.code
+            stop_reason = (
+                (pol.get("stop_reason") if pol is not None else None)
+                or (act.code if act is not None and act.code else None)
+                or exc.code
+            )
             raise ToolFail(
                 exc.code,
                 exc.message,
                 action_id=act.id if act is not None else handle.action_id,
                 status=act.state if act is not None else "failed",
-                policy_id=pol.get("policy_id") or handle.policy_id,
-                mode=pol.get("mode") or handle.mode,
-                artifact_digest=pol.get("artifact_digest") or handle.artifact_digest,
+                policy_id=(pol.get("policy_id") if pol is not None else None) or handle.policy_id,
+                mode=(pol.get("mode") if pol is not None else None) or handle.mode,
+                artifact_digest=(pol.get("artifact_digest") if pol is not None else None) or handle.artifact_digest,
                 stop_reason=stop_reason,
-                steps=pol.get("steps"),
+                steps=pol.get("steps") if pol is not None else None,
                 completed_by_time_limit=False,
                 **exc.violation_details(),
             ) from exc
 
-        pol = res.status.policy if isinstance(res.status.policy, dict) else {}
+        raw_pol = res.status.policy if isinstance(res.status.policy, dict) else None
+        pol = raw_pol if (raw_pol is not None and raw_pol.get("action_id") == handle.action_id) else None
         act = res.action
-        stop_reason = pol.get("stop_reason") or (act.code if act is not None else None)
+        stop_reason = (pol.get("stop_reason") if pol is not None else None) or (act.code if act is not None else None)
         completed_by_time_limit = stop_reason == "MAX_SECONDS"
         note = (
             "Policy reached the max_seconds time limit; this does not indicate semantic task completion."
@@ -1591,12 +1597,12 @@ class Controller:
         return {
             "status": act.state if act is not None else "done",
             "action_id": act.id if act is not None else handle.action_id,
-            "policy_id": pol.get("policy_id") or handle.policy_id,
-            "mode": pol.get("mode") or handle.mode,
-            "artifact_digest": pol.get("artifact_digest") or handle.artifact_digest,
-            "backend": pol.get("backend") or handle.backend,
+            "policy_id": (pol.get("policy_id") if pol is not None else None) or handle.policy_id,
+            "mode": (pol.get("mode") if pol is not None else None) or handle.mode,
+            "artifact_digest": (pol.get("artifact_digest") if pol is not None else None) or handle.artifact_digest,
+            "backend": (pol.get("backend") if pol is not None else None) or handle.backend,
             "stop_reason": stop_reason,
-            "steps": pol.get("steps"),
+            "steps": pol.get("steps") if pol is not None else None,
             "duration_s": _r(res.duration_s, 3),
             "completed_by_time_limit": completed_by_time_limit,
             "note": note,
@@ -2006,8 +2012,8 @@ def _validate_and_encode_pack(
         model_bytes = decoded[model_rel]
         if model_rel.lower().endswith(".rmlp"):
             try:
-                decode_rmlp_bytes(model_bytes)
-            except RmlpExportError as exc:
+                validate_rmlp_against_manifest(model_bytes, meta)
+            except (RmlpExportError, ValueError) as exc:
                 raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
         elif model_rel.lower().endswith(".mlp.json"):
             try:
