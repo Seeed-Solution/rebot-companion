@@ -47,6 +47,12 @@ High-level actions follow the contract in rebot-armd
   status}``; ``Authorization: Bearer`` on REST and the WS upgrade; ``{"type":"auth","token"}`` -> ``auth_ack``.
   ``OP_REST`` / ``OP_WS`` paths answer 403 / ``command_reject`` ``OPERATOR_REQUIRED`` without a live session.
   ``auth_routes = False``: an armd without the auth routes (404). Clearing ``op_sessions`` expires every token.
+* Config-store revisions (armd-rc11 ``src/persist.rs`` ``parse_expected_revision``, ``poses.rs``, ``keepout.rs``,
+  ``collision.rs``, ``gripper_calib.rs``, ``sequences.rs``): GET replies carry ``revision``; writes with a
+  stale ``expected_revision`` answer 409 ``POLICY_REVISION_MISMATCH`` (``current_revision``); with operator auth
+  enforced a missing one answers 400 ``INVALID_COMMAND`` (sequences: optional). A successful write bumps the
+  revision. Knobs: ``revisions = False`` (pre-revision armd, no field), ``rev_bump_next = N`` (another client
+  writes right before each of the next N writes), ``serve_gripper_calibration`` (GET route).
 """
 
 from __future__ import annotations
@@ -87,6 +93,24 @@ OP_WS = {
     "/api/v1/workspace/keepout",
     "/api/v1/safety/collision",
     "/api/v1/gripper/calibration",
+}
+
+
+REV_WRITES = {  # write path -> (store, expected_revision required when operator auth is enforced)
+    "/api/v1/poses/save": ("poses", True),
+    "/api/v1/poses/delete": ("poses", True),
+    "/api/v1/workspace/keepout": ("keepout", True),
+    "/api/v1/safety/collision": ("collision", True),
+    "/api/v1/gripper/calibration": ("gripper", True),
+    "/api/v1/sequences/save": ("sequences", False),
+    "/api/v1/sequences/delete": ("sequences", False),
+}
+REV_GETS = {
+    "/api/v1/poses": "poses",
+    "/api/v1/workspace/keepout": "keepout",
+    "/api/v1/safety/collision": "collision",
+    "/api/v1/gripper/calibration": "gripper",
+    "/api/v1/sequences": "sequences",
 }
 
 
@@ -194,6 +218,33 @@ class FakeArmd:
         self.auth_msgs: list[dict] = []  # WS auth messages (token replaced by "<set>" / None)
         self.rest_auth: list[tuple[str, str, str | None]] = []  # (method, path, Authorization header)
         self.op_rejects: list[str] = []  # paths refused with OPERATOR_REQUIRED
+        # config-store revisions
+        self.revisions = True
+        self.revs = {"poses": 1, "keepout": 1, "collision": 1, "gripper": 1, "sequences": 0}
+        self.rev_bump_next = 0
+        self.rev_writes: list[tuple[str, int | None]] = []  # (path, expected_revision sent)
+        self.serve_gripper_calibration = False
+
+    def check_revision(self, path: str, body: dict):
+        """None when the write may proceed, else ``(status, code, extra)``."""
+        store, required = REV_WRITES[path]
+        exp = body.get("expected_revision")
+        self.rev_writes.append((path, exp))
+        if self.rev_bump_next > 0:
+            self.rev_bump_next -= 1
+            self.revs[store] += 1
+        if exp is None:
+            if required and self.operator_pin is not None:
+                msg = "expected_revision is required when operator auth is enforced"
+                return 400, "INVALID_COMMAND", {"message": msg}
+            return None
+        if exp != self.revs[store]:
+            cur = self.revs[store]
+            return 409, "POLICY_REVISION_MISMATCH", {
+                "message": f"Policy revision mismatch: expected {exp}, current {cur}",
+                "current_revision": cur,
+            }
+        return None
 
     # ---- operator auth -----------------------------------------------------
     def is_operator(self, token: str | None) -> bool:
@@ -797,7 +848,22 @@ class FakeArmd:
             self.commands.append(path)
             self.ack_extra = {}
             self._cur_client, self._cur_conn = label, conn
-            err = self.execute(path, msg.get("body") or {})
+            rev_err = self.check_revision(path, msg.get("body") or {}) if path in REV_WRITES else None
+            if rev_err is not None:
+                return (
+                    {"type": "command_reject", "request_id": rid, "status": rev_err[0], "code": rev_err[1],
+                     "error": rev_err[1], "epoch_id": self.epoch, **rev_err[2]},
+                    local_gen,
+                    label,
+                    last_seq,
+                    last_req,
+                )
+            body = msg.get("body") or {}
+            if path in REV_WRITES:  # consumed by the revision check, like armd
+                body = {k: v for k, v in body.items() if k != "expected_revision"}
+            err = self.execute(path, body)
+            if err is None and path in REV_WRITES:
+                self.revs[REV_WRITES[path][0]] += 1
             if err is None:
                 return (
                     {
@@ -978,6 +1044,9 @@ class FakeArmd:
             if not self.devplat or not isinstance(boxes, list) or len(boxes) > 16:
                 return 400, "INVALID_COMMAND"
             self.keepout = [dict(b) for b in boxes]
+            return None
+        if path == "/api/v1/gripper/calibration" and self.serve_gripper_calibration:
+            self.gripper_calibration = dict(body)
             return None
         if path == "/api/v1/motion/stop":
             self.cancel_reason = "STOPPED"
@@ -1318,6 +1387,16 @@ class FakeArmd:
 
     # ---- REST (served through MockTransport) -------------------------
     def rest(self, request: Request) -> Response:
+        res = self._rest(request)
+        store = REV_GETS.get(request.url.path)
+        if self.revisions and store and request.method == "GET" and res.status == 200:
+            data = res.json()
+            if isinstance(data, dict):
+                data["revision"] = self.revs[store]
+                return Response(200, json=data)
+        return res
+
+    def _rest(self, request: Request) -> Response:
         path, method = request.url.path, request.method
         with self.lock:
             token = self.bearer(request.headers.get("authorization"))
@@ -1327,6 +1406,8 @@ class FakeArmd:
                 return auth_reply
             if path in OP_REST and method == "POST" and not self.is_operator(token):
                 return Response(403, json=self.op_required(path))
+            if method == "GET" and path == "/api/v1/gripper/calibration" and self.serve_gripper_calibration:
+                return Response(200, json={"offset_rad": None, "jaw_opening": None, "calibrated": False})
             if method == "GET" and path == "/api/v1/observation":
                 return Response(200, json=self.observation())
             if method == "GET" and path == "/api/v1/observation/schema":
