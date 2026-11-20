@@ -231,7 +231,8 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 
 | Method | What it does |
 |---|---|
-| `Arm(host=None, port=None, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True)` | connect, take the control lease, turn torque on |
+| `Arm(host=None, port=None, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True, operator_pin=None)` | connect, take the control lease, turn torque on; `operator_pin` defaults to `$REBOT_OPERATOR_PIN` |
+| `unlock(pin=None)`, `lock()`, `auth_status()` | operator session on armd (see [Operator PIN](#operator-pin)) |
 | `home()`, `park()` | move home; move to the resting pose and turn torque off (the next motion turns torque on again) |
 | `move_to(xyz, rpy=None, speed=None)` | straight-line move of the gripper; `rpy` in radians, `speed` in m/s |
 | `move_relative(dx, dy, dz, frame="base", droll, dpitch, dyaw, speed)` | relative move in the `base`, `tool` or `camera` frame |
@@ -276,6 +277,22 @@ Behaviour:
   version 6 (`poses`, `obs_rate`, `fault_codes`). Against older armd the pose methods raise
   `UnsupportedError` (`code == "UNSUPPORTED"`), `obs_hz` is not sent (armd then sends every
   control tick), and `recover()` does not clear faults.
+
+### Operator PIN
+
+rebot-armd 1.4.1 (rc10 and later) can enforce an operator PIN. Operator-only calls then fail with
+`OperatorRequired` (code `OPERATOR_REQUIRED`) until the program unlocks: `detect()`, `save_pose` /
+`delete_pose`, sequence saves, keep-out, collision guard and gripper calibration writes, recording,
+episode import, and clearing a latched E-stop.
+
+- The PIN is set in the reCamera console: rebot-teleop settings, group **Operator Access**.
+- Scripts read it from `REBOT_OPERATOR_PIN`; `Arm()` unlocks on the first operator-only call and once
+  more after the session expires. The token stays in memory; the SDK does not log it.
+- Do not write the PIN into scripts.
+
+```bash
+REBOT_HOST=192.168.42.1 REBOT_OPERATOR_PIN=<pin> python3 main.py
+```
 
 What was checked:
 
@@ -520,6 +537,10 @@ Tools that need a capability return `UNSUPPORTED` with the message "Update rebot
 `recover` never clears an E-stop or a fault armd marks not recoverable (including a `COLLISION` fault), so it does not need `--allow-clear-fault`.
 `save_pose`, `set_keepout` and `set_collision_guard` write to the device; use them when the user asks.
 
+Operator PIN: when armd enforces one, pass it with `--operator-pin` or `$REBOT_OPERATOR_PIN` (a
+command-line value shows in the process list). The server unlocks on demand; no tool unlocks, locks or
+shows the PIN. Without it, operator-only tools (`detect`, `save_pose`, ...) return `OPERATOR_REQUIRED`.
+
 Collision guard: with the guard on, contact makes armd stop the arm and hold it. Running actions fail with `COLLISION`, motion commands are refused with `COLLISION_HOLD`, and the arm resumes by itself when the contact is gone. After repeated trips within a minute armd latches a `COLLISION` fault that a person clears in the cockpit. The guard is off by default and its thresholds are uncalibrated placeholders (not measured on a real arm). Both example templates wait with `wait_until_clear()` and retry the step once.
 
 The limits in the table (speed ≤ 0.15 m/s, step ≤ 0.30 m, rotation ≤ 90 deg) are checked by
@@ -557,7 +578,8 @@ Errors come back as `isError` results whose text is JSON `{code, message, hint, 
 codes include `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE`, `ESTOP_ACTIVE`, `FAULT_ACTIVE`,
 `NOT_ARMED`, `WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
 `MOTION_TIMEOUT` (stop was sent), `TRACKING_STALL`, `STOPPED`, `SUPERSEDED`, `BUSY`,
-`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, and for sequences
+`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, `OPERATOR_REQUIRED`,
+`INVALID_PIN`, and for sequences
 `SEQUENCE_NOT_FOUND`, `SEQUENCE_REF_MISSING`, `DATA_STALE`, `CALIBRATION_CHANGED`, `PLAN_STALE`,
 `IN_USE`, `RECORDER_BUSY`, `RECORDER_NOT_OWNER`.
 

@@ -223,7 +223,8 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 
 | 方法 | 作用 |
 |---|---|
-| `Arm(host=None, port=None, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True)` | 连接、获取控制租约、上力矩 |
+| `Arm(host=None, port=None, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True, operator_pin=None)` | 连接、获取控制租约、上力矩；`operator_pin` 默认取 `$REBOT_OPERATOR_PIN` |
+| `unlock(pin=None)`、`lock()`、`auth_status()` | armd 上的操作员会话（见[操作员 PIN](#操作员-pin)） |
 | `home()`、`park()` | 回零位；回休息位并关闭力矩（下一次运动会重新上力矩） |
 | `move_to(xyz, rpy=None, speed=None)` | 夹爪直线运动到目标；`rpy` 单位为弧度，`speed` 单位为 m/s |
 | `move_relative(dx, dy, dz, frame="base", droll, dpitch, dyaw, speed)` | 在 `base`、`tool` 或 `camera` 坐标系中相对运动 |
@@ -265,6 +266,21 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 - 命名位姿、`move_to_pose`、`obs_hz` 和故障码需要报告 capabilities 版本 6（`poses`、`obs_rate`、
   `fault_codes`）的 armd。旧版 armd 上位姿相关方法抛出 `UnsupportedError`（`code == "UNSUPPORTED"`），
   不发送 `obs_hz`（armd 按每个控制周期推送），`recover()` 不清除故障。
+
+### 操作员 PIN
+
+rebot-armd 1.4.1（rc10 及以后）可以强制操作员 PIN。启用后，仅限操作员的调用在程序解锁前抛出
+`OperatorRequired`（错误码 `OPERATOR_REQUIRED`）：`detect()`、`save_pose` / `delete_pose`、序列保存、
+禁入区、碰撞保护与夹爪标定的写入、录制、轨迹导入，以及清除锁存的急停。
+
+- PIN 在 reCamera 控制台设置：rebot-teleop 设置，分组 **Operator Access**。
+- 脚本从 `REBOT_OPERATOR_PIN` 读取；`Arm()` 在第一次仅限操作员的调用时解锁，会话过期后再解锁一次。
+  令牌只保存在内存中，SDK 不记录到日志。
+- 不要把 PIN 写进脚本。
+
+```bash
+REBOT_HOST=192.168.42.1 REBOT_OPERATOR_PIN=<pin> python3 main.py
+```
 
 验证情况：
 
@@ -487,6 +503,10 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 `recover` 不会清除急停或 armd 标为不可恢复的故障（包括 `COLLISION` 故障），因此不需要 `--allow-clear-fault`。
 `save_pose`、`set_keepout` 和 `set_collision_guard` 会写入设备，用户提出时才使用。
 
+操作员 PIN：armd 强制 PIN 时，用 `--operator-pin` 或 `$REBOT_OPERATOR_PIN` 传给服务器（命令行参数会出现在
+进程列表中）。服务器按需解锁；没有任何工具能解锁、上锁或显示 PIN。未提供时，仅限操作员的工具（`detect`、
+`save_pose` 等）返回 `OPERATOR_REQUIRED`。
+
 碰撞保护：开启后，接触会使 armd 停住机械臂并保持位置。运行中的动作以 `COLLISION` 失败，期间运动指令被 `COLLISION_HOLD` 拒绝，接触消失后机械臂自行恢复。一分钟内多次触发后，armd 锁定 `COLLISION` 故障，需要人在驾驶舱中清除。保护默认关闭，阈值是未标定的占位值（未在真机上实测）。两个示例模板用 `wait_until_clear()` 等待后重试该步骤一次。
 
 表中的限制（速度 ≤ 0.15 m/s、步长 ≤ 0.30 m、旋转 ≤ 90 deg）由服务器的输入 schema 在调用到达 armd
@@ -518,7 +538,7 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 `LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
 `WORKSPACE_VIOLATION`、`IK_UNREACHABLE`、`IK_BRANCH_FLIP`、`MOTION_BUSY`、`MOTION_TIMEOUT`
 （已发送 stop）、`TRACKING_STALL`、`STOPPED`、`SUPERSEDED`、`BUSY`、`CAMERA_UNAVAILABLE`、
-`SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
+`SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`、`OPERATOR_REQUIRED`、`INVALID_PIN`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
 `DATA_STALE`、`CALIBRATION_CHANGED`、`PLAN_STALE`、`IN_USE`、`RECORDER_BUSY`、`RECORDER_NOT_OWNER`。
 
 快照等待相机流上的下一个 IDR 帧（默认超时 6 s），用 PyAV 解码；没有 PyAV 时用 `ffmpeg`。

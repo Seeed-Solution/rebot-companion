@@ -57,7 +57,8 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 
 | Call | Notes |
 |---|---|
-| `Arm(host, port, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True)` | one `Arm` per program |
+| `Arm(host, port, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True, operator_pin=None)` | one `Arm` per program; `operator_pin` defaults to `$REBOT_OPERATOR_PIN` |
+| `unlock(pin=None)`, `lock()`, `auth_status()` | operator session on armd (see "Operator PIN"); `auth_status()` gives `auth_enforced`, `role`, `expires_in_s` |
 | `home()`, `park()` | `park` ends with torque off; the next motion turns it on |
 | `move_to(xyz, rpy=None, speed=None, auto_yaw=None)` | straight line; `speed` m/s (default 0.05); `auto_yaw=True` solves yaw on 5-DOF arms |
 | `move_relative(dx, dy, dz, frame="base"\|"tool"\|"camera")` | relative move |
@@ -149,6 +150,27 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
   and writes armd's stored calibration. Run it only when the user asks and is at the arm; never store without the user's
   confirmation.
 
+## Operator PIN
+
+rebot-armd 1.4.1 (rc10 and later) can enforce an operator PIN. Operator-only calls are then refused
+until the program unlocks: `detect()` (detection trigger), grasp measure, `save_pose` / `delete_pose`,
+sequence saves and deletes, keep-out, collision guard and gripper calibration writes, recording,
+episode import, and clearing a latched E-stop. `auth_status()["auth_enforced"]` says whether this armd
+enforces it.
+
+- The PIN is set on the device: reCamera console, rebot-teleop settings, group **Operator Access**.
+  On a real arm, armd started without a configured PIN generates one and writes it to
+  `/userdata/rebot-teleop/operator.pin`. `armd --follower mock` / `sim` enforce a PIN only when given
+  `--operator-pin`.
+- Scripts read it from the environment: `REBOT_OPERATOR_PIN=<pin> python3 main.py`. `Arm()` picks it up
+  and unlocks on the first operator-only call, again once when the session expired (default 1800 s).
+  The token stays in memory and is never logged.
+- Never write the PIN into a script, a `CONFIG` dict or a committed file, and do not print it.
+- Without a PIN those calls raise `OperatorRequired` (code `OPERATOR_REQUIRED`); the message names the
+  call. Tell the user to set `REBOT_OPERATOR_PIN`, or to do that step in the web cockpit.
+- For the device app runner, the PIN goes into the program's environment, not into `main.py`
+  (how the app runner passes it: needs checking on the device).
+
 ## Errors
 
 | Code | Meaning | What to do |
@@ -173,6 +195,8 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 | `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE` | another client (the cockpit) holds or took control | ask the user to release control in the cockpit |
 | `GuardTimeout` | the script stopped calling `feed()` and control was released | fix the loop, restart the script |
 | `CONNECTION` | armd not reachable | check `REBOT_HOST` and that armd is running |
+| `OPERATOR_REQUIRED` | armd enforces operator unlock and no PIN is known (or it was refused after an unlock) | set `REBOT_OPERATOR_PIN` (see "Operator PIN"); do not hard-code it |
+| `INVALID_PIN`, `RATE_LIMITED` | the PIN was wrong; repeated failures make armd wait up to 30 s | ask the user to check the PIN; do not loop |
 | `SEQUENCE_NOT_FOUND` | no sequence with that name or id | `sequences()`; create it in the cockpit or with `save_sequence` when the user asks |
 | `SEQUENCE_REF_MISSING` | a step references a pose or episode that does not exist (`raw["step"]`) | teach the pose / record the episode, or fix the step |
 | `SEQUENCE_CONFLICT` | the sequence changed since it was read (`rev`) | read it again with `sequence(name)`, then save |
@@ -191,7 +215,9 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`, `set_keepout`,
 `recover`, `collision_guard_status`, `set_collision_guard`, `describe_safety`, `list_sequences`,
 `run_sequence` and `list_episodes`. `get_state.collision` shows a collision
-stop in progress. Use them to find positions and test steps; put the final behaviour in a script so
+stop in progress. With an operator PIN on armd, the server gets it from `--operator-pin` or
+`$REBOT_OPERATOR_PIN`; no tool unlocks or shows it, and without it operator-only tools return
+`OPERATOR_REQUIRED`. Never ask the user for the PIN in the chat. Use them to find positions and test steps; put the final behaviour in a script so
 it runs without the assistant. Tools needing a newer armd return `UNSUPPORTED`.
 
 ## Learned policies (`rebot-policy`)
