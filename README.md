@@ -1065,7 +1065,7 @@ rebot-scene init ./my_scene --kind scene          # starter scene.json + world.x
 rebot-scene init ./my_gripper --kind tool         # starter tool.json + tool.xml
 rebot-scene init ./my_policy --kind policy        # starter rebot-onnx-policy/v1 (policy.json + model.onnx)
 rebot-scene validate ./my_policy
-rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080
+rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080   # with an operator PIN on armd: --operator-pin / $REBOT_OPERATOR_PIN
 rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy my_policy
 rebot-scene status --armd-url http://127.0.0.1:8080
 rebot-scene load --scene coffee_kiosk --tool wide_cup_gripper

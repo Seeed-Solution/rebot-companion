@@ -850,3 +850,38 @@ async def test_mcp_run_onboard_policy_cancel_event_prevents_start_and_stops_race
         assert "/api/v1/action/policy/stop" in sent_paths
     finally:
         ctrl.shutdown()
+
+
+# ---- sandbox uploads / activation through the operator session --------------------------------------
+
+
+def test_sandbox_client_unlocks_with_pin_and_guards_plaintext(monkeypatch):
+    monkeypatch.delenv("REBOT_OPERATOR_TOKEN", raising=False)
+    monkeypatch.delenv("REBOT_ALLOW_INSECURE_OPERATOR_AUTH", raising=False)
+    calls: list[tuple[str, str | None]] = []
+
+    def handler(req):
+        calls.append((req.url.path, req.headers.get("authorization")))
+        if req.url.path == "/api/v1/auth/unlock":
+            return Response(200, json={"role": "operator", "token": "tok", "expires_in_s": 60})
+        if req.headers.get("authorization") != "Bearer tok":
+            return Response(403, json={"error": "operator_required", "code": "OPERATOR_REQUIRED", "message": "x"})
+        return Response(200, json={"mode": "sim"})
+
+    t = MockTransport(handler)
+    client = ArmdSandboxClient("http://127.0.0.1:8765", operator_pin="123456", transport=t)
+    assert client.activate("sim", scene="default") == {"mode": "sim"}
+    assert [p for p, _ in calls] == ["/api/v1/sandbox/activate", "/api/v1/auth/unlock", "/api/v1/sandbox/activate"]
+    assert calls[-1][1] == "Bearer tok"
+
+    from rebot import OperatorRequired, RebotError
+
+    with pytest.raises(OperatorRequired):  # no PIN, no token
+        ArmdSandboxClient("http://127.0.0.1:8765", transport=t).activate("sim")
+    with pytest.raises(RebotError) as ei:  # plaintext to a non-loopback host
+        ArmdSandboxClient("http://192.168.42.1:8765", operator_pin="123456", transport=t).activate("sim")
+    assert ei.value.code == "INSECURE_TRANSPORT"
+    ok = ArmdSandboxClient(
+        "http://192.168.42.1:8765", operator_token="tok", allow_insecure_operator_auth=True, transport=t
+    )
+    assert ok.activate("sim") == {"mode": "sim"}

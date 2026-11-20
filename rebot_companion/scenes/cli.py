@@ -185,10 +185,38 @@ def _cmd_export_rmlp(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_upload(args: argparse.Namespace) -> int:
-    from pathlib import Path
+def _sandbox_client(args: argparse.Namespace):
+    """ArmdSandboxClient with the operator credentials from the command line or the environment."""
+    from rebot._auth import pin_from_env
 
     from .client import ArmdSandboxClient
+
+    return ArmdSandboxClient(
+        base_url=args.armd_url,
+        operator_token=args.operator_token,
+        operator_pin=args.operator_pin or pin_from_env(),
+        allow_insecure_operator_auth=args.allow_insecure_auth,
+    )
+
+
+def _add_operator_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--operator-pin",
+        default=None,
+        help="armd operator PIN; operator-only calls unlock on demand (default $REBOT_OPERATOR_PIN, preferred)",
+    )
+    p.add_argument("--operator-token", default=None, help="operator bearer token (default $REBOT_OPERATOR_TOKEN)")
+    p.add_argument(
+        "--allow-insecure-auth",
+        action="store_true",
+        default=None,
+        help="allow sending operator credentials over plaintext non-loopback http:// "
+        "(default $REBOT_ALLOW_INSECURE_OPERATOR_AUTH)",
+    )
+
+
+def _cmd_upload(args: argparse.Namespace) -> int:
+    from pathlib import Path
 
     p = Path(args.path).expanduser().resolve()
     kind = args.kind
@@ -201,7 +229,7 @@ def _cmd_upload(args: argparse.Namespace) -> int:
             kind = "scene"
         else:
             raise ValueError(f"Could not detect scene.json, tool.json, or policy.json in {p}")
-    client = ArmdSandboxClient(base_url=args.armd_url)
+    client = _sandbox_client(args)
     if kind == "policy":
         res = client.upload_policy(
             p,
@@ -222,9 +250,7 @@ def _cmd_upload(args: argparse.Namespace) -> int:
 
 
 def _cmd_activate(args: argparse.Namespace) -> int:
-    from .client import ArmdSandboxClient
-
-    client = ArmdSandboxClient(base_url=args.armd_url)
+    client = _sandbox_client(args)
     res = client.activate(
         args.mode,
         scene=args.scene,
@@ -238,9 +264,7 @@ def _cmd_activate(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    from .client import ArmdSandboxClient
-
-    client = ArmdSandboxClient(base_url=args.armd_url)
+    client = _sandbox_client(args)
     res = client.catalog() if args.catalog else client.state()
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
@@ -410,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to rebot-release-gate/v1 JSON to verify against final policy digest and upload",
     )
     p_up.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    _add_operator_args(p_up)
     p_up.set_defaults(func=_cmd_upload)
 
     p_rmlp = sub.add_parser("export-rmlp", help="Convert an ONNX MLP policy directory to RMLP\\x01 binary format")
@@ -431,11 +456,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--seed", type=int, default=None, help="Optional layout randomization seed")
     p_act.add_argument("--no-auto-start", action="store_true", help="Load policy without auto-starting inference")
     p_act.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    _add_operator_args(p_act)
     p_act.set_defaults(func=_cmd_activate)
 
     p_stat = sub.add_parser("status", help="Inspect armd sandbox state or catalog")
     p_stat.add_argument("--catalog", action="store_true", help="Print full sandbox catalog instead of live state")
     p_stat.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    _add_operator_args(p_stat)
     p_stat.set_defaults(func=_cmd_status)
 
     p_load = sub.add_parser("load", help="Hot-swap scene and/or tool on running rebot-sim")

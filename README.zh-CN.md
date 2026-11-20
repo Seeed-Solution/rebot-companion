@@ -918,7 +918,7 @@ rebot-scene init ./my_scene --kind scene          # 生成自定义场景模板 
 rebot-scene init ./my_gripper --kind tool         # 生成自定义夹爪模板 (tool.json + tool.xml)
 rebot-scene init ./my_policy --kind policy        # 生成 ONNX 策略模板 (policy.json + model.onnx)
 rebot-scene validate ./my_policy
-rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080
+rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080   # armd 启用操作员 PIN 时：--operator-pin / $REBOT_OPERATOR_PIN
 rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy my_policy
 rebot-scene status --armd-url http://127.0.0.1:8080
 rebot-scene load --scene coffee_kiosk --tool wide_cup_gripper

@@ -226,7 +226,8 @@ enforces it.
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`,
 `recover`, `collision_guard_status`, `describe_safety`, `sandbox_catalog`,
 `sandbox_status`, `upload_sandbox_pack`, `activate_sandbox`, `list_sequences`, `run_sequence` and
-`list_episodes` (`set_keepout` and `set_collision_guard` are disabled by default and require
+`list_episodes`, `policy_runtime_status`, `run_onboard_policy` (modes `shadow` / `live_sim` only) and
+`stop_onboard_policy` (`set_keepout` and `set_collision_guard` are disabled by default and require
 `--allow-safety-config`). `get_state.collision` shows a collision
 stop in progress. With an operator PIN on armd, the server gets it from `--operator-pin` or
 `$REBOT_OPERATOR_PIN` (or a token from `--operator-token` / `$REBOT_OPERATOR_TOKEN`); no tool unlocks or
@@ -295,6 +296,8 @@ non-realtime training (`SimEnv`), built-in `pcb_suction`, custom packs, and brow
   `rebot-scene activate --mode wasm|sim|none [--scene pcb_suction --tool suction --policy <id>]`,
   `rebot-scene status`. Browser sandbox runs on `?sim=wasm` (or active `mode="wasm"`) via
   `mujoco_wasm.js` + `onnxruntime-web` without Cockpit UI upload forms.
+- On armd with an operator PIN, `upload` / `activate` / `status` take `--operator-pin` / `--operator-token`
+  (default `$REBOT_OPERATOR_PIN` / `$REBOT_OPERATOR_TOKEN`) and `--allow-insecure-auth` (see "Operator PIN").
 
 ## Checks before finishing
 

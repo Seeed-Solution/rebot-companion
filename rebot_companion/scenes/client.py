@@ -205,9 +205,28 @@ def _verify_release_gate_bytes(
 
 
 class ArmdSandboxClient:
-    """HTTP client for `armd` sandbox management (`/api/v1/sandbox/*`)."""
+    """HTTP client for `armd` sandbox management (`/api/v1/sandbox/*`).
 
-    def __init__(self, base_url: str | None = None, *, timeout: float = 15.0) -> None:
+    Uploads and activation are operator-only on armd with an operator PIN. Requests go through
+    :class:`rebot._auth.OperatorAuth` (``Authorization: Bearer``; ``operator_pin`` unlocks on demand), with the
+    same ``INSECURE_TRANSPORT`` guard as :class:`rebot.client.ArmdClient`. ``operator_token`` defaults to
+    ``$REBOT_OPERATOR_TOKEN``, ``allow_insecure_operator_auth`` to ``$REBOT_ALLOW_INSECURE_OPERATOR_AUTH``;
+    ``auth`` shares an existing session.
+    """
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        timeout: float = 15.0,
+        operator_token: str | None = None,
+        operator_pin: str | None = None,
+        allow_insecure_operator_auth: bool | None = None,
+        auth: Any = None,
+        transport: Any = None,
+    ) -> None:
+        from rebot._auth import TOKEN_ENV, OperatorAuth, insecure_from_env
+
         if base_url:
             raw = base_url
         elif os.environ.get("REBOT_ARMD_HTTP"):
@@ -220,26 +239,47 @@ class ArmdSandboxClient:
             raw = f"http://{raw}"
         self.base_url = str(raw).rstrip("/")
         self.timeout = float(timeout)
+        self._transport = transport
+        if auth is None:
+            if operator_token is None:
+                operator_token = os.environ.get(TOKEN_ENV) or None
+            if allow_insecure_operator_auth is None:
+                allow_insecure_operator_auth = insecure_from_env()
+            auth = OperatorAuth(
+                self.base_url,
+                pin=operator_pin,
+                transport=transport,
+                timeout=self.timeout,
+                token=operator_token,
+                allow_insecure=bool(allow_insecure_operator_auth),
+            )
+        self.auth = auth
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        data = None if body is None else json.dumps(body).encode("utf-8")
-        headers = {"Accept": "application/json"}
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        from rebot import _http
+
+        url = f"{self.base_url}{path}"
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            res = self.auth.call(
+                lambda headers: _http.request(
+                    method, url, json=body, timeout=self.timeout, transport=self._transport, headers=headers
+                ),
+                f"{method} {path}",
+                url=url,
+            )
+        except _http.HttpError as exc:
+            raise SimClientError(f"Cannot reach armd at {url}: {exc}") from exc
+        if not res.ok:
+            detail = res.text
             try:
                 msg = json.loads(detail).get("error", detail)
             except Exception:
                 msg = detail
-            raise SimClientError(f"{method} {path} returned HTTP {exc.code}: {msg}") from exc
-        except OSError as exc:
-            raise SimClientError(f"Cannot reach armd at {self.base_url}{path}: {exc}") from exc
+            raise SimClientError(f"{method} {path} returned HTTP {res.status}: {msg}", res.status)
+        try:
+            return res.json() or {}
+        except ValueError as exc:
+            raise SimClientError(f"{method} {path} returned invalid JSON: {exc}", res.status) from exc
 
     def catalog(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/sandbox/catalog")
