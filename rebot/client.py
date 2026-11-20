@@ -1584,6 +1584,36 @@ class ArmSession:
             id_field="request_id",
         )
 
+    def _store_revision(self, get_path: str) -> int | None:
+        """``revision`` of the store behind ``get_path`` (armd's GET reply), or None when armd reports none."""
+        res = self.client.request("GET", get_path)
+        if not res.ok:
+            return None
+        rev = _json_dict(res).get("revision")
+        return rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else None
+
+    def config_write(self, path: str, body: dict, get_path: str) -> dict:
+        """A persisted configuration write with optimistic concurrency.
+
+        armd with operator auth requires ``expected_revision`` on config writes (poses, keep-out, collision
+        guard, gripper calibration; optional for sequences). The current revision is read from ``get_path``
+        and sent; on ``POLICY_REVISION_MISMATCH`` (someone else wrote meanwhile) it is read again and the write
+        sent once more. When the GET reply has no ``revision`` (older armd) the field is omitted. A caller's own
+        ``expected_revision`` in ``body`` is sent unchanged and not retried.
+        """
+        if "expected_revision" in body:
+            return self.command(path, body)
+        rev = self._store_revision(get_path)
+        if rev is None:
+            return self.command(path, body)
+        try:
+            return self.command(path, {**body, "expected_revision": rev})
+        except ArmCommandRejected as exc:
+            if exc.code != "POLICY_REVISION_MISMATCH":
+                raise
+        rev = self._store_revision(get_path)
+        return self.command(path, body if rev is None else {**body, "expected_revision": rev})
+
     def _operator_auth(self) -> OperatorAuth | None:
         auth = getattr(self.client, "auth", None)  # None for stand-in clients without operator auth
         return auth if isinstance(auth, OperatorAuth) else None
@@ -1997,12 +2027,12 @@ class ArmSession:
         body: dict = {"name": str(name)}
         if positions is not None:
             body["positions"] = [float(x) for x in positions]
-        return self.command("/api/v1/poses/save", body)
+        return self.config_write("/api/v1/poses/save", body, "/api/v1/poses")
 
     def delete_pose(self, name: str) -> dict:
         """Delete a named pose (``POSE_NOT_FOUND`` when unknown). Capability ``poses``."""
         self.require("poses", "Deleting poses")
-        return self.command("/api/v1/poses/delete", {"name": str(name)})
+        return self.config_write("/api/v1/poses/delete", {"name": str(name)}, "/api/v1/poses")
 
     def move_to_pose(
         self,
@@ -2073,12 +2103,14 @@ class ArmSession:
             body["enabled"] = bool(enabled)
         if sensitivity is not None:
             body["sensitivity"] = sensitivity
-        return self.command("/api/v1/safety/collision", body)
+        return self.config_write("/api/v1/safety/collision", body, "/api/v1/safety/collision")
 
     def set_keepout(self, boxes: Sequence[dict]) -> dict:
         """Replace the runtime keep-out boxes (``[{name, min_m, max_m}]``, at most 16). Capability ``keepout``."""
         self.require("keepout", "Keep-out boxes")
-        return self.command("/api/v1/workspace/keepout", {"boxes": [dict(b) for b in boxes]})
+        return self.config_write(
+            "/api/v1/workspace/keepout", {"boxes": [dict(b) for b in boxes]}, "/api/v1/workspace/keepout"
+        )
 
     def set_gripper_calibration(
         self,
@@ -2106,7 +2138,7 @@ class ArmSession:
             if not jo:
                 jo = {"points": [[0.0, 0.0], [-5.7, 0.085]], "calibrated": False}
             body["jaw_opening"] = jo
-        return self.command("/api/v1/gripper/calibration", body)
+        return self.config_write("/api/v1/gripper/calibration", body, "/api/v1/gripper/calibration")
 
     # ---- teach v1 (capability ``teach``) ------------------------------------
 
@@ -2135,14 +2167,14 @@ class ArmSession:
             body["id"] = str(sequence_id)
         if rev is not None:
             body["rev"] = int(rev)
-        ack = self.command("/api/v1/sequences/save", body)
+        ack = self.config_write("/api/v1/sequences/save", body, "/api/v1/sequences")
         seq = ack.get("sequence")
         return dict(seq) if isinstance(seq, dict) else ack
 
     def delete_sequence(self, sequence_id: str) -> dict:
         """``/api/v1/sequences/delete``."""
         self.require_teach("sequences", "Deleting sequences")
-        return self.command("/api/v1/sequences/delete", {"id": str(sequence_id)})
+        return self.config_write("/api/v1/sequences/delete", {"id": str(sequence_id)}, "/api/v1/sequences")
 
     def run_sequence(
         self,
