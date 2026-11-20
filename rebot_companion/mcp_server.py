@@ -1453,10 +1453,10 @@ class Controller:
         self._schema_is_fallback = False
         self._last_schema_attempt = None
         pr = sch.policy_runtime()
-        supported = isinstance(pr, dict) and pr.get("enabled") is True
+        supported = isinstance(pr, dict) and pr.get("enabled", True) is not False  # rc12: no "enabled" field
         caps = (
             {
-                "enabled": bool(pr.get("enabled") is True),
+                "enabled": supported,
                 "backends": list(pr.get("backends") or []),
                 "inputs": list(pr.get("inputs") or []),
                 "modes": list(pr.get("modes") or []),
@@ -1491,7 +1491,7 @@ class Controller:
         self._schema_is_fallback = False
         self._last_schema_attempt = None
         pr = sch.policy_runtime()
-        if not isinstance(pr, dict) or pr.get("enabled") is not True:
+        if not isinstance(pr, dict) or pr.get("enabled", True) is False:  # rc12: no "enabled" field
             raise UnsupportedError("armd does not have policy-runtime enabled")
         if mode is not None:
             modes = pr.get("modes")

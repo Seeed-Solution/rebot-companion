@@ -1053,7 +1053,7 @@ class Arm:
 
     def _require_policy_runtime(self, mode: str) -> dict:
         pr = self.policy_runtime_capabilities()
-        if not isinstance(pr, dict) or pr.get("enabled") is not True:
+        if not isinstance(pr, dict) or pr.get("enabled", True) is False:  # rc12 sends no "enabled" field
             raise UnsupportedError("armd does not have policy-runtime enabled")
         modes = pr.get("modes")
         if isinstance(modes, (list, tuple)) and mode in ("shadow", "live_sim") and mode not in modes:

@@ -744,6 +744,12 @@ class ObservationSchema:
         pr = self.capabilities.get("policy_runtime")
         return dict(pr) if isinstance(pr, dict) else None
 
+    def has_policy_runtime(self) -> bool:
+        """armd reports ``capabilities.policy_runtime``. armd rc12 sends ``{backends, inputs, modes}`` when the
+        runtime is compiled in (and no object otherwise); an explicit ``"enabled": false`` also counts as absent."""
+        pr = self.policy_runtime()
+        return pr is not None and pr.get("enabled", True) is not False
+
     @classmethod
     def from_dict(cls, d: dict) -> ObservationSchema:
         dof = int(d["dof"])

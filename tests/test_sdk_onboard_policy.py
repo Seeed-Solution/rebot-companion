@@ -439,6 +439,13 @@ def test_capabilities_missing_or_disabled_raises_unsupported(policy_server):
         with pytest.raises(UnsupportedError):
             arm.start_policy("pol_a", mode="live_sim")
 
+    # armd rc12 shape: {backends, inputs, modes} without "enabled" -> supported, modes still checked
+    policy_server.policy_runtime_cap = {"backends": ["mlp", "tract"], "inputs": ["proprioception"], "modes": ["shadow"]}
+    with Arm(policy_server.url, transport=policy_server.transport, enable=False, park_on_exit=False) as arm:
+        assert arm.schema.has_policy_runtime()
+        with pytest.raises(UnsupportedError):
+            arm.start_policy("pol_a", mode="live_sim")
+
     policy_server.policy_runtime_cap = {"enabled": True, "modes": ["live_sim"]}
     with Arm(policy_server.url, transport=policy_server.transport, enable=False, park_on_exit=False) as arm:
         with pytest.raises(UnsupportedError):
