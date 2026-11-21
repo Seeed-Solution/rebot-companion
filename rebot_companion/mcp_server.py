@@ -87,6 +87,7 @@ from rebot.detection import (
     parse_detections,
 )
 from rebot.errors import OperatorRequired, RebotError, UnsupportedError
+from rebot.measure import MULTIVIEW_CAPABILITY
 from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
@@ -180,7 +181,18 @@ HINTS = {
     "RECORDER_BUSY": "another client is recording; ask the user to stop that recording first",
     "RECORDER_NOT_OWNER": "only the client that started the recording can stop it",
     "IMPORT_INVALID": "armd refused the episode; see reason",
+    "ARM_MOVING": "measure with the arm at rest; wait until the motion has finished",
+    "DETECTION_UNAVAILABLE": "the vision provider did not answer; check the camera and detector, then retry",
+    "TOO_FEW_POINTS": "too few points on the object to triangulate; light it evenly, use more views or a larger "
+    "baseline_m",
+    "TARGET_LOST": "the object left the view; start where the whole object is in view or use a smaller baseline_m",
 }
+
+SINGLE_VIEW_NOTE = (
+    "single-view depth-model estimate based on this frame's table fit; on the real arm the table residual was "
+    "4-19 mm and a toy banana's height read 32-54 mm across views. Verify against an object of known size; "
+    "use measure_objects_multiview for accurate sizes"
+)
 
 POSE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -196,7 +208,10 @@ Virtual sandbox tools (sandbox_catalog, sandbox_status, upload_sandbox_pack, act
 and activate simulation scene/tool/policy packs on armd without moving a physical arm.
 Sequences (list_sequences, run_sequence) and episodes (list_episodes) need armd capability 'teach'.
 run_sequence moves the arm through every step: check the steps and speeds with list_sequences, keep the
-first run of a sequence at speed_scale <= 0.5, and make sure the user is at the arm."""
+first run of a sequence at speed_scale <= 0.5, and make sure the user is at the arm.
+measure_objects is a single-view depth-model estimate (verify it against an object of known size);
+measure_objects_multiview moves the arm around the object and triangulates (no depth model): the user
+must be at the arm for the first runs."""
 
 
 def build_instructions(
@@ -1433,6 +1448,50 @@ class Controller:
             out["timeout"] = True
         return out
 
+    def measure_objects(self, label: str | None, min_score: float) -> dict:
+        """Single-view depth-model estimate (REST POST /api/v1/grasp/measure; no lease, no motion)."""
+        res = self.client.measure(label=label or None, min_score=min_score)
+        out = res.to_dict()
+        out["count"] = len(res.objects)
+        out["note"] = SINGLE_VIEW_NOTE
+        return out
+
+    def measure_objects_multiview(
+        self,
+        label: str | None,
+        box_norm: list[float] | None,
+        frame_id: int | None,
+        min_score: float,
+        views: int,
+        baseline_m: float,
+        speed_scale: float,
+        return_to_start: bool,
+        timeout_s: float | None,
+    ) -> dict:
+        self._require_control_allowed("measure_objects_multiview")
+        if box_norm is None and frame_id is not None:
+            raise ToolFail("INVALID_ARGUMENT", "frame_id needs box_norm")
+        target = None if box_norm is None else {"box_norm": box_norm, "frame_id": frame_id}
+        if (self.schema().capabilities or {}).get(MULTIVIEW_CAPABILITY) is not True:
+            raise ToolFail(
+                "UNSUPPORTED",
+                "armd does not advertise the measure_multiview capability; update rebot-armd on the device",
+            )
+        s = self.actuator()
+        res = s.measure_multiview(
+            label=label or None,
+            target=target,
+            views=views,
+            baseline_m=baseline_m,
+            speed_scale=speed_scale,
+            return_to_start=return_to_start,
+            min_score=min_score,
+            timeout=timeout_s,
+        )
+        out = self._action_dict(res.action)
+        out["measurement"] = res.to_dict()
+        return out
+
     def grasp_dry_run(
         self,
         label: str,
@@ -2269,6 +2328,21 @@ def build_server(
         return await run(ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s)
 
     @tool(
+        "Estimate object sizes from ONE camera view with the depth model (no motion, no lease; operator "
+        "session like detect). Returns {frame_id, table_fit{ok, why, source, residual_median_abs_mm}, "
+        "objects[{label, score, box_norm, height_m, width_m, length_m, depth_m, source, why}], reasons, note}. "
+        "An estimate that relies on the frame's table calibration: on the real arm the table residual was "
+        "4-19 mm and a toy banana's height read 32-54 mm across views. Verify against an object of known size "
+        "before relying on it; prefer measure_objects_multiview for accurate sizes. ARM_MOVING while the arm "
+        "moves."
+    )
+    async def measure_objects(
+        label: Annotated[str | None, Field(min_length=1, max_length=128)] = None,
+        min_score: Annotated[float, Field(ge=0, le=1)] = 0.3,
+    ) -> dict:
+        return await run(ctrl.measure_objects, label, min_score)
+
+    @tool(
         "Emergency stop. Needs no lease; latches EStop until "
         + ("clear_fault." if effective_clear_fault else "a person clears it in the web cockpit.")
     )
@@ -2510,6 +2584,42 @@ def build_server(
                 allow_stale,
                 record_dataset,
                 record_task,
+                timeout_s,
+            )
+
+        @tool(
+            "MOVES THE ARM. Measure an object by moving the camera around it and triangulating: from the current "
+            "pose (the camera must see the object) the arm moves slowly (speed_scale 0.1..0.5) to views (2..5) "
+            "view poses up to baseline_m (0.03..0.12) sideways, then back to the start (return_to_start). Uses "
+            "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
+            "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "
+            "the action plus measurement{method, objects[{label, score, centroid_m, top_z_m, height_m, width_m, "
+            "length_m, yaw_deg, n_points, reproj_rms_px, views_used}], table_check{n_points, median_abs_mm, "
+            "p90_abs_mm}, views, why} (base frame, metres). The user must be at the arm for the first runs. "
+            "Fails with TARGET_LOST, TOO_FEW_POINTS, IK_UNREACHABLE / WORKSPACE_VIOLATION (a view pose). Needs "
+            "capability 'measure_multiview'. Blocks until done."
+        )
+        async def measure_objects_multiview(
+            label: Annotated[str | None, Field(min_length=1, max_length=128)] = None,
+            box_norm: Annotated[list[float] | None, Field(min_length=4, max_length=4)] = None,
+            frame_id: int | None = None,
+            min_score: Annotated[float, Field(ge=0, le=1)] = 0.3,
+            views: Annotated[int, Field(ge=2, le=5)] = 3,
+            baseline_m: Annotated[float, Field(ge=0.03, le=0.12)] = 0.08,
+            speed_scale: Annotated[float, Field(ge=0.1, le=0.5)] = 0.3,
+            return_to_start: bool = True,
+            timeout_s: Annotated[float | None, Field(gt=0, le=600)] = None,
+        ) -> dict:
+            return await motion(
+                ctrl.measure_objects_multiview,
+                label,
+                box_norm,
+                frame_id,
+                min_score,
+                views,
+                baseline_m,
+                speed_scale,
+                return_to_start,
                 timeout_s,
             )
 
