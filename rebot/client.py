@@ -69,6 +69,7 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
+from .measure import MEASURE_PATH, MeasureResult, check_min_score
 
 log = _log
 
@@ -1027,6 +1028,49 @@ class ArmdClient:
             if data.get("code") != TASK_UNSUPPORTED:
                 raise
         return _dry_run_tuple(data)
+
+    def measure(
+        self,
+        label: str | None = None,
+        min_score: float = 0.3,
+        pipelines: Sequence[str] | None = None,
+        timeout: float | None = 15.0,
+    ) -> MeasureResult:
+        """``POST /api/v1/grasp/measure`` (no lease, no motion): a single-view depth-model ESTIMATE.
+
+        armd triggers the detector and the depth model once at the current pose, fits the table in that
+        frame (per-frame table calibration) and measures each detection (``label`` case-insensitive,
+        ``score >= min_score``). ``pipelines``: None (armd default ``["yolo", "depth"]``) or ``["depth"]``.
+        Needs the operator session when armd enforces the PIN (unlocks on demand with a known PIN).
+
+        Accuracy: on the real B601-DM the per-frame table residual was 4-19 mm (median) and a toy
+        banana's height read 32-54 mm across 6 views. Verify against an object of known size before
+        relying on it; for accurate sizes use a multi-view measurement.
+
+        Refusals raise :class:`ArmCommandRejected` (``ARM_MOVING`` while the arm moves,
+        ``DETECTION_UNAVAILABLE``, ``OPERATOR_REQUIRED``); an armd without the route or with a vision
+        provider that cannot run per-request pipelines raises :class:`UnsupportedError`.
+        """
+        body: dict = {"min_score": check_min_score(min_score)}
+        if label is not None:
+            if not isinstance(label, str) or not label or len(label) > 128:
+                raise ValueError("label must be a non-empty string (at most 128 characters)")
+            body["label"] = label
+        if pipelines is not None:
+            names = sorted(str(p) for p in pipelines)
+            if names not in (["depth", "yolo"], ["depth"]):
+                raise ValueError('pipelines must be ["yolo", "depth"] or ["depth"]')
+            body["pipelines"] = list(pipelines)
+        res = self.request("POST", MEASURE_PATH, json=body, timeout=timeout)
+        if not res.ok:
+            data = _json_dict(res)
+            code = data.get("code") or data.get("error")
+            if res.status in (404, 405, 501) and not code:
+                raise UnsupportedError(f"armd has no {MEASURE_PATH} (HTTP {res.status}); update rebot-armd")
+            if code == "UNSUPPORTED":
+                raise UnsupportedError(str(data.get("message") or "depth measurement is not supported"))
+        _raise_coded(res)
+        return MeasureResult.from_dict(_json_dict(res))
 
     def get_observation(self) -> ArmStatus:
         """``GET /api/v1/observation`` (no lease required)."""
@@ -2676,6 +2720,12 @@ class ArmSession:
                 raise
             return False, TASK_UNSUPPORTED, str(exc.raw.get("message") or "grasp task not supported")
         return _dry_run_tuple(ack)
+
+    def measure(
+        self, label: str | None = None, min_score: float = 0.3, pipelines: Sequence[str] | None = None
+    ) -> MeasureResult:
+        """Single-view depth-model estimate: :meth:`ArmdClient.measure` over REST (no lease needed)."""
+        return self.client.measure(label=label, min_score=min_score, pipelines=pipelines)
 
     # ---- developer platform (capabilities version 6) -------------------------
 

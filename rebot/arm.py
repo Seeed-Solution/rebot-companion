@@ -53,6 +53,7 @@ from .errors import (
     RebotError,
     UnsupportedError,
 )
+from .measure import MeasureResult
 from .teach import Recording, SequenceResult, check_steps
 
 DEFAULT_PORT = 8765
@@ -1072,6 +1073,23 @@ class Arm:
             return sorted(out, key=lambda d: -d.score)
 
         return self._run(go)
+
+    def measure(self, label: Optional[str] = None, min_score: float = 0.3) -> MeasureResult:
+        """Estimate object sizes from ONE camera view with the depth model (no motion, no lease).
+
+        armd triggers the detector and the depth model once at the current pose, fits the table in that
+        frame and returns :class:`rebot.measure.MeasureResult`: ``objects`` (``label``, ``score``,
+        ``box_norm``, ``height_m``, ``width_m``, ``length_m``, ``depth_m``, ``why`` when an object could
+        not be measured), ``table_fit`` and ``why`` (the table fit's failure reason). Hold the arm still:
+        armd refuses with ``ARM_MOVING`` while it moves. Needs the operator session when armd enforces
+        the PIN, like :meth:`detect`.
+
+        This is an ESTIMATE that relies on a per-frame table calibration of a depth model. On the real
+        arm the table residual was 4-19 mm and a toy banana's height read 32-54 mm across views. Check it
+        against an object of known size before relying on it; prefer a multi-view measurement for
+        accurate sizes.
+        """
+        return self._run(lambda: self.client.measure(label=label, min_score=min_score))
 
     # ---- operator unlock -------------------------------------------------------
 
