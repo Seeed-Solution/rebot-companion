@@ -2923,7 +2923,9 @@ class ArmSession:
             elif isinstance(action_id, int) and not isinstance(action_id, bool):
                 with self._state:
                     frames_at_ack = self._frames
-                ack_max_seconds = _opt_float(ack.get("max_seconds")) if "max_seconds" in ack else body.get("max_seconds")
+                ack_max_seconds = (
+                    _opt_float(ack.get("max_seconds")) if "max_seconds" in ack else body.get("max_seconds")
+                )
                 ack_fps = _opt_float(ack.get("fps")) if "fps" in ack else body.get("fps")
                 handle = PolicyHandle(
                     action_id=action_id,
