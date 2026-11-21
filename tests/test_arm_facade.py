@@ -575,3 +575,23 @@ def test_arm_methods_forward_optional_tag(armd):
 
         arm.place(pose="bin_a", speed_scale=0.3, tag="Step 8: place")
         assert armd.action_bodies[-1][1]["tag"] == "Step 8: place"
+
+
+def test_torque_limit_hint_on_move_joints_home_and_pose(armd):
+    armd.devplat = True
+    with open_arm(armd) as arm:
+        arm.save_pose("blocked", positions=[0.6, 0, 0, 0, 0, 1.5707963, 0])
+        armd.action_failure = ("TORQUE_LIMIT", "J2 torque limit")
+        with pytest.raises(ActionFailed) as info:
+            arm.move_joints([0.0, 0.04, 0, 0, 0, 1.5707963, 0], duration=0.3)  # stops inside tolerance
+        assert info.value.code == "TORQUE_LIMIT"
+        assert "joint move stopped because a joint pushed against an obstacle" in info.value.message
+        assert "J2 torque limit" in info.value.message
+        with pytest.raises(ActionFailed) as info:
+            arm.move_to_pose("blocked", speed_scale=0.5)
+        assert info.value.code == "TORQUE_LIMIT" and info.value.message.startswith("pose 'blocked' stopped")
+        with pytest.raises(ActionFailed) as info:
+            arm.home()
+        assert info.value.code == "TORQUE_LIMIT" and "park() or move away" in info.value.message
+        armd.action_failure = None
+        assert arm.move_joints([0.1, 0, 0, 0, 0, 1.5707963, 0], duration=0.2).action.state == "done"

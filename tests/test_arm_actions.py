@@ -353,3 +353,83 @@ def test_action_status_and_errors_preserve_structured_violation_details():
     # Legacy ServoRejected with reason == code does not duplicate reason in str(exc)
     legacy_servo = ServoRejected({"type": "servo_reject", "reason": "missing_generation"})
     assert str(legacy_servo) == "missing_generation: missing_generation"
+
+
+# ---- jog / home waits follow the armd action (TORQUE_LIMIT on a real B601-DM, 2026-11-21) ----
+
+TORQUE_LIMIT = ("TORQUE_LIMIT", "J2 torque limit: pushed against an obstacle")
+
+
+def test_jog_torque_limit_inside_tolerance_raises(armd):
+    # J2 fails at half of a 0.04 rad move: 0.02 rad short, inside the 0.03 rad default tolerance
+    armd.action_failure = TORQUE_LIMIT
+    with armd.client.session(client_id="tq-in", safe_exit="off") as s:
+        s.torque(True)
+        with pytest.raises(ActionFailed) as exc:
+            s.move_to(q(0.0, 0.04), duration=0.3)
+        assert exc.value.code == "TORQUE_LIMIT" and exc.value.message == TORQUE_LIMIT[1]
+        assert exc.value.status.kind == "joint_move" and exc.value.status.state == "failed"
+        assert abs(armd.positions[1] - 0.04) <= 0.03  # the positions alone would have passed
+
+
+def test_jog_torque_limit_outside_tolerance_fails_fast(armd):
+    armd.action_failure = TORQUE_LIMIT
+    with armd.client.session(client_id="tq-out", safe_exit="off") as s:
+        s.torque(True)
+        t0 = time.monotonic()
+        with pytest.raises(ActionFailed) as exc:
+            s.move_to(q(0.0, 0.6), duration=0.3)  # MOTION_TIMEOUT would come after 2 * 0.3 + 5 s
+        assert exc.value.code == "TORQUE_LIMIT"
+        assert time.monotonic() - t0 < 1.5
+
+
+def test_jog_success_waits_for_done(armd):
+    with armd.client.session(client_id="ok", safe_exit="off") as s:
+        s.torque(True)
+        obs = s.move_to(q(0.2, 0.1), duration=0.2)
+        assert obs.action.kind == "joint_move" and obs.action.state == "done"
+        assert obs.positions[:2] == pytest.approx([0.2, 0.1], abs=1e-6)
+
+
+def test_jog_without_action_id_matches_new_record(armd):
+    armd.motion_ack_action_id = False  # records in the observation, ACK without action_id
+    armd.action_failure = TORQUE_LIMIT
+    with armd.client.session(client_id="noid", safe_exit="off") as s:
+        s.torque(True)
+        t0 = time.monotonic()
+        with pytest.raises(ActionFailed) as exc:
+            s.move_to(q(0.0, 0.6), duration=0.3)
+        assert exc.value.code == "TORQUE_LIMIT" and time.monotonic() - t0 < 1.5
+        with pytest.raises(ActionFailed) as exc:
+            s.home_action()  # legacy wait of home_action, matched by kind
+        assert exc.value.code == "TORQUE_LIMIT" and exc.value.status.kind == "home"
+        armd.action_failure = None
+        assert s.move_to(q(0.1), duration=0.1).action.state == "done"
+
+
+def test_jog_on_old_armd_keeps_position_wait(armd):
+    armd.actions_supported = False
+    with armd.client.session(client_id="old-jog", safe_exit="off") as s:
+        s.torque(True)
+        obs = s.move_to(q(0.2), duration=0.1)
+        assert obs.action is None and obs.positions[0] == pytest.approx(0.2, abs=1e-6)
+        obs = s.home()
+        assert obs.action is None and obs.positions == pytest.approx(HOME, abs=1e-6)
+        armd.freeze_motion = True  # no progress: the old timeout path
+        with pytest.raises(MotionTimeout):
+            s.move_to(q(0.4), duration=0.1, timeout=0.5)
+
+
+def test_home_torque_limit_raises(armd):
+    with armd.client.session(client_id="home-tq", safe_exit="off") as s:
+        s.torque(True)
+        s.move_to(q(0.6), duration=0.1)
+        armd.action_failure = TORQUE_LIMIT
+        t0 = time.monotonic()
+        with pytest.raises(ActionFailed) as exc:
+            s.home(duration=0.3)
+        assert exc.value.code == "TORQUE_LIMIT" and exc.value.status.kind == "home"
+        assert time.monotonic() - t0 < 1.5
+        with pytest.raises(ActionFailed) as exc:
+            s.home_action()
+        assert exc.value.code == "TORQUE_LIMIT"

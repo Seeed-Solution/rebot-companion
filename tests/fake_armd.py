@@ -36,7 +36,8 @@ High-level actions follow the contract in rebot-armd
   The detector proxy answers ``trigger`` with ``detections`` (perception API 2).
 * Scripted knobs: ``action_duration``, ``action_failure = (code, message)`` (fails at half the
   path), ``action_reject = (status, code)`` (rejects the command), ``gripper_contact`` (jaw angle
-  where an object stops a close, None = empty), ``actions_supported = False`` (pre-action armd).
+  where an object stops a close, None = empty), ``actions_supported = False`` (pre-action armd),
+  ``motion_ack_action_id = False`` (jog / home / unload ACKs without ``action_id``).
 * Teach v1 (``teach = True``, ``_scratch/teach/CONTRACT.md``): pose ids, sequences (save / delete /
   ``run_sequence`` as one parent action with step progress), recorder ownership (``record/start|stop``),
   episodes (REST list / sidecar / parquet data, import, update, delete, ``IN_USE``), datasets.
@@ -169,6 +170,7 @@ class FakeArmd:
         self.conns: dict[int, tuple] = {}
         # high-level actions
         self.actions_supported = True
+        self.motion_ack_action_id = True  # False: jog / home / unload ACKs omit action_id (records still made)
         self.action_duration = 0.3
         self.action_failure: tuple[str, str] | None = None
         self.action_reject: tuple[int, str] | None = None
@@ -1065,6 +1067,8 @@ class FakeArmd:
     def start_motion(self, kind, target, duration):
         if self.actions_supported:
             self.start_action(kind, list(target), max(float(duration or 0.3), 0.05))
+            if not self.motion_ack_action_id:
+                self.ack_extra = {}
         else:
             self.start_traj(target, duration)
 
