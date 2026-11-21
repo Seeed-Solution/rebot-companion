@@ -67,6 +67,8 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | exactly one of `pose` / `position`; capability `place` |
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | list of `Detection` (`label`, `score`, `box_norm`, `center_norm`, `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `mask_focus`) |
 | `grasp(detection, task=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) |
+| `measure(label=None, min_score=0.3)` | single-view depth-model estimate, no motion, no lease: `MeasureResult` (`objects` of `MeasuredObject` with `label`, `score`, `box_norm`, `height_m`, `width_m`, `length_m`, `depth_m`, `why`; `table_fit`, `why`, `raw`); see "Measuring objects" |
+| `measure_multiview(label=None, target=None, views=3, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3)` | MOVES THE ARM; triangulates from 2..5 views: `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`); capability `measure_multiview`, else `UnsupportedError` |
 | `grasp_dry_run(detection, task=None)` | `(reachable, code, message)` without moving or lease; an unsupported task gives `(False, "TASK_UNSUPPORTED", reason)` |
 | `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task`, the first dry-run decides and `TASK_UNSUPPORTED` is raised once |
 | `gripper_open()`, `gripper_close(grasp=True)`, `gripper_move(fraction)` | 0 closed .. 1 open |
@@ -161,10 +163,43 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
   and writes armd's stored calibration. Run it only when the user asks and is at the arm; never store without the user's
   confirmation.
 
+## Measuring objects
+
+Two ways to get an object's size and position. Both need the operator session when armd enforces the PIN
+(like `detect()`).
+
+- **`arm.measure(label)`: single view, no motion, no lease.** armd runs the detector and the depth model once
+  at the current pose, fits the table in that frame (a per-frame table calibration) and measures each
+  detection. It is an ESTIMATE of a depth model. On the real arm (B601-DM, 2026-11-21) the per-frame table
+  residual median was 4-19 mm and a toy banana's height read 32-54 mm across 6 views. Check it against an
+  object of known size before relying on it; prefer `measure_multiview` for accurate sizes. An object armd
+  could not measure has sizes None and `why` (for example `no_lens_centre`); `result.why` is the table fit's
+  reason. Hold the arm still: armd refuses with `ARM_MOVING` while it moves.
+- **`arm.measure_multiview(label)`: several views, the arm moves.** From the current pose (the camera sees the
+  object) armd moves slowly to `views` (2..5) view poses up to `baseline_m` (0.03..0.12 m) sideways around
+  the object, keeping it in view, and triangulates its points. It uses only the camera intrinsics, the
+  hand-eye mount and the arm calibration: no depth model and no depth calibration. `speed_scale` is limited
+  to 0.1..0.5 (default 0.3); with `return_to_start=True` (default) the arm returns to the start pose. It is a
+  motion: it takes the lease, and the user must be at the arm (stop button, power) for the first runs.
+  `target` picks the object (a `Detection` from `detect()`, a box `(x0, y0, x1, y1)` or
+  `{"box_norm", "frame_id"}`), default the best detection matching `label`. `result.table_check`
+  (`median_abs_mm`, `p90_abs_mm`) compares triangulated table points with the calibrated table plane: a
+  self-check of the camera and arm calibration. Results are in the base frame, metres.
+
+```python
+with Arm() as arm:
+    arm.move_to_pose("scan", speed_scale=0.3)  # the camera sees the object
+    for obj in arm.measure("banana").objects:  # estimate; verify before relying on it
+        print(obj.label, obj.height_m, obj.why)
+    res = arm.measure_multiview("banana", speed_scale=0.3)  # the arm moves around the object
+    for obj in res.objects:
+        print(obj.label, obj.height_m, obj.centroid_m, obj.n_points)
+```
+
 ## Operator PIN
 
 rebot-armd 1.4.1 (rc10 and later) can enforce an operator PIN. Operator-only calls are then refused
-until the program unlocks: `detect()` (detection trigger), grasp measure, `save_pose` / `delete_pose`,
+until the program unlocks: `detect()` (detection trigger), `measure()` / `measure_multiview()`, `save_pose` / `delete_pose`,
 sequence saves and deletes, keep-out, collision guard and gripper calibration writes, recording,
 episode import, and clearing a latched E-stop. `auth_status()["auth_enforced"]` says whether this armd
 enforces it.
@@ -231,11 +266,17 @@ enforces it.
 | `DATASET_NOT_FOUND` | `record()` / `run_sequence(record=...)` into a dataset that does not exist | `arm.create_dataset(name)` when the user asks, or record into `default` |
 | `RECORDER_NOT_OWNER` | this client did not start the recording | stop it from the client that started it |
 | `IMPORT_INVALID` | armd refused an imported episode (`raw["reason"]`: joint names/order, units, limits, length, joint zero) | fix the dataset (`rebot-dataset push --units`, joint names) |
+| `ARM_MOVING` (`measure`) | the arm moved during a single-view measurement | wait until the motion has finished, then measure again |
+| `DETECTION_UNAVAILABLE` (`measure`) | the vision provider did not answer | check the camera and detector, then retry once |
+| `TARGET_LOST` (`measure_multiview`) | the object left the view at a view pose | start where the whole object is in view, or use a smaller `baseline_m` |
+| `TOO_FEW_POINTS` (`measure_multiview`) | too few points on the object to triangulate | light the object evenly, use more `views` or a larger `baseline_m` |
+| `IK_UNREACHABLE`, `WORKSPACE_VIOLATION` (`measure_multiview`) | a view pose is out of reach, outside the workspace or in a keep-out box | start closer to the object or use a smaller `baseline_m`; do not loop |
 | `POLICY_TOO_SLOW` | armd refused a live policy start: inference is slower than the requested fps | use a smaller model or a lower fps; the message gives the highest fps the model holds |
 
 ## MCP tools for interactive work
 
-`rebot-mcp` exposes `get_state`, `snapshot`, `snapshot_annotated`, `detect`, `move_to`,
+`rebot-mcp` exposes `get_state`, `snapshot`, `snapshot_annotated`, `detect`, `measure_objects`,
+`measure_objects_multiview`, `move_to`,
 `move_relative`, `gripper`, `home`, `park`, `stop`, `e_stop`, `enable`, `take_control`,
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`,
 `recover`, `collision_guard_status`, `describe_safety`, `sandbox_catalog`,
@@ -243,6 +284,9 @@ enforces it.
 `list_episodes`, `policy_runtime_status`, `run_onboard_policy` (modes `shadow` / `live_sim` only) and
 `stop_onboard_policy` (`set_keepout` and `set_collision_guard` are disabled by default and require
 `--allow-safety-config`). `move_to` takes `yaw_outward=true` (as `yaw="outward"` in `Arm.move_to`).
+`measure_objects` is the single-view estimate (as `Arm.measure`; no lease, also in `--read-only`, like
+`detect`); `measure_objects_multiview` moves the arm (as `Arm.measure_multiview`; lease and the same
+sim/real-arm guard as `move_to`).
 `get_state.collision` shows a collision
 stop in progress. With an operator PIN on armd, the server gets it from `--operator-pin` or
 `$REBOT_OPERATOR_PIN` (or a token from `--operator-token` / `$REBOT_OPERATOR_TOKEN`); no tool unlocks or
