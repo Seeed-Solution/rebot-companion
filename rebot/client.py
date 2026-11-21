@@ -1492,6 +1492,60 @@ def _put_speed(body: dict, linear: float | None, angular: float | None) -> None:
 # --------------------------------------------------------------------------- WS session
 
 
+def _action_outcome(o: ArmStatus, action_id: int, on_progress: Callable[[ActionStatus], None] | None = None) -> bool:
+    """True once armd reports action ``action_id`` ``done``; raises :class:`ActionFailed` when it ended
+    ``failed`` / ``cancelled`` or a newer action replaced it. False while it runs."""
+    a = o.action
+    prev = o.previous_action
+    if a is not None and a.id > action_id and prev is not None and prev.id == action_id and prev.terminal:
+        a = prev  # replaced (or observations decimated by obs_hz): armd keeps it for 2 s
+    if on_progress is not None and a is not None and a.id == action_id:
+        on_progress(a)
+    if a is not None and a.id == action_id and a.terminal:
+        if a.state != "done":
+            raise ActionFailed(a.code or a.state.upper(), a.message or "", a, o)
+        return True
+    if a is not None and a.id > action_id:
+        # The observation carries only the latest record: a newer action replaced this one.
+        raise ActionFailed("SUPERSEDED", f"replaced by {a.kind} action {a.id}", None, o)
+    return False
+
+
+class _MotionWatch:
+    """The armd action a jog / home / unload command created (kinds ``joint_move`` / ``home`` / ``park``).
+
+    The id comes from the command ACK (:meth:`ack`); an ACK without one matches the first action of ``kind`` newer than
+    ``baseline`` (the newest action id seen before the command). An armd without action records leaves
+    the id unknown and the state-based wait unchanged.
+    """
+
+    __slots__ = ("kind", "id", "baseline")
+
+    def __init__(self, kind: str, baseline: int | None) -> None:
+        self.kind = kind
+        self.id: int | None = None
+        self.baseline = baseline
+
+    def ack(self, reply: dict) -> dict:
+        aid = reply.get("action_id")
+        if isinstance(aid, int) and not isinstance(aid, bool):
+            self.id = aid
+        return reply
+
+    def known(self, o: ArmStatus) -> bool:
+        if self.id is None and self.baseline is not None:
+            for a in (o.previous_action, o.action):
+                if a is not None and a.id > self.baseline and a.kind == self.kind:
+                    self.id = a.id
+                    break
+        return self.id is not None
+
+    def failed(self, o: ArmStatus) -> None:
+        """Raise :class:`ActionFailed` when the action ended ``failed`` / ``cancelled``."""
+        if self.known(o):
+            _action_outcome(o, self.id)  # type: ignore[arg-type]
+
+
 class _Pending:
     __slots__ = ("event", "reply")
 
@@ -2217,10 +2271,11 @@ class ArmSession:
         body: dict = {"target_positions": target}
         if duration is not None:
             body["duration_secs"] = _checked_finite_float(duration, "duration", positive=True)
-        frames_at_ack = self._frames_after(lambda: self.command("/api/v1/motion/jog", body))
+        watch = self._motion_watch("joint_move")
+        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/jog", body)))
         if not wait:
             return None
-        return self._wait_motion(frames_at_ack, target, self._timeout_for(duration, timeout), tolerance)
+        return self._wait_motion(frames_at_ack, target, self._timeout_for(duration, timeout), tolerance, watch)
 
     jog = move_to
 
@@ -2229,10 +2284,11 @@ class ArmSession:
         body = {}
         if duration is not None:
             body["duration_secs"] = _checked_finite_float(duration, "duration", positive=True)
-        frames_at_ack = self._frames_after(lambda: self.command("/api/v1/motion/home", body))
+        watch = self._motion_watch("home")
+        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/home", body)))
         if not wait:
             return None
-        return self._wait_motion(frames_at_ack, None, self._timeout_for(duration, timeout), None)
+        return self._wait_motion(frames_at_ack, None, self._timeout_for(duration, timeout), None, watch)
 
     def unload(self, wait: bool = True, timeout: float = 30.0) -> ArmStatus | None:
         """Normal unload: return to the resting pose, settle, then cut torque (state ends ``Idle``).
@@ -2244,13 +2300,14 @@ class ArmSession:
         With ``wait=False``, :meth:`close` waits for the unload before releasing
         the lease, because a lease release cancels a pending unload in armd.
         """
-        frames_at_ack = self._frames_after(lambda: self.command("/api/v1/motion/unload"))
+        watch = self._motion_watch("park")
+        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/unload")))
         self._unload_pending = True
         if not wait:
             return None
-        return self._wait_unload(frames_at_ack, timeout)
+        return self._wait_unload(frames_at_ack, timeout, watch)
 
-    def _wait_unload(self, frames_at_ack: int, timeout: float) -> ArmStatus:
+    def _wait_unload(self, frames_at_ack: int, timeout: float, watch: _MotionWatch | None = None) -> ArmStatus:
         def done(o: ArmStatus) -> bool:
             if not o.is_torqued and o.safety_state == "Idle":
                 return True
@@ -2258,6 +2315,8 @@ class ArmSession:
                 # armd keeps Moving through the unload and settle phase; Armed with torque
                 # on means set_torque(false) failed after the settle (supervisor.rs:1430).
                 raise UnloadFailed(o)
+            if watch is not None:
+                watch.failed(o)  # stopped / superseded park
             return False
 
         try:
@@ -2413,22 +2472,24 @@ class ArmSession:
 
     def home_action(self, timeout: float | None = None) -> ActionResult:
         """:meth:`home` as an action (armd reports kind ``home``); falls back to the state-based wait."""
+        watch = self._motion_watch("home")  # ACK without action_id: match the new home record
         return self._action(
             "/api/v1/motion/home",
             {},
             timeout,
-            legacy_wait=lambda frames, t: self._wait_motion(frames, None, t, None),
+            legacy_wait=lambda frames, t: self._wait_motion(frames, None, t, None, watch),
         )
 
     def park_action(self, timeout: float | None = None) -> ActionResult:
         """:meth:`unload` as an action (kind ``park``): rest pose, then torque off."""
         self._unload_pending = True
+        watch = self._motion_watch("park")
         try:
             return self._action(
                 "/api/v1/motion/unload",
                 {},
                 timeout or 30.0,
-                legacy_wait=lambda frames, t: self._wait_unload(frames, t),
+                legacy_wait=lambda frames, t: self._wait_unload(frames, t, watch),
             )
         finally:
             self._unload_pending = False
@@ -2838,20 +2899,10 @@ class ArmSession:
             return ActionResult(None, obs, ack, time.monotonic() - t0)
 
         def finished(o: ArmStatus) -> bool:
-            a = o.action
-            prev = o.previous_action
-            if a is not None and a.id > action_id and prev is not None and prev.id == action_id and prev.terminal:
-                a = prev  # replaced (or observations decimated by obs_hz): armd keeps it for 2 s
-            if on_progress is not None and a is not None and a.id == action_id:
-                on_progress(a)
-            if a is not None and a.id == action_id and a.terminal:
-                if a.state != "done":
-                    raise ActionFailed(a.code or a.state.upper(), a.message or "", a, o)
+            if _action_outcome(o, action_id, on_progress):
                 return True
-            if a is not None and a.id > action_id:
-                # The observation carries only the latest record: a newer action replaced this one.
-                raise ActionFailed("SUPERSEDED", f"replaced by {a.kind} action {a.id}", None, o)
             if o.is_stopped:  # armd reconciles the action in the same tick; this is a fallback
+                a = o.action
                 code = "ESTOP_ACTIVE" if o.e_stopped else "FAULT"
                 raise ActionFailed(code, o.fault_reason or "", a if a is not None and a.id == action_id else None, o)
             return False
@@ -3332,10 +3383,32 @@ class ArmSession:
             raise ValueError("tolerance length must match target length")
         return tol
 
-    def _wait_motion(self, frames_at_ack: int, target: list[float] | None, timeout: float, tolerance: Any) -> ArmStatus:
+    def _motion_watch(self, kind: str) -> _MotionWatch:
+        """A :class:`_MotionWatch` for the next jog / home / unload; call before sending the command."""
+        with self._state:
+            o = self._obs
+        if o is None:
+            return _MotionWatch(kind, None)
+        return _MotionWatch(kind, max((a.id for a in (o.action, o.previous_action) if a is not None), default=0))
+
+    def _wait_motion(
+        self,
+        frames_at_ack: int,
+        target: list[float] | None,
+        timeout: float,
+        tolerance: Any,
+        watch: _MotionWatch | None = None,
+    ) -> ArmStatus:
+        """Wait for a jog / home: state left ``Moving`` and positions within ``tolerance``.
+
+        With ``watch``, the armd action ending ``failed`` / ``cancelled`` raises :class:`ActionFailed`
+        at once (``TORQUE_LIMIT``, ``COLLISION``, ``FOLLOWING_ERROR``, ...).
+        """
         tol = self._tolerances(target, tolerance) if target is not None else None
 
         def arrived(o: ArmStatus) -> bool:
+            if watch is not None:
+                watch.failed(o)
             if o.safety_state == "Moving":
                 return False
             if target is None or tol is None:
