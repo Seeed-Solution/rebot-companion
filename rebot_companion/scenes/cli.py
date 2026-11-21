@@ -463,14 +463,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to rebot-release-gate/v1 JSON to verify against final policy digest and upload",
     )
-    p_up.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    p_up.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8765)")
     _add_operator_args(p_up)
     p_up.set_defaults(func=_cmd_upload)
 
     p_del = sub.add_parser("delete", help="Delete an uploaded policy from armd (refused while it is in use)")
     p_del.add_argument("id", help="Uploaded policy ID")
     p_del.add_argument("--kind", choices=("policy",), required=True, help="Pack kind (only policy)")
-    p_del.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    p_del.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8765)")
     _add_operator_args(p_del)
     p_del.set_defaults(func=_cmd_delete)
 
@@ -492,13 +492,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--policy", default=None, help="Uploaded ONNX policy ID (or omit)")
     p_act.add_argument("--seed", type=int, default=None, help="Optional layout randomization seed")
     p_act.add_argument("--no-auto-start", action="store_true", help="Load policy without auto-starting inference")
-    p_act.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    p_act.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8765)")
     _add_operator_args(p_act)
     p_act.set_defaults(func=_cmd_activate)
 
     p_stat = sub.add_parser("status", help="Inspect armd sandbox state or catalog")
     p_stat.add_argument("--catalog", action="store_true", help="Print full sandbox catalog instead of live state")
-    p_stat.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    p_stat.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8765)")
     _add_operator_args(p_stat)
     p_stat.set_defaults(func=_cmd_status)
 

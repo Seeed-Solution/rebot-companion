@@ -61,6 +61,8 @@ TOOLS = {
     "stop_onboard_policy",
 }
 
+ELEVATED_TOOLS = TOOLS | {"clear_fault", "set_keepout", "set_collision_guard"}
+
 
 TRIGGER_BODIES: list = []
 
@@ -124,6 +126,44 @@ def make_ctrl(armd, camera_url):
 def body(res) -> dict:
     texts = [c.text for c in res.content if c.type == "text"]
     return json.loads(texts[-1])
+
+
+@pytest.mark.asyncio
+async def test_tool_sets_across_modes(make_ctrl):
+    ctrl = make_ctrl(start=False)
+    async with Client(build_server(ctrl, read_only=True)) as c:
+        ro_names = {t.name for t in (await c.list_tools()).tools}
+    async with Client(build_server(ctrl)) as c:
+        default_names = {t.name for t in (await c.list_tools()).tools}
+    async with Client(build_server(ctrl, allow_clear_fault=True, allow_safety_config=True)) as c:
+        elevated_names = {t.name for t in (await c.list_tools()).tools}
+
+    assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 16
+    assert "e_stop" in ro_names  # --read-only still exposes e_stop
+    assert default_names == TOOLS and len(default_names) == 35
+    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 38
+    assert elevated_names - default_names == {"clear_fault", "set_keepout", "set_collision_guard"}
+    assert default_names - ro_names == {
+        "activate_sandbox",
+        "enable",
+        "gripper",
+        "home",
+        "measure_objects_multiview",
+        "move_relative",
+        "move_to",
+        "move_to_pose",
+        "park",
+        "place",
+        "recover",
+        "release_control",
+        "run_onboard_policy",
+        "run_sequence",
+        "save_pose",
+        "stop",
+        "stop_onboard_policy",
+        "take_control",
+        "upload_sandbox_pack",
+    }
 
 
 @pytest.mark.asyncio
@@ -2384,3 +2424,157 @@ async def test_measure_objects_multiview_needs_the_capability_and_a_sim_follower
         # the single-view estimate stays available, like detect
         assert body(await c.call_tool("measure_objects", {}))["count"] == 2
     assert all(not p.endswith("measure_multiview") for p, _ in armd.action_bodies)
+
+
+def test_pcb_suction_sim_client_c1_c2_c4(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from examples.scenes.pcb_suction import pcb_suction_fsm
+
+    arm_called = []
+
+    class _FailArm:
+        def __init__(self, *args, **kwargs):
+            arm_called.append((args, kwargs))
+            raise AssertionError("Arm() must not be entered when simulation probe/reset fails")
+
+    monkeypatch.setattr(pcb_suction_fsm, "Arm", _FailArm)
+
+    recorded: list[tuple[str, str, Any]] = []
+    routes: dict[tuple[str, str], tuple[int, Any]] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def _handle(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            payload = json.loads(raw.decode("utf-8")) if raw else None
+            recorded.append((method, self.path, payload))
+            status, body_obj = routes.get((method, self.path), (404, {"error": "not found"}))
+            encoded = json.dumps(body_obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:
+            self._handle("GET")
+
+        def do_POST(self) -> None:
+            self._handle("POST")
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # C4 + C2: strip /api/v1/sandbox suffix, probe /api/v1/sandbox/state, preserve mode="wasm"
+        routes[("GET", "/api/v1/sandbox/state")] = (200, {"mode": "wasm"})
+        routes[("POST", "/api/v1/sandbox/activate")] = (200, {"ok": True})
+        client = pcb_suction_fsm._SimClient(f"{base}/api/v1/sandbox/", service="auto")
+        assert client.base_url == base
+        assert client._is_armd is True
+        assert client._sandbox_mode == "wasm"
+        client.load_scene("pcb_suction", tool="suction")
+        assert recorded == [
+            ("GET", "/api/v1/sandbox/state", None),
+            ("POST", "/api/v1/sandbox/activate", {"mode": "wasm", "scene": "pcb_suction", "tool": "suction"}),
+        ]
+
+        # C1 positive fallback: /api/v1/sandbox/state 404 -> probes /sim/state -> selects rebot-sim
+        recorded.clear()
+        routes.clear()
+        routes[("GET", "/sim/state")] = (200, {"t": 0.0, "q": [0.0] * 6, "scene": "pcb_suction"})
+        routes[("POST", "/sim/scene")] = (200, {"ok": True})
+        sim_client = pcb_suction_fsm._SimClient(base, service="auto")
+        assert sim_client._is_armd is False
+        sim_client.load_scene("pcb_suction", tool="suction")
+        assert [r[:2] for r in recorded] == [
+            ("GET", "/api/v1/sandbox/state"),
+            ("GET", "/sim/state"),
+            ("POST", "/sim/scene"),
+        ]
+
+        # C1 negative: /sim/state returns HTTP 200 non-state JSON -> abort with 0 POSTs & 0 Arm() calls
+        for bad_sim_payload in (
+            {"error": "not rebot-sim"},
+            {},
+            {"t": True, "q": [], "scene": "pcb_suction"},
+        ):
+            recorded.clear()
+            routes.clear()
+            routes[("GET", "/sim/state")] = (200, bad_sim_payload)
+            routes[("POST", "/sim/scene")] = (200, {})
+            routes[("POST", "/sim/reset")] = (200, {})
+            with pytest.raises(RuntimeError, match="Could not detect simulation backend"):
+                pcb_suction_fsm._SimClient(base, service="auto")
+            assert recorded == [
+                ("GET", "/api/v1/sandbox/state", None),
+                ("GET", "/sim/state", None),
+            ]
+            assert not any(m == "POST" for m, _, _ in recorded)
+
+            recorded.clear()
+            rc = pcb_suction_fsm.main(["--sim-url", base, "--sim-backend", "auto", "--reset-scene"])
+            assert rc != 0
+            assert recorded == [
+                ("GET", "/api/v1/sandbox/state", None),
+                ("GET", "/sim/state", None),
+            ]
+            assert not any(m == "POST" for m, _, _ in recorded)
+            assert arm_called == []
+
+        # C1 negative: both probes fail -> raises, sends 0 writes, main(--reset-scene) exits != 0, no Arm()
+        recorded.clear()
+        routes.clear()
+        with pytest.raises(RuntimeError, match="Could not detect simulation backend"):
+            pcb_suction_fsm._SimClient(base, service="auto")
+        assert [r[:2] for r in recorded] == [("GET", "/api/v1/sandbox/state"), ("GET", "/sim/state")]
+        assert all(m == "GET" for m, _, _ in recorded)
+
+        recorded.clear()
+        rc = pcb_suction_fsm.main(["--sim-url", base, "--sim-backend", "auto", "--reset-scene"])
+        assert rc != 0
+        assert all(m == "GET" for m, _, _ in recorded)
+        assert arm_called == []
+
+        # C1 negative: unreachable port 8765 must NOT guess armd
+        with monkeypatch.context() as mp:
+            import urllib.error
+
+            def _refuse(*args, **kwargs):
+                raise urllib.error.URLError("connection refused")
+
+            mp.setattr(pcb_suction_fsm.urllib.request, "urlopen", _refuse)
+            with pytest.raises(RuntimeError, match="Could not detect simulation backend"):
+                pcb_suction_fsm._SimClient("http://127.0.0.1:8765", service="auto")
+
+        # C2 negative: --sim-backend armd with probe failure or missing mode must abort with 0 writes & no Arm()
+        for bad_state in [None, (200, {}), (200, {"mode": "invalid"})]:
+            recorded.clear()
+            routes.clear()
+            if bad_state is not None:
+                routes[("GET", "/api/v1/sandbox/state")] = bad_state
+            with pytest.raises(RuntimeError, match="Failed to probe armd sandbox state"):
+                pcb_suction_fsm._SimClient(f"{base}/api/v1/sandbox", service="armd")
+            assert recorded == [("GET", "/api/v1/sandbox/state", None)]
+
+            recorded.clear()
+            rc = pcb_suction_fsm.main(["--sim-url", f"{base}/api/v1/sandbox", "--sim-backend", "armd", "--reset-scene"])
+            assert rc != 0
+            assert recorded == [("GET", "/api/v1/sandbox/state", None)]
+            assert arm_called == []
+
+        # Reset failure in explicit sim mode must also fail non-zero without entering Arm()
+        recorded.clear()
+        routes.clear()
+        routes[("POST", "/sim/scene")] = (500, {"error": "boom"})
+        rc = pcb_suction_fsm.main(["--sim-url", base, "--sim-backend", "sim", "--reset-scene"])
+        assert rc != 0
+        assert arm_called == []
+    finally:
+        srv.shutdown()
+        srv.server_close()

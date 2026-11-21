@@ -15,8 +15,6 @@
 
 English | [中文](./README.zh-CN.md)
 
-<!-- TODO: Add demo GIF of AI Agent controlling the arm and camera via MCP here -->
-
 </div>
 
 ---
@@ -29,7 +27,7 @@ Python SDK and stdio [MCP](https://modelcontextprotocol.io) server bridging **Se
 
 ## Key Features
 
-- **Stdio MCP server for AI agents (`rebot-mcp`)**: **27 tools by default** (up to 30 with `--allow-clear-fault` and `--allow-safety-config`; **12 tools** in `--read-only` mode: 11 read-only/dry-run tools + `e_stop`). Covers state + environment context, snapshots, detection, lease-free `grasp_dry_run`, motion, gripper, stop, named poses, place, keep-out boxes, fault recovery, collision guard, safety description, and sandbox packs. Works with MCP clients that support stdio servers; end-to-end tests used the Python `mcp` client against a real arm. Motion, lease acquisition, and writes default to `mock`/`sim` followers unless `--allow-real-arm` is passed; fault clearing and cockpit takeover are off unless enabled at launch (see [MCP server](#mcp-server-agent-control)).
+- **Stdio MCP server for AI agents (`rebot-mcp`)**: **35 tools by default** (up to **38** with `--allow-clear-fault` and `--allow-safety-config`; **16 tools** in `--read-only` mode: 16 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`), so it is not purely read-only queries). Covers state + environment context, snapshots, detection, lease-free `grasp_dry_run`, single-view/multi-view object measurement, motion, gripper, stop, named poses, place, sequences/episodes, keep-out boxes, fault recovery, collision guard, safety description, sandbox packs, and on-board policy execution. Works with MCP clients that support stdio servers; end-to-end tests used the Python `mcp` client against a real arm. Motion, lease acquisition, and writes default to `mock`/`sim` followers unless `--allow-real-arm` is passed; fault clearing and cockpit takeover are off unless enabled at launch (see [MCP server](#mcp-server-agent-control)).
 - **Hand-eye calibration**: eye-to-hand (closed-form Horn point registration) and eye-in-hand (Park & Martin $AX=XB$), cross-checked against OpenCV `CALIB_HAND_EYE_PARK` in the tests. Accuracy is verified on synthetic data only; it has not been measured on a real arm yet.
 - **Two stages**: Stage 1, an agent orchestrates the tools; Stage 2, a deterministic local pick-and-place pipeline that needs no LLM.
 - **Kinematics**: full URDF forward kinematics (within 0.1 mm of an independent URDF parser in the tests) and an analytic planar inverse kinematics solver for the B601-DM.
@@ -508,7 +506,7 @@ Logs go to stderr; stdout is the MCP channel.
 | `--camera-ws` | `ws://192.168.42.1:8001/` | camera H.264 stream for snapshots |
 | `--client-id` | `rebot-mcp` | lease label shown to other clients |
 | `--no-auto-lease` | off | do not acquire the lease until `take_control` |
-| `--read-only` | **off** | expose only the 14 read-only / `grasp_dry_run` / `e_stop` tools; never acquire a lease (highest precedence) |
+| `--read-only` | **off** | expose only the 16 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`; not purely read-only queries) (highest precedence) |
 | `--sim-only` | **off** | refuse motion, torque, lease, config writes (including `save_pose`), and sandbox upload/activate unless `safety_describe.device.follower` is `mock` or `sim` (overrides `--allow-real-arm`) |
 | `--allow-real-arm` | **off** | allow motion, lease, and write tools on real or unknown followers (overridden by `--read-only` and `--sim-only`) |
 | `--decoder` | `auto` | `pyav`, `ffmpeg`, or `auto` (PyAV if installed) |
@@ -529,6 +527,8 @@ Tools:
 | `snapshot_annotated` | `min_score` (0.3), `max_width`, `quality` | JPEG with the latest detector boxes + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms` (2500, 0..5000), `min_score` (0.3), `pipelines` (`yolo` / `aruco` / `both`, default both) | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`; uses `POST /api/v1/detection/trigger` with `{"pipelines": [...]}` when the detector reports `per_request_pipelines` (rebot-vision >= 1.3, perception API 2); older detectors run their current mode and `pipelines` in the result is null; on 404: enable inference → `latest` → disable (only if it enabled inference) |
 | `grasp_dry_run` | `label`, `box_norm` (`[x0, y0, x1, y1]`), optional `frame_id`, `ts_ms`, `task`, `timeout_s` | `{reachable, code, message}` via lease-free REST `POST /api/v1/action/grasp` (`dry_run: true`); available under `--read-only` and on real arms without `--allow-real-arm`. Optional `task` needs capability `grasp_tasks` |
+| `measure_objects` | optional `label`, `min_score` (0.3) | single-view depth-model size estimate (`{frame_id, table_fit, objects, reasons, note}`); no motion, no lease (available under `--read-only`) |
+| `measure_objects_multiview` | optional `label`, `box_norm`, `frame_id`, `min_score` (0.3), `views` (3, 2..5), `baseline_m` (0.08, 0.03..0.12), `speed_scale` (0.3, 0.1..0.5), `return_to_start`, `timeout_s` | **moves the arm** around the object and triangulates sizes (`measurement`); capability `measure_multiview` |
 | `move_to` | `x, y, z` (m), `roll_deg/pitch_deg/yaw_deg` or `quat`, `speed_mps` (≤ 0.15, default 0.05), `timeout_s` (≤ 60) | `{action_id, state, settled, tcp_after, duration_s}`; straight line of `end_link`; orientation omitted = keep |
 | `move_relative` | `frame` (`base`/`tool`/`camera`), `dx/dy/dz` (each ≤ 0.30 m), `dyaw_deg/dpitch_deg/droll_deg` (each ≤ 90), `level`, `speed_mps` | same as `move_to` |
 | `gripper` | `command` (`open`/`close`/`move`), `fraction` (0 closed .. 1 open), `grasp` | `{holding, gap_rad, torque_nm, fraction, state}` |
@@ -556,6 +556,9 @@ Tools:
 | `sandbox_status` | — | current sandbox mode, active scene/tool/policy IDs, task stages, I/O, and policy status; no lease needed |
 | `upload_sandbox_pack` | `kind`, `pack_dir` or `files`, optional `pack_id` | validate and upload a scene/tool/policy pack to armd's sandbox store |
 | `activate_sandbox` | `mode` (`none`/`wasm`/`sim`), optional `scene`, `tool`, `policy`, `seed`, `auto_start_policy` | activate a sandbox simulation pack on armd |
+| `policy_runtime_status` | — | read armd on-board policy runtime capabilities and live execution status; no lease needed |
+| `run_onboard_policy` | `policy_id`, `mode` (`shadow`/`live_sim`, default `shadow`), `max_seconds` (10.0, ≤ 300), optional `fps` | run an uploaded policy on armd in `shadow` or `live_sim` mode |
+| `stop_onboard_policy` | — | stop an active on-board policy run on armd (`/api/v1/action/policy/stop`); requires this MCP server to hold the control lease (returns `NO_LEASE` if another client holds control; cannot stop another client's run) |
 
 `save_pose` writes to the device (poses file) and is registered by default; `set_keepout` and `set_collision_guard` are hidden by default unless `--allow-safety-config` is passed.
 Tools that need a capability return `UNSUPPORTED` with the message "Update rebot-armd" when armd is older.
@@ -576,7 +579,7 @@ the server's input schema before a call reaches armd; armd applies its own limit
 Lease and safety rules:
 
 - **Mode precedence**: `--read-only` > `--sim-only` > `--allow-real-arm`.
-  - `--read-only`: registers only the 14 read-only, `grasp_dry_run`, and `e_stop` tools; never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
+  - `--read-only`: registers only the 16 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`; not purely read-only queries); never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
   - `--sim-only`: even when combined with `--allow-real-arm`, refuses motion, torque, lease acquisition/preemption, configuration writes (including `save_pose`), and `upload_sandbox_pack`/`activate_sandbox` unless `safety_describe.device.follower` is `mock` or `sim`.
   - Default (without `--allow-real-arm`): allows motion, lease acquisition, and write tools only when `safety_describe.device.follower` is `mock` or `sim`; real or unknown followers are restricted to read-only tools + `e_stop` with zero lease calls, re-verified at startup, lazy load, reconnect, and tool dispatch. `sandbox_mode` (`"wasm"` / `"sim"`) is never used as follower identity.
 - At startup the server tries a non-force lease (skipped under `--read-only`, `--no-auto-lease`, or when the follower check refuses). If the web cockpit or another client holds it,
@@ -1068,11 +1071,11 @@ rebot-scene list                                  # built-in scenes (coffee_kios
 rebot-scene info pcb_suction                      # stages, suggested poses, keepout & assets
 rebot-scene init ./my_scene --kind scene          # starter scene.json + world.xml
 rebot-scene init ./my_gripper --kind tool         # starter tool.json + tool.xml
-rebot-scene init ./my_policy --kind policy --host 127.0.0.1:8080  # starter rebot-onnx-policy/v1; joint_names from armd (or --joint-names j1,...)
+rebot-scene init ./my_policy --kind policy --host 127.0.0.1:8765  # starter rebot-onnx-policy/v1; joint_names from armd (or --joint-names j1,...)
 rebot-scene validate ./my_policy
-rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8080   # with an operator PIN on armd: --operator-pin / $REBOT_OPERATOR_PIN
+rebot-scene upload ./my_policy --armd-url http://127.0.0.1:8765   # with an operator PIN on armd: --operator-pin / $REBOT_OPERATOR_PIN
 rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy my_policy
-rebot-scene status --armd-url http://127.0.0.1:8080
+rebot-scene status --armd-url http://127.0.0.1:8765
 rebot-scene load --scene coffee_kiosk --tool wide_cup_gripper
 rebot-scene io --set vacuum=true                  # drive virtual suction/IO on running rebot-sim
 rebot-scene asset-hash mesh.stl --prefix rebot/scenes

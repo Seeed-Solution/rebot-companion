@@ -119,7 +119,7 @@ Helpers in `rebot_companion.onnx_policy`:
 CLI commands:
 
 ```bash
-rebot-scene init ./policies/pcb_demo --kind policy --id pcb_demo --host 127.0.0.1:8080  # or --joint-names j1,...
+rebot-scene init ./policies/pcb_demo --kind policy --id pcb_demo --host 127.0.0.1:8765  # or --joint-names j1,...
 rebot-scene validate ./policies/pcb_demo
 ```
 
@@ -127,7 +127,7 @@ rebot-scene validate ./policies/pcb_demo
 
 ## 5. Browser WASM Sandbox & Real-Time Sim Pre-Flight via `armd`
 
-All sandbox REST APIs are hosted directly on `armd` (`http://127.0.0.1:8080` by default):
+All sandbox REST APIs are hosted directly on `armd` (`http://127.0.0.1:8765` by default):
 
 | Endpoint | Purpose |
 |---|---|
@@ -147,27 +147,27 @@ All sandbox REST APIs are hosted directly on `armd` (`http://127.0.0.1:8080` by 
 1. **Upload custom scene / tool / ONNX policy**:
 
 ```bash
-rebot-scene upload ./my_screw_cell --armd-url http://127.0.0.1:8080
-rebot-scene upload ./policies/pcb_demo --armd-url http://127.0.0.1:8080
+rebot-scene upload ./my_screw_cell --armd-url http://127.0.0.1:8765
+rebot-scene upload ./policies/pcb_demo --armd-url http://127.0.0.1:8765
 ```
 
 2. **Preview in browser WASM (`armd --follower mock`, zero `rebot-sim` required)**:
 
 ```bash
-rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy pcb_demo --armd-url http://127.0.0.1:8080
+rebot-scene activate --mode wasm --scene pcb_suction --tool suction --policy pcb_demo --armd-url http://127.0.0.1:8765
 ```
 
-Open `http://127.0.0.1:8080/?sim=wasm` (or normal Cockpit URL once activated). `#v3-canvas` automatically opens, compiles `composed_xml` in `mujoco_wasm.js`, runs `onnxruntime-web` on `model.onnx`, renders `pcb_suction` + `suction` geoms, and streams stage telemetry back to `GET /api/v1/sandbox/state`. Inspect live progress from terminal:
+Open `http://127.0.0.1:8765/?sim=wasm` (or normal Cockpit URL once activated). `#v3-canvas` automatically opens, compiles `composed_xml` in `mujoco_wasm.js`, runs `onnxruntime-web` on `model.onnx`, renders `pcb_suction` + `suction` geoms, and streams stage telemetry back to `GET /api/v1/sandbox/state`. Inspect live progress from terminal:
 
 ```bash
-rebot-scene status --armd-url http://127.0.0.1:8080
+rebot-scene status --armd-url http://127.0.0.1:8765
 ```
 
 3. **Pre-flight in real-time backend (`armd --follower sim` + `rebot-sim --scene pcb_suction --tool suction`)**:
 
 ```bash
-rebot-scene activate --mode sim --scene pcb_suction --tool suction --armd-url http://127.0.0.1:8080
-rebot-policy --policy onnx:./policies/pcb_demo --max-seconds 15 --fps 30
+rebot-scene activate --mode sim --scene pcb_suction --tool suction --armd-url http://127.0.0.1:8765
+rebot-policy --armd 127.0.0.1:8765 --policy onnx:./policies/pcb_demo --max-seconds 15 --fps 30
 ```
 
 4. **Run the same ONNX policy on RK + physical arm** (zero PyTorch/LeRobot needed; only pass `--i-am-at-the-arm` after confirming physical workspace safety and emergency power cut access):

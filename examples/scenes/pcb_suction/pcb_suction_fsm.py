@@ -23,30 +23,84 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from rebot import ActionFailed, Arm, ArmFaultError, RebotError
 
 T = TypeVar("T")
 
+_VALID_SANDBOX_MODES = {"none", "wasm", "sim"}
+
 
 class _SimClient:
     """Lightweight stdlib HTTP helper talking to rebot-sim (/sim/*) or armd (/api/v1/sandbox/*)."""
 
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str, *, service: Literal["auto", "sim", "armd"] = "auto") -> None:
+        if service not in {"auto", "sim", "armd"}:
+            raise ValueError(f"Unknown simulation service {service!r}; expected 'auto', 'sim', or 'armd'")
+        normalized = base_url.strip().rstrip("/")
+        if normalized.endswith("/api/v1/sandbox"):
+            normalized = normalized[: -len("/api/v1/sandbox")].rstrip("/")
+        if not normalized:
+            raise ValueError(f"Invalid simulation base_url {base_url!r}")
+        self.base_url = normalized
         self._sandbox_mode: str | None = None
-        self._is_armd = "/api/v1/sandbox" in self.base_url
-        if not self._is_armd:
-            try:
-                with urllib.request.urlopen(f"{self.base_url}/api/v1/sandbox/state", timeout=1.5) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        self._is_armd = True
-                        if isinstance(data, dict) and isinstance(data.get("mode"), str):
-                            self._sandbox_mode = data["mode"]
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-                self._is_armd = ":8080" in self.base_url
+        if service == "sim":
+            self._is_armd = False
+            return
+        if service == "armd":
+            data, err = self._probe_json("/api/v1/sandbox/state")
+            mode = data.get("mode") if isinstance(data, dict) else None
+            if not isinstance(mode, str) or mode not in _VALID_SANDBOX_MODES:
+                detail = str(err) if err is not None else f"invalid or missing mode {mode!r}"
+                raise RuntimeError(
+                    f"Failed to probe armd sandbox state at {self.base_url}/api/v1/sandbox/state: {detail}"
+                )
+            self._is_armd = True
+            self._sandbox_mode = mode
+            return
+
+        # service == "auto": probe armd sandbox first, then rebot-sim; never guess by port.
+        armd_data, armd_err = self._probe_json("/api/v1/sandbox/state")
+        armd_mode = armd_data.get("mode") if isinstance(armd_data, dict) else None
+        if isinstance(armd_mode, str) and armd_mode in _VALID_SANDBOX_MODES:
+            self._is_armd = True
+            self._sandbox_mode = armd_mode
+            return
+
+        sim_data, sim_err = self._probe_json("/sim/state")
+        if (
+            isinstance(sim_data, dict)
+            and isinstance(sim_data.get("q"), list)
+            and isinstance(sim_data.get("scene"), str)
+            and isinstance(sim_data.get("t"), (int, float))
+            and not isinstance(sim_data.get("t"), bool)
+        ):
+            self._is_armd = False
+            return
+
+        armd_detail = str(armd_err) if armd_err is not None else f"invalid or missing mode {armd_mode!r}"
+        sim_detail = (
+            str(sim_err)
+            if sim_err is not None
+            else "invalid /sim/state payload (expected numeric t, list q, str scene)"
+        )
+        raise RuntimeError(
+            f"Could not detect simulation backend at {self.base_url}: "
+            f"/api/v1/sandbox/state ({armd_detail}) and /sim/state ({sim_detail}) both failed"
+        )
+
+    def _probe_json(self, path: str) -> tuple[dict[str, Any] | None, Exception | None]:
+        try:
+            with urllib.request.urlopen(f"{self.base_url}{path}", timeout=1.5) as resp:
+                if resp.status != 200:
+                    return None, RuntimeError(f"HTTP {resp.status}")
+                data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(data, dict):
+                    return None, ValueError(f"Expected JSON object, got {type(data).__name__}")
+                return data, None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+            return None, exc
 
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -60,6 +114,10 @@ class _SimClient:
 
     def load_scene(self, scene: str, *, tool: str | None = None) -> dict[str, Any]:
         if self._is_armd:
+            if self._sandbox_mode not in _VALID_SANDBOX_MODES:
+                raise RuntimeError(
+                    f"Refusing to activate armd sandbox scene without a valid probed mode (got {self._sandbox_mode!r})"
+                )
             mode = "wasm" if self._sandbox_mode == "wasm" else "sim"
             return self._post("/api/v1/sandbox/activate", {"mode": mode, "scene": scene, "tool": tool})
         return self._post("/sim/scene", {"scene": scene, **({"tool": tool} if tool else {})})
@@ -207,8 +265,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sim-url",
         type=str,
-        default="http://127.0.0.1:8090",
-        help="Base URL for rebot-sim (http://127.0.0.1:8090) or armd sandbox (http://127.0.0.1:8080)",
+        default=None,
+        help="Base URL for rebot-sim (http://127.0.0.1:8090) or armd sandbox (http://127.0.0.1:8765)",
+    )
+    parser.add_argument(
+        "--sim-backend",
+        choices=("auto", "sim", "armd"),
+        default="auto",
+        help=(
+            "Explicit simulation HTTP backend: 'sim' (rebot-sim /sim/*), 'armd' (armd /api/v1/sandbox/*), "
+            "or 'auto' (probe /api/v1/sandbox/state then /sim/state; fail if neither responds)"
+        ),
     )
     parser.add_argument(
         "--reset-scene",
@@ -217,14 +284,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    sim_client = _SimClient(base_url=args.sim_url)
-    if args.reset_scene:
-        try:
-            print("resetting rebot-sim to pcb_suction scene with suction tool...")
+    sim_url = args.sim_url or ("http://127.0.0.1:8765" if args.sim_backend == "armd" else "http://127.0.0.1:8090")
+    try:
+        sim_client = _SimClient(base_url=sim_url, service=args.sim_backend)
+        if args.reset_scene:
+            print("resetting simulation to pcb_suction scene with suction tool...")
             sim_client.load_scene("pcb_suction", tool="suction")
             sim_client.reset(seed=42)
-        except Exception as exc:
-            print(f"warning: could not reset rebot-sim scene: {exc}")
+    except Exception as exc:
+        print(f"error: simulation setup/reset failed: {exc}")
+        return 1
 
     max_cycles = max(1, int(args.cycles))
     with Arm() as arm:

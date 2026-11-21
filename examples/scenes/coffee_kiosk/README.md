@@ -63,7 +63,7 @@ python examples/scenes/coffee_kiosk/train_and_eval_demo.py \
 Replay a recorded episode back through `rebot-policy`:
 
 ```bash
-rebot-policy --arm 127.0.0.1 --policy replay:/tmp/coffee_kiosk_ds:0 --fps 20
+rebot-policy --armd 127.0.0.1 --policy replay:/tmp/coffee_kiosk_ds:0 --fps 20
 ```
 
 ## Bring your own gripper or scene
