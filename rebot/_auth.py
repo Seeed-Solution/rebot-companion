@@ -141,6 +141,7 @@ class OperatorAuth:
         self._lock = threading.RLock()
         self._token: Optional[str] = token or None
         self._expires_at: Optional[float] = None  # time.monotonic()
+        self._auth_enforced: Optional[bool] = None  # False once armd reported auth_enforced: false
 
     def __repr__(self) -> str:
         return (
@@ -262,25 +263,60 @@ class OperatorAuth:
         action: str,
         url: Optional[str] = None,
         extra_auth: bool = False,
+        body_size: int = 0,
     ) -> _http.HttpResponse:
         """Run ``send(headers)``; on ``OPERATOR_REQUIRED`` unlock once (with a PIN) and resend, else raise
         :class:`~rebot.errors.OperatorRequired` naming ``action``. ``url`` is checked by
-        :meth:`require_secure` whenever credentials go out (``extra_auth``: the caller adds its own)."""
+        :meth:`require_secure` whenever credentials go out (``extra_auth``: the caller adds its own).
+
+        armd answers an operator-only call without a token with 403 before it reads the body and closes the
+        connection, so a client still writing a large body never sees the 403. With a PIN and a body larger
+        than :data:`rebot._http.LARGE_BODY_BYTES` (``body_size``), this unlocks before sending when armd
+        enforces operator auth. When sending fails with a closed or reset connection
+        (:class:`~rebot._http.HttpSendError`: armd did not receive the whole request) and nothing was
+        unlocked yet for this call, it unlocks and sends once more."""
         self.ensure_fresh()
+        unlocked = False
+        if body_size > _http.LARGE_BODY_BYTES and not extra_auth:
+            unlocked = self._unlock_before_large_body()
         hdrs = self.headers()
         if hdrs or extra_auth:
             self.require_secure(url)
-        res = send(hdrs)
-        if not (res.status == 403 and is_operator_required(403, _body(res))):
-            return res
-        if not self.has_pin:
-            raise self.required(action, _body(res))
+        try:
+            res: Optional[_http.HttpResponse] = send(hdrs)
+        except _http.HttpSendError:
+            if unlocked or extra_auth or not self.has_pin:
+                raise
+            res = None  # armd closed the connection before it read the request: unlock and send again
+        if res is not None:
+            if not (res.status == 403 and is_operator_required(403, _body(res))):
+                return res
+            if not self.has_pin:
+                raise self.required(action, _body(res))
+            if unlocked:
+                raise self.required(action, _body(res), after_unlock=True)
         self.unlock()
         self.require_secure(url)
         res = send(self.headers())
         if res.status == 403 and is_operator_required(403, _body(res)):
             raise self.required(action, _body(res), after_unlock=True)
         return res
+
+    def _unlock_before_large_body(self) -> bool:
+        """Unlock now when a PIN is known, no unexpired token is held and armd enforces operator auth
+        (``GET /api/v1/auth/status``). Returns True when it unlocked."""
+        with self._lock:
+            if not self.has_pin or self.token is not None or self._auth_enforced is False:
+                return False
+            try:
+                enforced = self.status().get("auth_enforced")
+            except UnsupportedError:  # armd without /api/v1/auth/*
+                enforced = False
+            if enforced is False:
+                self._auth_enforced = False  # an OPERATOR_REQUIRED later still unlocks on demand
+                return False
+            self.unlock()
+            return True
 
     def required(self, action: str, body: Any = None, after_unlock: bool = False) -> OperatorRequired:
         detail = body.get("message") if isinstance(body, dict) else None

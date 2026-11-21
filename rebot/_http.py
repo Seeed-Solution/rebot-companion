@@ -55,6 +55,17 @@ class HttpTimeout(HttpError):
     code = "TIMEOUT"
 
 
+class HttpSendError(HttpError):
+    """The peer closed or reset the connection while the request was being sent, before any response byte was
+    read. The server did not receive the whole request, so it did not process it (armd's auth middleware
+    answers 403 and closes before reading the body of an operator-only call without a token)."""
+
+
+_SEND_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+LARGE_BODY_BYTES = 64 * 1024  # above this, an operator-only request unlocks before it sends the body
+
+
 class HttpStatusError(HttpError):
     """The server answered with a non-2xx status (``response`` holds it)."""
 
@@ -312,7 +323,10 @@ def _https_request(
         conn = base_cls(host, port=port, timeout=_remaining(deadline), context=ctx)
     try:
         _remaining(deadline)
-        conn.request(method.upper(), path, body=body, headers=req_headers)
+        try:
+            conn.request(method.upper(), path, body=body, headers=req_headers)
+        except _SEND_ERRORS as exc:
+            raise HttpSendError(f"cannot send to {url}: {exc}") from exc
         sock = getattr(conn, "sock", None)
         if sock is not None:
             sock.settimeout(_remaining(deadline))
@@ -383,7 +397,10 @@ def socket_transport(
     try:
         raw = _connect(host, port, deadline)
         sock = _DeadlineSocket(raw, deadline)
-        sock.sendall(payload)
+        try:
+            sock.sendall(payload)
+        except _SEND_ERRORS as exc:
+            raise HttpSendError(f"cannot send to {url}: {exc}") from exc
 
         buf = bytearray()
         while b"\r\n\r\n" not in buf:
@@ -455,6 +472,10 @@ def socket_transport(
 default_transport = socket_transport
 
 
+def encode_json(obj: Any) -> bytes:
+    return _json.dumps(obj).encode("utf-8")
+
+
 def request(
     method: str,
     url: str,
@@ -463,15 +484,18 @@ def request(
     timeout: float = 5.0,
     transport: Optional[Transport] = None,
     headers: Optional[Dict[str, str]] = None,
+    json_bytes: Optional[bytes] = None,
 ) -> HttpResponse:
-    """``headers`` are added to every request (e.g. ``Authorization``); they are never logged."""
+    """``headers`` are added to every request (e.g. ``Authorization``); they are never logged.
+    ``json_bytes`` is an already encoded JSON body (:func:`encode_json`), used instead of ``json``."""
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urlencode(params)}"
     req_headers = {"Accept": "application/json"}
     if headers:
         req_headers.update(headers)
-    body = None
-    if json is not None:
-        body = _json.dumps(json).encode("utf-8")
+    body = json_bytes
+    if body is None and json is not None:
+        body = encode_json(json)
+    if body is not None:
         req_headers["Content-Type"] = "application/json"
     return (transport or default_transport)(method, url, body, req_headers, timeout)

@@ -891,6 +891,7 @@ class ArmdClient:
         :class:`~rebot.errors.OperatorRequired`). The operator token rides as ``Authorization: Bearer``."""
         full_url = f"{self.base_url}{path}"
         has_explicit_auth = bool(headers and any(k.lower() == "authorization" for k in headers))
+        body = None if json is None else _http.encode_json(json)
 
         def send(auth_headers: dict) -> _http.HttpResponse:
             req_headers: dict[str, str] = dict(auth_headers)
@@ -899,14 +900,16 @@ class ArmdClient:
             return _http.request(
                 method,
                 full_url,
-                json=json,
+                json_bytes=body,
                 params=params,
                 timeout=self.timeout_sec if timeout is None else timeout,
                 transport=self._transport,
                 headers=req_headers or None,
             )
 
-        return self.auth.call(send, f"{method} {path}", url=full_url, extra_auth=has_explicit_auth)
+        return self.auth.call(
+            send, f"{method} {path}", url=full_url, extra_auth=has_explicit_auth, body_size=len(body or b"")
+        )
 
     def _auth_request(
         self, method: str, path: str, json_body: dict | None = None, timeout: float | None = None
@@ -1113,6 +1116,7 @@ class ArmdClient:
             ),
             "POST /api/v1/episodes/import",
             url=f"{self.base_url}/api/v1/episodes/import",
+            body_size=len(body),
         )
         _raise_coded(res)
         return _json_dict(res)

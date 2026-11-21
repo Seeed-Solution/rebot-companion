@@ -265,13 +265,15 @@ class ArmdSandboxClient:
         from rebot import _http
 
         url = f"{self.base_url}{path}"
+        data = None if body is None else _http.encode_json(body)
         try:
             res = self.auth.call(
                 lambda headers: _http.request(
-                    method, url, json=body, timeout=self.timeout, transport=self._transport, headers=headers
+                    method, url, json_bytes=data, timeout=self.timeout, transport=self._transport, headers=headers
                 ),
                 f"{method} {path}",
                 url=url,
+                body_size=len(data or b""),
             )
         except _http.HttpError as exc:
             raise SimClientError(f"Cannot reach armd at {url}: {exc}") from exc
