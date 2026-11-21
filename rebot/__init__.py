@@ -36,7 +36,7 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
-from .measure import MeasuredObject, MeasureResult
+from .measure import MeasuredObject, MeasureResult, MultiViewObject, MultiViewResult
 from .teach import Recording, SequenceResult
 
 __all__ = [
@@ -75,4 +75,6 @@ __all__ = [
     "Recording",
     "MeasureResult",
     "MeasuredObject",
+    "MultiViewResult",
+    "MultiViewObject",
 ]

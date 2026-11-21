@@ -1,10 +1,13 @@
-"""Object measurement results: single-view depth estimate.
+"""Object measurement results: single-view depth estimate and multi-view triangulation.
 
 * :class:`MeasureResult` parses armd's ``POST /api/v1/grasp/measure`` reply (one camera frame, the
   depth model and the frame's table calibration; no motion, no lease).
+* :class:`MultiViewResult` parses the ``measurement`` field of the ``measure_multiview`` action
+  (the arm moves to 2..5 view poses; points are triangulated from the camera intrinsics, the
+  hand-eye mount and the kinematics; no depth model).
 
 Both parsers accept missing or malformed fields: a value armd did not send is None.
-Units: metres, millimetres where the name says ``_mm``.
+Units: metres, degrees for ``yaw_deg``, millimetres where the name says ``_mm``.
 """
 
 from __future__ import annotations
@@ -14,6 +17,11 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
 MEASURE_PATH = "/api/v1/grasp/measure"
+MULTIVIEW_PATH = "/api/v1/action/measure_multiview"
+MULTIVIEW_CAPABILITY = "measure_multiview"
+MULTIVIEW_VIEWS = (2, 5)
+MULTIVIEW_BASELINE_M = (0.03, 0.12)
+MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
 
 
 def _num(v: Any) -> Optional[float]:
@@ -157,6 +165,100 @@ class MeasureResult:
         }
 
 
+# ---- multi view ----------------------------------------------------------------
+
+
+@dataclass
+class MultiViewObject:
+    """One object triangulated from several views (base frame, metres)."""
+
+    label: str
+    score: Optional[float] = None
+    centroid_m: Optional[Tuple[float, float, float]] = None
+    top_z_m: Optional[float] = None
+    height_m: Optional[float] = None
+    width_m: Optional[float] = None
+    length_m: Optional[float] = None
+    yaw_deg: Optional[float] = None
+    n_points: Optional[int] = None
+    reproj_rms_px: Optional[float] = None
+    views_used: Optional[int] = None
+    raw: dict = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> MultiViewObject:
+        return cls(
+            label=str(d.get("label") or ""),
+            score=_num(d.get("score")),
+            centroid_m=_vec(d.get("centroid_m"), 3),  # type: ignore[arg-type]
+            top_z_m=_num(d.get("top_z_m")),
+            height_m=_num(d.get("height_m")),
+            width_m=_num(d.get("width_m")),
+            length_m=_num(d.get("length_m")),
+            yaw_deg=_num(d.get("yaw_deg")),
+            n_points=_int(d.get("n_points")),
+            reproj_rms_px=_num(d.get("reproj_rms_px")),
+            views_used=_int(d.get("views_used")),
+            raw=dict(d),
+        )
+
+    def to_dict(self) -> dict:
+        out = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "raw"}
+        out["centroid_m"] = list(self.centroid_m) if self.centroid_m else None
+        return out
+
+
+@dataclass
+class MultiViewResult:
+    """``measurement`` of the ``measure_multiview`` action (``method`` ``motion_stereo``).
+
+    ``table_check``: triangulated table points against the calibrated table plane (``n_points``,
+    ``median_abs_mm``, ``p90_abs_mm``), a self-check of the camera and arm calibration. ``views``: the
+    view poses (``tcp{xyz_m, quat_wxyz}``, ``frame_id``). ``why``: armd's reason when it could not
+    measure (None otherwise). ``action`` is the :class:`rebot.ActionResult` of the run.
+    """
+
+    objects: List[MultiViewObject]
+    table_check: dict
+    views: List[dict]
+    method: Optional[str] = None
+    why: Optional[str] = None
+    raw: dict = field(default_factory=dict, repr=False)
+    action: Any = field(default=None, repr=False)
+
+    @property
+    def table_check_mm(self) -> Optional[float]:
+        """Median absolute distance of the triangulated table points from the table plane (mm)."""
+        return _num(self.table_check.get("median_abs_mm"))
+
+    @classmethod
+    def from_dict(cls, d: Any, action: Any = None) -> MultiViewResult:
+        d = _dict(d)
+        objs = [MultiViewObject.from_dict(x) for x in d.get("objects") or () if isinstance(x, dict)]
+        views = [dict(v) for v in d.get("views") or () if isinstance(v, dict)]
+        why = _str(d.get("why"))
+        if not d:
+            why = "no_measurement"
+        return cls(
+            objects=objs,
+            table_check=_dict(d.get("table_check")),
+            views=views,
+            method=_str(d.get("method")),
+            why=why,
+            raw=d,
+            action=action,
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "method": self.method,
+            "objects": [o.to_dict() for o in self.objects],
+            "table_check": dict(self.table_check),
+            "views": [dict(v) for v in self.views],
+            "why": self.why,
+        }
+
+
 def check_min_score(min_score: float) -> float:
     s = _num(min_score)
     if s is None or not 0.0 <= s <= 1.0:
@@ -164,7 +266,62 @@ def check_min_score(min_score: float) -> float:
     return s
 
 
+def multiview_body(
+    label: Optional[str] = None,
+    target: Any = None,
+    views: int = 3,
+    baseline_m: float = 0.08,
+    speed_scale: float = 0.3,
+    return_to_start: bool = True,
+    min_score: float = 0.3,
+) -> dict:
+    """Validated request body of ``/api/v1/action/measure_multiview``.
+
+    ``target``: a :class:`rebot.Detection` (its ``box_norm`` and ``frame_id``), a dict
+    ``{"box_norm": [...], "frame_id": n}`` or a 4-sequence ``(x0, y0, x1, y1)``; None measures the best
+    detection (matching ``label``) at the start pose. A Detection also supplies ``label`` when none is given.
+    """
+    body: dict = {}
+    if target is not None:
+        if isinstance(target, dict):
+            box, frame_id = target.get("box_norm"), target.get("frame_id")
+        elif hasattr(target, "box_norm"):
+            box, frame_id = target.box_norm, getattr(target, "frame_id", None)
+            if label is None and getattr(target, "label", None):
+                label = str(target.label)
+        else:
+            box, frame_id = target, None
+        b = _vec(list(box) if isinstance(box, (list, tuple)) else box, 4)
+        if b is None or not all(0.0 <= v <= 1.0 for v in b) or b[0] >= b[2] or b[1] >= b[3]:
+            raise ValueError(f"target box_norm must be [x0, y0, x1, y1] within 0..1 with x0 < x1, y0 < y1, got {box!r}")
+        tgt: dict = {"box_norm": list(b)}
+        if frame_id is not None:
+            tgt["frame_id"] = int(frame_id)
+        body["target"] = tgt
+    if label is not None:
+        if not isinstance(label, str) or not label or len(label) > 128:
+            raise ValueError("label must be a non-empty string (at most 128 characters)")
+        body["label"] = label
+    body["min_score"] = check_min_score(min_score)
+    if isinstance(views, bool) or not isinstance(views, int) or not MULTIVIEW_VIEWS[0] <= views <= MULTIVIEW_VIEWS[1]:
+        raise ValueError(f"views must be an integer within {MULTIVIEW_VIEWS[0]}..{MULTIVIEW_VIEWS[1]}, got {views!r}")
+    body["views"] = views
+    for name, val, (lo, hi) in (
+        ("baseline_m", baseline_m, MULTIVIEW_BASELINE_M),
+        ("speed_scale", speed_scale, MULTIVIEW_SPEED_SCALE),
+    ):
+        f = _num(val)
+        if f is None or not lo <= f <= hi:
+            raise ValueError(f"{name} must be within {lo}..{hi}, got {val!r}")
+        body[name] = f
+    body["return_to_start"] = bool(return_to_start)
+    return body
+
+
 __all__ = [
     "MeasureResult",
     "MeasuredObject",
+    "MultiViewObject",
+    "MultiViewResult",
+    "multiview_body",
 ]

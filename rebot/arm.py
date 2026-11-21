@@ -53,7 +53,7 @@ from .errors import (
     RebotError,
     UnsupportedError,
 )
-from .measure import MeasureResult
+from .measure import MeasureResult, MultiViewResult
 from .teach import Recording, SequenceResult, check_steps
 
 DEFAULT_PORT = 8765
@@ -100,6 +100,10 @@ _HINTS = {
     "UNSUPPORTED_BACKEND": "requires a policy backend that this armd build does not support",
     "INVALID_POLICY": "failed validation because the policy package or configuration is invalid",
     "POLICY_LOAD_FAILED": "failed to load the policy artifact on armd",
+    "TOO_FEW_POINTS": (
+        "found too few points on the object to triangulate; light the object evenly, "
+        "use more views or a larger baseline_m"
+    ),
     "POLICY_TOO_SLOW": (
         "was refused because inference is slower than the requested fps; "
         "use a smaller model or a lower fps (the message gives the highest fps the model holds)"
@@ -120,7 +124,9 @@ _PATH_HINT = (
 )
 
 
-def _hint(code: str, message: Optional[str]) -> Optional[str]:
+def _hint(code: str, message: Optional[str], hints: Optional[dict] = None) -> Optional[str]:
+    if hints and code in hints:
+        return hints[code]
     yaw = code in ("IK_UNREACHABLE", "IK_BRANCH_FLIP") and _ARMD_YAW_HINT in (message or "")
     path = code == "IK_BRANCH_FLIP" and _ARMD_PATH_HINT in (message or "")
     if yaw and path:
@@ -133,6 +139,21 @@ def _hint(code: str, message: Optional[str]) -> Optional[str]:
     return _HINTS.get(code)
 
 
+# measure_multiview: failure codes refer to the object or to a view pose, not to a commanded target
+_MEASURE_HINTS = {
+    "TARGET_LOST": (
+        "lost the object in a view pose; start where the whole object is in view, or use a smaller baseline_m"
+    ),
+    "TOO_FEW_POINTS": _HINTS["TOO_FEW_POINTS"],
+    "IK_UNREACHABLE": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
+    "IK_BRANCH_FLIP": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
+    "WORKSPACE_VIOLATION": (
+        "needs a view pose outside the workspace or inside a keep-out box; start elsewhere or use a smaller "
+        "baseline_m"
+    ),
+}
+
+
 def _path_kw(path: Optional[str], speed_scale: Optional[float]) -> dict:
     kw: dict = {}
     if path is not None:
@@ -142,11 +163,11 @@ def _path_kw(path: Optional[str], speed_scale: Optional[float]) -> dict:
     return kw
 
 
-def _call_with_hints(fn: Callable[[], Any], what: str) -> Any:
+def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = None) -> Any:
     try:
         return fn()
     except ArmCommandRejected as exc:
-        hint = _hint(exc.code, exc.message)
+        hint = _hint(exc.code, exc.message, hints)
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raw = dict(exc.raw, message=msg)
@@ -155,7 +176,7 @@ def _call_with_hints(fn: Callable[[], Any], what: str) -> Any:
     except ActionFailed as exc:
         if exc.code == "COLLISION":
             raise ActionFailed("COLLISION", _collision_message(exc), exc.status, exc.obs) from None
-        hint = _hint(exc.code, exc.message)
+        hint = _hint(exc.code, exc.message, hints)
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raise ActionFailed(exc.code, msg, exc.status, exc.obs) from None
@@ -485,10 +506,16 @@ class Arm:
 
     # ---- motion --------------------------------------------------------------
 
-    def _motion(self, fn: Callable[[], ActionResult], what: str, timeout: Optional[float] = None) -> ActionResult:
+    def _motion(
+        self,
+        fn: Callable[[], Any],
+        what: str,
+        timeout: Optional[float] = None,
+        hints: Optional[dict] = None,
+    ) -> ActionResult:
         def go() -> ActionResult:
             self._ready()
-            return _call_with_hints(fn, what)
+            return _call_with_hints(fn, what, hints)
 
         return self._run(go, ACTION_MAX_TIMEOUT_S if timeout is None else timeout)
 
@@ -1086,10 +1113,58 @@ class Arm:
 
         This is an ESTIMATE that relies on a per-frame table calibration of a depth model. On the real
         arm the table residual was 4-19 mm and a toy banana's height read 32-54 mm across views. Check it
-        against an object of known size before relying on it; prefer a multi-view measurement for
+        against an object of known size before relying on it; prefer :meth:`measure_multiview` for
         accurate sizes.
         """
         return self._run(lambda: self.client.measure(label=label, min_score=min_score))
+
+    def measure_multiview(
+        self,
+        label: Optional[str] = None,
+        target: Any = None,
+        views: int = 3,
+        baseline_m: float = 0.08,
+        speed_scale: float = 0.3,
+        return_to_start: bool = True,
+        min_score: float = 0.3,
+        timeout: Optional[float] = None,
+    ) -> MultiViewResult:
+        """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
+
+        THE ARM MOVES. Start at a pose where the camera sees the object. armd moves slowly
+        (``speed_scale`` 0.1..0.5, default 0.3) to ``views`` (2..5) view poses up to ``baseline_m``
+        (0.03..0.12 m) sideways around the object, keeping it in view, captures each with settled joints and
+        triangulates the object's points. With ``return_to_start`` (default) it moves back to the start pose.
+        The user must be at the arm (stop button / power) for the first runs.
+
+        It uses only the camera intrinsics, the hand-eye mount and the arm calibration: no depth model and
+        no depth calibration. ``target`` picks the object (a :class:`Detection` from :meth:`detect`, a
+        ``(x0, y0, x1, y1)`` box or ``{"box_norm", "frame_id"}``); default: the best detection matching
+        ``label`` (``score >= min_score``) at the start pose.
+
+        Returns :class:`rebot.measure.MultiViewResult`: ``objects`` (``centroid_m``, ``top_z_m``,
+        ``height_m``, ``width_m``, ``length_m``, ``yaw_deg``, ``n_points``, ``reproj_rms_px``,
+        ``views_used``; base frame, metres), ``table_check`` (table points vs the calibrated table plane,
+        a self-check of the calibration), ``views`` and ``why``. A failed run raises :class:`ActionFailed`
+        (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``, ``WORKSPACE_VIOLATION``, motion and fault
+        codes); without the capability :class:`UnsupportedError`.
+        """
+        what = f"multi-view measurement of '{label}'" if label else "multi-view measurement"
+
+        def go() -> MultiViewResult:
+            return self.session.measure_multiview(
+                label=label,
+                target=target,
+                views=views,
+                baseline_m=baseline_m,
+                speed_scale=speed_scale,
+                return_to_start=return_to_start,
+                min_score=min_score,
+                timeout=timeout,
+                on_ack=lambda ack, wait_s: self._extend_busy(wait_s),
+            )
+
+        return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]
 
     # ---- operator unlock -------------------------------------------------------
 

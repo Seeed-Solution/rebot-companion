@@ -69,7 +69,15 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
-from .measure import MEASURE_PATH, MeasureResult, check_min_score
+from .measure import (
+    MEASURE_PATH,
+    MULTIVIEW_CAPABILITY,
+    MULTIVIEW_PATH,
+    MeasureResult,
+    MultiViewResult,
+    check_min_score,
+    multiview_body,
+)
 
 log = _log
 
@@ -325,7 +333,8 @@ class ActionStatus:
     ``repeat_index`` and ``repeats``; ``phase`` names the step's phase; ``sequence_id`` the sequence (``id``
     stays the numeric action id), ``failed_step`` the step index a failed run ended at and ``episodes`` the
     ids of the episodes the run recorded so far. Policy runs (kind ``policy``) report ``policy_stats``
-    (:func:`parse_policy_stats`; None from an armd without policy telemetry).
+    (:func:`parse_policy_stats`; None from an armd without policy telemetry). A ``measure_multiview`` run
+    reports ``measurement`` (parsed by :class:`rebot.measure.MultiViewResult`).
     """
 
     id: int
@@ -356,6 +365,7 @@ class ActionStatus:
     failed_step: int | None = None
     episodes: tuple[str, ...] = ()
     policy_stats: dict | None = None  # policy only, see parse_policy_stats
+    measurement: dict | None = None  # measure_multiview only (rebot.measure.MultiViewResult)
 
     @classmethod
     def from_dict(cls, d: dict) -> ActionStatus:
@@ -390,6 +400,7 @@ class ActionStatus:
             failed_step=_opt_int(d.get("failed_step")),
             episodes=tuple(str(x) for x in d.get("episodes") or () if isinstance(x, str)),
             policy_stats=parse_policy_stats(d.get("policy_stats")),
+            measurement=dict(d["measurement"]) if isinstance(d.get("measurement"), dict) else None,
         )
 
     @property
@@ -1045,7 +1056,7 @@ class ArmdClient:
 
         Accuracy: on the real B601-DM the per-frame table residual was 4-19 mm (median) and a toy
         banana's height read 32-54 mm across 6 views. Verify against an object of known size before
-        relying on it; for accurate sizes use a multi-view measurement.
+        relying on it; for accurate sizes use :meth:`ArmSession.measure_multiview`.
 
         Refusals raise :class:`ArmCommandRejected` (``ARM_MOVING`` while the arm moves,
         ``DETECTION_UNAVAILABLE``, ``OPERATOR_REQUIRED``); an armd without the route or with a vision
@@ -2726,6 +2737,50 @@ class ArmSession:
     ) -> MeasureResult:
         """Single-view depth-model estimate: :meth:`ArmdClient.measure` over REST (no lease needed)."""
         return self.client.measure(label=label, min_score=min_score, pipelines=pipelines)
+
+    def measure_multiview(
+        self,
+        label: str | None = None,
+        target: Any = None,
+        views: int = 3,
+        baseline_m: float = 0.08,
+        speed_scale: float = 0.3,
+        return_to_start: bool = True,
+        min_score: float = 0.3,
+        timeout: float | None = None,
+        on_ack: Callable[[dict, float], None] | None = None,
+    ) -> MultiViewResult:
+        """``/api/v1/action/measure_multiview`` (lease, operator session, capability ``measure_multiview``).
+
+        The arm moves slowly (``speed_scale`` 0.1..0.5) from the current pose to ``views`` (2..5) view
+        poses displaced up to ``baseline_m`` (0.03..0.12) sideways around the object, keeping it in view,
+        and triangulates it from the camera intrinsics, the hand-eye mount and the kinematics (no depth
+        model, no depth calibration). ``target``: see :func:`rebot.measure.multiview_body`.
+        ``return_to_start`` moves back to the start pose. The default timeout is
+        ``2 * expected_duration_s + 5`` without the 60 s cap of single actions.
+
+        A failed run raises :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``,
+        ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability :class:`UnsupportedError`.
+        """
+        body = multiview_body(label, target, views, baseline_m, speed_scale, return_to_start, min_score)
+        self._require_measure_multiview()
+        res = self._action(MULTIVIEW_PATH, body, timeout, legacy_wait=None, timeout_cap=None, on_ack=on_ack)
+        return MultiViewResult.from_dict(res.action.measurement if res.action is not None else None, action=res)
+
+    def _require_measure_multiview(self) -> None:
+        """Raise :class:`UnsupportedError` unless armd advertises capability ``measure_multiview``."""
+        if getattr(self, "_schema", None) is None and callable(getattr(self, "schema", None)):
+            try:
+                self.schema(timeout=1.0)
+            except Exception as exc:
+                log.debug("schema fetch failed: %s", exc)
+        caps = getattr(getattr(self, "_schema", None), "capabilities", None) or {}
+        if not (isinstance(caps, dict) and caps.get(MULTIVIEW_CAPABILITY) is True):
+            raise UnsupportedError(
+                "armd does not advertise the measure_multiview capability; update rebot-armd to measure "
+                "objects from several views",
+                code="UNSUPPORTED",
+            )
 
     # ---- developer platform (capabilities version 6) -------------------------
 
