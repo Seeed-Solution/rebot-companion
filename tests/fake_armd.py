@@ -54,6 +54,11 @@ High-level actions follow the contract in rebot-armd
   enforced a missing one answers 400 ``INVALID_COMMAND`` (sequences: optional). A successful write bumps the
   revision. Knobs: ``revisions = False`` (pre-revision armd, no field), ``rev_bump_next = N`` (another client
   writes right before each of the next N writes), ``serve_gripper_calibration`` (GET route).
+* Object measurement (``_scratch/measure/CONTRACT.md``): ``POST /api/v1/grasp/measure`` (operator-only, no lease,
+  reply shape of rebot-armd ``src/depth_measure.rs``; ``measure_reply`` overrides it, ``measure_error = (status,
+  code)`` refuses, ``measure_route = False`` answers 404) and the action ``/api/v1/action/measure_multiview``
+  (capability ``measure_multiview_cap``; operator-only; the done record carries ``measurement``, default
+  ``MULTIVIEW_MEASUREMENT``; ``action_failure`` fails it halfway; body ranges of the contract -> INVALID_COMMAND).
 """
 
 from __future__ import annotations
@@ -88,8 +93,14 @@ GRIP_OPEN = -5.7  # GripperPolicy::rebot_dm open_rad
 GRIP_CLOSED = 0.0
 
 
-OP_REST = {"/api/v1/detection/trigger", "/api/v1/episodes/import", "/api/v1/vision/subscribe"}
+OP_REST = {
+    "/api/v1/detection/trigger",
+    "/api/v1/episodes/import",
+    "/api/v1/vision/subscribe",
+    "/api/v1/grasp/measure",
+}
 OP_WS = {
+    "/api/v1/action/measure_multiview",
     "/api/v1/poses/save",
     "/api/v1/poses/delete",
     "/api/v1/sequences/save",
@@ -115,6 +126,70 @@ REV_GETS = {
     "/api/v1/safety/collision": "collision",
     "/api/v1/gripper/calibration": "gripper",
     "/api/v1/sequences": "sequences",
+}
+
+
+MEASURE_REPLY = {
+    "frame_id": 11,
+    "age_ms": 40.0,
+    "image_size_px": [640, 480],
+    "pipelines": ["yolo", "depth"],
+    "camera": {"pose_source": "commanded", "lens_known": True},
+    "calibration": {"calibrated": True, "table_z_m": 0.0},
+    "table_fit": {
+        "ok": True,
+        "source": "table_fk",
+        "a": 2.0,
+        "b": 0.5,
+        "metric_model": False,
+        "n_samples": 64,
+        "n_valid": 60,
+        "residual": {"n": 60, "inliers": 58, "rms_mm": 9.0, "median_abs_mm": 6.5, "max_abs_mm": 21.0},
+        "least_squares": None,
+    },
+    "detections": [
+        {
+            "label": "banana",
+            "score": 0.62,
+            "box_norm": [0.30, 0.40, 0.55, 0.60],
+            "measurement": {
+                "height_m": 0.041,
+                "depth_m": 0.27,
+                "width_m": 0.035,
+                "length_m": 0.16,
+                "source": "depth",
+                "jaw_clear": True,
+            },
+            "why": None,
+        },
+        {"label": "cup", "score": 0.91, "box_norm": [0.6, 0.2, 0.8, 0.5], "measurement": None, "why": "no_lens_centre"},
+    ],
+}
+
+MULTIVIEW_MEASUREMENT = {
+    "method": "motion_stereo",
+    "objects": [
+        {
+            "label": "banana",
+            "score": 0.62,
+            "centroid_m": [0.25, 0.02, 0.018],
+            "top_z_m": 0.037,
+            "height_m": 0.037,
+            "width_m": 0.036,
+            "length_m": 0.171,
+            "yaw_deg": 12.5,
+            "n_points": 143,
+            "reproj_rms_px": 0.8,
+            "views_used": 3,
+        }
+    ],
+    "table_check": {"n_points": 210, "median_abs_mm": 1.4, "p90_abs_mm": 3.9},
+    "views": [
+        {"tcp": {"xyz_m": [0.25, 0.0, 0.3], "quat_wxyz": [0.0, 1.0, 0.0, 0.0]}, "frame_id": 21},
+        {"tcp": {"xyz_m": [0.25, 0.04, 0.3], "quat_wxyz": [0.0, 1.0, 0.0, 0.0]}, "frame_id": 22},
+        {"tcp": {"xyz_m": [0.25, -0.04, 0.3], "quat_wxyz": [0.0, 1.0, 0.0, 0.0]}, "frame_id": 23},
+    ],
+    "why": None,
 }
 
 
@@ -177,6 +252,12 @@ class FakeArmd:
         self.grasp_tasks_cap = False  # capabilities.grasp_tasks
         self.yaw_outward_cap = False  # capabilities.yaw_outward (move_to / move_relative yaw: "outward")
         self.move_path_joint_cap = False  # capabilities.move_path_joint (move_to / move_relative path: "joint")
+        self.measure_multiview_cap = False  # capabilities.measure_multiview
+        self.multiview_measurement: dict | None = json.loads(json.dumps(MULTIVIEW_MEASUREMENT))
+        self.measure_route = True  # POST /api/v1/grasp/measure exists
+        self.measure_reply: dict = json.loads(json.dumps(MEASURE_REPLY))
+        self.measure_error: tuple[int, str] | None = None
+        self.measure_bodies: list = []
         self.dry_run_reply: dict = {"reachable": True}  # ack fields of a grasp dry run
         self.unsupported_tasks: set[str] = set()  # tasks armd rejects with TASK_UNSUPPORTED
         self.gripper_contact: float | None = -2.0
@@ -460,6 +541,8 @@ class FakeArmd:
             caps["yaw_outward"] = True
         if self.move_path_joint_cap:
             caps["move_path_joint"] = True
+        if self.measure_multiview_cap:
+            caps["measure_multiview"] = True
         if self.gripper_zero_cap:
             caps["gripper_zero"] = True
         if self.sandbox_supported and self.sandbox_honors_policy_null_clear:
@@ -561,6 +644,8 @@ class FakeArmd:
             self.finish_action("done", holding=holding, gripper_gap_rad=round(gap, 4), settled=True)
         elif kind == "gripper_zero_check":
             self.finish_action("done", stop_rad=0.02, offset_rad=0.02, settled=True, **{"pass": True})
+        elif kind == "measure_multiview":
+            self.finish_action("done", settled=True, measurement=self.multiview_measurement)
         else:
             self.finish_action("done", settled=True)
         self.action.pop("_grasp", None)
@@ -662,6 +747,11 @@ class FakeArmd:
                 return 400, "INVALID_COMMAND"
         elif kind == "gripper_zero_check":
             pass
+        elif kind == "measure_multiview":
+            if not self.measure_multiview_cap:
+                return 400, "INVALID_COMMAND"
+            if not self.multiview_body_ok(body):
+                return 400, "INVALID_COMMAND"
         else:
             return 400, "INVALID_COMMAND"
         if self.action_reject is not None:
@@ -691,6 +781,18 @@ class FakeArmd:
                 target[6] = contact + 0.15 if contact is not None else -0.05  # squeeze past contact
         self.start_action(kind, target, self.action_duration, tag, grasp=grasp)
         return None
+
+    @staticmethod
+    def multiview_body_ok(body: dict) -> bool:
+        """Contract §2 body: known keys and ranges."""
+        known = {"label", "min_score", "target", "views", "baseline_m", "speed_scale", "return_to_start"}
+        if set(body) - known:
+            return False
+        tgt = body.get("target")
+        if tgt is not None and (not isinstance(tgt, dict) or len(tgt.get("box_norm") or []) != 4):
+            return False
+        ranges = {"min_score": (0.0, 1.0), "views": (2, 5), "baseline_m": (0.03, 0.12), "speed_scale": (0.1, 0.5)}
+        return all(lo <= body[k] <= hi for k, (lo, hi) in ranges.items() if k in body)
 
     def stop_motion(self) -> None:
         self.traj = None
@@ -1664,11 +1766,27 @@ class FakeArmd:
                         "detections": self.detections,
                     },
                 )
+            if method == "POST" and path == "/api/v1/grasp/measure" and self.measure_route:
+                self.measure_bodies.append(json.loads(request.content) if request.content else None)
+                if self.measure_error is not None:
+                    status, code = self.measure_error
+                    return Response(status, json={"error": code.lower(), "code": code, "message": code})
+                req = self.measure_bodies[-1] or {}
+                label, min_score = req.get("label"), req.get("min_score", 0.3)
+                reply = dict(self.measure_reply)
+                reply["detections"] = [  # armd filters by score and label (case-insensitive)
+                    d
+                    for d in self.measure_reply.get("detections") or []
+                    if d["score"] >= min_score and (label is None or d["label"].lower() == label.lower())
+                ]
+                return Response(200, json=reply)
             if method == "POST" and path == "/api/v1/safety/e_stop":
                 self.do_estop()
                 return Response(200, json={"safety_state": self.state, "epoch_id": self.epoch})
             if path.startswith("/api/v1/sandbox/"):
                 return self._handle_sandbox_rest(method, path, request.content)
+            if path == "/api/v1/grasp/measure":
+                return Response(404)
             if method == "POST":
                 code = "LEASE_ACTIVE" if self.lease else "LEASE_REQUIRED"
                 return Response(409, json={"error": code, "code": code, "message": "Use the WebSocket lease"})

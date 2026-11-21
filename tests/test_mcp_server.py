@@ -29,6 +29,8 @@ TOOLS = {
     "snapshot_annotated",
     "detect",
     "grasp_dry_run",
+    "measure_objects",
+    "measure_objects_multiview",
     "move_to",
     "move_relative",
     "gripper",
@@ -1585,6 +1587,7 @@ READ_ONLY_TOOLS = {
     "snapshot_annotated",
     "detect",
     "grasp_dry_run",
+    "measure_objects",
     "list_poses",
     "get_keepout",
     "describe_safety",
@@ -1693,6 +1696,8 @@ async def test_read_only_mode_precedence_zero_lease_and_estop(armd, camera_url, 
         }
         det = body(await c.call_tool("detect", {"wait_ms": 500, "min_score": 0.3}))
         assert det["count"] == 1
+        meas = body(await c.call_tool("measure_objects", {"label": "banana"}))
+        assert meas["objects"][0]["height_m"] == 0.041 and armd.measure_bodies[-1]["label"] == "banana"
         assert body(await c.call_tool("list_poses", {}))["count"] == 0
         assert body(await c.call_tool("get_keepout", {}))["boxes"] == []
         assert body(await c.call_tool("collision_guard_status", {}))["enabled"] is False
@@ -2298,3 +2303,84 @@ def test_main_operator_pin_from_flag_and_env(monkeypatch):
     with pytest.raises(Stop):
         m.main([])
     assert seen == [(True, True), (False, True), (True, True)]
+
+
+# --------------------------------------------------------------------------- object measurement
+
+
+@pytest.mark.asyncio
+async def test_measure_objects_tool_is_lease_free(armd, make_ctrl):
+    async with Client(build_server(make_ctrl(start=False))) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert "32-54 mm" in tools["measure_objects"].description
+        assert "no depth model" in tools["measure_objects_multiview"].description
+        r = body(await c.call_tool("measure_objects", {"min_score": 0.5}))
+        assert armd.measure_bodies[-1] == {"min_score": 0.5}
+        assert r["count"] == 2 and [o["label"] for o in r["objects"]] == ["cup", "banana"]
+        assert r["objects"][0]["why"] == "no_lens_centre" and r["objects"][1]["height_m"] == 0.041
+        assert r["table_fit"] == {"ok": True, "why": None, "source": "table_fk", "residual_median_abs_mm": 6.5}
+        assert r["reasons"] == ["no_lens_centre"] and "verify" in r["note"].lower()
+        armd.measure_error = (409, "ARM_MOVING")
+        err = body(await c.call_tool("measure_objects", {}))
+        assert err["code"] == "ARM_MOVING" and "at rest" in err["hint"]
+    assert armd.acquires == [] and armd.ws_paths == []
+
+
+@pytest.mark.asyncio
+async def test_measure_objects_multiview_tool(armd, make_ctrl):
+    armd.measure_multiview_cap = True
+    async with Client(build_server(make_ctrl())) as c:
+        await c.call_tool("enable", {})
+        r = body(
+            await c.call_tool(
+                "measure_objects_multiview",
+                {"label": "banana", "box_norm": [0.3, 0.4, 0.55, 0.6], "frame_id": 7, "views": 4},
+            )
+        )
+        path, sent = armd.action_bodies[-1]
+        assert path == "/api/v1/action/measure_multiview"
+        assert sent == {
+            "target": {"box_norm": [0.3, 0.4, 0.55, 0.6], "frame_id": 7},
+            "label": "banana",
+            "min_score": 0.3,
+            "views": 4,
+            "baseline_m": 0.08,
+            "speed_scale": 0.3,
+            "return_to_start": True,
+        }
+        assert r["kind"] == "measure_multiview" and r["state"] == "done"
+        m = r["measurement"]
+        assert m["method"] == "motion_stereo" and m["why"] is None
+        assert m["objects"][0]["height_m"] == 0.037 and m["objects"][0]["centroid_m"] == [0.25, 0.02, 0.018]
+        assert m["table_check"]["median_abs_mm"] == 1.4 and len(m["views"]) == 3
+        bad = await c.call_tool("measure_objects_multiview", {"speed_scale": 0.8})
+        assert bad.is_error
+        assert body(await c.call_tool("measure_objects_multiview", {"frame_id": 3}))["code"] == "INVALID_ARGUMENT"
+        armd.action_failure = ("TOO_FEW_POINTS", "12 points on the object (need 30)")
+        err = body(await c.call_tool("measure_objects_multiview", {"label": "banana"}))
+        armd.action_failure = None
+        assert err["code"] == "TOO_FEW_POINTS" and "baseline_m" in err["hint"] and "12 points" in err["message"]
+
+
+@pytest.mark.asyncio
+async def test_measure_objects_multiview_needs_the_capability_and_a_sim_follower(armd, make_ctrl, camera_url):
+    async with Client(build_server(make_ctrl())) as c:
+        n = len(armd.action_bodies)
+        err = body(await c.call_tool("measure_objects_multiview", {}))
+        assert err["code"] == "UNSUPPORTED" and "measure_multiview" in err["message"]
+        assert len(armd.action_bodies) == n
+    armd.measure_multiview_cap = True
+    http_calls: list = []
+    client, _ = _wrap_armd_with_follower_and_trace(armd, {"follower": "b601-dm"}, http_calls)
+    ctrl = Controller(
+        client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(armd.url, transport=detector_transport()),
+        auto_lease=False,
+    )
+    async with Client(build_server(ctrl)) as c:
+        err = body(await c.call_tool("measure_objects_multiview", {}))
+        assert err["code"] == "PERMISSION_DENIED" and "measure_objects_multiview" in err["message"]
+        # the single-view estimate stays available, like detect
+        assert body(await c.call_tool("measure_objects", {}))["count"] == 2
+    assert all(not p.endswith("measure_multiview") for p, _ in armd.action_bodies)
