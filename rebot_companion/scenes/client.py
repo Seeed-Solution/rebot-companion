@@ -2,14 +2,39 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import math
 import os
+import posixpath
+import struct
+import tempfile
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from rebot.client import (
+    SANDBOX_MAX_FILES,
+    SANDBOX_MAX_WIRE_BYTES,
+    SANDBOX_PACK_ID_RE,
+    check_sandbox_path_tree_conflicts,
+    validate_sandbox_rel_path,
+)
+
 from .spec import resolve_builtin_path
+
+SCENE_TOOL_MAX_TOTAL_BYTES = 10 * 1024 * 1024  # 10 MiB total decoded pack
+SCENE_TOOL_MAX_MESH_BYTES = 4 * 1024 * 1024  # 4 MiB per mesh
+SCENE_TOOL_MAX_MESH_COUNT = 16
+SCENE_TOOL_MAX_TOTAL_VERTICES = 150_000
+SCENE_TOOL_MAX_XML_BYTES = 512 * 1024  # 512 KiB per XML
+_SANDBOX_MAX_VISITED_ENTRIES = 512
+_SANDBOX_MAX_DATA_URI_HEADER = 256
+MESH_EXTENSIONS = frozenset({".stl", ".obj", ".msh"})
+URDF_UNSUPPORTED_MESSAGE = "UNSUPPORTED_FORMAT: URDF is not supported; use MJCF + STL/OBJ"
 
 
 class SimClientError(RuntimeError):
@@ -114,13 +139,24 @@ class SimSceneClient:
 DEFAULT_ARMD_HTTP_URL = "http://127.0.0.1:8765"
 
 
-def _collect_pack_raw_bytes(pack_dir: str | Path) -> dict[str, bytes]:
+def _collect_pack_raw_bytes(
+    pack_dir: str | Path,
+    *,
+    max_total_bytes: int | None = None,
+    max_files: int | None = None,
+    enforce_scene_tool_budgets: bool = False,
+) -> dict[str, bytes]:
     """Read all eligible files under `pack_dir` once as raw bytes (rejecting escaping symlinks)."""
     root = Path(pack_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Pack directory does not exist: {root}")
     out: dict[str, bytes] = {}
+    total_bytes = 0
+    visited_entries = 0
     for p in sorted(root.rglob("*")):
+        visited_entries += 1
+        if visited_entries > _SANDBOX_MAX_VISITED_ENTRIES:
+            raise ValueError(f"Pack directory exceeds {_SANDBOX_MAX_VISITED_ENTRIES} scanned entries")
         if p.is_symlink():
             try:
                 p.resolve().relative_to(root)
@@ -135,14 +171,39 @@ def _collect_pack_raw_bytes(pack_dir: str | Path) -> dict[str, bytes]:
         rel_path = p.relative_to(root)
         if any(part.startswith(".") or part == "__pycache__" for part in rel_path.parts):
             continue
-        out[rel_path.as_posix()] = p.read_bytes()
+        if max_files is not None and len(out) >= max_files:
+            raise ValueError(f"Pack directory exceeds {max_files} file limit")
+        rel_posix = rel_path.as_posix()
+        file_size = os.path.getsize(p)
+        if enforce_scene_tool_budgets:
+            ext = p.suffix.lower()
+            if ext == ".urdf":
+                raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+            if ext == ".xml" and file_size > SCENE_TOOL_MAX_XML_BYTES:
+                raise ValueError(
+                    f"{rel_posix}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit"
+                )
+            if ext in MESH_EXTENSIONS and file_size > SCENE_TOOL_MAX_MESH_BYTES:
+                raise ValueError(
+                    f"{rel_posix}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit"
+                )
+        if max_total_bytes is not None:
+            remaining = max_total_bytes - total_bytes
+            if file_size > remaining:
+                raise ValueError(f"Pack directory exceeds {max_total_bytes} byte limit")
+            with p.open("rb") as fh:
+                raw = fh.read(remaining + 1)
+            if len(raw) > remaining:
+                raise ValueError(f"Pack directory exceeds {max_total_bytes} byte limit")
+        else:
+            raw = p.read_bytes()
+        total_bytes += len(raw)
+        out[rel_posix] = raw
     return out
 
 
 def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
     """Encode all files under `pack_dir` for JSON upload to /api/v1/sandbox/*."""
-    import base64
-
     out: dict[str, str] = {}
     for rel, raw in _collect_pack_raw_bytes(pack_dir).items():
         if Path(rel).suffix.lower() in {".json", ".xml", ".txt", ".md"}:
@@ -153,6 +214,579 @@ def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
                 pass
         out[rel] = "base64:" + base64.b64encode(raw).decode("ascii")
     return out
+
+
+def validate_stl_bytes(rel_path: str, data: bytes) -> int:
+    """Validate binary or ASCII STL mesh payload; return total vertex count (3 * triangles)."""
+    if not data:
+        raise ValueError(f"{rel_path}: STL file is empty")
+    if len(data) >= 84:
+        tri_count = struct.unpack_from("<I", data, 80)[0]
+        expected_len = 84 + 50 * tri_count
+        if len(data) == expected_len:
+            if tri_count == 0:
+                raise ValueError(f"{rel_path}: binary STL has 0 triangles")
+            for vals in struct.iter_unpack("<12f2x", data[84:]):
+                if not all(math.isfinite(v) for v in vals):
+                    raise ValueError(f"{rel_path}: binary STL contains non-finite coordinates")
+            return 3 * tri_count
+
+    if data.lstrip().startswith(b"solid") and b"\x00" not in data:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if text:
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if lines and lines[0].lower().startswith("solid") and lines[-1].lower().startswith("endsolid"):
+                # Strict state machine:
+                # 0=OUTSIDE_FACET, 1=EXPECT_OUTER_LOOP, 2=EXPECT_VERTEX_OR_ENDLOOP, 3=EXPECT_ENDFACET
+                state = 0
+                facets = 0
+                loop_vertices = 0
+                total_vertices = 0
+                valid_ascii = True
+                for ln in lines[1:-1]:
+                    parts = ln.split()
+                    cmd = parts[0].lower()
+                    if state == 0:
+                        if cmd == "facet" and len(parts) == 5 and parts[1].lower() == "normal":
+                            try:
+                                normal = [float(parts[2]), float(parts[3]), float(parts[4])]
+                            except ValueError:
+                                valid_ascii = False
+                                break
+                            if not all(math.isfinite(v) for v in normal):
+                                valid_ascii = False
+                                break
+                            state = 1
+                        else:
+                            valid_ascii = False
+                            break
+                    elif state == 1:
+                        if len(parts) == 2 and cmd == "outer" and parts[1].lower() == "loop":
+                            state = 2
+                            loop_vertices = 0
+                        else:
+                            valid_ascii = False
+                            break
+                    elif state == 2:
+                        if loop_vertices < 3:
+                            if cmd == "vertex" and len(parts) == 4:
+                                try:
+                                    coords = [float(parts[1]), float(parts[2]), float(parts[3])]
+                                except ValueError:
+                                    valid_ascii = False
+                                    break
+                                if not all(math.isfinite(v) for v in coords):
+                                    valid_ascii = False
+                                    break
+                                loop_vertices += 1
+                                total_vertices += 1
+                            else:
+                                valid_ascii = False
+                                break
+                        elif len(parts) == 1 and cmd == "endloop":
+                            state = 3
+                        else:
+                            valid_ascii = False
+                            break
+                    elif state == 3:
+                        if len(parts) == 1 and cmd == "endfacet":
+                            facets += 1
+                            state = 0
+                        else:
+                            valid_ascii = False
+                            break
+                if valid_ascii and state == 0 and facets >= 1:
+                    return total_vertices
+            raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+
+    if len(data) >= 84:
+        tri_count = struct.unpack_from("<I", data, 80)[0]
+        expected_len = 84 + 50 * tri_count
+        raise ValueError(
+            f"{rel_path}: truncated or invalid binary STL (got {len(data)} bytes, expected {expected_len})"
+        )
+    raise ValueError(f"{rel_path}: invalid or truncated STL ({len(data)} bytes)")
+
+
+def validate_obj_bytes(rel_path: str, data: bytes) -> int:
+    """Validate Wavefront OBJ mesh payload and in-bounds face indices; return vertex count."""
+    if not data:
+        raise ValueError(f"{rel_path}: OBJ file is empty")
+    if b"\x00" in data:
+        raise ValueError(f"{rel_path}: NUL bytes are forbidden in OBJ")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{rel_path}: OBJ file is not valid UTF-8: {exc}") from exc
+
+    # Join line continuations and strip comments
+    raw_lines = text.splitlines()
+    logical_lines: list[str] = []
+    acc = ""
+    for raw_ln in raw_lines:
+        stripped = raw_ln.rstrip()
+        if stripped.endswith("\\"):
+            acc += stripped[:-1] + " "
+        else:
+            logical_lines.append((acc + stripped).strip())
+            acc = ""
+    if acc:
+        logical_lines.append(acc.strip())
+
+    v_count = 0
+    vt_count = 0
+    vn_count = 0
+    faces: list[list[str]] = []
+
+    for ln in logical_lines:
+        if not ln or ln.startswith("#"):
+            continue
+        code = ln.split("#", 1)[0].strip()
+        if not code:
+            continue
+        parts = code.split()
+        kw = parts[0]
+        if kw == "v":
+            if len(parts) < 4:
+                raise ValueError(f"{rel_path}: malformed OBJ vertex line {ln!r}")
+            try:
+                coords = [float(x) for x in parts[1:]]
+            except ValueError as exc:
+                raise ValueError(f"{rel_path}: invalid OBJ vertex coordinate: {exc}") from exc
+            if not all(math.isfinite(c) for c in coords):
+                raise ValueError(f"{rel_path}: non-finite OBJ vertex coordinate")
+            v_count += 1
+        elif kw == "vt":
+            if len(parts) < 2:
+                raise ValueError(f"{rel_path}: malformed OBJ texcoord line {ln!r}")
+            try:
+                coords = [float(x) for x in parts[1:]]
+            except ValueError as exc:
+                raise ValueError(f"{rel_path}: invalid OBJ texcoord: {exc}") from exc
+            if not all(math.isfinite(c) for c in coords):
+                raise ValueError(f"{rel_path}: non-finite OBJ texcoord")
+            vt_count += 1
+        elif kw == "vn":
+            if len(parts) < 4:
+                raise ValueError(f"{rel_path}: malformed OBJ normal line {ln!r}")
+            try:
+                coords = [float(x) for x in parts[1:]]
+            except ValueError as exc:
+                raise ValueError(f"{rel_path}: invalid OBJ normal: {exc}") from exc
+            if not all(math.isfinite(c) for c in coords):
+                raise ValueError(f"{rel_path}: non-finite OBJ normal")
+            vn_count += 1
+        elif kw == "f":
+            if len(parts) < 4:
+                raise ValueError(f"{rel_path}: OBJ face must have at least 3 vertices")
+            faces.append(parts[1:])
+
+    if v_count == 0:
+        raise ValueError(f"{rel_path}: OBJ file contains no vertices")
+
+    def _check_idx(raw_idx: str, count: int, kind_label: str) -> None:
+        try:
+            idx = int(raw_idx)
+        except ValueError as exc:
+            raise ValueError(f"{rel_path}: invalid OBJ {kind_label} index {raw_idx!r}") from exc
+        if idx == 0 or (idx > 0 and idx > count) or (idx < 0 and -idx > count):
+            raise ValueError(
+                f"{rel_path}: OBJ {kind_label} index {idx} out of bounds (count={count})"
+            )
+
+    for face_tokens in faces:
+        for tok in face_tokens:
+            segs = tok.split("/")
+            if len(segs) > 3 or not segs[0]:
+                raise ValueError(f"{rel_path}: malformed OBJ face token {tok!r}")
+            _check_idx(segs[0], v_count, "vertex")
+            if len(segs) >= 2 and segs[1]:
+                _check_idx(segs[1], vt_count, "texcoord")
+            if len(segs) == 3 and segs[2]:
+                _check_idx(segs[2], vn_count, "normal")
+
+    return v_count
+
+
+def _decode_inline_pack_files_for_client(inline_files: dict[str, Any]) -> dict[str, bytes]:
+    """Decode client inline_files mapping (str/bytes/base64:) into bounded raw bytes."""
+    if not isinstance(inline_files, dict) or not (1 <= len(inline_files) <= SANDBOX_MAX_FILES):
+        raise ValueError(f"inline_files must be a non-empty map with at most {SANDBOX_MAX_FILES} entries")
+    remaining = SCENE_TOOL_MAX_TOTAL_BYTES
+    decoded: dict[str, bytes] = {}
+    for rel_raw, raw_val in inline_files.items():
+        rel = validate_sandbox_rel_path(rel_raw)
+        if rel in decoded:
+            raise ValueError(f"duplicate file path {rel!r}")
+        if isinstance(raw_val, (bytes, bytearray)):
+            if len(raw_val) > remaining:
+                raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+            raw_bytes = bytes(raw_val)
+        elif isinstance(raw_val, str):
+            max_b64_compact = ((remaining + 2) // 3) * 4 if remaining > 0 else 0
+            max_b64_raw = max_b64_compact + (remaining // 24) + 256
+            b64_offset: int | None = None
+            if raw_val.startswith("base64:"):
+                b64_offset = len("base64:")
+            elif raw_val.startswith("data:"):
+                marker_idx = raw_val.find(";base64,", 0, _SANDBOX_MAX_DATA_URI_HEADER + 8)
+                if marker_idx >= 0:
+                    b64_offset = marker_idx + len(";base64,")
+                elif ";base64," in raw_val[:4096]:
+                    raise ValueError(
+                        f"inline_files[{rel!r}] data URI header exceeds {_SANDBOX_MAX_DATA_URI_HEADER} chars"
+                    )
+            if b64_offset is not None:
+                if len(raw_val) - b64_offset > max_b64_raw:
+                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                compact = raw_val[b64_offset:].strip()
+                if len(compact) > max_b64_compact:
+                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                try:
+                    raw_bytes = base64.b64decode(compact, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError(f"inline_files[{rel!r}] has invalid base64 payload: {exc}") from None
+                if len(raw_bytes) > remaining:
+                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+            else:
+                if len(raw_val) > remaining:
+                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                if raw_val.isascii():
+                    raw_bytes = raw_val.encode("ascii")
+                else:
+                    buf = bytearray()
+                    chunk_chars = 65536
+                    for start in range(0, len(raw_val), chunk_chars):
+                        encoded_chunk = raw_val[start : start + chunk_chars].encode("utf-8")
+                        if len(buf) + len(encoded_chunk) > remaining:
+                            raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                        buf.extend(encoded_chunk)
+                    raw_bytes = bytes(buf)
+        else:
+            raise ValueError(f"inline_files[{rel!r}] must be str or bytes, got {type(raw_val).__name__}")
+        remaining -= len(raw_bytes)
+        decoded[rel] = raw_bytes
+    return decoded
+
+
+def _local_xml_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _normalize_compiler_dir(raw_dir: str | None, attr_name: str, xml_rel: str) -> str:
+    if raw_dir is None:
+        return ""
+    val = raw_dir.strip()
+    if not val or val == ".":
+        return ""
+    if val.startswith("/") or "\\" in val or "\x00" in val:
+        raise ValueError(f"{xml_rel}: invalid <compiler {attr_name}={raw_dir!r}>")
+    val = val.rstrip("/")
+    if not val or val == ".":
+        return ""
+    try:
+        return validate_sandbox_rel_path(val)
+    except ValueError as exc:
+        raise ValueError(f"{xml_rel}: invalid <compiler {attr_name}={raw_dir!r}>: {exc}") from None
+
+
+def _resolve_xml_asset_ref(xml_rel: str, sub_dir: str, raw_file: str, tag_name: str) -> str:
+    if raw_file.lower().endswith(".urdf"):
+        raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+    if not raw_file or raw_file.startswith("/") or "\\" in raw_file or "\x00" in raw_file:
+        raise ValueError(f"{xml_rel}: invalid <{tag_name}> file path {raw_file!r}")
+    parts = raw_file.split("/")
+    if any(seg in ("", ".", "..") or seg.startswith(".") for seg in parts):
+        raise ValueError(f"{xml_rel}: invalid <{tag_name}> file path {raw_file!r}")
+    xml_dir = posixpath.dirname(xml_rel)
+    base = posixpath.normpath(posixpath.join(xml_dir, sub_dir)) if sub_dir else xml_dir
+    if base == ".":
+        base = ""
+    joined = posixpath.normpath(posixpath.join(base, raw_file)) if base else posixpath.normpath(raw_file)
+    return validate_sandbox_rel_path(joined)
+
+
+def _normalize_manifest_assets(manifest_name: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """Validate manifest.assets (str or dict with path/target/filename) and return staging copy."""
+    raw_assets = meta.get("assets")
+    if raw_assets is None:
+        return meta
+    if not isinstance(raw_assets, list):
+        raise ValueError(f"{manifest_name}: 'assets' must be a list")
+    staged_assets: list[dict[str, Any]] = []
+    for item in raw_assets:
+        if isinstance(item, str):
+            s = item.strip()
+            if not s:
+                raise ValueError(f"{manifest_name}: asset string entry cannot be empty")
+            if s.lower().endswith(".urdf"):
+                raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+            validate_sandbox_rel_path(s)
+            staged_assets.append({"id": s, "filename": s})
+        elif isinstance(item, dict):
+            raw_ref = item.get("filename") or item.get("target") or item.get("path")
+            if raw_ref is not None:
+                if not isinstance(raw_ref, str):
+                    raise ValueError(f"{manifest_name}: asset path/filename must be a string")
+                ref = raw_ref.strip()
+                if ref.lower().endswith(".urdf"):
+                    raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+                if ref and not item.get("url"):
+                    validate_sandbox_rel_path(ref)
+            if not item.get("filename") and not item.get("target") and item.get("path"):
+                staged_assets.append({**item, "filename": str(item["path"]).strip()})
+            else:
+                staged_assets.append(item)
+        else:
+            raise ValueError(f"{manifest_name}: unsupported asset entry type {type(item).__name__}")
+    return {**meta, "assets": staged_assets}
+
+
+def validate_scene_tool_pack_files(
+    kind: str,
+    decoded: dict[str, bytes],
+    *,
+    pack_id: str | None = None,
+    allow_id_override: bool = False,
+) -> tuple[dict[str, bytes], str]:
+    """Validate scene/tool pack paths, formats, budgets, meshes, XML, and manifest."""
+    from .spec import validate_scene_dir, validate_tool_dir, validate_xml_security
+
+    if kind not in ("scene", "tool"):
+        raise ValueError(f"Unsupported pack kind {kind!r}; expected 'scene' or 'tool'")
+    if pack_id is not None:
+        if not isinstance(pack_id, str) or not SANDBOX_PACK_ID_RE.fullmatch(pack_id):
+            raise ValueError(f"Invalid pack_id {pack_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}")
+    if not decoded or len(decoded) > SANDBOX_MAX_FILES:
+        raise ValueError(f"Pack must contain 1..{SANDBOX_MAX_FILES} files")
+
+    normalized_paths = [validate_sandbox_rel_path(rel) for rel in decoded]
+    check_sandbox_path_tree_conflicts(normalized_paths)
+
+    for rel in normalized_paths:
+        if rel.lower().endswith(".urdf"):
+            raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+
+    total_bytes = sum(len(data) for data in decoded.values())
+    if total_bytes > SCENE_TOOL_MAX_TOTAL_BYTES:
+        raise ValueError(
+            f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte (10 MiB) limit ({total_bytes} bytes)"
+        )
+
+    manifest_name = "scene.json" if kind == "scene" else "tool.json"
+    if manifest_name not in decoded:
+        raise ValueError(f"Missing {manifest_name}")
+    try:
+        meta = json.loads(decoded[manifest_name].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, OverflowError, MemoryError) as exc:
+        raise ValueError(f"Invalid {manifest_name}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"{manifest_name} must be a JSON object")
+
+    raw_manifest_id = meta.get("id")
+    if raw_manifest_id is not None:
+        if not isinstance(raw_manifest_id, str) or (
+            raw_manifest_id != "" and not SANDBOX_PACK_ID_RE.fullmatch(raw_manifest_id)
+        ):
+            raise ValueError(
+                f"Invalid {kind} pack id {raw_manifest_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}"
+            )
+        manifest_id = raw_manifest_id
+    else:
+        manifest_id = ""
+
+    if pack_id is not None:
+        if manifest_id and manifest_id != pack_id and not allow_id_override:
+            raise ValueError(f"pack_id {pack_id!r} conflicts with {manifest_name} id {manifest_id!r}")
+        effective_id = pack_id
+    else:
+        if not manifest_id:
+            raise ValueError(
+                f"Invalid {kind} pack id {manifest_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}"
+            )
+        effective_id = manifest_id
+
+    staging_meta = _normalize_manifest_assets(manifest_name, meta)
+    normalized_files = dict(decoded)
+    if pack_id is not None and manifest_id != pack_id:
+        meta = {**meta, "id": pack_id}
+        staging_meta = {**staging_meta, "id": pack_id}
+        normalized_files[manifest_name] = json.dumps(meta).encode("utf-8")
+
+    # C9: Re-check total decoded size after pack_id normalization
+    final_total_bytes = sum(len(data) for data in normalized_files.values())
+    if final_total_bytes > SCENE_TOOL_MAX_TOTAL_BYTES:
+        raise ValueError(
+            f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte (10 MiB) limit ({final_total_bytes} bytes)"
+        )
+
+    xml_field = "world_xml" if kind == "scene" else "tool_xml"
+    default_xml = "world.xml" if kind == "scene" else "tool.xml"
+    xml_key = meta.get(xml_field, default_xml)
+    if not isinstance(xml_key, str):
+        raise ValueError(f"Missing referenced {xml_field} file {xml_key!r}")
+    if xml_key.lower().endswith(".urdf"):
+        raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+    if xml_key not in normalized_files:
+        raise ValueError(f"Missing referenced {xml_field} file {xml_key!r}")
+
+    mesh_count = 0
+    total_vertices = 0
+    for rel, data in normalized_files.items():
+        ext = Path(rel).suffix.lower()
+        if ext in MESH_EXTENSIONS:
+            mesh_count += 1
+            if mesh_count > SCENE_TOOL_MAX_MESH_COUNT:
+                raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_MESH_COUNT} mesh file limit")
+            if len(data) > SCENE_TOOL_MAX_MESH_BYTES:
+                raise ValueError(
+                    f"{rel}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit"
+                )
+            if ext == ".stl":
+                total_vertices += validate_stl_bytes(rel, data)
+            elif ext == ".obj":
+                total_vertices += validate_obj_bytes(rel, data)
+
+    # C8: Check every .xml file AND manifest-selected primary XML individually <= 512 KiB
+    xml_rels = sorted({rel for rel in normalized_files if rel.lower().endswith(".xml")} | {xml_key})
+    for rel in xml_rels:
+        data = normalized_files[rel]
+        if len(data) > SCENE_TOOL_MAX_XML_BYTES:
+            raise ValueError(
+                f"{rel}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit"
+            )
+        try:
+            xml_text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{rel}: XML file is not valid UTF-8: {exc}") from exc
+        validate_xml_security(xml_text, required_elem=None, source_name=rel)
+        root_elem = ET.fromstring(xml_text)
+
+        # C2: Reject <robot> / <urdf> root or nested <urdf> elements
+        if _local_xml_tag(root_elem.tag) in ("robot", "urdf"):
+            raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+        for elem in root_elem.iter():
+            if _local_xml_tag(elem.tag) == "urdf":
+                raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+
+        # C5: Compiler directory safety and asset reference closure
+        asset_dir = ""
+        mesh_dir: str | None = None
+        texture_dir: str | None = None
+        for comp in root_elem.iter():
+            if _local_xml_tag(comp.tag) != "compiler":
+                continue
+            if "assetdir" in comp.attrib:
+                asset_dir = _normalize_compiler_dir(comp.attrib.get("assetdir"), "assetdir", rel)
+            if "meshdir" in comp.attrib:
+                mesh_dir = _normalize_compiler_dir(comp.attrib.get("meshdir"), "meshdir", rel)
+            if "texturedir" in comp.attrib:
+                texture_dir = _normalize_compiler_dir(comp.attrib.get("texturedir"), "texturedir", rel)
+        eff_mesh_dir = mesh_dir if mesh_dir is not None else asset_dir
+        eff_texture_dir = texture_dir if texture_dir is not None else asset_dir
+
+        for elem in root_elem.iter():
+            tag = _local_xml_tag(elem.tag)
+            if tag == "mesh":
+                mesh_file = elem.attrib.get("file")
+                if mesh_file is not None:
+                    resolved = _resolve_xml_asset_ref(rel, eff_mesh_dir, mesh_file, "mesh")
+                    if resolved not in normalized_files:
+                        raise ValueError(f"{rel}: referenced mesh file {resolved!r} not found in pack")
+                elif "vertex" in elem.attrib:
+                    # C4: Inline <mesh vertex="..."> counts toward 16-mesh limit & 150_000 vertex budget
+                    mesh_count += 1
+                    if mesh_count > SCENE_TOOL_MAX_MESH_COUNT:
+                        raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_MESH_COUNT} mesh limit")
+                    raw_verts = elem.attrib["vertex"].split()
+                    if not raw_verts or len(raw_verts) % 3 != 0:
+                        raise ValueError(f"{rel}: inline <mesh vertex> must contain 3*N coordinates")
+                    try:
+                        coords = [float(v) for v in raw_verts]
+                    except ValueError as exc:
+                        raise ValueError(f"{rel}: inline <mesh vertex> has non-numeric coordinate: {exc}") from exc
+                    if not all(math.isfinite(c) for c in coords):
+                        raise ValueError(f"{rel}: inline <mesh vertex> contains non-finite coordinate")
+                    inline_vcount = len(coords) // 3
+                    total_vertices += inline_vcount
+                    if "face" in elem.attrib:
+                        raw_faces = elem.attrib["face"].split()
+                        if len(raw_faces) % 3 != 0:
+                            raise ValueError(f"{rel}: inline <mesh face> must contain 3*M vertex indices")
+                        for tok in raw_faces:
+                            try:
+                                fidx = int(tok)
+                            except ValueError as exc:
+                                raise ValueError(f"{rel}: inline <mesh face> has non-integer index {tok!r}") from exc
+                            if fidx < 0 or fidx >= inline_vcount:
+                                raise ValueError(
+                                    f"{rel}: inline <mesh face> index {fidx} out of bounds (vertices={inline_vcount})"
+                                )
+            elif tag == "texture":
+                for attr in ("file", "fileright", "fileleft", "fileup", "filedown", "filefront", "fileback"):
+                    tex_file = elem.attrib.get(attr)
+                    if tex_file is not None:
+                        resolved = _resolve_xml_asset_ref(rel, eff_texture_dir, tex_file, f"texture {attr}")
+                        if resolved not in normalized_files:
+                            raise ValueError(
+                                f"{rel}: referenced texture file {resolved!r} not found in pack"
+                            )
+            elif tag == "hfield":
+                hf_file = elem.attrib.get("file")
+                if hf_file is not None:
+                    resolved = _resolve_xml_asset_ref(rel, eff_texture_dir, hf_file, "hfield")
+                    if resolved not in normalized_files:
+                        raise ValueError(f"{rel}: referenced hfield file {resolved!r} not found in pack")
+            elif tag == "skin":
+                skin_file = elem.attrib.get("file")
+                if skin_file is not None:
+                    resolved = _resolve_xml_asset_ref(rel, eff_mesh_dir, skin_file, "skin")
+                    if resolved not in normalized_files:
+                        raise ValueError(f"{rel}: referenced skin file {resolved!r} not found in pack")
+            elif tag == "model":
+                model_file = elem.attrib.get("file")
+                if model_file is not None:
+                    resolved = _resolve_xml_asset_ref(rel, asset_dir, model_file, "model")
+                    if resolved not in normalized_files:
+                        raise ValueError(f"{rel}: referenced model file {resolved!r} not found in pack")
+            elif tag == "include":
+                inc_file = elem.attrib.get("file")
+                if inc_file is not None:
+                    resolved = _resolve_xml_asset_ref(rel, "", inc_file, "include")
+                    if resolved not in normalized_files:
+                        raise ValueError(f"{rel}: referenced include file {resolved!r} not found in pack")
+
+    if total_vertices > SCENE_TOOL_MAX_TOTAL_VERTICES:
+        raise ValueError(
+            f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_VERTICES} total vertex limit ({total_vertices})"
+        )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir).resolve()
+        for rel_path, content_bytes in normalized_files.items():
+            dest = (tmp_root / rel_path).resolve()
+            if tmp_root not in dest.parents:
+                raise ValueError(f"Path {rel_path!r} escapes pack root")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if rel_path == manifest_name:
+                dest.write_bytes(json.dumps(staging_meta).encode("utf-8"))
+            else:
+                dest.write_bytes(content_bytes)
+        if kind == "scene":
+            validate_scene_dir(tmp_root)
+        else:
+            validate_tool_dir(tmp_root)
+
+    est_wire_bytes = 24 + len(effective_id) + 12
+    for rel_path, content_bytes in normalized_files.items():
+        est_wire_bytes += len(rel_path) + 48 + ((len(content_bytes) + 2) // 3) * 4
+    if est_wire_bytes > SANDBOX_MAX_WIRE_BYTES:
+        raise ValueError(f"Serialized pack exceeds {SANDBOX_MAX_WIRE_BYTES} byte limit")
+
+    return normalized_files, effective_id
 
 
 def _validate_policy_artifact_bytes(
@@ -298,25 +932,90 @@ class ArmdSandboxClient:
     def catalog(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/sandbox/catalog")
 
-    def upload_scene(self, scene_dir: str | Path, *, pack_id: str | None = None) -> dict[str, Any]:
-        from .spec import validate_scene_dir
+    def _upload_pack(
+        self,
+        kind: str,
+        *,
+        pack_id: str | None = None,
+        pack_dir: str | Path | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict[str, Any]:
+        has_dir = pack_dir is not None and (not isinstance(pack_dir, str) or bool(pack_dir.strip()))
+        has_inline = inline_files is not None
+        if (pack_dir is not None and inline_files is not None) or (not has_dir and not has_inline):
+            raise ValueError("PACK_INPUT_MUTUALLY_EXCLUSIVE")
 
-        root = Path(scene_dir).expanduser().resolve()
-        validate_scene_dir(root)
-        payload: dict[str, Any] = {"files": _collect_pack_files(root)}
-        if pack_id:
-            payload["id"] = pack_id
-        return self._request("POST", "/api/v1/sandbox/scenes", payload)
+        if has_dir:
+            assert pack_dir is not None
+            raw_files = _collect_pack_raw_bytes(
+                pack_dir,
+                max_total_bytes=SCENE_TOOL_MAX_TOTAL_BYTES,
+                max_files=SANDBOX_MAX_FILES,
+                enforce_scene_tool_budgets=True,
+            )
+        else:
+            assert inline_files is not None
+            raw_files = _decode_inline_pack_files_for_client(inline_files)
 
-    def upload_tool(self, tool_dir: str | Path, *, pack_id: str | None = None) -> dict[str, Any]:
-        from .spec import validate_tool_dir
+        normalized_files, effective_id = validate_scene_tool_pack_files(
+            kind,
+            raw_files,
+            pack_id=pack_id,
+            allow_id_override=True,
+        )
+        encoded_files = {
+            rel: {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
+            for rel, content in sorted(normalized_files.items())
+        }
+        payload: dict[str, Any] = {"files": encoded_files, "id": pack_id or effective_id}
+        if len(json.dumps(payload).encode("utf-8")) > SANDBOX_MAX_WIRE_BYTES:
+            raise ValueError(f"Serialized pack exceeds {SANDBOX_MAX_WIRE_BYTES} byte limit")
+        endpoint = "/api/v1/sandbox/scenes" if kind == "scene" else "/api/v1/sandbox/tools"
+        return self._request("POST", endpoint, payload)
 
-        root = Path(tool_dir).expanduser().resolve()
-        validate_tool_dir(root)
-        payload: dict[str, Any] = {"files": _collect_pack_files(root)}
-        if pack_id:
-            payload["id"] = pack_id
-        return self._request("POST", "/api/v1/sandbox/tools", payload)
+    def upload_scene_pack(
+        self,
+        pack_id: str | None = None,
+        pack_dir: str | Path | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict[str, Any]:
+        """Upload a custom scene pack from either `pack_dir` or `inline_files` (mutually exclusive)."""
+        return self._upload_pack("scene", pack_id=pack_id, pack_dir=pack_dir, inline_files=inline_files)
+
+    def upload_tool_pack(
+        self,
+        pack_id: str | None = None,
+        pack_dir: str | Path | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict[str, Any]:
+        """Upload a custom tool pack from either `pack_dir` or `inline_files` (mutually exclusive)."""
+        return self._upload_pack("tool", pack_id=pack_id, pack_dir=pack_dir, inline_files=inline_files)
+
+    def upload_scene(
+        self,
+        scene_dir: str | Path | None = None,
+        *,
+        pack_id: str | None = None,
+        pack_dir: str | Path | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict[str, Any]:
+        if scene_dir is not None and pack_dir is not None:
+            raise ValueError("PACK_INPUT_MUTUALLY_EXCLUSIVE")
+        resolved_dir = scene_dir if scene_dir is not None else pack_dir
+        return self._upload_pack("scene", pack_id=pack_id, pack_dir=resolved_dir, inline_files=inline_files)
+
+    def upload_tool(
+        self,
+        tool_dir: str | Path | None = None,
+        *,
+        pack_id: str | None = None,
+        pack_dir: str | Path | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict[str, Any]:
+        if tool_dir is not None and pack_dir is not None:
+            raise ValueError("PACK_INPUT_MUTUALLY_EXCLUSIVE")
+        resolved_dir = tool_dir if tool_dir is not None else pack_dir
+        return self._upload_pack("tool", pack_id=pack_id, pack_dir=resolved_dir, inline_files=inline_files)
 
     def upload_policy(
         self,
@@ -327,9 +1026,6 @@ class ArmdSandboxClient:
         verify_ort: bool = True,
         release_gate_path: str | Path | None = None,
     ) -> dict[str, Any]:
-        import base64
-        import tempfile
-
         from ..onnx_policy import OnnxPolicyManifest, validate_policy_dir
         from ..release_gate import compute_policy_bundle_digest_bytes
         from ..rmlp_export import (
@@ -457,6 +1153,7 @@ class ArmdSandboxClient:
         policy: str | None = None,
         seed: int | None = None,
         auto_start_policy: bool = True,
+        robot: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"mode": mode, "auto_start_policy": bool(auto_start_policy)}
         if scene is not None:
@@ -467,6 +1164,8 @@ class ArmdSandboxClient:
             payload["policy"] = policy
         if seed is not None:
             payload["seed"] = seed
+        if robot is not None:
+            payload["robot"] = robot
         return self._request("POST", "/api/v1/sandbox/activate", payload)
 
     def bundle(self) -> dict[str, Any]:

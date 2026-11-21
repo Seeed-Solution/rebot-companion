@@ -94,6 +94,10 @@ from . import calibration, kinematics, units
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
 from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
+from .scenes.client import (
+    SCENE_TOOL_MAX_TOTAL_BYTES,
+    validate_scene_tool_pack_files,
+)
 from .scenes.spec import (
     list_builtin_packs,
     validate_scene_dir,
@@ -204,8 +208,9 @@ the device's saved configuration, so use it only when the user asks.
 recover clears only faults armd marks recoverable; a COLLISION fault is never cleared by recover.
 The collision guard (collision_guard_status) is off by default and its thresholds are uncalibrated
 placeholders.
-Virtual sandbox tools (sandbox_catalog, sandbox_status, upload_sandbox_pack, activate_sandbox) list, upload,
-and activate simulation scene/tool/policy packs on armd without moving a physical arm.
+Virtual sandbox tools (sandbox_catalog, sandbox_status, upload_sandbox_pack, upload_scene_pack,
+upload_tool_pack, activate_sandbox) list, upload, and activate simulation scene/tool/policy packs
+on armd without moving a physical arm.
 Sequences (list_sequences, run_sequence) and episodes (list_episodes) need armd capability 'teach'.
 run_sequence moves the arm through every step: check the steps and speeds with list_sequences, keep the
 first run of a sequence at speed_scale <= 0.5, and make sure the user is at the arm.
@@ -1765,16 +1770,20 @@ class Controller:
         kind: str,
         pack_dir: str | None = None,
         pack_id: str | None = None,
-        files: dict[str, str] | None = None,
+        files: dict[str, str | bytes] | None = None,
     ) -> dict:
         self._require_control_allowed("upload_sandbox_pack")
         if kind not in ("scene", "tool", "policy"):
             raise ToolFail("INVALID_ARGUMENT", f"unsupported pack kind {kind!r}; expected scene, tool, or policy")
         has_dir = pack_dir is not None and bool(str(pack_dir).strip())
         has_files = files is not None
-        if has_dir == has_files:
-            raise ToolFail("INVALID_ARGUMENT", "provide exactly one of pack_dir or files")
+        if (pack_dir is not None and files is not None) or (has_dir == has_files):
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                "PACK_INPUT_MUTUALLY_EXCLUSIVE: provide exactly one of pack_dir or files",
+            )
         resolved_override = _validate_pack_id_opt(pack_id)
+        max_total_bytes = SCENE_TOOL_MAX_TOTAL_BYTES if kind in ("scene", "tool") else _SANDBOX_MAX_TOTAL_BYTES
         if has_dir:
             if not self._sandbox_pack_roots:
                 raise ToolFail(
@@ -1797,12 +1806,28 @@ class Controller:
                     f"pack_dir {root} is outside configured sandbox pack roots",
                 )
             rel_parts = root.relative_to(matched_root).parts
-            decoded = _read_pack_dir_bounded(matched_root, rel_parts)
+            decoded = _read_pack_dir_bounded(matched_root, rel_parts, max_total_bytes=max_total_bytes)
         else:
-            decoded = _decode_inline_pack_files(files or {})
+            decoded = _decode_inline_pack_files(files or {}, max_total_bytes=max_total_bytes)
         wire_files, effective_override = _validate_and_encode_pack(kind, decoded, resolved_override)
         self._require_control_allowed("upload_sandbox_pack")
         return self.client.upload_sandbox_pack(kind, wire_files, pack_id=effective_override)
+
+    def upload_scene_pack(
+        self,
+        pack_id: str | None = None,
+        pack_dir: str | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict:
+        return self.upload_sandbox_pack("scene", pack_dir=pack_dir, pack_id=pack_id, files=inline_files)
+
+    def upload_tool_pack(
+        self,
+        pack_id: str | None = None,
+        pack_dir: str | None = None,
+        inline_files: dict[str, str | bytes] | None = None,
+    ) -> dict:
+        return self.upload_sandbox_pack("tool", pack_dir=pack_dir, pack_id=pack_id, files=inline_files)
 
     def activate_sandbox(
         self,
@@ -1853,7 +1878,12 @@ def _check_path_tree_conflicts(paths: Iterable[str]) -> None:
         raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
 
 
-def _read_pack_dir_bounded(allowed_root: Path, rel_parts: tuple[str, ...]) -> dict[str, bytes]:
+def _read_pack_dir_bounded(
+    allowed_root: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    max_total_bytes: int = _SANDBOX_MAX_TOTAL_BYTES,
+) -> dict[str, bytes]:
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     out: dict[str, bytes] = {}
@@ -1901,7 +1931,7 @@ def _read_pack_dir_bounded(allowed_root: Path, rel_parts: tuple[str, ...]) -> di
             elif stat.S_ISREG(st.st_mode):
                 if len(out) >= _SANDBOX_MAX_FILES:
                     raise ToolFail("INVALID_ARGUMENT", f"pack_dir exceeds {_SANDBOX_MAX_FILES} file limit")
-                remaining = _SANDBOX_MAX_TOTAL_BYTES - total_bytes
+                remaining = max_total_bytes - total_bytes
                 try:
                     ffd = os.open(entry, file_flags, dir_fd=dir_fd)
                 except OSError as exc:
@@ -1915,7 +1945,7 @@ def _read_pack_dir_bounded(allowed_root: Path, rel_parts: tuple[str, ...]) -> di
                     if fst.st_size > remaining:
                         raise ToolFail(
                             "INVALID_ARGUMENT",
-                            f"pack_dir exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit",
+                            f"pack_dir exceeds {max_total_bytes} byte limit",
                         )
                     chunks: list[bytes] = []
                     read_total = 0
@@ -1927,7 +1957,7 @@ def _read_pack_dir_bounded(allowed_root: Path, rel_parts: tuple[str, ...]) -> di
                         if read_total > remaining:
                             raise ToolFail(
                                 "INVALID_ARGUMENT",
-                                f"pack_dir exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit",
+                                f"pack_dir exceeds {max_total_bytes} byte limit",
                             )
                         chunks.append(chunk)
                     data = b"".join(chunks)
@@ -1982,7 +2012,17 @@ def _validate_sandbox_dir(kind: str, root: Path) -> str:
     raise ValueError(f"Unsupported pack kind {kind!r}")
 
 
-def _decode_inline_file_bytes(rel_path: str, raw_value: Any, remaining_bytes: int) -> bytes:
+def _decode_inline_file_bytes(
+    rel_path: str,
+    raw_value: Any,
+    remaining_bytes: int,
+    *,
+    max_total_bytes: int = _SANDBOX_MAX_TOTAL_BYTES,
+) -> bytes:
+    if isinstance(raw_value, (bytes, bytearray)):
+        if len(raw_value) > remaining_bytes:
+            raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
+        return bytes(raw_value)
     if not isinstance(raw_value, str):
         raise ToolFail("INVALID_ARGUMENT", f"files[{rel_path!r}] must be a string")
     max_b64_compact = ((remaining_bytes + 2) // 3) * 4 if remaining_bytes > 0 else 0
@@ -2001,7 +2041,7 @@ def _decode_inline_file_bytes(rel_path: str, raw_value: Any, remaining_bytes: in
             )
     if b64_offset is None:
         if len(raw_value) > remaining_bytes:
-            raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+            raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
         if raw_value.isascii():
             return raw_value.encode("ascii")
         buf = bytearray()
@@ -2009,34 +2049,38 @@ def _decode_inline_file_bytes(rel_path: str, raw_value: Any, remaining_bytes: in
         for start in range(0, len(raw_value), chunk_chars):
             encoded_chunk = raw_value[start : start + chunk_chars].encode("utf-8")
             if len(buf) + len(encoded_chunk) > remaining_bytes:
-                raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+                raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
             buf.extend(encoded_chunk)
         return bytes(buf)
 
     if len(raw_value) - b64_offset > max_b64_raw:
-        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
     compact = raw_value[b64_offset:].strip()
     if len(compact) > max_b64_compact:
-        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
     try:
         decoded_bytes = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ToolFail("INVALID_ARGUMENT", f"files[{rel_path!r}] has invalid base64 payload: {exc}") from None
     if len(decoded_bytes) > remaining_bytes:
-        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {_SANDBOX_MAX_TOTAL_BYTES} byte limit")
+        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
     return decoded_bytes
 
 
-def _decode_inline_pack_files(files: dict[str, Any]) -> dict[str, bytes]:
+def _decode_inline_pack_files(
+    files: dict[str, Any],
+    *,
+    max_total_bytes: int = _SANDBOX_MAX_TOTAL_BYTES,
+) -> dict[str, bytes]:
     if not isinstance(files, dict) or not (1 <= len(files) <= _SANDBOX_MAX_FILES):
         raise ToolFail("INVALID_ARGUMENT", f"files must be a non-empty map with at most {_SANDBOX_MAX_FILES} entries")
-    remaining = _SANDBOX_MAX_TOTAL_BYTES
+    remaining = max_total_bytes
     decoded: dict[str, bytes] = {}
     for rel_raw, raw_val in files.items():
         rel = _validate_rel_path(rel_raw)
         if rel in decoded:
             raise ToolFail("INVALID_ARGUMENT", f"duplicate file path {rel!r}")
-        raw_bytes = _decode_inline_file_bytes(rel, raw_val, remaining)
+        raw_bytes = _decode_inline_file_bytes(rel, raw_val, remaining, max_total_bytes=max_total_bytes)
         remaining -= len(raw_bytes)
         decoded[rel] = raw_bytes
     return decoded
@@ -2046,7 +2090,48 @@ def _validate_and_encode_pack(
     kind: str, decoded: dict[str, bytes], pack_id: str | None
 ) -> tuple[dict[str, dict[str, str]], str | None]:
     _check_path_tree_conflicts(decoded.keys())
-    manifest_name = {"scene": "scene.json", "tool": "tool.json", "policy": "policy.json"}[kind]
+    for rel in decoded:
+        if rel.lower().endswith(".urdf"):
+            raise ToolFail("UNSUPPORTED_FORMAT", "URDF is not supported; use MJCF + STL/OBJ")
+
+    if kind in ("scene", "tool"):
+        try:
+            normalized_files, _ = validate_scene_tool_pack_files(
+                kind,
+                decoded,
+                pack_id=pack_id,
+                allow_id_override=False,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            if msg.startswith("UNSUPPORTED_FORMAT:"):
+                raise ToolFail("UNSUPPORTED_FORMAT", msg.removeprefix("UNSUPPORTED_FORMAT:").strip()) from None
+            raise ToolFail("INVALID_ARGUMENT", msg) from None
+        except (
+            FileNotFoundError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            UnicodeDecodeError,
+            ET.ParseError,
+            RecursionError,
+            OverflowError,
+            MemoryError,
+        ) as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+        outer_pack_id = pack_id
+        wire_files: dict[str, dict[str, str]] = {
+            rel_path: {"encoding": "base64", "data": base64.b64encode(content_bytes).decode("ascii")}
+            for rel_path, content_bytes in sorted(normalized_files.items())
+        }
+        wire_payload: dict[str, Any] = {"files": wire_files}
+        if outer_pack_id:
+            wire_payload["id"] = outer_pack_id
+        if len(json.dumps(wire_payload).encode("utf-8")) > _SANDBOX_MAX_WIRE_BYTES:
+            raise ToolFail("INVALID_ARGUMENT", f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit")
+        return wire_files, outer_pack_id
+
+    manifest_name = "policy.json"
     if manifest_name not in decoded:
         raise ToolFail("INVALID_ARGUMENT", f"Missing {manifest_name}")
     try:
@@ -2076,74 +2161,53 @@ def _validate_and_encode_pack(
                 "INVALID_ARGUMENT",
                 f"pack_id {pack_id!r} conflicts with {manifest_name} id {manifest_id!r}",
             )
-        if not manifest_id and kind != "policy":
-            meta = {**meta, "id": pack_id}
-            decoded[manifest_name] = json.dumps(meta).encode("utf-8")
-        eff_id = pack_id
         outer_pack_id = pack_id
-    elif kind == "policy":
+    else:
         raw_name = meta.get("name")
         if manifest_id:
-            eff_id = manifest_id
+            pass
         elif isinstance(raw_name, str) and _ARMD_PACK_ID_RE.fullmatch(raw_name):
-            eff_id = raw_name
-            outer_pack_id = eff_id
+            outer_pack_id = raw_name
         else:
             raise ToolFail(
                 "INVALID_ARGUMENT",
                 f"invalid policy pack id {raw_name!r}; expected {_ARMD_PACK_ID_RE.pattern}",
             )
-    else:
-        if not manifest_id:
+
+    model_key = meta.get("model_file", "model.onnx")
+    if not isinstance(model_key, str):
+        raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
+    model_rel = _validate_rel_path(model_key)
+    if model_rel not in decoded:
+        raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
+    model_bytes = decoded[model_rel]
+    if model_rel.lower().endswith(".rmlp"):
+        try:
+            validate_rmlp_against_manifest(model_bytes, meta)
+        except (RmlpExportError, ValueError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+    elif model_rel.lower().endswith(".mlp.json"):
+        try:
+            mlp_obj = json.loads(model_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", f"invalid {model_rel}: {exc}") from None
+        if not isinstance(mlp_obj, dict):
+            raise ToolFail("INVALID_ARGUMENT", f"{model_rel} must be a JSON object")
+    if "release_gate.json" in decoded:
+        try:
+            gate_data = json.loads(decoded["release_gate.json"].decode("utf-8"))
+            gate = ReleaseGate.from_dict(gate_data)
+            actual_digest = compute_policy_bundle_digest_bytes(
+                decoded["policy.json"], model_bytes, model_rel
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ReleaseGateError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", f"invalid release_gate.json: {exc}") from None
+        if gate.policy_sha256 != actual_digest:
             raise ToolFail(
                 "INVALID_ARGUMENT",
-                f"invalid {kind} pack id {manifest_id!r}; expected {_ARMD_PACK_ID_RE.pattern}",
+                f"release_gate.json policy_sha256 ({gate.policy_sha256}) does not match "
+                f"policy bundle digest ({actual_digest})",
             )
-        eff_id = manifest_id
-
-    if kind == "scene":
-        world_key = meta.get("world_xml", "world.xml")
-        if not isinstance(world_key, str) or world_key not in decoded:
-            raise ToolFail("INVALID_ARGUMENT", f"missing referenced world_xml file {world_key!r}")
-    elif kind == "tool":
-        tool_key = meta.get("tool_xml", "tool.xml")
-        if not isinstance(tool_key, str) or tool_key not in decoded:
-            raise ToolFail("INVALID_ARGUMENT", f"missing referenced tool_xml file {tool_key!r}")
-    elif kind == "policy":
-        model_key = meta.get("model_file", "model.onnx")
-        if not isinstance(model_key, str):
-            raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
-        model_rel = _validate_rel_path(model_key)
-        if model_rel not in decoded:
-            raise ToolFail("INVALID_ARGUMENT", f"missing referenced model_file {model_key!r}")
-        model_bytes = decoded[model_rel]
-        if model_rel.lower().endswith(".rmlp"):
-            try:
-                validate_rmlp_against_manifest(model_bytes, meta)
-            except (RmlpExportError, ValueError) as exc:
-                raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
-        elif model_rel.lower().endswith(".mlp.json"):
-            try:
-                mlp_obj = json.loads(model_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ToolFail("INVALID_ARGUMENT", f"invalid {model_rel}: {exc}") from None
-            if not isinstance(mlp_obj, dict):
-                raise ToolFail("INVALID_ARGUMENT", f"{model_rel} must be a JSON object")
-        if "release_gate.json" in decoded:
-            try:
-                gate_data = json.loads(decoded["release_gate.json"].decode("utf-8"))
-                gate = ReleaseGate.from_dict(gate_data)
-                actual_digest = compute_policy_bundle_digest_bytes(
-                    decoded["policy.json"], model_bytes, model_rel
-                )
-            except (UnicodeDecodeError, json.JSONDecodeError, ReleaseGateError) as exc:
-                raise ToolFail("INVALID_ARGUMENT", f"invalid release_gate.json: {exc}") from None
-            if gate.policy_sha256 != actual_digest:
-                raise ToolFail(
-                    "INVALID_ARGUMENT",
-                    f"release_gate.json policy_sha256 ({gate.policy_sha256}) does not match "
-                    f"policy bundle digest ({actual_digest})",
-                )
 
     est_wire_bytes = 24 + (len(outer_pack_id) + 12 if outer_pack_id else 0)
     for rel_path, content_bytes in decoded.items():
@@ -2702,18 +2766,7 @@ def build_server(
         async def release_control() -> dict:
             return await run(ctrl.release)
 
-        @tool(
-            "Validate and upload a simulation scene, tool, or ONNX policy pack to armd's sandbox store. "
-            "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR files "
-            "(map of relative path to UTF-8 text or 'base64:...' string). Validates manifest and XML/model "
-            "file presence. No lease needed."
-        )
-        async def upload_sandbox_pack(
-            kind: Literal["scene", "tool", "policy"],
-            pack_dir: str | None = None,
-            pack_id: str | None = None,
-            files: dict[str, str] | None = None,
-        ) -> dict:
+        async def _run_bounded_upload(fn: Callable[[], dict]) -> dict:
             if not upload_slots.acquire(blocking=False):
                 raise ToolFail("BUSY", "too many concurrent sandbox uploads")
             state_lock = threading.Lock()
@@ -2727,7 +2780,7 @@ def build_server(
                         raise RuntimeError("upload cancelled before worker start")
                     started = True
                 try:
-                    return ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files)
+                    return fn()
                 finally:
                     upload_slots.release()
 
@@ -2739,6 +2792,54 @@ def build_server(
                         aborted_before_start = True
                         upload_slots.release()
                 raise
+
+        @tool(
+            "Validate and upload a simulation scene, tool, or ONNX policy pack to armd's sandbox store. "
+            "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR files "
+            "(map of relative path to UTF-8 text or 'base64:...' string). Validates manifest and XML/model "
+            "file presence. No lease needed."
+        )
+        async def upload_sandbox_pack(
+            kind: Literal["scene", "tool", "policy"],
+            pack_dir: str | None = None,
+            pack_id: str | None = None,
+            files: dict[str, str] | None = None,
+        ) -> dict:
+            return await _run_bounded_upload(
+                lambda: ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files)
+            )
+
+        @tool(
+            "Validate and upload a custom 3D simulation scene pack (MJCF + STL/OBJ) to armd's sandbox store. "
+            "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR inline_files "
+            "(map of relative path to UTF-8 text or 'base64:...' string), mutually exclusive. "
+            "URDF is not supported. Budgets: <= 10 MiB total, <= 4 MiB per mesh, <= 16 meshes, <= 512 KiB XML. "
+            "No lease needed."
+        )
+        async def upload_scene_pack(
+            pack_id: str | None = None,
+            pack_dir: str | None = None,
+            inline_files: dict[str, str] | None = None,
+        ) -> dict:
+            return await _run_bounded_upload(
+                lambda: ctrl.upload_scene_pack(pack_id=pack_id, pack_dir=pack_dir, inline_files=inline_files)
+            )
+
+        @tool(
+            "Validate and upload a custom 3D tool/gripper pack (MJCF + STL/OBJ) to armd's sandbox store. "
+            "Provide either pack_dir (under an operator-configured --sandbox-pack-root) OR inline_files "
+            "(map of relative path to UTF-8 text or 'base64:...' string), mutually exclusive. "
+            "URDF is not supported. Budgets: <= 10 MiB total, <= 4 MiB per mesh, <= 16 meshes, <= 512 KiB XML. "
+            "No lease needed."
+        )
+        async def upload_tool_pack(
+            pack_id: str | None = None,
+            pack_dir: str | None = None,
+            inline_files: dict[str, str] | None = None,
+        ) -> dict:
+            return await _run_bounded_upload(
+                lambda: ctrl.upload_tool_pack(pack_id=pack_id, pack_dir=pack_dir, inline_files=inline_files)
+            )
 
         @tool(
             "Activate a sandbox simulation pack on armd (mode: 'wasm' for browser sandbox, 'sim' for rebot-sim, "

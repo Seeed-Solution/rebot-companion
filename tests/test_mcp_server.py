@@ -52,6 +52,8 @@ TOOLS = {
     "sandbox_catalog",
     "sandbox_status",
     "upload_sandbox_pack",
+    "upload_scene_pack",
+    "upload_tool_pack",
     "activate_sandbox",
     "list_sequences",
     "run_sequence",
@@ -140,8 +142,8 @@ async def test_tool_sets_across_modes(make_ctrl):
 
     assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 16
     assert "e_stop" in ro_names  # --read-only still exposes e_stop
-    assert default_names == TOOLS and len(default_names) == 35
-    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 38
+    assert default_names == TOOLS and len(default_names) == 37
+    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 40
     assert elevated_names - default_names == {"clear_fault", "set_keepout", "set_collision_guard"}
     assert default_names - ro_names == {
         "activate_sandbox",
@@ -163,6 +165,8 @@ async def test_tool_sets_across_modes(make_ctrl):
         "stop_onboard_policy",
         "take_control",
         "upload_sandbox_pack",
+        "upload_scene_pack",
+        "upload_tool_pack",
     }
 
 
@@ -1758,6 +1762,8 @@ async def test_read_only_mode_precedence_zero_lease_and_estop(armd, camera_url, 
         lambda: ctrl.enable(),
         lambda: ctrl.save_pose("p1"),
         lambda: ctrl.upload_sandbox_pack("scene", files={"scene.json": "{}"}),
+        lambda: ctrl.upload_scene_pack("s1", inline_files={"scene.json": "{}"}),
+        lambda: ctrl.upload_tool_pack("t1", inline_files={"tool.json": "{}"}),
         lambda: ctrl.activate_sandbox("wasm", scene="default"),
         lambda: ctrl.set_keepout([], _authorized=True),
         lambda: ctrl.set_collision_guard(True, "low", _authorized=True),
@@ -1860,6 +1866,26 @@ async def test_default_real_arm_and_reconnect_zero_lease_and_motion(armd, camera
                     "files": {
                         "scene.json": json.dumps({"id": "s1", "name": "S1"}),
                         "world.xml": "<mujoco><worldbody/></mujoco>",
+                    },
+                },
+            ),
+            (
+                "upload_scene_pack",
+                {
+                    "pack_id": "s1",
+                    "inline_files": {
+                        "scene.json": json.dumps({"id": "s1", "name": "S1"}),
+                        "world.xml": "<mujoco><worldbody/></mujoco>",
+                    },
+                },
+            ),
+            (
+                "upload_tool_pack",
+                {
+                    "pack_id": "t1",
+                    "inline_files": {
+                        "tool.json": json.dumps({"id": "t1", "name": "T1"}),
+                        "tool.xml": "<mujoco><worldbody/></mujoco>",
                     },
                 },
             ),
@@ -1967,6 +1993,26 @@ async def test_sim_only_overrides_allow_real_arm_and_wasm_cannot_bypass(armd, ca
                     "files": {
                         "scene.json": json.dumps({"id": "s1", "name": "S1"}),
                         "world.xml": "<mujoco><worldbody/></mujoco>",
+                    },
+                },
+            ),
+            (
+                "upload_scene_pack",
+                {
+                    "pack_id": "s1",
+                    "inline_files": {
+                        "scene.json": json.dumps({"id": "s1", "name": "S1"}),
+                        "world.xml": "<mujoco><worldbody/></mujoco>",
+                    },
+                },
+            ),
+            (
+                "upload_tool_pack",
+                {
+                    "pack_id": "t1",
+                    "inline_files": {
+                        "tool.json": json.dumps({"id": "t1", "name": "T1"}),
+                        "tool.xml": "<mujoco><worldbody/></mujoco>",
                     },
                 },
             ),
@@ -2578,3 +2624,659 @@ def test_pcb_suction_sim_client_c1_c2_c4(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _make_asymmetric_binary_stl(scale: tuple[float, float, float] = (0.04, 0.02, 0.01)) -> bytes:
+    """Build a valid asymmetric binary STL tetrahedron/wedge with distinct X/Y/Z extents."""
+    import struct
+
+    sx, sy, sz = scale
+    # 4 asymmetric vertices (non-symmetric along X, Y, Z) -> 4 triangular faces
+    v0 = (0.0, 0.0, 0.0)
+    v1 = (sx, 0.0, 0.0)
+    v2 = (0.2 * sx, sy, 0.0)
+    v3 = (0.1 * sx, 0.3 * sy, sz)
+    tris = [
+        (v0, v2, v1),
+        (v0, v1, v3),
+        (v1, v2, v3),
+        (v2, v0, v3),
+    ]
+    header = b"asymmetric_binary_stl".ljust(80, b"\x00")
+    out = bytearray(header + struct.pack("<I", len(tris)))
+    for p0, p1, p2 in tris:
+        # Normal + 3 vertices + uint16 attribute byte count = 50 bytes
+        out.extend(struct.pack("<12fH", 0.0, 0.0, 1.0, *p0, *p1, *p2, 0))
+    return bytes(out)
+
+
+@pytest.mark.asyncio
+async def test_p1_2_custom_3d_pack_upload_mcp_and_scenes_client(armd, make_ctrl, tmp_path):
+    import struct
+
+    from rebot_companion.scenes.client import (
+        SCENE_TOOL_MAX_MESH_BYTES,
+        SCENE_TOOL_MAX_MESH_COUNT,
+        SCENE_TOOL_MAX_TOTAL_BYTES,
+        SCENE_TOOL_MAX_XML_BYTES,
+        ArmdSandboxClient,
+    )
+    from rebot_companion.scenes.spec import scaffold_pack
+
+    allowed_root = tmp_path / "allowed_packs"
+    allowed_root.mkdir()
+    outside_root = tmp_path / "outside_packs"
+    outside_root.mkdir()
+
+    stl_bytes = _make_asymmetric_binary_stl()
+    stl_b64 = "base64:" + base64.b64encode(stl_bytes).decode("ascii")
+
+    scene_manifest = {
+        "id": "asym_block_scene",
+        "name": "Asymmetric Block Scene",
+        "version": "1.0.0",
+        "world_xml": "world.xml",
+        "robots": ["b601dm"],
+        "default_tool": "default",
+    }
+    scene_xml = (
+        '<mujoco model="asym_block_scene">'
+        "<asset><mesh name=\"asym_part\" file=\"part.stl\"/></asset>"
+        "<worldbody><body name=\"asym_part\" pos=\"0.25 0.0 0.02\">"
+        '<geom type="mesh" mesh="asym_part"/>'
+        "</body></worldbody></mujoco>"
+    )
+    tool_manifest = {
+        "id": "asym_jaw_tool",
+        "name": "Asymmetric Jaw Tool",
+        "kind": "gripper",
+        "tool_xml": "tool.xml",
+        "robots": ["b601dm"],
+    }
+    tool_xml = (
+        '<mujoco model="asym_jaw_tool">'
+        '<asset><mesh name="jaw_mesh" file="jaw.stl"/></asset>'
+        '<worldbody><body name="finger_left"><geom type="mesh" mesh="jaw_mesh"/></body></worldbody>'
+        "</mujoco>"
+    )
+
+    # Disk pack with asymmetric binary STL
+    disk_scene_dir = scaffold_pack(allowed_root / "disk_asym_scene", kind="scene", pack_id="disk_asym_scene")
+    (disk_scene_dir / "part.stl").write_bytes(stl_bytes)
+    (disk_scene_dir / "world.xml").write_text(scene_xml, encoding="utf-8")
+
+    disk_tool_dir = scaffold_pack(allowed_root / "disk_asym_tool", kind="tool", pack_id="disk_asym_tool")
+    (disk_tool_dir / "jaw.stl").write_bytes(stl_bytes)
+    (disk_tool_dir / "tool.xml").write_text(tool_xml, encoding="utf-8")
+
+    # 1. --read-only excludes the new mutating upload tools
+    ro_ctrl = make_ctrl(start=False, read_only=True, sandbox_pack_roots=(allowed_root,))
+    async with Client(build_server(ro_ctrl, read_only=True)) as ro_client:
+        ro_names = {t.name for t in (await ro_client.list_tools()).tools}
+        assert "upload_scene_pack" not in ro_names
+        assert "upload_tool_pack" not in ro_names
+        assert "activate_sandbox" not in ro_names
+
+    # 2. MCP tools: positive asymmetric binary STL upload (inline & pack_dir) + mutual exclusion + URDF + invalid STL
+    ctrl = make_ctrl(start=False, sandbox_pack_roots=(allowed_root,))
+    async with Client(build_server(ctrl)) as c:
+        # 2a. Positive asymmetric binary STL scene & tool upload via inline_files and pack_dir
+        res_scene_inline = await c.call_tool(
+            "upload_scene_pack",
+            {
+                "pack_id": "asym_block_scene",
+                "inline_files": {
+                    "scene.json": json.dumps(scene_manifest),
+                    "world.xml": scene_xml,
+                    "part.stl": stl_b64,
+                },
+            },
+        )
+        assert not res_scene_inline.is_error, res_scene_inline.content
+        assert body(res_scene_inline)["id"] == "asym_block_scene"
+        assert armd.sandbox_stored_files["scenes"]["asym_block_scene"]["part.stl"] == stl_bytes
+
+        res_tool_inline = await c.call_tool(
+            "upload_tool_pack",
+            {
+                "pack_id": "asym_jaw_tool",
+                "inline_files": {
+                    "tool.json": json.dumps(tool_manifest),
+                    "tool.xml": tool_xml,
+                    "jaw.stl": stl_b64,
+                },
+            },
+        )
+        assert not res_tool_inline.is_error, res_tool_inline.content
+        assert body(res_tool_inline)["id"] == "asym_jaw_tool"
+        assert armd.sandbox_stored_files["tools"]["asym_jaw_tool"]["jaw.stl"] == stl_bytes
+
+        res_scene_dir = await c.call_tool(
+            "upload_scene_pack",
+            {"pack_id": "disk_asym_scene", "pack_dir": str(disk_scene_dir)},
+        )
+        assert not res_scene_dir.is_error, res_scene_dir.content
+        assert armd.sandbox_stored_files["scenes"]["disk_asym_scene"]["part.stl"] == stl_bytes
+
+        res_tool_dir = await c.call_tool(
+            "upload_tool_pack",
+            {"pack_id": "disk_asym_tool", "pack_dir": str(disk_tool_dir)},
+        )
+        assert not res_tool_dir.is_error, res_tool_dir.content
+        assert armd.sandbox_stored_files["tools"]["disk_asym_tool"]["jaw.stl"] == stl_bytes
+
+        # 2b. Mutual exclusion: both or neither rejected on MCP boundary
+        for tool_name, args in (
+            ("upload_scene_pack", {"pack_id": "s_neither"}),
+            (
+                "upload_scene_pack",
+                {
+                    "pack_id": "disk_asym_scene",
+                    "pack_dir": str(disk_scene_dir),
+                    "inline_files": {"scene.json": "{}"},
+                },
+            ),
+            ("upload_tool_pack", {"pack_id": "t_neither"}),
+            (
+                "upload_tool_pack",
+                {
+                    "pack_id": "disk_asym_tool",
+                    "pack_dir": str(disk_tool_dir),
+                    "inline_files": {"tool.json": "{}"},
+                },
+            ),
+        ):
+            bad_mx = await c.call_tool(tool_name, args)
+            assert bad_mx.is_error is True
+            payload_mx = body(bad_mx)
+            assert payload_mx["code"] == "INVALID_ARGUMENT"
+            assert "PACK_INPUT_MUTUALLY_EXCLUSIVE" in payload_mx["message"]
+
+        # 2c. .urdf rejection via both inline_files and pack_dir
+        urdf_dir = scaffold_pack(allowed_root / "urdf_scene", kind="scene", pack_id="urdf_scene")
+        (urdf_dir / "robot.urdf").write_text("<robot name='r'/>", encoding="utf-8")
+
+        for tool_name, args in (
+            (
+                "upload_scene_pack",
+                {
+                    "pack_id": "urdf_inline",
+                    "inline_files": {
+                        "scene.json": json.dumps({**scene_manifest, "id": "urdf_inline"}),
+                        "world.xml": scene_xml,
+                        "robot.urdf": "<robot name='r'/>",
+                    },
+                },
+            ),
+            (
+                "upload_scene_pack",
+                {"pack_id": "urdf_scene", "pack_dir": str(urdf_dir)},
+            ),
+            (
+                "upload_tool_pack",
+                {
+                    "pack_id": "urdf_tool",
+                    "inline_files": {
+                        "tool.json": json.dumps({**tool_manifest, "id": "urdf_tool", "tool_xml": "claw.URDF"}),
+                        "claw.URDF": "<robot name='claw'/>",
+                    },
+                },
+            ),
+        ):
+            bad_urdf = await c.call_tool(tool_name, args)
+            assert bad_urdf.is_error is True
+            payload_urdf = body(bad_urdf)
+            assert payload_urdf["code"] == "UNSUPPORTED_FORMAT"
+            assert "URDF is not supported" in payload_urdf["message"]
+
+        # 2d. Truncated / invalid binary & ASCII STL rejected (negative)
+        truncated_stl = stl_bytes[:100]  # declares 4 triangles (284 bytes), truncated to 100
+        too_short_stl = b"not-an-stl"
+        zero_tri_stl = b"empty".ljust(80, b"\x00") + struct.pack("<I", 0)
+        truncated_ascii_stl = b"solid broken\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n"
+        for bad_stl in (truncated_stl, too_short_stl, zero_tri_stl, truncated_ascii_stl):
+            bad_stl_res = await c.call_tool(
+                "upload_scene_pack",
+                {
+                    "pack_id": "bad_stl_scene",
+                    "inline_files": {
+                        "scene.json": json.dumps({**scene_manifest, "id": "bad_stl_scene"}),
+                        "world.xml": scene_xml,
+                        "part.stl": "base64:" + base64.b64encode(bad_stl).decode("ascii"),
+                    },
+                },
+            )
+            assert bad_stl_res.is_error is True
+            assert body(bad_stl_res)["code"] == "INVALID_ARGUMENT"
+            assert "bad_stl_scene" not in armd.sandbox_scenes
+
+    # 3. Scenes Client (ArmdSandboxClient): pack_dir + inline_files + mutual exclusion + pre-flight checks
+    posted: list[tuple[str, str, dict[str, Any]]] = []
+    base_transport = armd.transport
+
+    def tracing_transport(method, url, body_bytes, headers, timeout):
+        if method == "POST":
+            posted.append((method, url, json.loads(body_bytes.decode("utf-8")) if body_bytes else {}))
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    sandbox_client = ArmdSandboxClient(armd.url, transport=tracing_transport)
+
+    # 3a. Positive: inline_files with raw bytes (encoded to base64 on the wire) + pack_dir
+    res_cli_inline = sandbox_client.upload_scene_pack(
+        "cli_asym_scene",
+        inline_files={
+            "scene.json": json.dumps({**scene_manifest, "id": "cli_asym_scene"}),
+            "world.xml": scene_xml,
+            "part.stl": stl_bytes,
+        },
+    )
+    assert res_cli_inline["id"] == "cli_asym_scene"
+    assert armd.sandbox_stored_files["scenes"]["cli_asym_scene"]["part.stl"] == stl_bytes
+    assert posted[-1][2]["files"]["part.stl"]["encoding"] == "base64"
+
+    res_cli_tool = sandbox_client.upload_tool_pack(
+        "disk_asym_tool",
+        pack_dir=disk_tool_dir,
+    )
+    assert res_cli_tool["id"] == "disk_asym_tool"
+    assert armd.sandbox_stored_files["tools"]["disk_asym_tool"]["jaw.stl"] == stl_bytes
+
+    # 3b. Mutual exclusion raises ValueError("PACK_INPUT_MUTUALLY_EXCLUSIVE") with 0 HTTP calls
+    posts_before = len(posted)
+    for fn in (
+        lambda: sandbox_client.upload_scene_pack("s1"),
+        lambda: sandbox_client.upload_scene_pack("disk_asym_scene", pack_dir=disk_scene_dir, inline_files={"a": "b"}),
+        lambda: sandbox_client.upload_tool_pack("t1"),
+        lambda: sandbox_client.upload_tool_pack("disk_asym_tool", pack_dir=disk_tool_dir, inline_files={"a": "b"}),
+        lambda: sandbox_client.upload_scene(),
+        lambda: sandbox_client.upload_tool(disk_tool_dir, inline_files={"a": "b"}),
+    ):
+        with pytest.raises(ValueError, match="PACK_INPUT_MUTUALLY_EXCLUSIVE"):
+            fn()
+    assert len(posted) == posts_before
+
+    # 3c. URDF rejection via both pack_dir and inline_files
+    for fn in (
+        lambda: sandbox_client.upload_scene_pack("urdf_scene", pack_dir=urdf_dir),
+        lambda: sandbox_client.upload_scene_pack(
+            "urdf_cli",
+            inline_files={
+                "scene.json": json.dumps({**scene_manifest, "id": "urdf_cli"}),
+                "world.xml": scene_xml,
+                "model.urdf": "<robot/>",
+            },
+        ),
+        lambda: sandbox_client.upload_tool_pack(
+            "urdf_tool_cli",
+            inline_files={
+                "tool.json": json.dumps({**tool_manifest, "id": "urdf_tool_cli"}),
+                "tool.xml": tool_xml,
+                "gripper.urdf": "<robot/>",
+            },
+        ),
+    ):
+        with pytest.raises(ValueError, match="UNSUPPORTED_FORMAT"):
+            fn()
+    assert len(posted) == posts_before
+
+    # 3d. Client pre-flight validation: pack_id regex, truncated STL, safe paths, symlink escape, and budgets
+    # Invalid pack_id
+    for bad_id in ("bad.id", "-leading", "", "a" * 65):
+        with pytest.raises(ValueError):
+            sandbox_client.upload_scene_pack(
+                bad_id,
+                inline_files={"scene.json": json.dumps(scene_manifest), "world.xml": scene_xml},
+            )
+
+    # Truncated binary STL
+    with pytest.raises(ValueError, match="truncated"):
+        sandbox_client.upload_scene_pack(
+            "trunc_cli",
+            inline_files={
+                "scene.json": json.dumps({**scene_manifest, "id": "trunc_cli"}),
+                "world.xml": scene_xml,
+                "part.stl": stl_bytes[:100],
+            },
+        )
+
+    # Unsafe paths (.., leading /, hidden segment)
+    for bad_path in ("../evil.stl", "/abs.stl", ".hidden/part.stl"):
+        with pytest.raises(ValueError):
+            sandbox_client.upload_scene_pack(
+                "bad_path_cli",
+                inline_files={
+                    "scene.json": json.dumps({**scene_manifest, "id": "bad_path_cli"}),
+                    "world.xml": scene_xml,
+                    bad_path: stl_bytes,
+                },
+            )
+
+    # Symlink escape out of pack_dir
+    sym_scene_dir = scaffold_pack(allowed_root / "sym_cli_scene", kind="scene", pack_id="sym_cli_scene")
+    secret_file = outside_root / "secret.stl"
+    secret_file.write_bytes(stl_bytes)
+    (sym_scene_dir / "leak.stl").symlink_to(secret_file)
+    with pytest.raises(ValueError, match="resolves outside pack directory"):
+        sandbox_client.upload_scene_pack("sym_cli_scene", pack_dir=sym_scene_dir)
+
+    # Budget: > 4 MiB per mesh
+    oversize_mesh = b"big".ljust(80, b"\x00") + struct.pack("<I", 85_000) + (b"\x00" * (85_000 * 50))
+    assert len(oversize_mesh) > SCENE_TOOL_MAX_MESH_BYTES
+    with pytest.raises(ValueError, match="4 MiB"):
+        sandbox_client.upload_scene_pack(
+            "big_mesh_cli",
+            inline_files={
+                "scene.json": json.dumps({**scene_manifest, "id": "big_mesh_cli"}),
+                "world.xml": scene_xml,
+                "part.stl": oversize_mesh,
+            },
+        )
+
+    # Budget: > 16 meshes
+    many_meshes: dict[str, str | bytes] = {
+        "scene.json": json.dumps({**scene_manifest, "id": "many_mesh_cli"}),
+        "world.xml": scene_xml,
+    }
+    for idx in range(SCENE_TOOL_MAX_MESH_COUNT + 1):
+        many_meshes[f"m_{idx}.stl"] = stl_bytes
+    with pytest.raises(ValueError, match="16 mesh"):
+        sandbox_client.upload_scene_pack("many_mesh_cli", inline_files=many_meshes)
+
+    # Budget: > 512 KiB XML
+    big_xml = "<mujoco><worldbody><!-- " + ("x" * (SCENE_TOOL_MAX_XML_BYTES + 100)) + " --></worldbody></mujoco>"
+    with pytest.raises(ValueError, match="512 KiB"):
+        sandbox_client.upload_scene_pack(
+            "big_xml_cli",
+            inline_files={
+                "scene.json": json.dumps({**scene_manifest, "id": "big_xml_cli"}),
+                "world.xml": big_xml,
+            },
+        )
+
+    # Budget: > 10 MiB total decoded pack
+    assert SCENE_TOOL_MAX_TOTAL_BYTES == 10 * 1024 * 1024
+    chunk_3m = b"x" * (3 * 1024 * 1024)
+    with pytest.raises(ValueError, match="limit"):
+        sandbox_client.upload_scene_pack(
+            "big_pack_cli",
+            inline_files={
+                "scene.json": json.dumps({**scene_manifest, "id": "big_pack_cli"}),
+                "world.xml": scene_xml,
+                "a.bin": chunk_3m,
+                "b.bin": chunk_3m,
+                "c.bin": chunk_3m,
+                "d.bin": b"y" * (2 * 1024 * 1024),  # 11 MiB > 10 MiB
+            },
+        )
+
+    assert len(posted) == posts_before  # All client pre-flight failures sent 0 HTTP requests
+
+
+@pytest.mark.asyncio
+async def test_p1_2_codex_r1_fixes_c1_through_c9(armd, make_ctrl, tmp_path, monkeypatch):
+    import struct
+    from pathlib import Path
+
+    from rebot_companion.scenes.client import (
+        SCENE_TOOL_MAX_TOTAL_BYTES,
+        SCENE_TOOL_MAX_TOTAL_VERTICES,
+        SCENE_TOOL_MAX_XML_BYTES,
+        ArmdSandboxClient,
+    )
+    from rebot_companion.scenes.spec import scaffold_pack
+
+    stl_bytes = _make_asymmetric_binary_stl()
+    base_xml = '<mujoco><worldbody><body name="b"/></worldbody></mujoco>'
+    base_scene = {
+        "id": "r1_scene",
+        "name": "R1 Scene",
+        "world_xml": "world.xml",
+        "robots": ["b601dm"],
+    }
+
+    posted: list[tuple[str, str, dict[str, Any]]] = []
+    base_transport = armd.transport
+
+    def tracing_transport(method, url, body_bytes, headers, timeout):
+        if method == "POST":
+            posted.append((method, url, json.loads(body_bytes.decode("utf-8")) if body_bytes else {}))
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    client = ArmdSandboxClient(armd.url, transport=tracing_transport)
+
+    # C1: manifest.assets supports strings and objects with path/target/filename
+    res_c1 = client.upload_scene_pack(
+        "c1_assets_scene",
+        inline_files={
+            "scene.json": json.dumps(
+                {
+                    **base_scene,
+                    "id": "c1_assets_scene",
+                    "assets": [
+                        "part.stl",
+                        {"path": "sub/extra.obj"},
+                        {"target": "tex.png"},
+                        {"id": "cup", "filename": "cup.stl", "url": "https://example.com/cup.stl"},
+                    ],
+                }
+            ),
+            "world.xml": base_xml,
+            "part.stl": stl_bytes,
+            "sub/extra.obj": "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        },
+    )
+    assert res_c1["id"] == "c1_assets_scene"
+
+    # C6: ArmdSandboxClient preserves CLI --id override and rewrites manifest["id"]
+    override_dir = scaffold_pack(tmp_path / "orig_dir", kind="scene", pack_id="orig_id")
+    res_c6 = client.upload_scene(override_dir, pack_id="overridden_id")
+    assert res_c6["id"] == "overridden_id"
+    stored_manifest = json.loads(armd.sandbox_stored_files["scenes"]["overridden_id"]["scene.json"].decode("utf-8"))
+    assert stored_manifest["id"] == "overridden_id"
+
+    # C8: Two XMLs each <= 512 KiB (combined > 512 KiB) succeed; non-.xml world_xml > 512 KiB fails
+    pad_300k = "<!-- " + ("a" * (300 * 1024)) + " -->"
+    res_c8 = client.upload_scene_pack(
+        "c8_two_xmls",
+        inline_files={
+            "scene.json": json.dumps({**base_scene, "id": "c8_two_xmls"}),
+            "world.xml": f"<mujoco>{pad_300k}<worldbody/></mujoco>",
+            "extra.xml": f"<mujocoinclude>{pad_300k}</mujocoinclude>",
+        },
+    )
+    assert res_c8["id"] == "c8_two_xmls"
+
+    # C5: Compiler meshdir + reference closure succeeds when files exist
+    res_c5 = client.upload_scene_pack(
+        "c5_closure_ok",
+        inline_files={
+            "scene.json": json.dumps({**base_scene, "id": "c5_closure_ok"}),
+            "world.xml": (
+                '<mujoco><compiler meshdir="meshes"/>'
+                '<asset><mesh name="m" file="part.stl"/></asset>'
+                '<worldbody><geom type="mesh" mesh="m"/></worldbody></mujoco>'
+            ),
+            "meshes/part.stl": stl_bytes,
+        },
+    )
+    assert res_c5["id"] == "c5_closure_ok"
+
+    posts_before = len(posted)
+
+    # C2: <robot> / <urdf> root or nested <urdf> rejected with UNSUPPORTED_FORMAT (also non-.xml primary)
+    for bad_xml_name, bad_xml_body in (
+        ("world.xml", '<robot name="r"><link name="base"/></robot>'),
+        ("world.xml", '<urdf name="r"/>'),
+        ("world.xml", '<mujoco><worldbody/><urdf/></mujoco>'),
+        ("world.mjcf", '<robot name="r"/>'),
+    ):
+        with pytest.raises(ValueError, match="UNSUPPORTED_FORMAT"):
+            client.upload_scene_pack(
+                "c2_urdf_xml",
+                inline_files={
+                    "scene.json": json.dumps({**base_scene, "id": "c2_urdf_xml", "world_xml": bad_xml_name}),
+                    bad_xml_name: bad_xml_body,
+                },
+            )
+
+    # Also verify MCP surfaces UNSUPPORTED_FORMAT for <robot> in world.xml
+    ctrl = make_ctrl(start=False)
+    async with Client(build_server(ctrl)) as c:
+        mcp_urdf = await c.call_tool(
+            "upload_scene_pack",
+            {
+                "pack_id": "c2_mcp_robot",
+                "inline_files": {
+                    "scene.json": json.dumps({**base_scene, "id": "c2_mcp_robot"}),
+                    "world.xml": '<robot name="r"/>',
+                },
+            },
+        )
+        assert mcp_urdf.is_error is True
+        assert body(mcp_urdf)["code"] == "UNSUPPORTED_FORMAT"
+
+    # C3: Oversized file on disk / inline base64 fails BEFORE reading full file or calling b64decode
+    oversize_file_dir = scaffold_pack(tmp_path / "oversize_dir", kind="scene", pack_id="oversize_dir")
+    big_stl_path = oversize_file_dir / "huge.stl"
+    with big_stl_path.open("wb") as fh:
+        fh.seek(5 * 1024 * 1024)
+        fh.write(b"\x00")
+    orig_read_bytes = Path.read_bytes
+    orig_open = Path.open
+
+    def forbid_read_huge(self_path: Path):
+        if self_path.name == "huge.stl":
+            raise AssertionError("huge.stl must not be read into memory before size check")
+        return orig_read_bytes(self_path)
+
+    def forbid_open_huge(self_path: Path, *args, **kwargs):
+        if self_path.name == "huge.stl":
+            raise AssertionError("huge.stl must not be opened before size check")
+        return orig_open(self_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", forbid_read_huge)
+    monkeypatch.setattr(Path, "open", forbid_open_huge)
+    with pytest.raises(ValueError, match="4 MiB"):
+        client.upload_scene_pack("oversize_dir", pack_dir=oversize_file_dir)
+    monkeypatch.undo()
+
+    import base64 as _b64
+
+    orig_b64decode = _b64.b64decode
+
+    def forbid_big_b64(*_a, **_kw):
+        raise AssertionError("b64decode must not run on oversized base64 string")
+
+    monkeypatch.setattr(_b64, "b64decode", forbid_big_b64)
+    with pytest.raises(ValueError, match="limit"):
+        client.upload_scene_pack(
+            "c3_b64",
+            inline_files={
+                "scene.json": json.dumps({**base_scene, "id": "c3_b64"}),
+                "world.xml": base_xml,
+                "huge.bin": "base64:" + ("A" * (14 * 1024 * 1024)),
+            },
+        )
+    monkeypatch.undo()
+
+    # C4: Inline <mesh vertex="..."> counts toward 16-mesh limit and 150_000 vertex budget
+    inline_17 = "".join('<mesh name="m{i}" vertex="0 0 0 1 0 0 0 1 0"/>'.format(i=i) for i in range(17))
+    with pytest.raises(ValueError, match="16 mesh"):
+        client.upload_scene_pack(
+            "c4_mesh_count",
+            inline_files={
+                "scene.json": json.dumps({**base_scene, "id": "c4_mesh_count"}),
+                "world.xml": f"<mujoco><asset>{inline_17}</asset><worldbody/></mujoco>",
+            },
+        )
+
+    # 50_001 triangles * 3 = 150_003 vertices > 150_000 (file size ~2.5 MB < 4 MiB per mesh)
+    n_tris = (SCENE_TOOL_MAX_TOTAL_VERTICES // 3) + 1
+    big_vertex_stl = b"verts".ljust(80, b"\x00") + struct.pack("<I", n_tris) + (b"\x00" * (n_tris * 50))
+    with pytest.raises(ValueError, match="vertex limit"):
+        client.upload_scene_pack(
+            "c4_verts",
+            inline_files={
+                "scene.json": json.dumps({**base_scene, "id": "c4_verts"}),
+                "world.xml": base_xml,
+                "dense.stl": big_vertex_stl,
+            },
+        )
+
+    # C5: Missing referenced mesh/texture/hfield/skin/model and unsafe compiler dir rejected
+    for bad_xml in (
+        '<mujoco><compiler meshdir="../outside"/><worldbody/></mujoco>',
+        '<mujoco><asset><mesh name="m" file="missing.stl"/></asset><worldbody/></mujoco>',
+        '<mujoco><asset><texture name="t" type="2d" file="missing.png"/></asset><worldbody/></mujoco>',
+        '<mujoco><asset><hfield name="h" file="missing.png"/></asset><worldbody/></mujoco>',
+        '<mujoco><asset><skin name="s" file="missing.skn"/></asset><worldbody/></mujoco>',
+        '<mujoco><asset><model name="m" file="missing.xml"/></asset><worldbody/></mujoco>',
+    ):
+        with pytest.raises(ValueError):
+            client.upload_scene_pack(
+                "c5_bad",
+                inline_files={
+                    "scene.json": json.dumps({**base_scene, "id": "c5_bad"}),
+                    "world.xml": bad_xml,
+                },
+            )
+
+    # C7: Out-of-order ASCII STL and out-of-bounds OBJ face index rejected
+    bad_ascii_stl = (
+        "solid s\n"
+        "  outer loop\n"
+        "  facet normal 0 0 1\n"
+        "    vertex 0 0 0\n"
+        "    vertex 1 0 0\n"
+        "    vertex 0 1 0\n"
+        "  endloop\n"
+        "  endfacet\n"
+        "endsolid s\n"
+    )
+    with pytest.raises(ValueError, match="ASCII STL"):
+        client.upload_scene_pack(
+            "c7_stl",
+            inline_files={
+                "scene.json": json.dumps({**base_scene, "id": "c7_stl"}),
+                "world.xml": base_xml,
+                "part.stl": bad_ascii_stl,
+            },
+        )
+    with pytest.raises(ValueError, match="out of bounds"):
+        client.upload_scene_pack(
+            "c7_obj",
+            inline_files={
+                "scene.json": json.dumps({**base_scene, "id": "c7_obj"}),
+                "world.xml": base_xml,
+                "part.obj": "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n",
+            },
+        )
+
+    # C8: Manifest-selected primary XML with non-.xml suffix exceeding 512 KiB rejected
+    big_mjcf = "<mujoco><worldbody><!-- " + ("x" * (SCENE_TOOL_MAX_XML_BYTES + 100)) + " --></worldbody></mujoco>"
+    with pytest.raises(ValueError, match="512 KiB"):
+        client.upload_scene_pack(
+            "c8_mjcf",
+            inline_files={
+                "scene.json": json.dumps({**base_scene, "id": "c8_mjcf", "world_xml": "world.mjcf"}),
+                "world.mjcf": big_mjcf,
+            },
+        )
+
+    # C9: Pack within 10 MiB before pack_id rewrite that exceeds 10 MiB after pack_id rewrite is rejected
+    manifest_small = json.dumps({"id": "a", "name": "A", "world_xml": "world.xml"})
+    other_size = len(manifest_small.encode("utf-8")) + len(base_xml.encode("utf-8"))
+    filler = b"x" * (SCENE_TOOL_MAX_TOTAL_BYTES - other_size - 5)
+    with pytest.raises(ValueError, match="10 MiB"):
+        client.upload_scene_pack(
+            "b" * 64,
+            inline_files={
+                "scene.json": manifest_small,
+                "world.xml": base_xml,
+                "pad.bin": filler,
+            },
+        )
+
+    assert len(posted) == posts_before
+
+
