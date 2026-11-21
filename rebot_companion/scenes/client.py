@@ -412,12 +412,14 @@ class ArmdSandboxClient:
                     (staged_dir / "release_gate.json").write_bytes(gate_bytes)
                     upload_files["release_gate.json"] = gate_bytes
         else:
+            # the gate check (digest, external ONNX tensor data) runs before onnxruntime loads the model
+            if gate_bytes is not None:
+                _verify_release_gate_bytes(gate_bytes, policy_json_bytes, model_bytes, model_rel_posix)
             _validate_policy_artifact_bytes(
                 root, model_rel_posix, model_bytes, check_onnx_runtime=True, manifest_dict=raw_manifest
             )
             upload_files = dict(raw_files)
             if gate_bytes is not None:
-                _verify_release_gate_bytes(gate_bytes, policy_json_bytes, model_bytes, model_rel_posix)
                 upload_files["release_gate.json"] = gate_bytes
 
         encoded_files = {
