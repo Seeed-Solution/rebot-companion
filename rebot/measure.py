@@ -278,6 +278,7 @@ def multiview_body(
     min_score: float = 0.3,
     motion: Optional[str] = None,
     axes: Optional[str] = None,
+    debug: bool = False,
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
@@ -286,7 +287,8 @@ def multiview_body(
     detection (matching ``label``) at the start pose. A Detection also supplies ``label`` when none is given.
     ``motion``: ``"orbit"`` (turn about the object) or ``"translate"`` (keep the orientation, shift the camera);
     ``axes``: ``"x"`` (offsets along the image x axis) or ``"xy"`` (on a circle, both image axes). None leaves
-    them, and ``views``, to armd (orbit / x / 3 views; translate defaults to xy / 5 views).
+    them, and ``views``, to armd (orbit / x / 3 views; translate defaults to xy / 5 views). ``debug`` makes armd
+    write the views and points to its debug directory (newer armd).
     """
     body: dict = {}
     if target is not None:
@@ -332,6 +334,8 @@ def multiview_body(
             raise ValueError(f"{name} must be within {lo}..{hi}, got {val!r}")
         body[name] = f
     body["return_to_start"] = bool(return_to_start)
+    if debug:
+        body["debug"] = True
     return body
 
 

@@ -786,7 +786,7 @@ class FakeArmd:
     def multiview_body_ok(body: dict) -> bool:
         """Contract §2 body: known keys and ranges."""
         known = {"label", "min_score", "target", "motion", "axes", "views"}
-        known |= {"baseline_m", "speed_scale", "return_to_start"}
+        known |= {"baseline_m", "speed_scale", "return_to_start", "debug"}
         if set(body) - known:
             return False
         if body.get("motion", "orbit") not in ("orbit", "translate") or body.get("axes", "x") not in ("x", "xy"):
