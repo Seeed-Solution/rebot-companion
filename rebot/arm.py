@@ -93,6 +93,10 @@ _HINTS = {
     "UNSUPPORTED_BACKEND": "requires a policy backend that this armd build does not support",
     "INVALID_POLICY": "failed validation because the policy package or configuration is invalid",
     "POLICY_LOAD_FAILED": "failed to load the policy artifact on armd",
+    "POLICY_TOO_SLOW": (
+        "was refused because inference is slower than the requested fps; "
+        "use a smaller model or a lower fps (the message gives the highest fps the model holds)"
+    ),
 }
 
 SENSITIVITIES = ("low", "medium", "high")

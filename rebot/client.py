@@ -269,6 +269,34 @@ def _opt_int(v: Any) -> int | None:
         return None
 
 
+def _opt_num_map(raw: Any, float_keys: tuple, int_keys: tuple = ()) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict = {k: _opt_float(raw.get(k)) for k in float_keys}
+    out.update({k: _opt_int(raw.get(k)) for k in int_keys})
+    return out
+
+
+def parse_policy_stats(raw: Any) -> dict | None:
+    """armd's ``policy_stats`` of a ``policy`` action: ``{steps, overruns, skipped, infer_us: {p50, p99, max},
+    period_us}`` with numbers checked (a missing or malformed value is None); None when absent (older armd).
+    ``overruns`` counts ticks whose inference took longer than ``period_us``."""
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "steps": _opt_int(raw.get("steps")),
+        "overruns": _opt_int(raw.get("overruns")),
+        "skipped": _opt_int(raw.get("skipped")),
+        "infer_us": _opt_num_map(raw.get("infer_us"), ("p50", "p99", "max")),
+        "period_us": _opt_float(raw.get("period_us")),
+    }
+
+
+def parse_warmup_infer_us(raw: Any) -> dict | None:
+    """``warmup_infer_us`` of a policy start ACK: ``{p50, max, n}`` (µs, n = warm-up inferences) or None."""
+    return _opt_num_map(raw, ("p50", "max"), ("n",))
+
+
 def _req_int(v: Any, name: str = "value") -> int:
     if v is None or _is_bool(v):
         raise ValueError(f"{name} must be an integer, got {v!r}")
@@ -295,7 +323,8 @@ class ActionStatus:
     Sequence runs (kind ``sequence``, capability ``teach``) also report ``step_index``, ``step_type``,
     ``repeat_index`` and ``repeats``; ``phase`` names the step's phase; ``sequence_id`` the sequence (``id``
     stays the numeric action id), ``failed_step`` the step index a failed run ended at and ``episodes`` the
-    ids of the episodes the run recorded so far.
+    ids of the episodes the run recorded so far. Policy runs (kind ``policy``) report ``policy_stats``
+    (:func:`parse_policy_stats`; None from an armd without policy telemetry).
     """
 
     id: int
@@ -325,6 +354,7 @@ class ActionStatus:
     sequence_id: str | None = None
     failed_step: int | None = None
     episodes: tuple[str, ...] = ()
+    policy_stats: dict | None = None  # policy only, see parse_policy_stats
 
     @classmethod
     def from_dict(cls, d: dict) -> ActionStatus:
@@ -358,6 +388,7 @@ class ActionStatus:
             sequence_id=None if d.get("sequence_id") is None else str(d.get("sequence_id")),
             failed_step=_opt_int(d.get("failed_step")),
             episodes=tuple(str(x) for x in d.get("episodes") or () if isinstance(x, str)),
+            policy_stats=parse_policy_stats(d.get("policy_stats")),
         )
 
     @property
@@ -415,7 +446,11 @@ class ActionResult:
 
 @dataclass
 class PolicyHandle:
-    """Handle for an on-board policy run started via :meth:`ArmSession.start_policy`."""
+    """Handle for an on-board policy run started via :meth:`ArmSession.start_policy`.
+
+    ``warmup_infer_us`` is the start ACK's warm-up inference timing ``{p50, max, n}`` (µs) and ``too_slow``
+    (shadow mode) says armd measured inference slower than the requested fps; both are None from an armd
+    without policy telemetry. A live start that is too slow is refused with ``POLICY_TOO_SLOW``."""
 
     action_id: int
     policy_id: str
@@ -424,6 +459,8 @@ class PolicyHandle:
     mode: str
     max_seconds: Optional[float] = None
     fps: Optional[float] = None
+    warmup_infer_us: Optional[dict] = None
+    too_slow: Optional[bool] = None
     _session: Optional[ArmSession] = field(default=None, repr=False, compare=False)
     _arm: Any = field(default=None, repr=False, compare=False)
     _ack: dict = field(default_factory=dict, repr=False, compare=False)
@@ -2935,6 +2972,8 @@ class ArmSession:
                     mode=str(ack.get("mode") or mode),
                     max_seconds=ack_max_seconds,
                     fps=ack_fps,
+                    warmup_infer_us=parse_warmup_infer_us(ack.get("warmup_infer_us")),
+                    too_slow=ack["too_slow"] if isinstance(ack.get("too_slow"), bool) else None,
                     _session=self,
                     _ack=dict(ack),
                     _started_at=t0,

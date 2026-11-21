@@ -218,6 +218,7 @@ enforces it.
 | `DATASET_NOT_FOUND` | `record()` / `run_sequence(record=...)` into a dataset that does not exist | `arm.create_dataset(name)` when the user asks, or record into `default` |
 | `RECORDER_NOT_OWNER` | this client did not start the recording | stop it from the client that started it |
 | `IMPORT_INVALID` | armd refused an imported episode (`raw["reason"]`: joint names/order, units, limits, length, joint zero) | fix the dataset (`rebot-dataset push --units`, joint names) |
+| `POLICY_TOO_SLOW` | armd refused a live policy start: inference is slower than the requested fps | use a smaller model or a lower fps; the message gives the highest fps the model holds |
 
 ## MCP tools for interactive work
 
@@ -262,6 +263,11 @@ do not add them to `pyproject.toml`.
   `onnxruntime-web`. On SO-ARM101, `rebot-onnx-policy/v1` packages require `"unit_mode"` in
   `policy.json` (while browser WASM defaults missing `unit_mode` to `"rad"`), or explicit
   `--action-units`/`--state-units` with `--override-unit-mode`.
+- On-board policy telemetry (newer armd): the start ACK gives `PolicyHandle.warmup_infer_us` `{p50, max, n}` (µs) and,
+  in shadow mode, `too_slow`; the policy action gives `policy_stats` `{steps, overruns, skipped, infer_us: {p50, p99,
+  max}, period_us}` (`ActionStatus.policy_stats`, MCP `policy_runtime_status` / `run_onboard_policy`). `overruns` counts
+  ticks whose inference took longer than `period_us`; when they grow, lower the fps or use a smaller model. All are None
+  on an older armd.
 
 ## Teach workflow: poses -> sequences -> run / record -> export
 

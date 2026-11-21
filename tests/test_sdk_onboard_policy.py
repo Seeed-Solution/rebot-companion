@@ -103,6 +103,8 @@ class FakePolicyServer:
             None,
             "MAX_SECONDS",
         )  # (state, code, message, policy_stop_reason)
+        self.ack_extra: dict[str, Any] = {}  # merged into the policy start ACK
+        self.action_extra: dict[str, Any] = {}  # merged into the policy action record (running and terminal)
 
     def rest(self, req: Request) -> Response:
         path = req.url.path
@@ -183,6 +185,7 @@ class FakePolicyServer:
                     "message": message,
                     "started_at": self.action["started_at"],
                     "finished_at": time.monotonic(),
+                    **self.action_extra,
                 }
                 self.policy_state = {
                     "active": False,
@@ -310,6 +313,7 @@ class FakePolicyServer:
                         "kind": "policy",
                         "state": "running",
                         "started_at": time.monotonic(),
+                        **self.action_extra,
                     }
                     self.policy_state = {
                         "active": True,
@@ -328,6 +332,7 @@ class FakePolicyServer:
                         "mode": mode,
                         "max_seconds": body.get("max_seconds"),
                         "fps": body.get("fps") or 30.0,
+                        **self.ack_extra,
                     }
                 ws.send(json.dumps(ack))
                 self.push_obs()
@@ -564,6 +569,72 @@ def test_startup_reject_preserves_code_and_attaches_hints(policy_server):
             assert exc.value.code == code
             assert raw_msg in exc.value.message
             assert hint_substr in exc.value.message
+    policy_server.start_reject = None
+
+
+STATS = {
+    "steps": 300,
+    "overruns": 4,
+    "skipped": 1,
+    "infer_us": {"p50": 900, "p99": 2100.5, "max": 3400},
+    "period_us": 33333,
+}
+
+
+def test_policy_telemetry_on_handle_and_action(policy_server):
+    policy_server.ack_extra = {"warmup_infer_us": {"p50": 850, "max": 1900, "n": 5}, "too_slow": False}
+    policy_server.action_extra = {"policy_stats": STATS}
+    with Arm(policy_server.url, transport=policy_server.transport, enable=False, park_on_exit=False) as arm:
+        handle = arm.start_policy("pol_stats", mode="shadow", max_seconds=1.0)
+        assert handle.warmup_infer_us == {"p50": 850.0, "max": 1900.0, "n": 5}
+        assert handle.too_slow is False
+        res = handle.wait(timeout_s=3.0)
+    assert res.action.policy_stats == {
+        "steps": 300,
+        "overruns": 4,
+        "skipped": 1,
+        "infer_us": {"p50": 900.0, "p99": 2100.5, "max": 3400.0},
+        "period_us": 33333.0,
+    }
+    assert res.action.to_dict()["policy_stats"]["overruns"] == 4
+
+
+def test_policy_telemetry_absent_on_older_armd(policy_server):
+    with Arm(policy_server.url, transport=policy_server.transport, enable=False, park_on_exit=False) as arm:
+        handle = arm.start_policy("pol_old", mode="shadow", max_seconds=1.0)
+        assert handle.warmup_infer_us is None and handle.too_slow is None
+        res = handle.wait(timeout_s=3.0)
+    assert res.action.policy_stats is None
+
+
+def test_shadow_too_slow_and_malformed_stats():
+    from rebot.client import ActionStatus, parse_warmup_infer_us
+
+    st = ActionStatus.from_dict(
+        {"id": 3, "kind": "policy", "state": "running", "policy_stats": {"steps": "x", "infer_us": [1], "skipped": 2}}
+    )
+    assert st.policy_stats == {"steps": None, "overruns": None, "skipped": 2, "infer_us": None, "period_us": None}
+    assert ActionStatus.from_dict({"id": 3, "kind": "policy", "state": "done", "policy_stats": 5}).policy_stats is None
+    assert parse_warmup_infer_us({"p50": float("nan"), "max": True, "n": 3}) == {"p50": None, "max": None, "n": 3}
+
+
+def test_shadow_start_reports_too_slow(policy_server):
+    policy_server.ack_extra = {"warmup_infer_us": {"p50": 52000, "max": 61000, "n": 5}, "too_slow": True}
+    with Arm(policy_server.url, transport=policy_server.transport, enable=False, park_on_exit=False) as arm:
+        handle = arm.start_policy("pol_slow", mode="shadow", fps=30.0, max_seconds=1.0)
+        assert handle.too_slow is True
+        assert handle.warmup_infer_us["p50"] == 52000.0
+        handle.wait(timeout_s=3.0)
+
+
+def test_live_start_policy_too_slow_is_rejected(policy_server):
+    policy_server.start_reject = ("POLICY_TOO_SLOW", "inference p99 52 ms > period 33 ms; highest fps 18")
+    with Arm(policy_server.url, transport=policy_server.transport, enable=False, park_on_exit=False) as arm:
+        with pytest.raises(ArmCommandRejected) as exc:
+            arm.start_policy("pol_slow", mode="live", fps=30.0, i_am_at_the_arm=True)
+    assert exc.value.code == "POLICY_TOO_SLOW"
+    assert "highest fps 18" in exc.value.message
+    assert "smaller model or a lower fps" in exc.value.message
     policy_server.start_reject = None
 
 

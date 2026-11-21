@@ -1210,3 +1210,45 @@ async def test_mcp_run_onboard_policy_does_not_mix_newer_policy_telemetry(
     finally:
         combined_armd.on_start = None
         ctrl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_policy_tools_report_policy_stats_and_warmup(
+    combined_armd: CombinedPolicyArmd, camera_url: str
+) -> None:
+    stats = {
+        "steps": 30,
+        "overruns": 2,
+        "skipped": 0,
+        "infer_us": {"p50": 800, "p99": 1500, "max": 2000},
+        "period_us": 33333,
+    }
+    combined_armd.ack_extra = {"warmup_infer_us": {"p50": 700, "max": 1200, "n": 5}, "too_slow": False}
+    combined_armd.action_extra = {"policy_stats": stats}
+    combined_armd.auto_complete_after_s = 0.06
+    ctrl = Controller(
+        combined_armd.client,
+        VideoGrabber(camera_url, backend="auto"),
+        DetectionClient(combined_armd.url, transport=detector_transport()),
+        auto_lease=True,
+    )
+    ctrl.start()
+    try:
+        async with Client(build_server(ctrl)) as c:
+            res = await c.call_tool(
+                "run_onboard_policy", {"policy_id": "pol_t", "mode": "shadow", "max_seconds": 1.0}
+            )
+            assert not res.is_error, res.content
+            d = _body(res)
+            assert d["policy_stats"]["overruns"] == 2 and d["policy_stats"]["infer_us"]["p99"] == 1500.0
+            assert d["warmup_infer_us"] == {"p50": 700.0, "max": 1200.0, "n": 5}
+            assert d["too_slow"] is False
+
+            st = await c.call_tool("policy_runtime_status", {})
+            assert not st.is_error, st.content
+            pol = _body(st)["policy"]
+            assert pol["action_id"] == d["action_id"]
+            assert pol["policy_stats"]["steps"] == 30
+            assert pol["warmup_infer_us"]["n"] == 5 and pol["too_slow"] is False
+    finally:
+        ctrl.shutdown()

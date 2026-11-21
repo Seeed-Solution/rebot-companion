@@ -162,6 +162,8 @@ HINTS = {
         "configuration changed concurrently on armd; re-read the current configuration and retry"
     ),
     "PERSIST_FAILED": "armd failed to persist configuration to disk; check device storage",
+    "POLICY_TOO_SLOW": "inference is slower than the requested fps; use a smaller model or a lower fps "
+    "(the message gives the highest fps the model holds); a shadow run reports too_slow and policy_stats",
     "SAFETY_PROFILE_INCOMPLETE": (
         "safety profile on armd is incomplete; check robot safety configuration before retrying"
     ),
@@ -461,6 +463,7 @@ class Controller:
         self._last_schema_attempt: float | None = None
         self._cached_fallback_schema: ObservationSchema | None = None
         self._last_device_key: tuple[str | None, str | None, Any] | None = None
+        self._last_policy_handle: Any = None  # PolicyHandle of the last run_onboard_policy (warm-up telemetry)
 
     @property
     def safety_mode(self) -> str:
@@ -1479,6 +1482,15 @@ class Controller:
             "vision_frame_id": raw_pol.get("vision_frame_id"),
             "stop_reason": raw_pol.get("stop_reason"),
         }
+        act = obs.action
+        if act is not None and act.kind == "policy" and policy["action_id"] in (None, act.id):
+            policy["policy_stats"] = act.policy_stats
+        else:
+            policy["policy_stats"] = None
+        handle = self._last_policy_handle
+        same_run = handle is not None and policy["action_id"] == handle.action_id
+        policy["warmup_infer_us"] = handle.warmup_infer_us if same_run else None
+        policy["too_slow"] = handle.too_slow if same_run else None
         return {
             "supported": supported,
             "capabilities": caps,
@@ -1550,6 +1562,7 @@ class Controller:
         if cancel_event is not None and cancel_event.is_set():
             raise ToolFail("CANCELLED", "policy run cancelled before start")
         handle = s.start_policy(policy_id, mode=mode, max_seconds=max_s, fps=fps_val)
+        self._last_policy_handle = handle
         if cancel_event is not None and cancel_event.is_set():
             try:
                 s.stop_policy(handle)
@@ -1580,6 +1593,9 @@ class Controller:
                 artifact_digest=(pol.get("artifact_digest") if pol is not None else None) or handle.artifact_digest,
                 stop_reason=stop_reason,
                 steps=pol.get("steps") if pol is not None else None,
+                policy_stats=act.policy_stats if act is not None else None,
+                warmup_infer_us=handle.warmup_infer_us,
+                too_slow=handle.too_slow,
                 completed_by_time_limit=False,
                 **exc.violation_details(),
             ) from exc
@@ -1603,6 +1619,9 @@ class Controller:
             "backend": (pol.get("backend") if pol is not None else None) or handle.backend,
             "stop_reason": stop_reason,
             "steps": pol.get("steps") if pol is not None else None,
+            "policy_stats": act.policy_stats if act is not None else None,
+            "warmup_infer_us": handle.warmup_infer_us,
+            "too_slow": handle.too_slow,
             "duration_s": _r(res.duration_s, 3),
             "completed_by_time_limit": completed_by_time_limit,
             "note": note,
