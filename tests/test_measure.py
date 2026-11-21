@@ -134,7 +134,6 @@ def test_measure_multiview_sends_the_contract_body_and_parses_the_result(armd):
     assert body == {
         "label": "banana",
         "min_score": 0.3,
-        "views": 3,
         "baseline_m": 0.08,
         "speed_scale": 0.3,
         "return_to_start": True,
@@ -267,8 +266,25 @@ def test_measure_multiview_needs_the_operator_session(op_armd):
 def test_multiview_body_defaults():
     assert multiview_body() == {
         "min_score": 0.3,
-        "views": 3,
         "baseline_m": 0.08,
         "speed_scale": 0.3,
         "return_to_start": True,
     }
+
+
+def test_multiview_body_motion_axes():
+    b = multiview_body(motion="translate", axes="xy", views=5)
+    assert (b["motion"], b["axes"], b["views"]) == ("translate", "xy", 5)
+    assert "motion" not in multiview_body() and "axes" not in multiview_body()
+    for bad in ({"motion": "spin"}, {"axes": "z"}):
+        with pytest.raises(ValueError):
+            multiview_body(**bad)
+
+
+def test_measure_multiview_sends_motion_and_axes(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.measure_multiview("banana", motion="translate", axes="xy", views=5)
+        _, body = armd.action_bodies[-1]
+    assert (body["motion"], body["axes"], body["views"]) == ("translate", "xy", 5)
