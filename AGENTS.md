@@ -306,8 +306,13 @@ non-realtime training (`SimEnv`), built-in `pcb_suction`, custom packs, and brow
   `rebot-scene activate --mode wasm|sim|none [--scene pcb_suction --tool suction --policy <id>]`,
   `rebot-scene status`. Browser sandbox runs on `?sim=wasm` (or active `mode="wasm"`) via
   `mujoco_wasm.js` + `onnxruntime-web` without Cockpit UI upload forms.
-- On armd with an operator PIN, `upload` / `activate` / `status` take `--operator-pin` / `--operator-token`
-  (default `$REBOT_OPERATOR_PIN` / `$REBOT_OPERATOR_TOKEN`) and `--allow-insecure-auth` (see "Operator PIN").
+- Delete an uploaded policy: `rebot-scene delete <id> --kind policy` (`ArmdSandboxClient.delete_policy(id)`,
+  `DELETE /api/v1/sandbox/policies/{id}`, operator-only). A configuration change: do it only when the user asks
+  and name the policy id. armd refuses a policy that is loaded or running with HTTP 409 `POLICY_IN_USE`; rebot-mcp
+  has no delete tool.
+- On armd with an operator PIN, `upload` / `activate` / `status` / `delete` take `--operator-pin` /
+  `--operator-token` (default `$REBOT_OPERATOR_PIN` / `$REBOT_OPERATOR_TOKEN`) and `--allow-insecure-auth`
+  (see "Operator PIN").
 
 ## Checks before finishing
 

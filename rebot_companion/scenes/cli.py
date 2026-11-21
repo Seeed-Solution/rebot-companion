@@ -265,6 +265,13 @@ def _cmd_upload(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_delete(args: argparse.Namespace) -> int:
+    client = _sandbox_client(args)
+    res = client.delete_policy(args.id)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_activate(args: argparse.Namespace) -> int:
     client = _sandbox_client(args)
     res = client.activate(
@@ -459,6 +466,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
     _add_operator_args(p_up)
     p_up.set_defaults(func=_cmd_upload)
+
+    p_del = sub.add_parser("delete", help="Delete an uploaded policy from armd (refused while it is in use)")
+    p_del.add_argument("id", help="Uploaded policy ID")
+    p_del.add_argument("--kind", choices=("policy",), required=True, help="Pack kind (only policy)")
+    p_del.add_argument("--armd-url", default=None, help="armd HTTP URL (default http://127.0.0.1:8080)")
+    _add_operator_args(p_del)
+    p_del.set_defaults(func=_cmd_delete)
 
     p_rmlp = sub.add_parser("export-rmlp", help="Convert an ONNX MLP policy directory to RMLP\\x01 binary format")
     p_rmlp.add_argument("policy_dir", help="Path to local policy directory containing policy.json")

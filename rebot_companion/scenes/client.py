@@ -15,9 +15,10 @@ from .spec import resolve_builtin_path
 class SimClientError(RuntimeError):
     """Raised when rebot-sim HTTP control returns an error or cannot be reached."""
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(self, message: str, status_code: int | None = None, code: str | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.code = code  # armd's error code (e.g. POLICY_IN_USE) when the reply carried one
 
 
 def _default_base_url() -> str:
@@ -279,11 +280,16 @@ class ArmdSandboxClient:
             raise SimClientError(f"Cannot reach armd at {url}: {exc}") from exc
         if not res.ok:
             detail = res.text
+            code = None
             try:
-                msg = json.loads(detail).get("error", detail)
+                reply = json.loads(detail)
+                msg = reply.get("message") or reply.get("error", detail)
+                code = reply.get("code") if isinstance(reply.get("code"), str) else None
             except Exception:
                 msg = detail
-            raise SimClientError(f"{method} {path} returned HTTP {res.status}: {msg}", res.status)
+            if code and code not in str(msg):
+                msg = f"{code}: {msg}"
+            raise SimClientError(f"{method} {path} returned HTTP {res.status}: {msg}", res.status, code)
         try:
             return res.json() or {}
         except ValueError as exc:
@@ -430,6 +436,17 @@ class ArmdSandboxClient:
         }
         payload: dict[str, Any] = {"id": effective_id, "files": encoded_files}
         return self._request("POST", "/api/v1/sandbox/policies", payload)
+
+    def delete_policy(self, policy_id: str) -> dict[str, Any]:
+        """``DELETE /api/v1/sandbox/policies/{id}`` (operator-only): remove an uploaded policy from armd.
+
+        A policy that is loaded or running is refused with HTTP 409, :class:`SimClientError` ``code``
+        ``POLICY_IN_USE``. A configuration change: only when the user asks."""
+        from urllib.parse import quote
+
+        if not isinstance(policy_id, str) or not policy_id.strip():
+            raise ValueError("policy_id must be a non-empty string")
+        return self._request("DELETE", f"/api/v1/sandbox/policies/{quote(policy_id.strip(), safe='')}")
 
     def activate(
         self,
