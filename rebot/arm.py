@@ -40,6 +40,7 @@ from .client import (
     ObservationSchema,
     PolicyHandle,
     _checked_finite_float,
+    check_path_mode,
     check_yaw_mode,
 )
 from .detection import PIPELINES, Detection, DetectionClient, parse_detections
@@ -110,12 +111,34 @@ SENSITIVITIES = ("low", "medium", "high")
 # planned yaw is more than 15 degrees off atan2(y, x)
 _ARMD_YAW_HINT = 'try yaw: "outward"'
 _YAW_HINT = 'is planned with the gripper yaw away from the base direction; try yaw="outward"'
+# armd (capability move_path_joint) ends a straight-line IK_BRANCH_FLIP message with this when the
+# joint-space move to the same goal passes its checks
+_ARMD_PATH_HINT = 'try path: "joint"'
+_PATH_HINT = (
+    'cannot be reached along a straight line; path="joint" reaches it (the gripper does not move in a straight line)'
+)
 
 
 def _hint(code: str, message: Optional[str]) -> Optional[str]:
-    if code in ("IK_UNREACHABLE", "IK_BRANCH_FLIP") and _ARMD_YAW_HINT in (message or ""):
+    yaw = code in ("IK_UNREACHABLE", "IK_BRANCH_FLIP") and _ARMD_YAW_HINT in (message or "")
+    path = code == "IK_BRANCH_FLIP" and _ARMD_PATH_HINT in (message or "")
+    if yaw and path:
+        # the outward yaw keeps the straight line: named first
+        return f'{_YAW_HINT}, or path="joint" (the gripper then does not move in a straight line)'
+    if yaw:
         return _YAW_HINT
+    if path:
+        return _PATH_HINT
     return _HINTS.get(code)
+
+
+def _path_kw(path: Optional[str], speed_scale: Optional[float]) -> dict:
+    kw: dict = {}
+    if path is not None:
+        kw["path"] = path
+    if speed_scale is not None:
+        kw["speed_scale"] = speed_scale
+    return kw
 
 
 def _call_with_hints(fn: Callable[[], Any], what: str) -> Any:
@@ -485,6 +508,8 @@ class Arm:
         auto_yaw: Optional[bool] = None,
         tag: Optional[str] = None,
         yaw: Optional[str] = None,
+        path: Optional[str] = None,
+        speed_scale: Optional[float] = None,
     ) -> ActionResult:
         """Straight-line move of the gripper to ``xyz`` (metres, arm base frame: x forward, y left, z up).
 
@@ -494,11 +519,18 @@ class Arm:
         ``yaw="outward"``: the gripper points away from the base: armd replaces the yaw of ``rpy``
         (or of the current orientation) with atan2(y, x) of ``xyz``, keeps roll and pitch, and keeps
         the yaw outward along the straight line (capability ``yaw_outward``, else ``UnsupportedError``).
+        ``path="joint"``: armd solves the joint angles for the target and moves all joints together, as
+        :meth:`move_to_pose` does; the gripper reaches the target but does not travel in a straight line.
+        Use it for large moves between poses that the straight line refuses with ``IK_BRANCH_FLIP``.
+        Speed is ``speed_scale`` 0.1..1.0 (armd default 1.0), not ``speed`` (capability ``move_path_joint``,
+        else ``UnsupportedError``).
         """
         if auto_yaw is not None and not isinstance(auto_yaw, bool):
             raise ValueError(f"auto_yaw must be bool or None, got {type(auto_yaw).__name__}: {auto_yaw!r}")
         check_yaw_mode(yaw)
+        check_path_mode(path, speed_scale, speed)
         yaw_kw = {} if yaw is None else {"yaw": yaw}
+        yaw_kw.update(_path_kw(path, speed_scale))
         schema_obj = getattr(self, "schema", None) or getattr(getattr(self, "session", None), "_schema", None)
         caps = getattr(schema_obj, "capabilities", None) or {}
         has_auto_yaw_cap = bool(isinstance(caps, dict) and caps.get("auto_yaw") is True)
@@ -531,15 +563,20 @@ class Arm:
         timeout: Optional[float] = None,
         tag: Optional[str] = None,
         yaw: Optional[str] = None,
+        path: Optional[str] = None,
+        speed_scale: Optional[float] = None,
     ) -> ActionResult:
         """Move by ``(dx, dy, dz)`` metres in ``frame`` (``base``, ``tool`` or ``camera``); rotations in radians.
 
         ``yaw="outward"``: as in :meth:`move_to` (not with ``dyaw``).
+        ``path="joint"`` / ``speed_scale``: as in :meth:`move_to`.
         """
         check_yaw_mode(yaw)
         if yaw is not None and dyaw:
             raise ValueError('dyaw cannot be combined with yaw="outward"')
+        check_path_mode(path, speed_scale, speed)
         yaw_kw = {} if yaw is None else {"yaw": yaw}
+        yaw_kw.update(_path_kw(path, speed_scale))
         return self._motion(
             lambda: self.session.move_relative(
                 frame,

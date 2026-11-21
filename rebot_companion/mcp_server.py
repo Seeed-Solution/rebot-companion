@@ -144,7 +144,7 @@ HINTS = {
     "IK_UNREACHABLE": 'choose a closer or higher target; if the message says try yaw: "outward", '
     "call move_to with yaw_outward=true",
     "IK_BRANCH_FLIP": 'choose a closer or higher target; if the message says try yaw: "outward", '
-    "call move_to with yaw_outward=true",
+    'call move_to with yaw_outward=true; if it says try path: "joint", call move_to with path="joint"',
     "MOTION_TIMEOUT": "stop was sent",
     "TRACKING_STALL": "arm may be blocked; check with snapshot",
     "EPOCH_MISMATCH": "the arm was e-stopped or faulted meanwhile; check get_state",
@@ -902,6 +902,8 @@ class Controller:
         speed_mps: float | None,
         timeout_s: float | None,
         yaw_outward: bool | None = None,
+        path: str | None = None,
+        speed_scale: float | None = None,
     ) -> dict:
         s = self.actuator()
         rpy = None
@@ -909,10 +911,18 @@ class Controller:
             raise ToolFail("INVALID_ARGUMENT", "give roll/pitch/yaw or quat, not both")
         if yaw_outward and yaw_deg is not None:
             raise ToolFail("INVALID_ARGUMENT", "give yaw_deg or yaw_outward, not both")
+        if path == "joint" and speed_mps is not None:
+            raise ToolFail("INVALID_ARGUMENT", 'path="joint" takes speed_scale (0.1..1.0), not speed_mps')
+        if speed_scale is not None and path != "joint":
+            raise ToolFail("INVALID_ARGUMENT", 'speed_scale applies to path="joint" only')
         sch = self.schema()
         if yaw_outward and (sch.capabilities or {}).get("yaw_outward") is not True:
             raise ToolFail(
                 "UNSUPPORTED", "armd does not advertise the yaw_outward capability; update rebot-armd on the device"
+            )
+        if path == "joint" and (sch.capabilities or {}).get("move_path_joint") is not True:
+            raise ToolFail(
+                "UNSUPPORTED", "armd does not advertise the move_path_joint capability; update rebot-armd on the device"
             )
         orient_dof = (
             sch.orientation_dof
@@ -1016,6 +1026,10 @@ class Controller:
             move_kwargs["auto_yaw"] = auto_yaw
         if yaw_outward:
             move_kwargs["yaw"] = "outward"
+        if path is not None:
+            move_kwargs["path"] = path
+        if speed_scale is not None:
+            move_kwargs["speed_scale"] = speed_scale
         res = s.move_pose([x, y, z], rpy=rpy, quat=quat, linear_speed=speed_mps, timeout=timeout_s, **move_kwargs)
         return self._action_dict(res)
 
@@ -2337,7 +2351,11 @@ def build_server(
             "yaw_outward=true sets the yaw to atan2(y, x) of the target (gripper pointing away from the base; "
             "roll/pitch kept, the yaw stays outward along the line); use it instead of yaw_deg when an "
             "off-axis target fails with IK_BRANCH_FLIP or IK_UNREACHABLE and the message says "
-            "'try yaw: \"outward\"'. Blocks until done."
+            "'try yaw: \"outward\"'. "
+            'path="joint" moves all joints together to the IK solution of the target '
+            "(as move_to_pose; the gripper does not travel in a straight line, armd still checks the swept "
+            "workspace and keep-out boxes) with speed_scale 0.1..1.0 instead of speed_mps; use it when the "
+            "message says 'try path: \"joint\"'. Blocks until done."
         )
         async def move_to(
             x: float,
@@ -2350,9 +2368,23 @@ def build_server(
             speed_mps: Speed = None,
             timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
             yaw_outward: bool | None = None,
+            path: Literal["linear", "joint"] | None = None,
+            speed_scale: Annotated[float | None, Field(ge=0.1, le=1.0)] = None,
         ) -> dict:
             return await motion(
-                ctrl.move_to, x, y, z, roll_deg, pitch_deg, yaw_deg, quat, speed_mps, timeout_s, yaw_outward
+                ctrl.move_to,
+                x,
+                y,
+                z,
+                roll_deg,
+                pitch_deg,
+                yaw_deg,
+                quat,
+                speed_mps,
+                timeout_s,
+                yaw_outward,
+                path,
+                speed_scale,
             )
 
         @tool(

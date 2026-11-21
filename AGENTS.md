@@ -60,8 +60,8 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `Arm(host, port, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True, operator_token=None, allow_insecure_operator_auth=None, operator_pin=None)` | one `Arm` per program; `operator_token` defaults to `$REBOT_OPERATOR_TOKEN`, `operator_pin` to `$REBOT_OPERATOR_PIN` |
 | `unlock(pin=None)` (= `unlock_operator`), `lock()` (= `lock_operator`), `auth_status()` | operator session on armd (see "Operator PIN"); `auth_status()` gives `auth_enforced`, `role`, `expires_in_s` |
 | `home()`, `park()` | `park` ends with torque off; the next motion turns it on |
-| `move_to(xyz, rpy=None, speed=None, auto_yaw=None, yaw=None)` | straight line; `speed` m/s (default 0.05); `auto_yaw=True` solves yaw on 5-DOF arms; `yaw="outward"` replaces the yaw of `rpy` (or of the current orientation) with atan2(y, x) of `xyz`, keeps roll and pitch, and keeps the yaw outward along the line (capability `yaw_outward`, else `UnsupportedError`) |
-| `move_relative(dx, dy, dz, frame="base"\|"tool"\|"camera", yaw=None)` | relative move; `yaw="outward"` as in `move_to`, not with `dyaw` |
+| `move_to(xyz, rpy=None, speed=None, auto_yaw=None, yaw=None, path=None, speed_scale=None)` | straight line; `speed` m/s (default 0.05); `auto_yaw=True` solves yaw on 5-DOF arms; `yaw="outward"` replaces the yaw of `rpy` (or of the current orientation) with atan2(y, x) of `xyz`, keeps roll and pitch, and keeps the yaw outward along the line (capability `yaw_outward`, else `UnsupportedError`); `path="joint"`: armd solves the joints for the target and moves them together like `move_to_pose` (the gripper does not travel in a straight line; swept workspace and keep-out boxes are still checked), speed is `speed_scale` 0.1..1.0 (default 1.0), not `speed` (capability `move_path_joint`, else `UnsupportedError`) |
+| `move_relative(dx, dy, dz, frame="base"\|"tool"\|"camera", yaw=None, path=None, speed_scale=None)` | relative move; `yaw="outward"` as in `move_to`, not with `dyaw`; `path="joint"` as in `move_to` |
 | `move_joints(positions)` | 7 values in radians |
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale)` | capability `poses` |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | exactly one of `pose` / `position`; capability `place` |
@@ -119,6 +119,11 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
   (0.18, 0.10, 0.30) ends at J1 68° instead of 29°). Pass `yaw="outward"` to `move_to` for targets the
   gripper should reach pointing away from the base. armd adds `try yaw: "outward"` to `IK_BRANCH_FLIP`
   and `IK_UNREACHABLE` messages when the yaw is more than 15° off atan2(y, x).
+- **Large moves between poses.** A straight line between two reachable poses can still be refused with
+  `IK_BRANCH_FLIP`, also with `yaw="outward"` (real B601-DM, 2026-11-21: 5 of 96 poses of a camera sweep).
+  armd adds `try path: "joint"` when a joint-space move reaches the target. `path="joint"` moves the
+  joints together: the gripper path between the poses is a curve, so use it only when nothing is in the
+  way and at `speed_scale` <= 0.5 for the first runs.
 - **Speed.** Use `speed_scale` <= 0.5 for the first real runs of any new script or pose, 0.3 when
   the arm moves near people, bins or the table. Raise it only after a successful run.
 - **SO-ARM101 follower.** Serial `/dev/ttySC0` (`--follower so-arm101` in armd), 6 DOF (5 arm + 1 gripper).
@@ -192,7 +197,8 @@ enforces it.
 |---|---|---|
 | `NOT_HOLDING` | grasp closed on nothing | open the gripper, scan again, continue; count it |
 | `TARGET_LOST` | the object disappeared during the grasp | same as `NOT_HOLDING` |
-| `IK_UNREACHABLE`, `IK_BRANCH_FLIP` | target out of reach | move the object or the pose closer; do not loop on the same target. When the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`) |
+| `IK_UNREACHABLE` | target out of reach | move the object or the pose closer; do not loop on the same target. When the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`) |
+| `IK_BRANCH_FLIP` | the straight line to the target needs a joint jump | use `yaw="outward"` or `path="joint"`: when the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`); when it says `try path: "joint"`, retry once with `move_to(..., path="joint", speed_scale=0.3)` (MCP: `path="joint"`); the gripper then does not move in a straight line, so keep the space between start and target clear. Otherwise move the target closer; do not loop on the same target |
 | `WORKSPACE_VIOLATION` | target outside the workspace or inside a keep-out box | change the target or the box |
 | `TASK_UNSUPPORTED` | the loaded vision model or depth cannot serve this grasp task | load the model the task requires or use another task; do not retry the same task |
 | `POSE_NOT_FOUND` | pose name not saved | `list_poses`; teach the pose |

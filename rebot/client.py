@@ -1476,6 +1476,36 @@ def check_yaw_mode(yaw: Optional[str]) -> None:
         raise ValueError(f'yaw must be "outward" or None, got {type(yaw).__name__}: {yaw!r}')
 
 
+PATH_MODES = ("linear", "joint")
+
+
+def check_path_mode(
+    path: Optional[str],
+    speed_scale: Optional[float] = None,
+    linear_speed: Optional[float] = None,
+    angular_speed: Optional[float] = None,
+) -> Optional[float]:
+    """``path`` of a Cartesian move: None, ``"linear"`` or ``"joint"``; returns ``speed_scale`` as float.
+
+    ``speed_scale`` (0.1..1.0) belongs to ``path="joint"``, the m/s and rad/s speeds to the straight line;
+    any other combination is a ValueError.
+    """
+    if path is not None and (not isinstance(path, str) or path not in PATH_MODES):
+        raise ValueError(f'path must be "linear", "joint" or None, got {type(path).__name__}: {path!r}')
+    if path == "joint":
+        if linear_speed is not None or angular_speed is not None:
+            raise ValueError('path="joint" takes speed_scale (0.1..1.0), not a speed in m/s or rad/s')
+        if speed_scale is None:
+            return None
+        scale = _checked_finite_float(speed_scale, "speed_scale")
+        if not 0.1 <= scale <= 1.0:
+            raise ValueError("speed_scale must be within 0.1..1.0")
+        return scale
+    if speed_scale is not None:
+        raise ValueError('speed_scale applies to path="joint" only')
+    return None
+
+
 def _vec(v: Sequence[float] | None, n: int, name: str) -> list[float]:
     if v is None:
         raise ValueError(f"{name} cannot be None; needs {n} values")
@@ -1487,6 +1517,13 @@ def _vec(v: Sequence[float] | None, n: int, name: str) -> list[float]:
     if len(out) != n:
         raise ValueError(f"{name} needs {n} values, got {len(out)}")
     return out
+
+
+def _put_path(body: dict, path: Optional[str], speed_scale: Optional[float]) -> None:
+    if path is not None:
+        body["path"] = path
+    if speed_scale is not None:
+        body["speed_scale"] = speed_scale
 
 
 def _put_speed(body: dict, linear: float | None, angular: float | None) -> None:
@@ -2360,6 +2397,8 @@ class ArmSession:
         timeout: float | None = None,
         auto_yaw: Optional[bool] = None,
         yaw: Optional[str] = None,
+        path: Optional[str] = None,
+        speed_scale: Optional[float] = None,
     ) -> ActionResult:
         """Straight-line Cartesian move of ``end_link`` to ``position`` (m, base frame).
 
@@ -2369,12 +2408,18 @@ class ArmSession:
         ``auto_yaw``: when True on 5-DOF arms (orient_dof=2), armd solves yaw from position.
         ``yaw="outward"``: armd replaces the yaw of the orientation with atan2(y, x) of ``position``
         (roll and pitch kept) and keeps the yaw outward along the path (capability ``yaw_outward``).
+        ``path="joint"``: armd solves the IK of the goal and moves in joint space like a named pose; the
+        TCP path is not a straight line; ``speed_scale`` 0.1..1.0 (armd default 1.0) instead of m/s
+        (capability ``move_path_joint``).
         """
         if auto_yaw is not None and not isinstance(auto_yaw, bool):
             raise ValueError(f"auto_yaw must be bool or None, got {type(auto_yaw).__name__}: {auto_yaw!r}")
         check_yaw_mode(yaw)
+        speed_scale = check_path_mode(path, speed_scale, linear_speed, angular_speed)
         if yaw is not None:
             self._require_yaw_outward()
+        if path == "joint":
+            self._require_move_path_joint()
         if auto_yaw is False:
             auto_yaw = None
         if auto_yaw is not None and getattr(self, "_schema", None) is None:
@@ -2404,6 +2449,7 @@ class ArmSession:
             body["auto_yaw"] = bool(auto_yaw)
         if yaw is not None:
             body["yaw"] = yaw
+        _put_path(body, path, speed_scale)
         return self._action("/api/v1/action/move_to", body, timeout, legacy_wait=None)
 
     def _require_yaw_outward(self) -> None:
@@ -2420,6 +2466,20 @@ class ArmSession:
                 code="UNSUPPORTED",
             )
 
+    def _require_move_path_joint(self) -> None:
+        """Raise :class:`UnsupportedError` unless armd advertises capability ``move_path_joint``."""
+        if getattr(self, "_schema", None) is None and callable(getattr(self, "schema", None)):
+            try:
+                self.schema(timeout=1.0)
+            except Exception as exc:
+                log.debug("schema fetch failed: %s", exc)
+        caps = getattr(getattr(self, "_schema", None), "capabilities", None) or {}
+        if not (isinstance(caps, dict) and caps.get("move_path_joint") is True):
+            raise UnsupportedError(
+                'armd does not advertise the move_path_joint capability; update rebot-armd to use path="joint"',
+                code="UNSUPPORTED",
+            )
+
     def move_relative(
         self,
         frame: str = "base",
@@ -2433,6 +2493,8 @@ class ArmSession:
         tag: str | None = None,
         timeout: float | None = None,
         yaw: Optional[str] = None,
+        path: Optional[str] = None,
+        speed_scale: Optional[float] = None,
     ) -> ActionResult:
         """Relative Cartesian move in ``frame`` (``base`` | ``tool`` | ``camera``); rotations in rad.
 
@@ -2440,14 +2502,18 @@ class ArmSession:
         OpenCV axes (x right, y down, z optical); ``dpitch > 0`` looks down, ``dyaw > 0`` looks
         right, and ``level`` (armd default true) keeps the image level.
         ``yaw="outward"``: as in :meth:`move_pose`; armd refuses it together with a non-zero ``dyaw``.
+        ``path="joint"`` / ``speed_scale``: as in :meth:`move_pose`.
         """
         if frame not in ("base", "tool", "camera"):
             raise ValueError("frame must be base, tool or camera")
         check_yaw_mode(yaw)
         if yaw is not None and dyaw:
             raise ValueError('dyaw cannot be combined with yaw="outward"')
+        speed_scale = check_path_mode(path, speed_scale, linear_speed, angular_speed)
         if yaw is not None:
             self._require_yaw_outward()
+        if path == "joint":
+            self._require_move_path_joint()
         body: dict = {"frame": frame, "d": _vec(d, 3, "d")}
         for key, val in (("dyaw", dyaw), ("dpitch", dpitch), ("droll", droll)):
             if val is not None:
@@ -2459,6 +2525,7 @@ class ArmSession:
             body["tag"] = str(tag)
         if yaw is not None:
             body["yaw"] = yaw
+        _put_path(body, path, speed_scale)
         return self._action("/api/v1/action/move_relative", body, timeout, legacy_wait=None)
 
     def gripper(
