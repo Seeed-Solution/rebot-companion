@@ -1122,12 +1122,14 @@ class Arm:
         self,
         label: Optional[str] = None,
         target: Any = None,
-        views: int = 3,
+        views: Optional[int] = None,
         baseline_m: float = 0.08,
         speed_scale: float = 0.3,
         return_to_start: bool = True,
         min_score: float = 0.3,
         timeout: Optional[float] = None,
+        motion: Optional[str] = None,
+        axes: Optional[str] = None,
     ) -> MultiViewResult:
         """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
 
@@ -1141,6 +1143,11 @@ class Arm:
         no depth calibration. ``target`` picks the object (a :class:`Detection` from :meth:`detect`, a
         ``(x0, y0, x1, y1)`` box or ``{"box_norm", "frame_id"}``); default: the best detection matching
         ``label`` (``score >= min_score``) at the start pose.
+
+        ``motion``: ``"orbit"`` (default; the camera turns about the object) or ``"translate"`` (the camera keeps
+        its orientation and shifts parallel to the image). ``axes``: ``"x"`` (default for orbit; offsets along the
+        image x axis) or ``"xy"`` (default for translate; offsets on a circle, so edges of every direction are
+        measured: better for plain objects). ``views`` default: 3 with ``"x"``, 5 with ``"xy"`` (3..5).
 
         Returns :class:`rebot.measure.MultiViewResult`: ``objects`` (``centroid_m``, ``top_z_m``,
         ``height_m``, ``width_m``, ``length_m``, ``yaw_deg``, ``n_points``, ``reproj_rms_px``,
@@ -1162,6 +1169,8 @@ class Arm:
                 min_score=min_score,
                 timeout=timeout,
                 on_ack=lambda ack, wait_s: self._extend_busy(wait_s),
+                motion=motion,
+                axes=axes,
             )
 
         return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]

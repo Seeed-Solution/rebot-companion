@@ -19,7 +19,9 @@ from typing import Any, List, Optional, Tuple
 MEASURE_PATH = "/api/v1/grasp/measure"
 MULTIVIEW_PATH = "/api/v1/action/measure_multiview"
 MULTIVIEW_CAPABILITY = "measure_multiview"
-MULTIVIEW_VIEWS = (2, 5)
+MULTIVIEW_VIEWS = (2, 5)  # armd: 3..5 with axes "xy"
+MULTIVIEW_MOTIONS = ("orbit", "translate")
+MULTIVIEW_AXES = ("x", "xy")
 MULTIVIEW_BASELINE_M = (0.03, 0.12)
 MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
 
@@ -269,17 +271,22 @@ def check_min_score(min_score: float) -> float:
 def multiview_body(
     label: Optional[str] = None,
     target: Any = None,
-    views: int = 3,
+    views: Optional[int] = None,
     baseline_m: float = 0.08,
     speed_scale: float = 0.3,
     return_to_start: bool = True,
     min_score: float = 0.3,
+    motion: Optional[str] = None,
+    axes: Optional[str] = None,
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
     ``target``: a :class:`rebot.Detection` (its ``box_norm`` and ``frame_id``), a dict
     ``{"box_norm": [...], "frame_id": n}`` or a 4-sequence ``(x0, y0, x1, y1)``; None measures the best
     detection (matching ``label``) at the start pose. A Detection also supplies ``label`` when none is given.
+    ``motion``: ``"orbit"`` (turn about the object) or ``"translate"`` (keep the orientation, shift the camera);
+    ``axes``: ``"x"`` (offsets along the image x axis) or ``"xy"`` (on a circle, both image axes). None leaves
+    them, and ``views``, to armd (orbit / x / 3 views; translate defaults to xy / 5 views).
     """
     body: dict = {}
     if target is not None:
@@ -303,9 +310,19 @@ def multiview_body(
             raise ValueError("label must be a non-empty string (at most 128 characters)")
         body["label"] = label
     body["min_score"] = check_min_score(min_score)
-    if isinstance(views, bool) or not isinstance(views, int) or not MULTIVIEW_VIEWS[0] <= views <= MULTIVIEW_VIEWS[1]:
-        raise ValueError(f"views must be an integer within {MULTIVIEW_VIEWS[0]}..{MULTIVIEW_VIEWS[1]}, got {views!r}")
-    body["views"] = views
+    if motion is not None:
+        if motion not in MULTIVIEW_MOTIONS:
+            raise ValueError(f"motion must be one of {MULTIVIEW_MOTIONS}, got {motion!r}")
+        body["motion"] = motion
+    if axes is not None:
+        if axes not in MULTIVIEW_AXES:
+            raise ValueError(f"axes must be one of {MULTIVIEW_AXES}, got {axes!r}")
+        body["axes"] = axes
+    if views is not None:
+        lo, hi = MULTIVIEW_VIEWS
+        if isinstance(views, bool) or not isinstance(views, int) or not lo <= views <= hi:
+            raise ValueError(f"views must be an integer within {lo}..{hi}, got {views!r}")
+        body["views"] = views
     for name, val, (lo, hi) in (
         ("baseline_m", baseline_m, MULTIVIEW_BASELINE_M),
         ("speed_scale", speed_scale, MULTIVIEW_SPEED_SCALE),
