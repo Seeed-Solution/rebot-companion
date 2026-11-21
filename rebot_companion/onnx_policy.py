@@ -6,8 +6,10 @@ Usable in both Python (onnxruntime) and browser / web cockpit (onnxruntime-web).
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,6 +21,13 @@ ONNX_POLICY_FORMAT = "rebot-onnx-policy/v1"
 SUPPORTED_ROBOTS = ("b601dm", "so-arm101")
 SUPPORTED_UNIT_MODES = ("rad", "so101_norm")
 SUPPORTED_ACTION_DIMS = (6, 7)
+MAX_POLICY_INPUT_DIM = 1024
+VIDEO_EMBEDDING_SOURCE = "video_embedding"
+EMBEDDING_V1_LAYOUT = "embedding_v1"
+TOP1_BOX_NORM_V1_LAYOUT = "top1_box_norm_v1"
+MAX_EMBEDDING_STALENESS_MS = 500.0
+MAX_EMBEDDING_WINDOW_SPAN_MS = 2000.0
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 
 ROBOT_ALIASES: dict[str, str] = {
     "b601dm": "b601dm",
@@ -188,6 +197,143 @@ def validate_normalization_stats(
             raise ValueError("All action_std values must be strictly positive (> 0)")
 
 
+def _require_pos_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{label} must be a positive integer (>= 1), got {val!r}")
+    return int(val)
+
+
+def _require_bounded_ms(val: Any, label: str, max_ms: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0 or val > int(max_ms):
+        raise ValueError(f"{label} must be an integer in [1, {int(max_ms)}], got {val!r}")
+    return int(val)
+
+
+def _require_sha256_hex(val: Any, label: str) -> str:
+    if not isinstance(val, str) or not _SHA256_HEX_RE.fullmatch(val.strip()):
+        raise ValueError(f"{label} must be a 64-character SHA-256 hex digest, got {val!r}")
+    return val.strip().lower()
+
+
+def validate_vision_spec(vision_spec: Any, *, state_dim: int | None = None) -> dict[str, Any]:
+    """Validate the ``vision`` section of a ``rebot-onnx-policy/v1`` manifest.
+
+    Supports legacy ``top1_box_norm_v1`` (``source`` omitted or ``"detector"``) and
+    Contract C ``video_embedding`` (``embedding_v1``), enforcing the width budget
+    ``state_dim + embedding_dim * history_len <= 1024``.
+    """
+    if not isinstance(vision_spec, dict):
+        raise ValueError(f"vision must be a dictionary, got {type(vision_spec).__name__}")
+
+    source = vision_spec.get("source")
+    layout = vision_spec.get("layout")
+
+    if source in (None, "detector") and layout == TOP1_BOX_NORM_V1_LAYOUT:
+        if state_dim is not None and state_dim + 6 > MAX_POLICY_INPUT_DIM:
+            raise ValueError(
+                f"Policy input width budget exceeded: state_dim ({state_dim}) + 6 > {MAX_POLICY_INPUT_DIM}"
+            )
+        return copy.deepcopy(vision_spec)
+
+    if source == VIDEO_EMBEDDING_SOURCE or layout == EMBEDDING_V1_LAYOUT:
+        if source != VIDEO_EMBEDDING_SOURCE:
+            raise ValueError(
+                f"vision.source must be {VIDEO_EMBEDDING_SOURCE!r} when layout is {EMBEDDING_V1_LAYOUT!r}, "
+                f"got {source!r}"
+            )
+        if layout != EMBEDDING_V1_LAYOUT:
+            raise ValueError(
+                f"vision.layout must be {EMBEDDING_V1_LAYOUT!r} when source is {VIDEO_EMBEDDING_SOURCE!r}, "
+                f"got {layout!r}"
+            )
+
+        embedding_dim = _require_pos_int(vision_spec.get("embedding_dim"), "vision.embedding_dim")
+        history_len = _require_pos_int(vision_spec.get("history_len"), "vision.history_len")
+        max_staleness_ms = _require_bounded_ms(
+            vision_spec.get("max_staleness_ms"), "vision.max_staleness_ms", int(MAX_EMBEDDING_STALENESS_MS)
+        )
+        max_window_span_ms = _require_bounded_ms(
+            vision_spec.get("max_window_span_ms"), "vision.max_window_span_ms", int(MAX_EMBEDDING_WINDOW_SPAN_MS)
+        )
+        if history_len > 1 and max_window_span_ms < max_staleness_ms:
+            raise ValueError(
+                f"vision.max_window_span_ms ({max_window_span_ms}) must be >= "
+                f"vision.max_staleness_ms ({max_staleness_ms}) when history_len > 1"
+            )
+        fps_budget_ms: int | None = None
+        if "fps_staleness_budget_ms" in vision_spec and vision_spec["fps_staleness_budget_ms"] is not None:
+            fps_budget_ms = _require_pos_int(vision_spec["fps_staleness_budget_ms"], "vision.fps_staleness_budget_ms")
+
+        encoder_sha = _require_sha256_hex(
+            vision_spec.get("encoder_artifact_sha256"), "vision.encoder_artifact_sha256"
+        )
+        preprocess_sha = _require_sha256_hex(
+            vision_spec.get("preprocess_config_sha256"), "vision.preprocess_config_sha256"
+        )
+
+        if state_dim is not None:
+            total_width = int(state_dim) + embedding_dim * history_len
+            if total_width > MAX_POLICY_INPUT_DIM:
+                raise ValueError(
+                    f"Policy input width budget exceeded: state_dim ({state_dim}) + "
+                    f"embedding_dim ({embedding_dim}) * history_len ({history_len}) = {total_width} "
+                    f"> {MAX_POLICY_INPUT_DIM}"
+                )
+
+        normalized: dict[str, Any] = copy.deepcopy(vision_spec)
+        normalized["source"] = VIDEO_EMBEDDING_SOURCE
+        normalized["layout"] = EMBEDDING_V1_LAYOUT
+        normalized["embedding_dim"] = embedding_dim
+        normalized["history_len"] = history_len
+        normalized["max_staleness_ms"] = max_staleness_ms
+        normalized["max_window_span_ms"] = max_window_span_ms
+        if fps_budget_ms is not None:
+            normalized["fps_staleness_budget_ms"] = fps_budget_ms
+        normalized["encoder_artifact_sha256"] = encoder_sha
+        normalized["preprocess_config_sha256"] = preprocess_sha
+
+        if "embedding_norm" in vision_spec and vision_spec["embedding_norm"] is not None:
+            emb_norm = vision_spec["embedding_norm"]
+            if not isinstance(emb_norm, dict):
+                raise ValueError(f"vision.embedding_norm must be a dictionary, got {type(emb_norm).__name__}")
+            mean = emb_norm.get("mean")
+            std = emb_norm.get("std")
+            if mean is None or std is None:
+                raise ValueError("vision.embedding_norm must provide both 'mean' and 'std'")
+            if not isinstance(mean, (list, tuple, np.ndarray)) or not isinstance(std, (list, tuple, np.ndarray)):
+                raise ValueError("vision.embedding_norm mean and std must be sequences")
+            arr_mean = np.asarray(mean, dtype=np.float32).reshape(-1)
+            arr_std = np.asarray(std, dtype=np.float32).reshape(-1)
+            if arr_mean.shape[0] != embedding_dim:
+                raise ValueError(
+                    f"vision.embedding_norm mean length ({arr_mean.shape[0]}) does not match "
+                    f"embedding_dim ({embedding_dim})"
+                )
+            if arr_std.shape[0] != embedding_dim:
+                raise ValueError(
+                    f"vision.embedding_norm std length ({arr_std.shape[0]}) does not match "
+                    f"embedding_dim ({embedding_dim})"
+                )
+            if not np.all(np.isfinite(arr_mean)):
+                raise ValueError("All vision.embedding_norm mean values must be finite")
+            if not np.all(np.isfinite(arr_std)):
+                raise ValueError("All vision.embedding_norm std values must be finite")
+            if np.any(arr_std <= 0.0):
+                raise ValueError("All vision.embedding_norm std values must be strictly positive (> 0)")
+            normalized["embedding_norm"] = {
+                "mean": [float(v) for v in arr_mean.tolist()],
+                "std": [float(v) for v in arr_std.tolist()],
+            }
+
+        return normalized
+
+    raise ValueError(
+        f"Unsupported vision specification (source={source!r}, layout={layout!r}); "
+        f"expected layout={TOP1_BOX_NORM_V1_LAYOUT!r} or "
+        f"(source={VIDEO_EMBEDDING_SOURCE!r}, layout={EMBEDDING_V1_LAYOUT!r})"
+    )
+
+
 @dataclass
 class OnnxPolicyManifest:
     """Metadata manifest matching the rebot-onnx-policy/v1 contract."""
@@ -206,12 +352,26 @@ class OnnxPolicyManifest:
     action_space: str = "joint_positions"
     image_y_up: bool = False
     joint_names: tuple[str, ...] | None = None
+    vision: dict[str, Any] | None = None
     has_explicit_action_space: bool = field(default=True, repr=False, compare=False)
     has_explicit_unit_mode: bool = field(default=True, repr=False, compare=False)
 
+    @property
+    def is_video_embedding(self) -> bool:
+        return isinstance(self.vision, dict) and self.vision.get("source") == VIDEO_EMBEDDING_SOURCE
+
+    @property
+    def vision_dim(self) -> int:
+        if self.is_video_embedding:
+            assert self.vision is not None
+            return int(self.vision["embedding_dim"]) * int(self.vision["history_len"])
+        if isinstance(self.vision, dict) and self.vision.get("layout") == TOP1_BOX_NORM_V1_LAYOUT:
+            return 6
+        return 0
+
     def to_dict(self) -> dict[str, Any]:
         """Convert manifest to a plain JSON-serializable dictionary."""
-        excluded = {"has_explicit_action_space", "has_explicit_unit_mode", "joint_names"}
+        excluded = {"has_explicit_action_space", "has_explicit_unit_mode", "joint_names", "vision"}
         if not self.has_explicit_action_space:
             excluded.add("action_space")
         if not self.has_explicit_unit_mode:
@@ -219,6 +379,8 @@ class OnnxPolicyManifest:
         d = {k: v for k, v in asdict(self).items() if k not in excluded}
         if self.joint_names is not None:
             d["joint_names"] = list(self.joint_names)
+        if self.vision is not None:
+            d["vision"] = copy.deepcopy(self.vision)
         return d
 
     @classmethod
@@ -304,6 +466,39 @@ class OnnxPolicyManifest:
         state_dim = int(state_shape[-1]) if state_shape else action_dim
         validate_normalization_stats(normalization, state_dim=state_dim, action_dim=action_dim)
 
+        vision_raw = data.get("vision")
+        vision: dict[str, Any] | None = None
+        if vision_raw is not None:
+            vision = validate_vision_spec(vision_raw, state_dim=state_dim)
+            if vision.get("source") == VIDEO_EMBEDDING_SOURCE and "image" in inputs:
+                raise ValueError("inputs.image cannot be combined with vision.source='video_embedding'")
+
+        if "embedding" in inputs:
+            emb_in = inputs["embedding"]
+            if not isinstance(emb_in, dict):
+                raise ValueError("inputs.embedding must be a dictionary")
+            if "name" not in emb_in or not isinstance(emb_in["name"], str) or not emb_in["name"].strip():
+                raise ValueError("inputs.embedding must have a non-empty 'name' string")
+            if emb_in["name"].strip() == state_in["name"].strip():
+                raise ValueError(
+                    f"inputs.embedding name {emb_in['name']!r} must differ from inputs.state name"
+                )
+            emb_shape = emb_in.get("shape")
+            if not isinstance(emb_shape, (list, tuple)) or len(emb_shape) < 2:
+                raise ValueError("inputs.embedding must have a 'shape' list [1, ...]")
+            for dim in emb_shape:
+                if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                    raise ValueError(f"inputs.embedding shape elements must be positive integers, got {emb_shape!r}")
+            if emb_shape[0] != 1:
+                raise ValueError(f"inputs.embedding batch dimension must be 1, got {emb_shape!r}")
+            if vision is not None and vision.get("source") == VIDEO_EMBEDDING_SOURCE:
+                expected_emb_numel = int(vision["embedding_dim"]) * int(vision["history_len"])
+                if math.prod(int(d) for d in emb_shape[1:]) != expected_emb_numel:
+                    raise ValueError(
+                        f"inputs.embedding shape {emb_shape} does not match "
+                        f"embedding_dim * history_len ({expected_emb_numel})"
+                    )
+
         state_jn_raw = state_in.get("joint_names")
         top_jn_raw = data.get("joint_names")
         state_jn = _parse_joint_names(state_jn_raw, "inputs.state.joint_names") if state_jn_raw is not None else None
@@ -345,6 +540,7 @@ class OnnxPolicyManifest:
             action_space=action_space,
             image_y_up=image_y_up,
             joint_names=joint_names,
+            vision=vision,
             has_explicit_action_space=has_explicit_action_space,
             has_explicit_unit_mode=has_explicit_unit_mode,
         )
@@ -513,6 +709,11 @@ def validate_policy_dir(path: str | Path, *, check_runtime: bool = True) -> Onnx
             img_name = manifest.inputs["image"]["name"]
             if img_name not in sess_in_names:
                 raise ValueError(f"Model inputs {sess_in_names} do not contain declared image input {img_name!r}")
+
+        if "embedding" in manifest.inputs:
+            emb_name = manifest.inputs["embedding"]["name"]
+            if emb_name not in sess_in_names:
+                raise ValueError(f"Model inputs {sess_in_names} do not contain declared embedding input {emb_name!r}")
 
         action_name = manifest.outputs["action"]["name"]
         if action_name not in sess_out_names:

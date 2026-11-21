@@ -1,0 +1,810 @@
+"""Tests for Contract C ``EmbeddingPublisher``: preprocessing, SHA-256 digests, HTTP handshake/push, and ring buffer."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from rebot_companion.embedding_publisher import (
+    EmbeddingConfigError,
+    EmbeddingDigestMismatchError,
+    EmbeddingError,
+    EmbeddingPublisher,
+    EmbeddingRingBuffer,
+    EmbeddingStaleError,
+    EmbeddingWindowError,
+    assemble_embedding_input,
+    load_preprocess_config,
+    preprocess_rgb_frame,
+)
+from rebot_companion.onnx_policy import (
+    _encode_int,
+    _encode_message,
+    _encode_string,
+    _make_node,
+    _make_tensor,
+    _make_value_info,
+)
+
+
+def _build_flatten_linear_encoder_onnx(weight: np.ndarray, bias: np.ndarray, *, chw: tuple[int, int, int]) -> bytes:
+    """Build a valid ONNX encoder: Flatten(image[1, C, H, W]) -> MatMul(W) -> Add(B) -> embedding[1, D]."""
+    w = np.asarray(weight, dtype=np.float32)
+    b = np.asarray(bias, dtype=np.float32)
+    c, h, width = chw
+    in_dim, out_dim = w.shape
+    assert in_dim == c * h * width
+
+    nodes = [
+        _make_node("Flatten", ["image"], ["flat"], "n_flat"),
+        _make_node("MatMul", ["flat", "W"], ["mm"], "n_mm"),
+        _make_node("Add", ["mm", "B"], ["embedding"], "n_add"),
+    ]
+    inits = [_make_tensor("W", w), _make_tensor("B", b)]
+    vi_in = _make_value_info("image", 1, [1, c, h, width])
+    vi_out = _make_value_info("embedding", 1, [1, out_dim])
+    graph = b"".join(
+        [
+            *[_encode_message(1, n) for n in nodes],
+            _encode_string(2, "encoder_graph"),
+            *[_encode_message(5, t) for t in inits],
+            _encode_message(11, vi_in),
+            _encode_message(12, vi_out),
+        ]
+    )
+    opset = _encode_string(1, "") + _encode_int(2, 13)
+    return (
+        _encode_int(1, 8)
+        + _encode_string(2, "rebot-companion-test")
+        + _encode_message(7, graph)
+        + _encode_message(8, opset)
+    )
+
+
+class _StrictMockArmdVisionClient:
+    """Fake armd peer enforcing the exact Rust clock-handshake and vision/embedding wire contract (C1/C11)."""
+
+    def __init__(
+        self,
+        *,
+        ttl_ms: float = 400.0,
+        expected_encoder_sha256: str | None = None,
+        expected_preprocess_sha256: str | None = None,
+        expected_embedding_dim: int | None = None,
+        max_staleness_ms: float = 500.0,
+        max_future_skew_ms: float = 25.0,
+        server_clock_offset_ms: float = 9000.0,
+    ) -> None:
+        self.ttl_ms = float(ttl_ms)
+        self.expected_encoder_sha256 = expected_encoder_sha256
+        self.expected_preprocess_sha256 = expected_preprocess_sha256
+        self.expected_embedding_dim = expected_embedding_dim
+        self.max_staleness_ms = float(max_staleness_ms)
+        self.max_future_skew_ms = float(max_future_skew_ms)
+        self.server_clock_offset_ms = float(server_clock_offset_ms)
+
+        self.sim_producer_now_ms = 1000.0
+        self.generation = 0
+        self.active_epoch: int | None = None
+        self.active_enc_sha: str | None = None
+        self.active_prep_sha: str | None = None
+        self.active_dim: int | None = None
+        self.handshake_expires_server_ms = -1.0
+        self.clock_offset_ms = 0.0
+        self.last_frame_id = 0
+        self.last_captured_at_ms = -1
+
+        self.fail_next_embedding_status: int | None = None
+        self.handshakes: list[dict[str, Any]] = []
+        self.embeddings: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _is_64_hex(val: Any) -> bool:
+        return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+    @staticmethod
+    def _make_resp(status: int, body: dict[str, Any]) -> Any:
+        class _Resp:
+            status_code = status
+
+            def raise_for_status(self) -> None:
+                if status >= 400:
+                    raise RuntimeError(f"HTTP {status}: {body.get('error', body)}")
+
+            def json(self) -> dict[str, Any]:
+                return body
+
+        return _Resp()
+
+    def request(self, method: str, path: str, json: Any = None, **kwargs: Any) -> Any:
+        assert method == "POST"
+        if not isinstance(json, dict):
+            return self._make_resp(400, {"error": "JSON object required"})
+
+        server_now_ms = self.sim_producer_now_ms + self.server_clock_offset_ms
+
+        if path == "/api/v1/vision/clock-handshake":
+            required = (
+                "producer_monotonic_ms",
+                "producer_uncertainty_ms",
+                "producer_epoch",
+                "encoder_artifact_sha256",
+                "preprocess_config_sha256",
+                "embedding_dim",
+            )
+            missing = [k for k in required if k not in json]
+            if missing:
+                return self._make_resp(400, {"error": f"missing clock-handshake fields: {missing}"})
+
+            prod_mono = json["producer_monotonic_ms"]
+            prod_unc = json["producer_uncertainty_ms"]
+            epoch = json["producer_epoch"]
+            enc_sha = json["encoder_artifact_sha256"]
+            prep_sha = json["preprocess_config_sha256"]
+            dim = json["embedding_dim"]
+
+            if isinstance(prod_mono, bool) or not isinstance(prod_mono, int) or prod_mono < 0:
+                return self._make_resp(400, {"error": "invalid producer_monotonic_ms"})
+            if isinstance(prod_unc, bool) or not isinstance(prod_unc, int) or prod_unc < 0:
+                return self._make_resp(400, {"error": "invalid producer_uncertainty_ms"})
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+                return self._make_resp(400, {"error": "invalid producer_epoch"})
+            if not self._is_64_hex(enc_sha) or not self._is_64_hex(prep_sha):
+                return self._make_resp(400, {"error": "invalid sha256 digest"})
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
+                return self._make_resp(400, {"error": "invalid embedding_dim"})
+            if self.expected_encoder_sha256 and enc_sha != self.expected_encoder_sha256:
+                return self._make_resp(409, {"error": "encoder_artifact_sha256 mismatch"})
+            if self.expected_preprocess_sha256 and prep_sha != self.expected_preprocess_sha256:
+                return self._make_resp(409, {"error": "preprocess_config_sha256 mismatch"})
+            if self.expected_embedding_dim is not None and dim != self.expected_embedding_dim:
+                return self._make_resp(400, {"error": "embedding_dim mismatch"})
+
+            self.generation += 1
+            self.clock_offset_ms = server_now_ms - float(prod_mono)
+            self.active_epoch = epoch
+            self.active_enc_sha = enc_sha
+            self.active_prep_sha = prep_sha
+            self.active_dim = dim
+            self.handshake_expires_server_ms = server_now_ms + self.ttl_ms
+            self.handshakes.append(dict(json))
+            return self._make_resp(
+                200,
+                {
+                    "handshake_generation": self.generation,
+                    "ttl_ms": self.ttl_ms,
+                    "server_monotonic_ms": int(round(server_now_ms)),
+                },
+            )
+
+        if path == "/api/v1/vision/embedding":
+            if self.fail_next_embedding_status is not None:
+                code = self.fail_next_embedding_status
+                self.fail_next_embedding_status = None
+                return self._make_resp(code, {"error": "injected HTTP failure"})
+
+            required = (
+                "frame_id",
+                "captured_at_ms",
+                "producer_epoch",
+                "handshake_generation",
+                "encoder_artifact_sha256",
+                "preprocess_config_sha256",
+                "embedding",
+            )
+            missing = [k for k in required if k not in json]
+            if missing:
+                return self._make_resp(400, {"error": f"missing embedding fields: {missing}"})
+
+            if self.generation < 1 or server_now_ms > self.handshake_expires_server_ms:
+                return self._make_resp(409, {"error": "handshake expired or missing"})
+            if json["handshake_generation"] != self.generation or json["producer_epoch"] != self.active_epoch:
+                return self._make_resp(409, {"error": "handshake_generation or producer_epoch mismatch"})
+            if (
+                json["encoder_artifact_sha256"] != self.active_enc_sha
+                or json["preprocess_config_sha256"] != self.active_prep_sha
+            ):
+                return self._make_resp(409, {"error": "digest mismatch against handshake"})
+
+            fid = json["frame_id"]
+            cap_ms = json["captured_at_ms"]
+            emb = json["embedding"]
+            if isinstance(fid, bool) or not isinstance(fid, int) or fid <= self.last_frame_id:
+                return self._make_resp(409, {"error": f"non-monotonic frame_id {fid}"})
+            if isinstance(cap_ms, bool) or not isinstance(cap_ms, int) or cap_ms < self.last_captured_at_ms:
+                return self._make_resp(409, {"error": f"non-monotonic captured_at_ms {cap_ms}"})
+
+            est_server_cap_ms = float(cap_ms) + self.clock_offset_ms
+            if est_server_cap_ms > server_now_ms + self.max_future_skew_ms:
+                return self._make_resp(422, {"error": "captured_at_ms in future"})
+            if server_now_ms - est_server_cap_ms > self.max_staleness_ms:
+                return self._make_resp(422, {"error": "captured_at_ms stale"})
+
+            if not isinstance(emb, list) or len(emb) != self.active_dim or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in emb
+            ):
+                return self._make_resp(400, {"error": "invalid embedding vector"})
+
+            self.last_frame_id = fid
+            self.last_captured_at_ms = cap_ms
+            self.embeddings.append(dict(json))
+            return self._make_resp(200, {"ok": True, "frame_id": fid})
+
+        raise AssertionError(f"Unexpected path {path}")
+
+
+def test_preprocess_config_deterministic_rgb_resize_and_normalization(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_dict = {
+        "height": 4,
+        "width": 4,
+        "layout": "NCHW",
+        "scale": 1.0 / 255.0,
+        "mean": [0.5, 0.25, 0.0],
+        "std": [0.5, 0.5, 1.0],
+        "resize_method": "bilinear",
+    }
+    prep_bytes = (json.dumps(prep_dict, indent=2) + "\n").encode("utf-8")
+    prep_path.write_bytes(prep_bytes)
+
+    cfg, sha = load_preprocess_config(prep_path)
+    assert sha == hashlib.sha256(prep_bytes).hexdigest()
+    assert (cfg.height, cfg.width, cfg.layout) == (4, 4, "NCHW")
+
+    img = np.arange(8 * 6 * 3, dtype=np.uint8).reshape(8, 6, 3)
+    out1 = preprocess_rgb_frame(img, cfg)
+    out2 = preprocess_rgb_frame(img, cfg)
+    assert out1.shape == (1, 3, 4, 4)
+    assert out1.dtype == np.float32
+    np.testing.assert_array_equal(out1, out2)
+
+    exact_img = np.full((4, 4, 3), 255, dtype=np.uint8)
+    out_exact = preprocess_rgb_frame(exact_img, cfg)
+    np.testing.assert_allclose(out_exact[0, 0], 1.0, atol=1e-6)
+    np.testing.assert_allclose(out_exact[0, 1], 1.5, atol=1e-6)
+    np.testing.assert_allclose(out_exact[0, 2], 1.0, atol=1e-6)
+
+    bad_path = tmp_path / "bad_prep.json"
+    bad_path.write_text(json.dumps({"height": 4, "width": 4, "mean": [0.0, 0.0, 0.0], "std": [1.0, 0.0, 1.0]}))
+    with pytest.raises(EmbeddingConfigError, match="strictly positive"):
+        load_preprocess_config(bad_path)
+
+
+def test_embedding_publisher_loads_real_onnx_encoder_and_pins_digests(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+
+    w = np.arange(12 * 4, dtype=np.float32).reshape(12, 4) * 0.05
+    b = np.array([0.1, -0.2, 0.3, -0.4], dtype=np.float32)
+    enc_bytes = _build_flatten_linear_encoder_onnx(w, b, chw=(3, 2, 2))
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(enc_bytes)
+
+    prep_path = tmp_path / "preprocess.json"
+    prep_bytes = json.dumps({"input_size": [2, 2], "layout": "NCHW", "scale": 1.0 / 255.0}).encode("utf-8")
+    prep_path.write_bytes(prep_bytes)
+
+    expected_enc_sha = hashlib.sha256(enc_bytes).hexdigest()
+    expected_prep_sha = hashlib.sha256(prep_bytes).hexdigest()
+
+    pub = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        history_len=1,
+        expected_encoder_sha256=expected_enc_sha,
+        expected_preprocess_sha256=expected_prep_sha,
+    )
+    assert pub.encoder_artifact_sha256 == expected_enc_sha
+    assert pub.preprocess_config_sha256 == expected_prep_sha
+    assert pub.embedding_dim == 4
+
+    frame = np.full((2, 2, 3), 255, dtype=np.uint8)
+    emb = pub.encode_frame(frame)
+    expected_emb = np.ones((1, 12), dtype=np.float32) @ w + b
+    np.testing.assert_allclose(emb, expected_emb.reshape(-1), atol=1e-5)
+
+    with pytest.raises(EmbeddingDigestMismatchError, match="Encoder SHA-256 mismatch"):
+        EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            expected_encoder_sha256="0" * 64,
+        )
+    with pytest.raises(EmbeddingDigestMismatchError, match="Preprocess config SHA-256 mismatch"):
+        EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            expected_preprocess_sha256="f" * 64,
+        )
+
+
+def test_embedding_publisher_http_clock_handshake_ttl_refresh_and_monotonic_push(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+
+    w = np.ones((3 * 4 * 4, 6), dtype=np.float32) * 0.02
+    b = np.zeros((6,), dtype=np.float32)
+    enc_bytes = _build_flatten_linear_encoder_onnx(w, b, chw=(3, 4, 4))
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(enc_bytes)
+
+    prep_path = tmp_path / "preprocess.json"
+    prep_bytes = json.dumps({"height": 4, "width": 4, "layout": "NCHW"}).encode("utf-8")
+    prep_path.write_bytes(prep_bytes)
+
+    enc_sha = hashlib.sha256(enc_bytes).hexdigest()
+    prep_sha = hashlib.sha256(prep_bytes).hexdigest()
+
+    client = _StrictMockArmdVisionClient(
+        ttl_ms=400.0,
+        expected_encoder_sha256=enc_sha,
+        expected_preprocess_sha256=prep_sha,
+        expected_embedding_dim=6,
+        max_staleness_ms=300.0,
+    )
+    pub = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=6,
+        history_len=4,
+        max_staleness_ms=300.0,
+        max_window_span_ms=700.0,
+        client=client,
+        producer_epoch=42,
+        producer_uncertainty_ms=3,
+    )
+
+    frame = np.full((4, 4, 3), 128, dtype=np.uint8)
+
+    # First HTTP push triggers clock-handshake gen=1 at t=1000
+    client.sim_producer_now_ms = 1000.0
+    pub.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="http")
+    # Second & third pushes within TTL reuse gen=1
+    client.sim_producer_now_ms = 1100.0
+    pub.publish_frame(frame, captured_at_ms=1100.0, now_ms=1100.0, mode="http")
+    client.sim_producer_now_ms = 1200.0
+    pub.publish_frame(frame, captured_at_ms=1200.0, now_ms=1200.0, mode="http")
+
+    assert len(client.handshakes) == 1
+    hs = client.handshakes[0]
+    assert hs["producer_monotonic_ms"] == 1000
+    assert hs["producer_uncertainty_ms"] == 3
+    assert hs["producer_epoch"] == 42
+    assert hs["encoder_artifact_sha256"] == enc_sha
+    assert hs["preprocess_config_sha256"] == prep_sha
+    assert hs["embedding_dim"] == 6
+    assert [e["frame_id"] for e in client.embeddings] == [1, 2, 3]
+    assert all(e["handshake_generation"] == 1 for e in client.embeddings)
+
+    # At t=1320 (within 100ms margin of 1400ms TTL expiry), proactive refresh occurs -> gen=2
+    client.sim_producer_now_ms = 1320.0
+    pub.publish_frame(frame, captured_at_ms=1320.0, now_ms=1320.0, mode="http")
+    assert len(client.handshakes) == 2
+    assert client.handshakes[-1]["producer_monotonic_ms"] == 1320
+    assert client.embeddings[-1]["handshake_generation"] == 2
+    assert client.embeddings[-1]["frame_id"] == 4
+    assert client.embeddings[-1]["captured_at_ms"] == 1320
+    assert client.embeddings[-1]["producer_epoch"] == 42
+    assert client.embeddings[-1]["encoder_artifact_sha256"] == enc_sha
+    assert client.embeddings[-1]["preprocess_config_sha256"] == prep_sha
+    assert isinstance(client.embeddings[-1]["embedding"], list)
+    assert len(client.embeddings[-1]["embedding"]) == 6
+
+    # Backwards captured_at_ms rejected locally without sending HTTP request
+    client.sim_producer_now_ms = 1350.0
+    with pytest.raises(EmbeddingStaleError, match="Non-monotonic"):
+        pub.publish_frame(frame, captured_at_ms=1300.0, now_ms=1350.0, mode="http")
+    assert len(client.embeddings) == 4
+
+
+def test_c2_live_encoder_provenance_forbids_mixing_and_unapproved_http_fn(tmp_path: Path) -> None:
+    enc_path = tmp_path / "encoder.onnx"
+    enc_bytes = b"not-a-real-onnx"
+    enc_path.write_bytes(enc_bytes)
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    # Mixing encoder_path/encoder_bytes and encoder_fn is forbidden
+    with pytest.raises(EmbeddingConfigError, match="CANNOT_MIX_ENCODER_PATH_AND_FN"):
+        EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+        )
+    with pytest.raises(ValueError, match="CANNOT_MIX_ENCODER_PATH_AND_FN"):
+        EmbeddingPublisher(
+            encoder_bytes=enc_bytes,
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+        )
+
+    # Callable encoder_fn cannot target HTTP delivery to armd without explicit test opt-in,
+    # and is ALWAYS forbidden against a real armd_url or ArmdClient even with allow_test_encoder_http=True (C-R2-1).
+    from rebot.client import ArmdClient
+
+    strict_peer = _StrictMockArmdVisionClient()
+    with pytest.raises(EmbeddingConfigError, match="ENCODER_FN_HTTP_FORBIDDEN"):
+        EmbeddingPublisher(
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+            client=strict_peer,
+        )
+    with pytest.raises(EmbeddingConfigError, match="ENCODER_FN_HTTP_FORBIDDEN"):
+        EmbeddingPublisher(
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+            armd_url="http://127.0.0.1:8765",
+            allow_test_encoder_http=True,
+        )
+    with pytest.raises(EmbeddingConfigError, match="ENCODER_FN_HTTP_FORBIDDEN"):
+        EmbeddingPublisher(
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+            client=ArmdClient("http://127.0.0.1:8765"),
+            allow_test_encoder_http=True,
+        )
+
+    # Inprocess-only encoder_fn uses an ephemeral synthetic SHA, never an approved file's SHA
+    inproc_pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+        embedding_dim=4,
+    )
+    assert inproc_pub.encoder_artifact_sha256 != hashlib.sha256(enc_bytes).hexdigest()
+    assert len(inproc_pub.encoder_artifact_sha256) == 64
+    with pytest.raises(EmbeddingConfigError, match="ENCODER_FN_HTTP_FORBIDDEN"):
+        inproc_pub.publish_frame(np.zeros((2, 2, 3), dtype=np.uint8), mode="http")
+
+    # Explicit test-only flag permits mock HTTP transport for unit tests
+    test_http_pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        client=strict_peer,
+        allow_test_encoder_http=True,
+    )
+    strict_peer.sim_producer_now_ms = 500.0
+    test_http_pub.publish_frame(np.zeros((2, 2, 3), dtype=np.uint8), captured_at_ms=500.0, now_ms=500.0, mode="http")
+    assert len(strict_peer.embeddings) == 1
+
+
+def test_embedding_publisher_inprocess_t4_ring_buffer_and_bilateral_checks(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    counter = {"idx": 0}
+
+    def _mock_enc(_x: np.ndarray) -> np.ndarray:
+        counter["idx"] += 1
+        return np.full((4,), float(counter["idx"]), dtype=np.float32)
+
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=_mock_enc,
+        embedding_dim=4,
+        history_len=4,
+        max_staleness_ms=300.0,
+        max_window_span_ms=700.0,
+    )
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    # 10 Hz pushes: t = 100, 200, 300 (incomplete 3/4)
+    for ts in (100.0, 200.0, 300.0):
+        pub.publish_frame(frame, captured_at_ms=ts, now_ms=ts, mode="inprocess")
+    with pytest.raises(EmbeddingWindowError, match="3/4"):
+        pub.get_window(now_ms=320.0, state_captured_at_ms=310.0)
+
+    # 4th frame at t=400 -> span = 300 <= 700, age = 50 <= 300, state skew = 30 <= 300
+    pub.publish_frame(frame, captured_at_ms=400.0, now_ms=400.0, mode="inprocess")
+    emb_flat, meta = pub.get_window_with_meta(now_ms=450.0, state_captured_at_ms=420.0)
+    assert emb_flat.shape == (16,)
+    assert meta["frame_ids"] == [1, 2, 3, 4]
+    assert meta["span_ms"] == pytest.approx(300.0)
+    assert meta["age_ms"] == pytest.approx(50.0)
+
+    state_norm = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], dtype=np.float32)
+    assembled = assemble_embedding_input(state_norm, emb_flat, embedding_dim=4, history_len=4)
+    assert assembled.shape == (7 + 16,)
+    np.testing.assert_allclose(assembled[:7], state_norm)
+    np.testing.assert_allclose(assembled[7:11], [1.0, 1.0, 1.0, 1.0])
+    np.testing.assert_allclose(assembled[19:23], [4.0, 4.0, 4.0, 4.0])
+
+    # 5th frame at t=500 -> slides window to [200, 300, 400, 500]
+    pub.publish_frame(frame, captured_at_ms=500.0, now_ms=500.0, mode="inprocess")
+    emb_slid = pub.get_window(now_ms=550.0, state_captured_at_ms=540.0)
+    np.testing.assert_allclose(emb_slid[:4], [2.0, 2.0, 2.0, 2.0])
+    np.testing.assert_allclose(emb_slid[12:16], [5.0, 5.0, 5.0, 5.0])
+
+    # Stale newest embedding: now=850 - newest=500 = 350 > 300
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub.get_window(now_ms=850.0, state_captured_at_ms=840.0)
+
+    # Bilateral state-to-embedding skew: |state=150 - newest=500| = 350 > 300
+    with pytest.raises(EmbeddingStaleError, match="bilateral skew"):
+        pub.get_window(now_ms=520.0, state_captured_at_ms=150.0)
+
+    # Future timestamp check (> tolerance 25ms)
+    with pytest.raises(EmbeddingStaleError, match="in the future"):
+        pub.get_window(now_ms=400.0, state_captured_at_ms=400.0)
+
+    # Window span exceeded (> 700ms): push frame at t=1100 -> window [300, 400, 500, 1100], span=800 > 700
+    pub.publish_frame(frame, captured_at_ms=1100.0, now_ms=1100.0, mode="inprocess")
+    with pytest.raises(EmbeddingWindowError, match="max_window_span_ms"):
+        pub.get_window(now_ms=1150.0, state_captured_at_ms=1140.0)
+
+
+def test_c3_c4_atomic_push_failures_and_oldest_frame_age_budget(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    # C3: rejected pushes never mutate ring buffer or advance frame_id / watermark
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        history_len=2,
+        max_staleness_ms=300.0,
+        max_window_span_ms=700.0,
+    )
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    pub.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="inprocess")
+    assert len(pub.ring_buffer) == 1
+
+    # Future-skewed (> 25ms)
+    with pytest.raises(EmbeddingStaleError, match="in the future"):
+        pub.push_inprocess([1.0, 2.0, 3.0, 4.0], captured_at_ms=1040.0, now_ms=1000.0)
+    # C-R2-2: future clip_end_ms / clip_start_ms rejected before mutating _buf
+    with pytest.raises(EmbeddingStaleError, match="Clip bounds"):
+        pub.push_inprocess(
+            [1.0, 2.0, 3.0, 4.0],
+            captured_at_ms=1000.0,
+            now_ms=1000.0,
+            window_start_ms=1000.0,
+            window_end_ms=1040.0,
+        )
+    # Stale at push (> 300ms)
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub.push_inprocess([1.0, 2.0, 3.0, 4.0], captured_at_ms=1050.0, now_ms=1500.0)
+    # Non-finite
+    with pytest.raises(EmbeddingConfigError, match="non-finite"):
+        pub.push_inprocess([1.0, np.nan, 3.0, 4.0], captured_at_ms=1100.0, now_ms=1100.0)
+    # Wrong dim
+    with pytest.raises(EmbeddingConfigError, match="Expected 1D embedding"):
+        pub.push_inprocess([1.0, 2.0], captured_at_ms=1100.0, now_ms=1100.0)
+
+    assert len(pub.ring_buffer) == 1
+    assert pub._frame_id == 1
+
+    # Next valid frame gets frame_id == 2 cleanly
+    te2 = pub.publish_frame(frame, captured_at_ms=1100.0, now_ms=1100.0, mode="inprocess")
+    assert te2.frame_id == 2
+    assert len(pub.ring_buffer) == 2
+
+    # C4: oldest-frame age check now - oldest_ms <= max_window_span_ms (not just newest - oldest)
+    ring_c4 = EmbeddingRingBuffer(embedding_dim=4, history_len=2, max_staleness_ms=500.0, max_window_span_ms=2000.0)
+    ring_c4.push([1.0, 1.0, 1.0, 1.0], captured_at_ms=1000.0, now_ms=1000.0)
+    ring_c4.push([2.0, 2.0, 2.0, 2.0], captured_at_ms=2900.0, now_ms=2900.0)
+    # At now=3100: newest - oldest = 1900 <= 2000, age = 200 <= 500, BUT oldest_age = 3100 - 1000 = 2100 > 2000!
+    with pytest.raises(EmbeddingWindowError, match="Oldest embedding age 2100.0 ms exceeds max_window_span_ms"):
+        ring_c4.assemble(now_ms=3100.0, state_captured_at_ms=3050.0)
+
+
+def test_c8_c10_encoder_latency_and_temporal_clip_bounds(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    # C8: slow encoder latency is measured by re-sampling monotonic clock after encoding
+    def _slow_enc(_x: np.ndarray) -> np.ndarray:
+        time.sleep(0.08)
+        return np.ones((4,), dtype=np.float32)
+
+    pub_slow = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=_slow_enc,
+        embedding_dim=4,
+        history_len=1,
+        max_staleness_ms=40.0,
+        max_window_span_ms=200.0,
+    )
+    cap_ms = time.monotonic() * 1000.0
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_slow.publish_frame(np.zeros((2, 2, 3), dtype=np.uint8), captured_at_ms=cap_ms, mode="inprocess")
+    assert len(pub_slow.ring_buffer) == 0
+
+    # C10: T=1 temporal clip validation and atomic rejection without clip mutation
+    prep_t3 = tmp_path / "preprocess_t3.json"
+    prep_t3.write_bytes(
+        json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8")
+    )
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _vid_enc(clip: np.ndarray) -> np.ndarray:
+        seen_shapes.append(tuple(clip.shape))
+        return np.ones((4,), dtype=np.float32) * float(len(seen_shapes))
+
+    pub_t3 = EmbeddingPublisher(
+        preprocess_path=prep_t3,
+        encoder_fn=_vid_enc,
+        embedding_dim=4,
+        history_len=1,
+        max_staleness_ms=300.0,
+        max_window_span_ms=500.0,
+    )
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    pub_t3.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="inprocess")
+    pub_t3.publish_frame(frame, captured_at_ms=1100.0, now_ms=1100.0, mode="inprocess")
+    assert len(pub_t3._clip_frames) == 2
+    assert seen_shapes[-1] == (1, 3, 3, 2, 2)
+
+    # C-R2-6: after an outage > max_window_span_ms (1000/1100 older than 1700 - 500), stale clip frames
+    # are evicted cleanly so recovery succeeds instead of deadlocking forever
+    te_rec = pub_t3.publish_frame(frame, captured_at_ms=1700.0, now_ms=1700.0, mode="inprocess")
+    assert [ts for _, ts in pub_t3._clip_frames] == [1700.0]
+    assert te_rec.window_start_ms == pytest.approx(1700.0)
+    assert te_rec.window_end_ms == pytest.approx(1700.0)
+
+    # Normal clip build at t=2185 -> span [1700, 2185] = 485 <= 500
+    te2 = pub_t3.publish_frame(frame, captured_at_ms=2185.0, now_ms=2185.0, mode="inprocess")
+    assert [ts for _, ts in pub_t3._clip_frames] == [1700.0, 2185.0]
+    assert te2.window_start_ms == pytest.approx(1700.0)
+    assert te2.window_end_ms == pytest.approx(2185.0)
+
+    # Span exceeded without eviction (1700 is <= 500ms old at now=2200, cap=2215 within +25ms skew -> span=515 > 500)
+    # rejected atomically without mutating _clip_frames
+    with pytest.raises(EmbeddingWindowError, match="Temporal clip span"):
+        pub_t3.publish_frame(frame, captured_at_ms=2215.0, now_ms=2200.0, mode="inprocess")
+    assert [ts for _, ts in pub_t3._clip_frames] == [1700.0, 2185.0]
+
+    # C-R2-7: failed delivery (slow encode or HTTP failure) never commits new frame to _clip_frames
+    def _slow_vid_enc(clip: np.ndarray) -> np.ndarray:
+        time.sleep(0.06)
+        return np.ones((4,), dtype=np.float32)
+
+    pub_t3_slow = EmbeddingPublisher(
+        preprocess_path=prep_t3,
+        encoder_fn=_slow_vid_enc,
+        embedding_dim=4,
+        history_len=1,
+        max_staleness_ms=40.0,
+        max_window_span_ms=500.0,
+    )
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_t3_slow.publish_frame(frame, captured_at_ms=time.monotonic() * 1000.0, mode="inprocess")
+    assert len(pub_t3_slow._clip_frames) == 0
+
+
+def test_c16_mode_both_shared_frame_id_and_atomic_http_failure(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+
+    w = np.ones((3 * 2 * 2, 4), dtype=np.float32) * 0.1
+    b = np.zeros((4,), dtype=np.float32)
+    enc_bytes = _build_flatten_linear_encoder_onnx(w, b, chw=(3, 2, 2))
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(enc_bytes)
+    prep_path = tmp_path / "preprocess.json"
+    prep_bytes = json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8")
+    prep_path.write_bytes(prep_bytes)
+
+    client = _StrictMockArmdVisionClient(
+        ttl_ms=5000.0,
+        expected_encoder_sha256=hashlib.sha256(enc_bytes).hexdigest(),
+        expected_preprocess_sha256=hashlib.sha256(prep_bytes).hexdigest(),
+        expected_embedding_dim=4,
+        max_staleness_ms=300.0,
+    )
+    pub = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=4,
+        history_len=2,
+        max_staleness_ms=300.0,
+        max_window_span_ms=700.0,
+        client=client,
+    )
+    frame = np.full((2, 2, 3), 255, dtype=np.uint8)
+
+    client.sim_producer_now_ms = 1000.0
+    out1 = pub.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="both")
+    assert out1["timed_embedding"].frame_id == 1
+    assert out1["http_response"]["frame_id"] == 1
+    assert client.embeddings[-1]["frame_id"] == 1
+    assert len(pub.ring_buffer) == 1
+
+    # Inject HTTP failure -> local ring buffer MUST NOT advance, while transmitted frame_id=2
+    # IS consumed (C-R2-11) so a lost ACK / timeout never causes frame_id=2 to be reused.
+    client.fail_next_embedding_status = 500
+    client.sim_producer_now_ms = 1100.0
+    with pytest.raises(EmbeddingError, match="HTTP 500"):
+        pub.publish_frame(frame, captured_at_ms=1100.0, now_ms=1100.0, mode="both")
+    assert len(pub.ring_buffer) == 1
+    assert pub._frame_id == 2
+    assert len(client.embeddings) == 1
+
+    # Recovery push shares fresh frame_id=3 on both HTTP and ring buffer
+    client.sim_producer_now_ms = 1150.0
+    out2 = pub.publish_frame(frame, captured_at_ms=1150.0, now_ms=1150.0, mode="both")
+    assert out2["timed_embedding"].frame_id == 3
+    assert out2["http_response"]["frame_id"] == 3
+    assert len(pub.ring_buffer) == 2
+    _, meta = pub.get_window_with_meta(now_ms=1180.0, state_captured_at_ms=1160.0)
+    assert meta["frame_ids"] == [1, 3]
+
+
+def test_embedding_publisher_t1_video_model_and_thread_safety(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 2}).encode("utf-8"))
+
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _video_enc(clip: np.ndarray) -> np.ndarray:
+        seen_shapes.append(tuple(clip.shape))
+        return np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=np.float32)
+
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=_video_enc,
+        embedding_dim=8,
+        history_len=1,
+        max_staleness_ms=300.0,
+        max_window_span_ms=700.0,
+    )
+
+    frame = np.full((2, 2, 3), 255, dtype=np.uint8)
+    pub.publish_frame(frame, captured_at_ms=100.0, now_ms=100.0, mode="inprocess")
+    assert seen_shapes[-1] == (1, 2, 3, 2, 2)
+
+    emb_t1 = pub.get_window(now_ms=150.0, state_captured_at_ms=140.0)
+    assert emb_t1.shape == (8,)
+
+    state_norm = np.zeros((7,), dtype=np.float32)
+    emb_norm = {"mean": [1.0] * 8, "std": [2.0] * 8}
+    combined = assemble_embedding_input(
+        state_norm, emb_t1, embedding_dim=8, history_len=1, embedding_norm=emb_norm
+    )
+    assert combined.shape == (7 + 8,)
+    np.testing.assert_allclose(combined[:7], 0.0)
+    np.testing.assert_allclose(combined[7:], (np.arange(1, 9, dtype=np.float32) - 1.0) / 2.0)
+
+    ring = EmbeddingRingBuffer(embedding_dim=4, history_len=4, max_staleness_ms=500.0, max_window_span_ms=2000.0)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def _producer() -> None:
+        try:
+            for i in range(1, 50):
+                t_ms = time.monotonic() * 1000.0
+                ring.push(np.full((4,), float(i), dtype=np.float32), frame_id=i, captured_at_ms=t_ms, now_ms=t_ms)
+                time.sleep(0.001)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def _consumer() -> None:
+        try:
+            while not stop.is_set():
+                try:
+                    vec, _ = ring.assemble()
+                    assert vec.shape == (16,)
+                except (EmbeddingWindowError, EmbeddingStaleError):
+                    pass
+                time.sleep(0.001)
+        except BaseException as exc:
+            errors.append(exc)
+
+    tp = threading.Thread(target=_producer)
+    tc = threading.Thread(target=_consumer)
+    tp.start()
+    tc.start()
+    tp.join(timeout=5.0)
+    tc.join(timeout=5.0)
+    assert errors == []

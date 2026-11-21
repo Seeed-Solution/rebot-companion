@@ -1,0 +1,981 @@
+"""Tests for Contract C: video_embedding manifest, width budget, export digests, and PC permission matrix."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from rebot_companion import policy_runner
+from rebot_companion.embedding_publisher import EmbeddingPublisher, EmbeddingStaleError
+from rebot_companion.onnx_policy import (
+    ONNX_POLICY_FORMAT,
+    OnnxPolicyManifest,
+    _encode_int,
+    _encode_message,
+    _encode_string,
+    _make_node,
+    _make_tensor,
+    _make_value_info,
+    build_linear_onnx_bytes,
+    scaffold_onnx_policy,
+    validate_policy_dir,
+)
+from rebot_companion.policy_export import export_onnx_policy_package
+from rebot_companion.policy_export import main as policy_export_main
+from rebot_companion.policy_runner import (
+    OnnxPolicy,
+    PolicyRunner,
+    RmlpPolicy,
+    RunnerError,
+    parse_policy,
+)
+from rebot_companion.release_gate import (
+    EMPTY_CALIBRATION_DIGEST,
+    RELEASE_GATE_SCHEMA_VERSION,
+    PolicyGateError,
+    ReleaseGate,
+    ReleaseGateError,
+    compute_policy_bundle_digest_bytes,
+    load_release_gate,
+    record_video_embedding_digests,
+    verify_release_gate,
+)
+from rebot_companion.rmlp_export import (
+    RmlpActivation,
+    RmlpExportError,
+    RmlpLayer,
+    encode_rmlp_bytes,
+    export_rmlp_for_policy_dir,
+    validate_rmlp_against_manifest,
+)
+
+SHA_A = "a" * 64
+SHA_B = "b" * 64
+
+
+def _joint_names(n: int) -> list[str]:
+    return [f"joint_{i + 1}" for i in range(n)]
+
+
+def _base_manifest(
+    *,
+    action_dim: int = 7,
+    vision: dict[str, Any] | None = None,
+    model_file: str = "model.onnx",
+    inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "format": ONNX_POLICY_FORMAT,
+        "name": "emb_test_pol",
+        "robot": "b601dm" if action_dim == 7 else "so-arm101",
+        "fps": 10,
+        "action_dim": action_dim,
+        "unit_mode": "rad",
+        "action_space": "joint_positions",
+        "joint_names": _joint_names(action_dim),
+        "model_file": model_file,
+        "inputs": inputs or {"state": {"name": "observation.state", "shape": [1, action_dim], "dtype": "float32"}},
+        "outputs": {"action": {"name": "action", "shape": [1, action_dim], "dtype": "float32"}},
+        "normalization": {},
+    }
+    if vision is not None:
+        d["vision"] = vision
+    return d
+
+
+def _build_mlp_onnx_bytes(in_dim: int, out_dim: int) -> bytes:
+    w = np.zeros((in_dim, out_dim), dtype=np.float32)
+    for i in range(min(in_dim, out_dim)):
+        w[i, i] = 1.0
+    b = np.zeros((out_dim,), dtype=np.float32)
+    return build_linear_onnx_bytes("observation.state", "action", w, b)
+
+
+def _build_flatten_linear_encoder_onnx(weight: np.ndarray, bias: np.ndarray, *, chw: tuple[int, int, int]) -> bytes:
+    w = np.asarray(weight, dtype=np.float32)
+    b = np.asarray(bias, dtype=np.float32)
+    c, h, width = chw
+    in_dim, out_dim = w.shape
+    assert in_dim == c * h * width
+
+    nodes = [
+        _make_node("Flatten", ["image"], ["flat"], "n_flat"),
+        _make_node("MatMul", ["flat", "W"], ["mm"], "n_mm"),
+        _make_node("Add", ["mm", "B"], ["embedding"], "n_add"),
+    ]
+    inits = [_make_tensor("W", w), _make_tensor("B", b)]
+    vi_in = _make_value_info("image", 1, [1, c, h, width])
+    vi_out = _make_value_info("embedding", 1, [1, out_dim])
+    graph = b"".join(
+        [
+            *[_encode_message(1, n) for n in nodes],
+            _encode_string(2, "encoder_graph"),
+            *[_encode_message(5, t) for t in inits],
+            _encode_message(11, vi_in),
+            _encode_message(12, vi_out),
+        ]
+    )
+    opset = _encode_string(1, "") + _encode_int(2, 13)
+    return (
+        _encode_int(1, 8)
+        + _encode_string(2, "rebot-companion-test")
+        + _encode_message(7, graph)
+        + _encode_message(8, opset)
+    )
+
+
+def _write_lerobot_dataset(root: Path, *, dof: int = 7, fps: int = 10) -> Path:
+    meta = root / "meta"
+    meta.mkdir(parents=True, exist_ok=True)
+    names = _joint_names(dof)
+    info = {
+        "codebase_version": "v3.0",
+        "fps": fps,
+        "unit_mode": "rad",
+        "profile_id": "rebot-b601dm" if dof == 7 else "so-arm101",
+        "features": {
+            "observation.state": {"dtype": "float32", "shape": [dof], "names": names},
+            "action": {"dtype": "float32", "shape": [dof], "names": names},
+        },
+    }
+    stats = {
+        "observation.state": {"mean": [0.0] * dof, "std": [1.0] * dof},
+        "action": {"mean": [0.0] * dof, "std": [1.0] * dof},
+    }
+    (meta / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    (meta / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    return root
+
+
+def _make_gate_for_dir(pol_dir: Path, *, profile_id: str = "b601dm") -> Path:
+    pj = pol_dir / "policy.json"
+    pj_bytes = pj.read_bytes()
+    raw = json.loads(pj_bytes.decode("utf-8"))
+    model_rel = raw.get("model_file", "model.onnx")
+    model_bytes = (pol_dir / model_rel).read_bytes()
+    digest = compute_policy_bundle_digest_bytes(pj_bytes, model_bytes, model_rel)
+    gate_dict: dict[str, Any] = {
+        "schema_version": RELEASE_GATE_SCHEMA_VERSION,
+        "authorization_tier": "supervised_first_run",
+        "policy_sha256": digest,
+        "scene_id": "default",
+        "tool_id": "default",
+        "profile_id": profile_id,
+        "calibration_digest": EMPTY_CALIBRATION_DIGEST,
+        "runner_config": {
+            "fps": int(raw.get("fps", 10)),
+            "max_speed_scale": 0.3,
+            "unit_mode": raw.get("unit_mode", "rad"),
+            "action_space": raw.get("action_space", "joint_positions"),
+        },
+        "sim_eval": {
+            "seeds_total": 10,
+            "seeds_passed": 10,
+            "min_success_rate": 0.9,
+            "collisions": 0,
+            "keepout_violations": 0,
+        },
+        "prerequisites": {
+            "calibration_verified": True,
+            "power_cut_witnessed": True,
+            "shadow_run_passed": True,
+        },
+    }
+    gate_dict = record_video_embedding_digests(gate_dict, pol_dir)
+    gate_path = pol_dir / "release_gate.json"
+    gate_path.write_text(json.dumps(gate_dict, indent=2), encoding="utf-8")
+    return gate_path
+
+
+def test_manifest_video_embedding_validation_and_backward_compatibility(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+
+    # Non-vision & top1_box_norm_v1 (both source=None and source="detector", C15) remain backward compatible
+    non_vis = OnnxPolicyManifest.from_dict(_base_manifest())
+    assert non_vis.is_video_embedding is False
+    assert "vision" not in non_vis.to_dict()
+
+    for top1_vis in ({"layout": "top1_box_norm_v1"}, {"source": "detector", "layout": "top1_box_norm_v1"}):
+        top1 = OnnxPolicyManifest.from_dict(_base_manifest(vision=top1_vis))
+        assert top1.is_video_embedding is False
+        assert top1.vision_dim == 6
+        assert top1.to_dict()["vision"] == top1_vis
+
+    # Valid video_embedding with embedding_norm and integer fps_staleness_budget_ms
+    valid_vis = {
+        "source": "video_embedding",
+        "layout": "embedding_v1",
+        "embedding_dim": 8,
+        "history_len": 4,
+        "max_staleness_ms": 300,
+        "max_window_span_ms": 700,
+        "fps_staleness_budget_ms": 200,
+        "encoder_artifact_sha256": SHA_A,
+        "preprocess_config_sha256": SHA_B,
+        "embedding_norm": {"mean": [0.0] * 8, "std": [1.0] * 8},
+    }
+    m = OnnxPolicyManifest.from_dict(_base_manifest(vision=valid_vis))
+    assert m.is_video_embedding is True
+    assert m.vision_dim == 32
+    assert isinstance(m.to_dict()["vision"]["max_staleness_ms"], int)
+    assert isinstance(m.to_dict()["vision"]["max_window_span_ms"], int)
+    assert isinstance(m.to_dict()["vision"]["fps_staleness_budget_ms"], int)
+
+    # Reject invalid bounds / types / missing fields / C12 & C14 rules
+    bad_cases: list[tuple[dict[str, Any], str]] = [
+        ({**valid_vis, "history_len": 0}, "history_len"),
+        ({**valid_vis, "history_len": True}, "history_len"),
+        ({**valid_vis, "max_staleness_ms": 501}, "max_staleness_ms"),
+        ({**valid_vis, "max_staleness_ms": 0}, "max_staleness_ms"),
+        ({**valid_vis, "max_staleness_ms": 300.0}, "integer"),
+        ({**valid_vis, "max_window_span_ms": 2001}, "max_window_span_ms"),
+        ({**valid_vis, "max_window_span_ms": 700.0}, "integer"),
+        ({**valid_vis, "history_len": 4, "max_staleness_ms": 400, "max_window_span_ms": 300}, "must be >="),
+        ({**valid_vis, "fps_staleness_budget_ms": 0}, "fps_staleness_budget_ms"),
+        ({**valid_vis, "fps_staleness_budget_ms": -10}, "fps_staleness_budget_ms"),
+        ({**valid_vis, "encoder_artifact_sha256": "xyz"}, "encoder_artifact_sha256"),
+        ({**valid_vis, "preprocess_config_sha256": "a" * 63}, "preprocess_config_sha256"),
+        ({**valid_vis, "embedding_norm": {"mean": [0.0] * 7, "std": [1.0] * 8}}, "mean length"),
+        ({**valid_vis, "embedding_norm": {"mean": [0.0] * 8, "std": [0.0] * 8}}, "strictly positive"),
+    ]
+    for bad_vis, match in bad_cases:
+        with pytest.raises(ValueError, match=match):
+            OnnxPolicyManifest.from_dict(_base_manifest(vision=bad_vis))
+
+    # C14: duplicate inputs.state.name == inputs.embedding.name rejected in manifest & export
+    dup_inputs = {
+        "state": {"name": "observation.state", "shape": [1, 7], "dtype": "float32"},
+        "embedding": {"name": "observation.state", "shape": [1, 32], "dtype": "float32"},
+    }
+    with pytest.raises(ValueError, match="must differ|must be distinct"):
+        OnnxPolicyManifest.from_dict(_base_manifest(vision=valid_vis, inputs=dup_inputs))
+
+    ds = _write_lerobot_dataset(tmp_path / "ds_c14", dof=7, fps=10)
+    enc = tmp_path / "enc.onnx"
+    enc.write_bytes(b"enc")
+    prep = tmp_path / "prep.json"
+    prep.write_text(json.dumps({"height": 4, "width": 4}), encoding="utf-8")
+    with pytest.raises(ValueError, match="must differ|must be distinct"):
+        export_onnx_policy_package(
+            tmp_path / "dup_export",
+            _build_mlp_onnx_bytes(7, 7),
+            ds,
+            robot="b601dm",
+            policy_id="dup_export",
+            vision={k: v for k, v in valid_vis.items() if not k.endswith("_sha256")},
+            encoder_path=enc,
+            preprocess_path=prep,
+            state_input_name="shared",
+            embedding_input_name="shared",
+        )
+
+
+def test_width_budget_1024_enforced_in_onnx_policy_and_rmlp_export(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+
+    ok_vis = {
+        "source": "video_embedding",
+        "layout": "embedding_v1",
+        "embedding_dim": 127,
+        "history_len": 8,
+        "max_staleness_ms": 300,
+        "max_window_span_ms": 700,
+        "encoder_artifact_sha256": SHA_A,
+        "preprocess_config_sha256": SHA_B,
+    }
+    assert OnnxPolicyManifest.from_dict(_base_manifest(action_dim=7, vision=ok_vis)).vision_dim == 1016
+
+    over_vis = {**ok_vis, "embedding_dim": 128}
+    with pytest.raises(ValueError, match="width budget exceeded"):
+        OnnxPolicyManifest.from_dict(_base_manifest(action_dim=7, vision=over_vis))
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7)
+    enc = tmp_path / "encoder.onnx"
+    enc.write_bytes(b"enc")
+    prep = tmp_path / "preprocess.json"
+    prep.write_text(json.dumps({"height": 4, "width": 4}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="width budget exceeded"):
+        export_onnx_policy_package(
+            tmp_path / "over_pkg",
+            _build_mlp_onnx_bytes(1031, 7),
+            ds,
+            robot="b601dm",
+            policy_id="over_pkg",
+            vision={
+                "source": "video_embedding",
+                "layout": "embedding_v1",
+                "embedding_dim": 128,
+                "history_len": 8,
+                "max_staleness_ms": 300,
+                "max_window_span_ms": 700,
+            },
+            encoder_path=enc,
+            preprocess_path=prep,
+        )
+    assert not (tmp_path / "over_pkg").exists()
+
+    small_rmlp = encode_rmlp_bytes(
+        [RmlpLayer(1024, 7, RmlpActivation.NONE, np.zeros((7, 1024), dtype=np.float32), np.zeros(7, dtype=np.float32))]
+    )
+    with pytest.raises(ValueError, match="width budget exceeded"):
+        validate_rmlp_against_manifest(
+            small_rmlp, _base_manifest(action_dim=7, vision=over_vis, model_file="model.rmlp")
+        )
+
+    over_dir = tmp_path / "over_rmlp_dir"
+    over_dir.mkdir()
+    (over_dir / "policy.json").write_text(
+        json.dumps(_base_manifest(action_dim=7, vision=over_vis)), encoding="utf-8"
+    )
+    (over_dir / "model.onnx").write_bytes(_build_mlp_onnx_bytes(7, 7))
+    with pytest.raises(RmlpExportError, match="width budget exceeded"):
+        export_rmlp_for_policy_dir(over_dir, verify_ort=False)
+
+
+def test_export_writes_exact_int_and_sha256_pins_and_rmlp_rejects_pin_mismatch(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    enc_bytes = b"frozen-encoder-artifact-v1"
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(enc_bytes)
+    prep_bytes = (json.dumps({"height": 4, "width": 4, "layout": "NCHW"}) + "\n").encode("utf-8")
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(prep_bytes)
+
+    expected_enc_sha = hashlib.sha256(enc_bytes).hexdigest()
+    expected_prep_sha = hashlib.sha256(prep_bytes).hexdigest()
+
+    # D=8, T=4 -> in_dim = 7 + 32 = 39
+    w = np.zeros((39, 7), dtype=np.float32)
+    w[:7, :7] = np.eye(7, dtype=np.float32)
+    w[7:14, :7] += 0.1 * np.eye(7, dtype=np.float32)
+    b = np.zeros((7,), dtype=np.float32)
+    onnx_bytes = build_linear_onnx_bytes("observation.state", "action", w, b)
+    onnx_file = tmp_path / "trained.onnx"
+    onnx_file.write_bytes(onnx_bytes)
+
+    # C12: CLI export emits integer int for max_staleness_ms / max_window_span_ms / fps_staleness_budget_ms
+    pkg_dir = tmp_path / "emb_pkg"
+    rc = policy_export_main(
+        [
+            "--onnx",
+            str(onnx_file),
+            "--dataset",
+            str(ds),
+            "--out",
+            str(pkg_dir),
+            "--robot",
+            "b601dm",
+            "--vision-source",
+            "video_embedding",
+            "--embedding-dim",
+            "8",
+            "--history-len",
+            "4",
+            "--max-staleness-ms",
+            "300",
+            "--max-window-span-ms",
+            "700",
+            "--fps-staleness-budget-ms",
+            "200",
+            "--encoder",
+            str(enc_path),
+            "--preprocess",
+            str(prep_path),
+        ]
+    )
+    assert rc == 0
+
+    pj_on_disk = json.loads((pkg_dir / "policy.json").read_text(encoding="utf-8"))
+    assert type(pj_on_disk["vision"]["max_staleness_ms"]) is int
+    assert type(pj_on_disk["vision"]["max_window_span_ms"]) is int
+    assert type(pj_on_disk["vision"]["fps_staleness_budget_ms"]) is int
+    assert pj_on_disk["vision"]["encoder_artifact_sha256"] == expected_enc_sha
+    assert pj_on_disk["vision"]["preprocess_config_sha256"] == expected_prep_sha
+    validate_policy_dir(pkg_dir)
+
+    # C13: RMLP export writes missing hashes when omitted, and REJECTS mismatched existing pins atomically
+    rmlp_dir = tmp_path / "emb_rmlp_pkg"
+    rmlp_dir.mkdir()
+    raw_rmlp_pj = dict(pj_on_disk)
+    raw_rmlp_pj["vision"] = {
+        "source": "video_embedding",
+        "layout": "embedding_v1",
+        "embedding_dim": 8,
+        "history_len": 4,
+        "max_staleness_ms": 300,
+        "max_window_span_ms": 700,
+    }
+    (rmlp_dir / "policy.json").write_text(json.dumps(raw_rmlp_pj), encoding="utf-8")
+    (rmlp_dir / "model.onnx").write_bytes(onnx_bytes)
+
+    # C-R2-9: out_name colliding with encoder_path or preprocess_path is rejected
+    col_dir = tmp_path / "col_rmlp_pkg"
+    col_dir.mkdir()
+    (col_dir / "policy.json").write_text(json.dumps(raw_rmlp_pj), encoding="utf-8")
+    (col_dir / "model.onnx").write_bytes(onnx_bytes)
+    col_enc = col_dir / "encoder.onnx"
+    col_enc.write_bytes(enc_bytes)
+    col_prep = col_dir / "preprocess.json"
+    col_prep.write_bytes(prep_bytes)
+    for bad_out in ("encoder.onnx", "preprocess.json"):
+        with pytest.raises(RmlpExportError, match="must not overwrite"):
+            export_rmlp_for_policy_dir(
+                col_dir,
+                out_name=bad_out,
+                encoder_path=col_enc,
+                preprocess_path=col_prep,
+                verify_ort=False,
+            )
+
+    # C-R2-10 & C-R2-12: .rmlp is replaced BEFORE policy.json and failed replace cleans up temp files
+    prov = export_rmlp_for_policy_dir(rmlp_dir, encoder_path=enc_path, preprocess_path=prep_path)
+    assert prov["input_dim"] == 39
+    assert prov["output_dim"] == 7
+    assert prov["encoder_artifact_sha256"] == expected_enc_sha
+    assert prov["preprocess_config_sha256"] == expected_prep_sha
+
+    import os as _os
+
+    atomic_dir = tmp_path / "atomic_rmlp_pkg"
+    atomic_dir.mkdir()
+    (atomic_dir / "policy.json").write_text(json.dumps(raw_rmlp_pj), encoding="utf-8")
+    (atomic_dir / "model.onnx").write_bytes(onnx_bytes)
+    replaced_order: list[str] = []
+    real_replace = _os.replace
+
+    def _spy_replace(src: Any, dst: Any) -> None:
+        replaced_order.append(Path(dst).name)
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated replace failure")
+        real_replace(src, dst)
+
+    try:
+        _os.replace = _spy_replace  # type: ignore[assignment]
+        with pytest.raises(OSError, match="simulated replace failure"):
+            export_rmlp_for_policy_dir(atomic_dir, encoder_path=enc_path, preprocess_path=prep_path, verify_ort=False)
+    finally:
+        _os.replace = real_replace  # type: ignore[assignment]
+    assert replaced_order == ["model.rmlp", "policy.json"]
+    assert list(atomic_dir.glob("*.tmp-*")) == []
+    assert not any(p.name.startswith(".") for p in atomic_dir.iterdir())
+
+    other_enc = tmp_path / "other_encoder.onnx"
+    other_enc.write_bytes(b"different-encoder-artifact")
+    before_rmlp_bytes = (rmlp_dir / "model.rmlp").read_bytes()
+    before_pj_bytes = (rmlp_dir / "policy.json").read_bytes()
+    with pytest.raises(RmlpExportError, match="encoder_artifact_sha256 .* does not match"):
+        export_rmlp_for_policy_dir(rmlp_dir, encoder_path=other_enc, preprocess_path=prep_path)
+    assert (rmlp_dir / "model.rmlp").read_bytes() == before_rmlp_bytes
+    assert (rmlp_dir / "policy.json").read_bytes() == before_pj_bytes
+
+    # Release gate records encoder_artifact_sha256 and preprocess_config_sha256
+    gate_path = _make_gate_for_dir(pkg_dir)
+    gate = load_release_gate(gate_path)
+    assert gate.encoder_artifact_sha256 == expected_enc_sha
+    assert gate.preprocess_config_sha256 == expected_prep_sha
+
+    verified = verify_release_gate(
+        gate,
+        policy_dir=pkg_dir,
+        profile_id="b601dm",
+        speed_scale=0.3,
+        unit_mode="rad",
+        action_space="joint_positions",
+        fps=10,
+        scene_id="default",
+        tool_id="default",
+        calibration_digest=EMPTY_CALIBRATION_DIGEST,
+        pc_live=False,
+    )
+    assert verified == gate.policy_sha256
+
+    tampered_gate = ReleaseGate.from_dict({**gate.to_dict(), "encoder_artifact_sha256": "0" * 64})
+    with pytest.raises(ReleaseGateError, match="encoder_artifact_sha256"):
+        verify_release_gate(
+            tampered_gate,
+            policy_dir=pkg_dir,
+            profile_id="b601dm",
+            speed_scale=0.3,
+            unit_mode="rad",
+            action_space="joint_positions",
+            fps=10,
+            scene_id="default",
+            tool_id="default",
+            calibration_digest=EMPTY_CALIBRATION_DIGEST,
+            pc_live=False,
+        )
+
+
+def test_pc_permission_matrix_and_mock_sim_shadow_runs(armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("onnxruntime")
+
+    # Create real frozen ONNX encoder + preprocess (honors C2: no encoder_fn + encoder_path mixing)
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.zeros((7,), dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    emb_onnx_dir = tmp_path / "emb_onnx"
+    export_onnx_policy_package(
+        emb_onnx_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="emb_onnx",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 300,
+            "max_window_span_ms": 700,
+            "fps_staleness_budget_ms": 300,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+    emb_onnx_gate = _make_gate_for_dir(emb_onnx_dir)
+
+    emb_rmlp_dir = tmp_path / "emb_rmlp"
+    emb_rmlp_dir.mkdir()
+    pj_emb_rmlp = json.loads((emb_onnx_dir / "policy.json").read_text(encoding="utf-8"))
+    pj_emb_rmlp["model_file"] = "model.rmlp"
+    (emb_rmlp_dir / "policy.json").write_text(json.dumps(pj_emb_rmlp), encoding="utf-8")
+    (emb_rmlp_dir / "model.rmlp").write_bytes(
+        encode_rmlp_bytes([RmlpLayer(39, 7, RmlpActivation.NONE, w_emb.T, b7)])
+    )
+    emb_rmlp_gate = _make_gate_for_dir(emb_rmlp_dir)
+
+    plain_rmlp_dir = tmp_path / "plain_rmlp"
+    plain_rmlp_dir.mkdir()
+    pj_plain = _base_manifest(action_dim=7, model_file="model.rmlp")
+    (plain_rmlp_dir / "policy.json").write_text(json.dumps(pj_plain), encoding="utf-8")
+    (plain_rmlp_dir / "model.rmlp").write_bytes(
+        encode_rmlp_bytes([RmlpLayer(7, 7, RmlpActivation.NONE, np.eye(7, dtype=np.float32), b7)])
+    )
+    plain_rmlp_gate = _make_gate_for_dir(plain_rmlp_dir)
+
+    top1_onnx_dir = scaffold_onnx_policy(
+        tmp_path / "top1_onnx",
+        policy_id="top1_onnx",
+        action_dim=7,
+        robot="b601dm",
+        joint_names=_joint_names(7),
+    )
+    pj_top1 = json.loads((top1_onnx_dir / "policy.json").read_text(encoding="utf-8"))
+    pj_top1["vision"] = {"layout": "top1_box_norm_v1"}
+    (top1_onnx_dir / "policy.json").write_text(json.dumps(pj_top1), encoding="utf-8")
+    top1_gate = _make_gate_for_dir(top1_onnx_dir)
+
+    def _make_pub() -> EmbeddingPublisher:
+        pub = EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=300,
+            max_window_span_ms=700,
+        )
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        now_ms = time.monotonic() * 1000.0
+        for i in range(4):
+            pub.publish_frame(frame, captured_at_ms=now_ms - (3 - i) * 50.0, now_ms=now_ms, mode="inprocess")
+        return pub
+
+    # --- A. Direct verify_release_gate(pc_live=True) permission matrix ---
+    with pytest.raises(PolicyGateError, match="VIDEO_EMBEDDING_PC_LIVE_FORBIDDEN"):
+        verify_release_gate(
+            load_release_gate(emb_onnx_gate),
+            policy_dir=emb_onnx_dir,
+            profile_id="b601dm",
+            speed_scale=0.3,
+            unit_mode="rad",
+            action_space="joint_positions",
+            fps=10,
+            scene_id="default",
+            tool_id="default",
+            calibration_digest=EMPTY_CALIBRATION_DIGEST,
+        )
+    with pytest.raises(PolicyGateError, match="VIDEO_EMBEDDING_PC_LIVE_FORBIDDEN"):
+        verify_release_gate(
+            load_release_gate(emb_rmlp_gate),
+            policy_dir=emb_rmlp_dir,
+            profile_id="b601dm",
+            speed_scale=0.3,
+            unit_mode="rad",
+            action_space="joint_positions",
+            fps=10,
+            scene_id="default",
+            tool_id="default",
+            calibration_digest=EMPTY_CALIBRATION_DIGEST,
+        )
+    with pytest.raises(PolicyGateError, match="RMLP_PC_LIVE_FORBIDDEN"):
+        verify_release_gate(
+            load_release_gate(plain_rmlp_gate),
+            policy_dir=plain_rmlp_dir,
+            profile_id="b601dm",
+            speed_scale=0.3,
+            unit_mode="rad",
+            action_space="joint_positions",
+            fps=10,
+            scene_id="default",
+            tool_id="default",
+            calibration_digest=EMPTY_CALIBRATION_DIGEST,
+        )
+    assert (
+        verify_release_gate(
+            load_release_gate(top1_gate),
+            policy_dir=top1_onnx_dir,
+            profile_id="b601dm",
+            speed_scale=0.3,
+            unit_mode="rad",
+            action_space="joint_positions",
+            fps=30,
+            scene_id="default",
+            tool_id="default",
+            calibration_digest=EMPTY_CALIBRATION_DIGEST,
+        )
+        == load_release_gate(top1_gate).policy_sha256
+    )
+
+    # --- B. PolicyRunner on real follower ("rebot-dm"): live REJECTED for video_embedding & .rmlp ---
+    armd.devplat = True
+    orig_req = armd.client.request
+
+    def _req_with_profile(method: str, path: str, **kwargs: Any) -> Any:
+        res = orig_req(method, path, **kwargs)
+        if path == "/api/v1/observation/schema":
+            data = res.json()
+            data["profile_id"] = "rebot-b601dm"
+            res.json = lambda: data  # noqa: E731
+        return res
+
+    monkeypatch.setattr(armd.client, "request", _req_with_profile)
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "rebot-dm"}})
+
+    pol_emb_onnx = parse_policy(f"onnx:{emb_onnx_dir}")
+    pol_emb_rmlp = parse_policy(f"rmlp:{emb_rmlp_dir}")
+    pol_plain_rmlp = parse_policy(str(plain_rmlp_dir))
+    assert isinstance(pol_emb_onnx, OnnxPolicy)
+    assert isinstance(pol_emb_rmlp, RmlpPolicy)
+    assert isinstance(pol_plain_rmlp, RmlpPolicy)
+
+    for pol, gate, pub, pattern in (
+        (pol_emb_onnx, emb_onnx_gate, _make_pub(), "VIDEO_EMBEDDING_PC_LIVE_FORBIDDEN"),
+        (pol_emb_rmlp, emb_rmlp_gate, _make_pub(), "VIDEO_EMBEDDING_PC_LIVE_FORBIDDEN.*RMLP_PC_LIVE_FORBIDDEN"),
+        (pol_plain_rmlp, plain_rmlp_gate, None, "RMLP_PC_LIVE_FORBIDDEN"),
+    ):
+        with pytest.raises(PolicyGateError, match=pattern):
+            PolicyRunner(
+                armd.client,
+                pol,
+                operator_present=True,
+                release_gate=gate,
+                embedding_publisher=pub,
+                max_steps=2,
+                max_seconds=2.0,
+            ).run()
+        assert armd.acquires == [] and armd.commands == [] and armd.servo_log == []
+
+    pol_top1 = parse_policy(f"onnx:{top1_onnx_dir}")
+    with pytest.raises(RunnerError, match="P1"):
+        PolicyRunner(armd.client, pol_top1, operator_present=True, max_steps=2, max_seconds=1.0).run()
+    res_top1 = PolicyRunner(
+        armd.client,
+        pol_top1,
+        operator_present=True,
+        release_gate=top1_gate,
+        scene_id="default",
+        tool_id="default",
+        speed_scale=0.3,
+        ramp_seconds=0.1,
+        max_steps=2,
+        max_seconds=2.0,
+    ).run()
+    assert res_top1.reason == "max_steps" and res_top1.ok
+
+    # --- C. Shadow mode (dry_run=True) on real follower: video_embedding ONNX & RMLP ALLOWED ---
+    armd.acquires.clear()
+    armd.commands.clear()
+    armd.servo_log.clear()
+    for pol in (parse_policy(f"onnx:{emb_onnx_dir}"), parse_policy(f"rmlp:{emb_rmlp_dir}")):
+        res_shadow = PolicyRunner(
+            armd.client,
+            pol,
+            dry_run=True,
+            embedding_publisher=_make_pub(),
+            max_steps=2,
+            max_seconds=2.0,
+        ).run()
+        assert res_shadow.reason == "max_steps" and res_shadow.ok
+        assert res_shadow.frames == 0
+        assert armd.acquires == [] and armd.commands == [] and armd.servo_log == []
+
+    # --- D. mock & sim followers: video_embedding ONNX & RMLP ALLOWED ---
+    for follower_name in ("mock", "sim"):
+        monkeypatch.setattr(armd.client, "get_safety_describe", lambda fn=follower_name: {"device": {"follower": fn}})
+        for pol in (parse_policy(f"onnx:{emb_onnx_dir}"), parse_policy(f"rmlp:{emb_rmlp_dir}")):
+            res_sim = PolicyRunner(
+                armd.client,
+                pol,
+                embedding_publisher=_make_pub(),
+                ramp_seconds=0.1,
+                max_steps=2,
+                max_seconds=2.0,
+            ).run()
+            assert res_sim.reason == "max_steps" and res_sim.ok
+            assert res_sim.follower == follower_name
+
+    # --- E. Stale embedding during PolicyRunner run stops cleanly with embedding_stale ---
+    stale_pub = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=300,
+        max_window_span_ms=700,
+    )
+    for i in range(4):
+        ts = 10.0 + i * 50.0
+        stale_pub.publish_frame(np.zeros((4, 4, 3), dtype=np.uint8), captured_at_ms=ts, now_ms=ts, mode="inprocess")
+    res_stale = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{emb_onnx_dir}"),
+        dry_run=True,
+        embedding_publisher=stale_pub,
+        max_steps=2,
+        max_seconds=2.0,
+    ).run()
+    assert res_stale.reason == "embedding_stale"
+
+
+def test_c5_c6_c7_c9_runner_binding_cli_warmup_and_capture_timestamps(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "mock"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_bytes = _build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4))
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(enc_bytes)
+    prep_path = tmp_path / "preprocess.json"
+    prep_bytes = json.dumps({"height": 4, "width": 4, "layout": "NCHW"}).encode("utf-8")
+    prep_path.write_bytes(prep_bytes)
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.zeros((7,), dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "cli_emb_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="cli_emb_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 250,
+            "max_window_span_ms": 600,
+            "fps_staleness_budget_ms": 120,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+    # Place encoder.onnx & preprocess.json inside pkg_dir for CLI auto-discovery (C6)
+    (pkg_dir / "encoder.onnx").write_bytes(enc_bytes)
+    (pkg_dir / "preprocess.json").write_bytes(prep_bytes)
+
+    # C-R2-3: When fps_staleness_budget_ms is omitted, PolicyRunner clamps to round(2000 / fps) in [50, 500]
+    pkg_no_budget = tmp_path / "no_budget_pkg"
+    export_onnx_policy_package(
+        pkg_no_budget,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="no_budget_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 400,
+            "max_window_span_ms": 700,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+    pub_default = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=500,
+        max_window_span_ms=2000,
+    )
+    PolicyRunner(armd.client, parse_policy(f"onnx:{pkg_no_budget}"), dry_run=True, embedding_publisher=pub_default)
+    assert pub_default.ring_buffer.max_staleness_ms == pytest.approx(200.0)  # min(400, round(2000 / 10))
+    pub_fast = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=500,
+        max_window_span_ms=2000,
+    )
+    PolicyRunner(armd.client, parse_policy(f"onnx:{pkg_no_budget}"), fps=60, dry_run=True, embedding_publisher=pub_fast)
+    assert pub_fast.ring_buffer.max_staleness_ms == pytest.approx(50.0)  # clamp [50, 500]
+
+    # C5: Looser publisher (500 / 2000) is clamped to stricter manifest + fps_staleness_budget_ms (120 / 600)
+    pol = parse_policy(f"onnx:{pkg_dir}")
+    looser_pub = EmbeddingPublisher(
+        encoder_path=pkg_dir / "encoder.onnx",
+        preprocess_path=pkg_dir / "preprocess.json",
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=500,
+        max_window_span_ms=2000,
+    )
+    runner_c5 = PolicyRunner(armd.client, pol, dry_run=True, embedding_publisher=looser_pub, max_steps=1)
+    assert looser_pub.ring_buffer.max_staleness_ms == pytest.approx(120.0)
+    assert looser_pub.ring_buffer.max_window_span_ms == pytest.approx(600.0)
+    assert runner_c5._emb_max_staleness_ms == pytest.approx(120.0)
+    assert runner_c5._emb_max_window_span_ms == pytest.approx(600.0)
+    # Push with age 180ms (> 120ms clamped, < 500ms initial) is rejected
+    now_ms = time.monotonic() * 1000.0
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        looser_pub.publish_frame(
+            np.zeros((4, 4, 3), dtype=np.uint8), captured_at_ms=now_ms - 180.0, now_ms=now_ms, mode="inprocess"
+        )
+
+    # C6: CLI auto-discovers encoder.onnx + preprocess.json in policy_dir and binds EmbeddingPublisher
+    captured: dict[str, Any] = {}
+
+    class _FakeRunner:
+        def __init__(self, client: Any, policy: Any, camera: Any = None, **kwargs: Any) -> None:
+            captured["policy"] = policy
+            captured["embedding_publisher"] = kwargs.get("embedding_publisher")
+            captured["dry_run"] = kwargs.get("dry_run")
+
+        def handle_signal(self, *_args: Any) -> None:
+            return None
+
+        def run(self) -> Any:
+            return policy_runner.RunResult(reason="max_steps", steps=1, dry_run=True, fps=10, servo_hz=50.0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(policy_runner, "PolicyRunner", _FakeRunner)
+        rc = policy_runner.main(["--armd", armd.url, "--policy", str(pkg_dir), "--dry-run", "--max-steps", "1"])
+        assert rc == 0
+    cli_pub = captured["embedding_publisher"]
+    assert isinstance(cli_pub, EmbeddingPublisher)
+    assert cli_pub.ring_buffer.max_staleness_ms == pytest.approx(120.0)
+    assert cli_pub.ring_buffer.max_window_span_ms == pytest.approx(600.0)
+
+    # C7: T=4 startup warm-up holds cleanly without calling policy.select until 4 real frames arrive
+    @dataclass
+    class _FakeCamFrame:
+        frame: np.ndarray
+        seq: int
+        captured_at_ms: float
+
+    class _SteppingCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+            self.calls = 0
+
+        def start(self) -> None:
+            return None
+
+        def wait_first(self, _timeout: float) -> None:
+            return None
+
+        def latest(self) -> tuple[float, _FakeCamFrame] | None:
+            self.calls += 1
+            if self.calls % 2 == 1 and self.seq < 20:
+                self.seq += 1
+                now = time.monotonic()
+                return (now, _FakeCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, now * 1000.0))
+            now = time.monotonic()
+            return (now, _FakeCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), max(1, self.seq), now * 1000.0))
+
+        def close(self) -> None:
+            return None
+
+    pol_c7 = parse_policy(f"onnx:{pkg_dir}")
+    pub_c7 = EmbeddingPublisher(
+        encoder_path=pkg_dir / "encoder.onnx",
+        preprocess_path=pkg_dir / "preprocess.json",
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=500,
+        max_window_span_ms=2000,
+    )
+    select_ring_lens: list[int] = []
+    orig_select = pol_c7.select
+
+    def _spy_select(obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
+        select_ring_lens.append(len(pub_c7.ring_buffer))
+        return orig_select(obs, step, t)
+
+    monkeypatch.setattr(pol_c7, "select", _spy_select)
+    res_c7 = PolicyRunner(
+        armd.client,
+        pol_c7,
+        _SteppingCamera(),
+        dry_run=True,
+        embedding_publisher=pub_c7,
+        max_steps=2,
+        max_seconds=2.0,
+    ).run()
+    assert res_c7.reason == "max_steps" and res_c7.ok
+    assert select_ring_lens and all(n == 4 for n in select_ring_lens)
+
+    # C9: Camera frame with stale captured_at_ms triggers embedding_stale even when cam_rx is fresh!
+    class _StaleCaptureCamera:
+        def latest(self) -> tuple[float, _FakeCamFrame]:
+            now = time.monotonic()
+            return (now, _FakeCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), 1, now * 1000.0 - 450.0))
+
+    res_c9 = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _StaleCaptureCamera(),
+        dry_run=True,
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=pkg_dir / "encoder.onnx",
+            preprocess_path=pkg_dir / "preprocess.json",
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=250,
+            max_window_span_ms=600,
+        ),
+        max_steps=2,
+        max_seconds=2.0,
+    ).run()
+    assert res_c9.reason == "embedding_stale"

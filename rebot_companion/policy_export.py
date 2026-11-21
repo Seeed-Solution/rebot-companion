@@ -8,6 +8,7 @@ Provides zero-PyTorch-dependency ONNX packaging from LeRobot ``meta/info.json`` 
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
@@ -29,6 +30,7 @@ from .onnx_policy import (
     SUPPORTED_ACTION_DIMS,
     SUPPORTED_ROBOTS,
     SUPPORTED_UNIT_MODES,
+    VIDEO_EMBEDDING_SOURCE,
     OnnxPolicyManifest,
     _parse_joint_names,
     canonical_robot_id,
@@ -36,6 +38,7 @@ from .onnx_policy import (
     validate_execution_contract,
     validate_normalization_stats,
     validate_policy_dir,
+    validate_vision_spec,
 )
 
 DEFAULT_MAX_ABS_ERR = 1e-4
@@ -640,11 +643,17 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
 
     state_spec = manifest.inputs["state"]
     state_name = str(state_spec["name"])
-    expected_state_dim = int(state_spec["shape"][-1])
+    state_dim = int(state_spec["shape"][-1])
+    if manifest.is_video_embedding and "embedding" not in manifest.inputs:
+        expected_state_dim = state_dim + manifest.vision_dim
+    else:
+        expected_state_dim = state_dim
 
     declared_inputs: set[str] = {state_name}
     if "image" in manifest.inputs:
         declared_inputs.add(str(manifest.inputs["image"]["name"]))
+    if "embedding" in manifest.inputs:
+        declared_inputs.add(str(manifest.inputs["embedding"]["name"]))
 
     undeclared = sorted(name for name in in_map if name not in declared_inputs)
     if undeclared:
@@ -698,6 +707,26 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
                 )
         smoke_feed[img_name] = np.zeros(tuple(expected_img_shape), dtype=np.float32)
 
+    if "embedding" in manifest.inputs:
+        emb_spec = manifest.inputs["embedding"]
+        emb_name = str(emb_spec["name"])
+        expected_emb_shape = [int(v) for v in emb_spec["shape"]]
+        emb_inp = in_map.get(emb_name)
+        if emb_inp is None:
+            raise ValueError(f"ONNX model inputs {sorted(in_map)} do not contain declared embedding input {emb_name!r}")
+        emb_shape = emb_inp.shape
+        if len(emb_shape) != len(expected_emb_shape) or not _is_valid_batch_dim(emb_shape[0]):
+            raise ValueError(
+                f"ONNX embedding input {emb_name!r} shape {emb_shape} "
+                f"is incompatible with runner feed {expected_emb_shape}"
+            )
+        for idx in range(1, len(expected_emb_shape)):
+            if isinstance(emb_shape[idx], int) and emb_shape[idx] != expected_emb_shape[idx]:
+                raise ValueError(
+                    f"ONNX embedding input {emb_name!r} shape {emb_shape} does not match expected {expected_emb_shape}"
+                )
+        smoke_feed[emb_name] = np.zeros(tuple(expected_emb_shape), dtype=np.float32)
+
     action_spec = manifest.outputs["action"]
     action_name = str(action_spec["name"])
     expected_action_dim = int(action_spec["shape"][-1])
@@ -744,6 +773,7 @@ def _verify_onnx_against_reference(
     reference_fn: Callable[..., Any],
     sample_states: Sequence[Sequence[float]] | np.ndarray,
     sample_images: Sequence[Any] | np.ndarray | None,
+    sample_embeddings: Sequence[Any] | np.ndarray | None = None,
     max_abs_err: float,
 ) -> tuple[float, int]:
     threshold = _validate_positive_finite(max_abs_err, "max_abs_err")
@@ -757,17 +787,65 @@ def _verify_onnx_against_reference(
     action_name = str(manifest.outputs["action"]["name"])
     action_dim = int(manifest.action_dim)
 
+    has_sep_embedding = "embedding" in manifest.inputs
+    combined_dim = (
+        state_dim + manifest.vision_dim
+        if (manifest.is_video_embedding and not has_sep_embedding)
+        else state_dim
+    )
+
     states_arr = np.asarray(sample_states, dtype=np.float32)
     if states_arr.ndim == 1:
         states_arr = states_arr.reshape(1, -1)
-    if states_arr.ndim != 2 or states_arr.shape[0] < 1 or states_arr.shape[1] != state_dim:
-        raise ValueError(
-            f"sample_states must have shape (N, {state_dim}) with N >= 1, got {states_arr.shape}"
-        )
+    if states_arr.ndim != 2 or states_arr.shape[0] < 1:
+        raise ValueError(f"sample_states must have shape (N, D) with N >= 1, got {states_arr.shape}")
     if not np.all(np.isfinite(states_arr)):
         raise ValueError("sample_states must contain only finite values")
 
     n_samples = int(states_arr.shape[0])
+    embs_arr: np.ndarray | None = None
+    emb_name = ""
+    if manifest.is_video_embedding and not has_sep_embedding:
+        if states_arr.shape[1] == combined_dim and sample_embeddings is None:
+            pass
+        elif states_arr.shape[1] == state_dim and sample_embeddings is not None:
+            embs_arr = np.asarray(sample_embeddings, dtype=np.float32)
+            if embs_arr.ndim == 1:
+                embs_arr = embs_arr.reshape(1, -1)
+            if embs_arr.shape != (n_samples, manifest.vision_dim):
+                raise ValueError(
+                    f"sample_embeddings must have shape {(n_samples, manifest.vision_dim)}, got {embs_arr.shape}"
+                )
+            if not np.all(np.isfinite(embs_arr)):
+                raise ValueError("sample_embeddings must contain only finite values")
+            states_arr = np.concatenate([states_arr, embs_arr], axis=1)
+            embs_arr = None
+        else:
+            raise ValueError(
+                f"sample_states must have shape (N, {combined_dim}) (or (N, {state_dim}) with sample_embeddings), "
+                f"got {states_arr.shape}"
+            )
+    else:
+        if states_arr.shape[1] != state_dim:
+            raise ValueError(
+                f"sample_states must have shape (N, {state_dim}) with N >= 1, got {states_arr.shape}"
+            )
+        if has_sep_embedding:
+            if sample_embeddings is None:
+                raise ValueError("sample_embeddings must be provided to verify a two-input embedding ONNX policy")
+            emb_spec = manifest.inputs["embedding"]
+            emb_name = str(emb_spec["name"])
+            emb_tail = tuple(int(v) for v in emb_spec["shape"][1:])
+            embs_arr = np.asarray(sample_embeddings, dtype=np.float32)
+            if embs_arr.ndim == len(emb_tail):
+                embs_arr = embs_arr.reshape(1, *embs_arr.shape)
+            if embs_arr.shape != (n_samples, *emb_tail):
+                raise ValueError(
+                    f"sample_embeddings must have shape {(n_samples, *emb_tail)}, got {embs_arr.shape}"
+                )
+            if not np.all(np.isfinite(embs_arr)):
+                raise ValueError("sample_embeddings must contain only finite values")
+
     has_image = "image" in manifest.inputs
     images_arr: np.ndarray | None = None
     img_name = ""
@@ -796,6 +874,10 @@ def _verify_onnx_against_reference(
             img_batch = np.ascontiguousarray(images_arr[idx : idx + 1], dtype=np.float32)
             feed[img_name] = img_batch
             ref_raw = reference_fn(state_batch, img_batch)
+        elif has_sep_embedding and embs_arr is not None:
+            emb_batch = np.ascontiguousarray(embs_arr[idx : idx + 1], dtype=np.float32)
+            feed[emb_name] = emb_batch
+            ref_raw = reference_fn(state_batch, emb_batch)
         else:
             ref_raw = reference_fn(state_batch)
 
@@ -824,6 +906,20 @@ def _verify_onnx_against_reference(
     return worst_err, n_samples
 
 
+def _compute_export_file_sha256(path: str | Path, label: str, *, require_json_dict: bool = False) -> str:
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"{label} file not found: {p}")
+    data = p.read_bytes()
+    if not data:
+        raise ValueError(f"{label} file is empty: {p}")
+    if require_json_dict:
+        parsed = json.loads(data.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{label} must contain a JSON object: {p}")
+    return hashlib.sha256(data).hexdigest()
+
+
 def export_onnx_policy_package(
     out_dir: str | Path,
     onnx_bytes_or_path: bytes | bytearray | memoryview | str | Path,
@@ -833,9 +929,14 @@ def export_onnx_policy_package(
     policy_id: str,
     action_space: str = "joint_positions",
     image_role: str | None = None,
+    vision: dict[str, Any] | None = None,
+    encoder_path: str | Path | None = None,
+    preprocess_path: str | Path | None = None,
+    embedding_input_name: str | None = None,
     reference_fn: Callable[..., Any] | None = None,
     sample_states: Sequence[Sequence[float]] | np.ndarray | None = None,
     sample_images: Sequence[Any] | np.ndarray | None = None,
+    sample_embeddings: Sequence[Any] | np.ndarray | None = None,
     max_abs_err: float = DEFAULT_MAX_ABS_ERR,
     state_input_name: str = "observation.state",
     action_output_name: str = "action",
@@ -889,6 +990,54 @@ def export_onnx_policy_package(
 
     if (reference_fn is None) != (sample_states is None):
         raise ValueError("Both reference_fn and sample_states must be provided together")
+    if (encoder_path is not None) != (preprocess_path is not None):
+        raise ValueError("Both encoder_path and preprocess_path must be provided together")
+
+    validated_vision: dict[str, Any] | None = None
+    if vision is not None:
+        if not isinstance(vision, dict):
+            raise ValueError(f"vision must be a dictionary, got {type(vision).__name__}")
+        vision_cfg = copy.deepcopy(vision)
+        if encoder_path is not None and preprocess_path is not None:
+            if vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != "embedding_v1":
+                raise ValueError(
+                    "encoder_path and preprocess_path require vision.source='video_embedding'"
+                )
+            enc_sha = _compute_export_file_sha256(encoder_path, "encoder_artifact")
+            prep_sha = _compute_export_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
+            if (
+                vision_cfg.get("encoder_artifact_sha256") is not None
+                and str(vision_cfg["encoder_artifact_sha256"]).strip().lower() != enc_sha
+            ):
+                raise ValueError(
+                    f"Provided vision.encoder_artifact_sha256 ({vision_cfg['encoder_artifact_sha256']}) "
+                    f"does not match {encoder_path} ({enc_sha})"
+                )
+            if (
+                vision_cfg.get("preprocess_config_sha256") is not None
+                and str(vision_cfg["preprocess_config_sha256"]).strip().lower() != prep_sha
+            ):
+                raise ValueError(
+                    f"Provided vision.preprocess_config_sha256 ({vision_cfg['preprocess_config_sha256']}) "
+                    f"does not match {preprocess_path} ({prep_sha})"
+                )
+            vision_cfg["encoder_artifact_sha256"] = enc_sha
+            vision_cfg["preprocess_config_sha256"] = prep_sha
+        validated_vision = validate_vision_spec(vision_cfg, state_dim=meta.state_dim)
+        if validated_vision.get("source") == VIDEO_EMBEDDING_SOURCE and image_role is not None:
+            raise ValueError("image_role cannot be combined with vision.source='video_embedding'")
+    elif encoder_path is not None:
+        raise ValueError("encoder_path and preprocess_path require vision={source: 'video_embedding', ...}")
+
+    if embedding_input_name is not None:
+        if not isinstance(embedding_input_name, str) or not embedding_input_name.strip():
+            raise ValueError("embedding_input_name must be a non-empty string when provided")
+        if embedding_input_name.strip() == state_input_name.strip():
+            raise ValueError(
+                f"embedding_input_name {embedding_input_name!r} must differ from state_input_name"
+            )
+        if validated_vision is None or validated_vision.get("source") != VIDEO_EMBEDDING_SOURCE:
+            raise ValueError("embedding_input_name requires vision.source='video_embedding'")
 
     inputs: dict[str, dict[str, Any]] = {
         "state": {
@@ -901,6 +1050,12 @@ def export_onnx_policy_package(
     if image_role is not None:
         _, img_spec = _resolve_image_input_spec(meta, image_role, image_layout)
         inputs["image"] = img_spec
+    if embedding_input_name is not None and validated_vision is not None:
+        inputs["embedding"] = {
+            "name": embedding_input_name.strip(),
+            "shape": [1, int(validated_vision["embedding_dim"]) * int(validated_vision["history_len"])],
+            "dtype": "float32",
+        }
 
     outputs: dict[str, dict[str, Any]] = {
         "action": {
@@ -929,6 +1084,7 @@ def export_onnx_policy_package(
         description=description or f"Exported LeRobot ONNX policy {clean_policy_id}",
         action_space=clean_action_space,
         joint_names=meta.joint_names,
+        vision=validated_vision,
         has_explicit_action_space=True,
         has_explicit_unit_mode=True,
     )
@@ -966,6 +1122,7 @@ def export_onnx_policy_package(
                 reference_fn=reference_fn,
                 sample_states=sample_states,
                 sample_images=sample_images,
+                sample_embeddings=sample_embeddings,
                 max_abs_err=max_abs_err,
             )
 
@@ -1167,6 +1324,39 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("NCHW", "NHWC"),
         help="Tensor layout for image input when --image-role is set (default: NCHW)",
     )
+    parser.add_argument(
+        "--vision-source",
+        default=None,
+        choices=(VIDEO_EMBEDDING_SOURCE,),
+        help="Optional vision source mode (e.g. video_embedding)",
+    )
+    parser.add_argument("--embedding-dim", type=int, default=None, help="Embedding dimension D for video_embedding")
+    parser.add_argument("--history-len", type=int, default=None, help="Embedding history length T >= 1")
+    parser.add_argument(
+        "--max-staleness-ms",
+        type=int,
+        default=None,
+        help="Max embedding staleness in ms (integer in [1, 500])",
+    )
+    parser.add_argument(
+        "--max-window-span-ms",
+        type=int,
+        default=None,
+        help="Max embedding window span in ms (integer in [1, 2000])",
+    )
+    parser.add_argument(
+        "--fps-staleness-budget-ms",
+        type=int,
+        default=None,
+        help="Optional FPS-derived staleness budget in ms (integer >= 1)",
+    )
+    parser.add_argument("--encoder", default=None, help="Path to frozen encoder.onnx for SHA-256 binding")
+    parser.add_argument("--preprocess-config", default=None, help="Path to preprocess.json for SHA-256 binding")
+    parser.add_argument(
+        "--embedding-input-name",
+        default=None,
+        help="Optional separate ONNX embedding input tensor name (omit for concatenated [state, emb] input)",
+    )
     parser.add_argument("--state-input-name", default="observation.state", help="ONNX state input tensor name")
     parser.add_argument("--action-output-name", default="action", help="ONNX action output tensor name")
     parser.add_argument("--description", default="", help="Optional human-readable policy description")
@@ -1191,6 +1381,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     policy_id = args.policy_id if args.policy_id is not None else Path(args.out).name
 
+    vision_arg: dict[str, Any] | None = None
+    if args.vision_source == VIDEO_EMBEDDING_SOURCE:
+        vision_arg = {
+            "source": VIDEO_EMBEDDING_SOURCE,
+            "layout": "embedding_v1",
+            "embedding_dim": args.embedding_dim,
+            "history_len": args.history_len,
+            "max_staleness_ms": args.max_staleness_ms,
+            "max_window_span_ms": args.max_window_span_ms,
+        }
+        if args.fps_staleness_budget_ms is not None:
+            vision_arg["fps_staleness_budget_ms"] = args.fps_staleness_budget_ms
+
     try:
         result = export_onnx_policy_package(
             args.out,
@@ -1200,6 +1403,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy_id=policy_id,
             action_space=args.action_space,
             image_role=args.image_role,
+            vision=vision_arg,
+            encoder_path=args.encoder,
+            preprocess_path=args.preprocess_config,
+            embedding_input_name=args.embedding_input_name,
             state_input_name=args.state_input_name,
             action_output_name=args.action_output_name,
             image_layout=args.image_layout,

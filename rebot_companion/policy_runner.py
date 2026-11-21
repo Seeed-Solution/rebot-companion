@@ -85,8 +85,14 @@ from rebot.errors import (
 )
 
 from . import units
+from .embedding_publisher import (
+    EmbeddingError,
+    EmbeddingPublisher,
+    assemble_embedding_input,
+)
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
 from .onnx_policy import (
+    TOP1_BOX_NORM_V1_LAYOUT,
     OnnxPolicyManifest,
     canonical_robot_id,
     validate_execution_contract,
@@ -96,13 +102,18 @@ from .onnx_policy import (
 from .release_gate import (
     EMPTY_CALIBRATION_DIGEST,
     SHADOW_EVIDENCE_SCHEMA_VERSION,
+    PolicyGateError,
     ReleaseGate,
     ReleaseGateError,
+    RunnerError,
+    _resolve_policy_dir_files,
+    compute_policy_bundle_digest_bytes,
     load_immutable_onnx_snapshot,
     load_release_gate,
     reject_external_onnx_data,
     verify_release_gate,
 )
+from .rmlp_export import eval_rmlp_numpy, validate_rmlp_against_manifest
 
 log = logging.getLogger("rebot_companion.policy_runner")
 
@@ -114,12 +125,10 @@ DEFAULT_MAX_VELOCITY_RAD_S = 0.6  # conservative fallback when schema omits max_
 WARMUP_TIMEOUT_S = 120.0  # first inference (model load, CUDA init) before the stream starts
 SEND_TIMEOUT_S = 1.0  # bound on one blocking WebSocket send (servo frame)
 STATE_KEY = "observation.state"
+EMBEDDING_KEY = "observation.embedding"
+VISION_KEY = "observation.vision"
 EXTRA_KEYS = dict(EXTRAS.values())  # dataset key -> ArmStatus attribute, as rebot-record writes them
 ROBOT_TYPE = "rebot_b601_dm"
-
-
-class RunnerError(RuntimeError):
-    """The run could not start."""
 
 
 def _positive(name: str, value: Any) -> float:
@@ -420,10 +429,126 @@ class LeRobotPolicy(Policy):
         return action.squeeze(0).to("cpu").numpy().astype(np.float64)
 
 
-class OnnxPolicy(Policy):
-    """Unified ``rebot-onnx-policy/v1`` policy executed via ``onnxruntime``."""
+def _extract_embedding_from_obs(
+    obs: dict[str, np.ndarray],
+    embedding_key: str,
+    embedding_dim: int,
+    history_len: int,
+) -> np.ndarray:
+    """Extract and validate a ``(T * D,)`` embedding tensor from an observation dict."""
+    if embedding_key in obs:
+        raw_emb = obs[embedding_key]
+    elif EMBEDDING_KEY in obs:
+        raw_emb = obs[EMBEDDING_KEY]
+    elif "embedding" in obs:
+        raw_emb = obs["embedding"]
+    else:
+        raise ValueError(f"Missing embedding observation key {embedding_key!r}")
+    arr = np.asarray(raw_emb, dtype=np.float32)
+    expected = int(history_len) * int(embedding_dim)
+    if arr.size != expected:
+        raise ValueError(f"Embedding shape {arr.shape} does not match expected size {expected}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Embedding observation contains non-finite values")
+    return arr.reshape(-1)
+
+
+class _ManifestPolicyBase(Policy):
+    """Shared manifest metadata, normalization, and video_embedding assembly for ONNX and RMLP policies."""
 
     warmup = True
+
+    def _init_manifest_attrs(
+        self, manifest: OnnxPolicyManifest, dir_path: Path, policy_sha256: str, prefix: str
+    ) -> None:
+        self.policy_dir = dir_path
+        self.policy_sha256 = policy_sha256
+        self.manifest = manifest
+        self.action_space = manifest.action_space
+        self.name = f"{prefix}:{manifest.name}"
+        self.source = f"local directory {dir_path}"
+        self.fps = manifest.fps
+        self.action_dim = manifest.action_dim
+        self.is_video_embedding = manifest.is_video_embedding
+        self.embedding_dim = int(manifest.vision["embedding_dim"]) if manifest.is_video_embedding else 0
+        self.history_len = int(manifest.vision["history_len"]) if manifest.is_video_embedding else 0
+        self.encoder_artifact_sha256 = (
+            str(manifest.vision["encoder_artifact_sha256"]) if manifest.is_video_embedding else None
+        )
+        self.preprocess_config_sha256 = (
+            str(manifest.vision["preprocess_config_sha256"]) if manifest.is_video_embedding else None
+        )
+        self._embedding_norm = (
+            manifest.vision.get("embedding_norm") if manifest.is_video_embedding and manifest.vision else None
+        )
+        self._is_top1_box = (
+            isinstance(manifest.vision, dict) and manifest.vision.get("layout") == TOP1_BOX_NORM_V1_LAYOUT
+        )
+
+        if manifest.has_explicit_unit_mode:
+            self.unit_mode = manifest.unit_mode
+            self.info = {"unit_mode": manifest.unit_mode, "fps": manifest.fps}
+        else:
+            self.unit_mode = None
+            self.info = {"fps": manifest.fps}
+
+        state_spec = manifest.inputs["state"]
+        self._state_input_name = str(state_spec["name"])
+        state_shape = state_spec.get("shape", [])
+        self._state_dim = int(state_shape[-1]) if state_shape else manifest.action_dim
+
+        norm = manifest.normalization or {}
+        validate_normalization_stats(norm, state_dim=self._state_dim, action_dim=manifest.action_dim)
+
+        self._state_mean = (
+            np.asarray(norm["state_mean"], dtype=np.float32).reshape(-1) if norm.get("state_mean") is not None else None
+        )
+        self._state_std = (
+            np.asarray(norm["state_std"], dtype=np.float32).reshape(-1) if norm.get("state_std") is not None else None
+        )
+        self._action_mean = (
+            np.asarray(norm["action_mean"], dtype=np.float32).reshape(-1)
+            if norm.get("action_mean") is not None
+            else None
+        )
+        self._action_std = (
+            np.asarray(norm["action_std"], dtype=np.float32).reshape(-1) if norm.get("action_std") is not None else None
+        )
+
+    def _normalize_state(self, obs: dict[str, np.ndarray]) -> np.ndarray:
+        raw_state = obs[STATE_KEY] if STATE_KEY in obs else obs[self._state_input_name]
+        state = np.asarray(raw_state, dtype=np.float32).reshape(-1)
+        if self._state_mean is not None and self._state_std is not None:
+            if state.shape != self._state_mean.shape:
+                raise ValueError(
+                    f"Observation state shape {state.shape} does not match "
+                    f"normalization state_mean shape {self._state_mean.shape}"
+                )
+            state = (state - self._state_mean) / self._state_std
+        return state
+
+    def _denormalize_action(self, raw_action: np.ndarray) -> np.ndarray:
+        if raw_action.shape not in ((self.action_dim,), (1, self.action_dim)):
+            raise ValueError(
+                f"Action output shape {raw_action.shape} must be ({self.action_dim},) or (1, {self.action_dim})"
+            )
+        action = raw_action.reshape(-1)
+        if not np.all(np.isfinite(action)):
+            raise ValueError(f"Action output contains non-finite values: {action.tolist()}")
+        if self._action_mean is not None and self._action_std is not None:
+            if action.shape != self._action_mean.shape:
+                raise ValueError(
+                    f"Action output shape {action.shape} does not match "
+                    f"normalization action_mean shape {self._action_mean.shape}"
+                )
+            action = action * self._action_std + self._action_mean
+            if not np.all(np.isfinite(action)):
+                raise ValueError(f"Denormalized action output contains non-finite values: {action.tolist()}")
+        return action.astype(np.float64)
+
+
+class OnnxPolicy(_ManifestPolicyBase):
+    """Unified ``rebot-onnx-policy/v1`` policy executed via ``onnxruntime``."""
 
     def __init__(self, path: str | Path) -> None:
         p = Path(path).expanduser()
@@ -467,7 +592,9 @@ class OnnxPolicy(Policy):
         except Exception as exc:
             raise ValueError(f"onnxruntime failed to load {dir_path / manifest.model_file}: {exc}") from exc
 
-        sess_in_names = {inp.name for inp in session.get_inputs()}
+        sess_inputs = session.get_inputs()
+        sess_in_map = {inp.name: inp for inp in sess_inputs}
+        sess_in_names = set(sess_in_map)
         sess_out_names = {out.name for out in session.get_outputs()}
         state_name = manifest.inputs["state"]["name"]
         if state_name not in sess_in_names:
@@ -476,6 +603,10 @@ class OnnxPolicy(Policy):
             img_name = manifest.inputs["image"]["name"]
             if img_name not in sess_in_names:
                 raise ValueError(f"Model inputs {sess_in_names} do not contain declared image input {img_name!r}")
+        if "embedding" in manifest.inputs:
+            emb_name = manifest.inputs["embedding"]["name"]
+            if emb_name not in sess_in_names:
+                raise ValueError(f"Model inputs {sess_in_names} do not contain declared embedding input {emb_name!r}")
         action_name = manifest.outputs["action"]["name"]
         if action_name not in sess_out_names:
             raise ValueError(f"Model outputs {sess_out_names} do not contain declared action output {action_name!r}")
@@ -485,24 +616,34 @@ class OnnxPolicy(Policy):
                 raise ValueError(f"Model outputs {sess_out_names} do not contain declared io output {io_name!r}")
 
         self.session = session
-        self.policy_dir = dir_path
-        self.policy_sha256 = policy_sha256
-        self.manifest = manifest
-        self.action_space = manifest.action_space
-        self.name = f"onnx:{manifest.name}"
-        self.source = f"local directory {dir_path}"
-        self.fps = manifest.fps
-        self.action_dim = manifest.action_dim
+        self._init_manifest_attrs(manifest, dir_path, policy_sha256, "onnx")
 
-        if manifest.has_explicit_unit_mode:
-            self.unit_mode = manifest.unit_mode
-            self.info = {"unit_mode": manifest.unit_mode, "fps": manifest.fps}
+        emb_spec = manifest.inputs.get("embedding")
+        if self.is_video_embedding:
+            if emb_spec is not None:
+                self._embedding_input_name: str | None = str(emb_spec["name"])
+                self._embedding_input_shape = tuple(int(v) for v in emb_spec["shape"])
+                self.embedding_key = self._embedding_input_name
+                expected_state_in_dim = self._state_dim
+            else:
+                self._embedding_input_name = None
+                self._embedding_input_shape = (1, self.embedding_dim * self.history_len)
+                self.embedding_key = EMBEDDING_KEY
+                expected_state_in_dim = self._state_dim + self.embedding_dim * self.history_len
+
+            state_inp_shape = sess_in_map[state_name].shape
+            if (
+                len(state_inp_shape) == 2
+                and isinstance(state_inp_shape[1], int)
+                and state_inp_shape[1] != expected_state_in_dim
+            ):
+                raise ValueError(
+                    f"ONNX state input {state_name!r} dim {state_inp_shape[1]} != expected {expected_state_in_dim}"
+                )
         else:
-            self.unit_mode = None
-            self.info = {"fps": manifest.fps}
-
-        state_spec = manifest.inputs["state"]
-        self._state_input_name = str(state_spec["name"])
+            self._embedding_input_name = None
+            self._embedding_input_shape = ()
+            self.embedding_key = EMBEDDING_KEY
 
         img_spec = manifest.inputs.get("image")
         if img_spec is not None:
@@ -539,27 +680,7 @@ class OnnxPolicy(Policy):
             self._image_scale = 1.0 / 255.0
             self._image_mean = None
             self._image_std = None
-            self.inputs = (STATE_KEY,)
-
-        norm = manifest.normalization or {}
-        state_shape = manifest.inputs.get("state", {}).get("shape", [])
-        state_dim = int(state_shape[-1]) if state_shape else manifest.action_dim
-        validate_normalization_stats(norm, state_dim=state_dim, action_dim=manifest.action_dim)
-
-        self._state_mean = (
-            np.asarray(norm["state_mean"], dtype=np.float32).reshape(-1) if norm.get("state_mean") is not None else None
-        )
-        self._state_std = (
-            np.asarray(norm["state_std"], dtype=np.float32).reshape(-1) if norm.get("state_std") is not None else None
-        )
-        self._action_mean = (
-            np.asarray(norm["action_mean"], dtype=np.float32).reshape(-1)
-            if norm.get("action_mean") is not None
-            else None
-        )
-        self._action_std = (
-            np.asarray(norm["action_std"], dtype=np.float32).reshape(-1) if norm.get("action_std") is not None else None
-        )
+            self.inputs = (STATE_KEY, self.embedding_key) if self.is_video_embedding else (STATE_KEY,)
 
         self._action_output_name = str(manifest.outputs["action"]["name"])
         io_spec = manifest.outputs.get("io") or {}
@@ -571,17 +692,36 @@ class OnnxPolicy(Policy):
         self.last_io_updates = {}
 
     def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
-        raw_state = obs[STATE_KEY] if STATE_KEY in obs else obs[self._state_input_name]
-        state = np.asarray(raw_state, dtype=np.float32).reshape(-1)
-        if self._state_mean is not None and self._state_std is not None:
-            if state.shape != self._state_mean.shape:
-                raise ValueError(
-                    f"Observation state shape {state.shape} does not match "
-                    f"normalization state_mean shape {self._state_mean.shape}"
-                )
-            state = (state - self._state_mean) / self._state_std
+        state = self._normalize_state(obs)
 
-        feed: dict[str, np.ndarray] = {self._state_input_name: np.ascontiguousarray(state.reshape(1, -1))}
+        if self.is_video_embedding:
+            raw_emb = _extract_embedding_from_obs(obs, self.embedding_key, self.embedding_dim, self.history_len)
+            if self._embedding_input_name is None:
+                combined = assemble_embedding_input(
+                    state,
+                    raw_emb,
+                    embedding_dim=self.embedding_dim,
+                    history_len=self.history_len,
+                    embedding_norm=self._embedding_norm,
+                )
+                feed: dict[str, np.ndarray] = {self._state_input_name: np.ascontiguousarray(combined.reshape(1, -1))}
+            else:
+                emb_normed = assemble_embedding_input(
+                    np.empty((0,), dtype=np.float32),
+                    raw_emb,
+                    embedding_dim=self.embedding_dim,
+                    history_len=self.history_len,
+                    embedding_norm=self._embedding_norm,
+                )
+                feed = {
+                    self._state_input_name: np.ascontiguousarray(state.reshape(1, -1)),
+                    self._embedding_input_name: np.ascontiguousarray(
+                        emb_normed.reshape(self._embedding_input_shape)
+                    ),
+                }
+        else:
+            feed = {self._state_input_name: np.ascontiguousarray(state.reshape(1, -1))}
+
         if self._image_input_name is not None and self.image_key is not None:
             raw_img = obs[self.image_key] if self.image_key in obs else obs[self._image_input_name]
             arr = np.asarray(raw_img)
@@ -614,23 +754,7 @@ class OnnxPolicy(Policy):
             output_names.append(str(self._io_output_name))
         outs = self.session.run(output_names, feed)
 
-        raw_action = np.asarray(outs[0], dtype=np.float32)
-        if raw_action.shape not in ((self.action_dim,), (1, self.action_dim)):
-            raise ValueError(
-                f"Action output shape {raw_action.shape} must be ({self.action_dim},) or (1, {self.action_dim})"
-            )
-        action = raw_action.reshape(-1)
-        if not np.all(np.isfinite(action)):
-            raise ValueError(f"Action output contains non-finite values: {action.tolist()}")
-        if self._action_mean is not None and self._action_std is not None:
-            if action.shape != self._action_mean.shape:
-                raise ValueError(
-                    f"Action output shape {action.shape} does not match "
-                    f"normalization action_mean shape {self._action_mean.shape}"
-                )
-            action = action * self._action_std + self._action_mean
-            if not np.all(np.isfinite(action)):
-                raise ValueError(f"Denormalized action output contains non-finite values: {action.tolist()}")
+        action_out = self._denormalize_action(np.asarray(outs[0], dtype=np.float32))
 
         updates: dict[str, Any] = {}
         if self._io_output_name:
@@ -657,7 +781,74 @@ class OnnxPolicy(Policy):
         if self._io_output_name:
             self.last_io_updates = updates
 
-        return action.astype(np.float64)
+        return action_out
+
+
+class RmlpPolicy(_ManifestPolicyBase):
+    """Pure-NumPy ``RMLP\\x01`` policy for PC ``mock`` / ``sim`` / ``shadow`` evaluation."""
+
+    def __init__(self, path: str | Path) -> None:
+        p = Path(path).expanduser()
+        if p.is_file() and p.name == "policy.json":
+            p = p.parent
+        if not p.is_dir():
+            raise RunnerError(f"RMLP policy directory {path} does not exist")
+
+        try:
+            dir_path, _, policy_json_bytes, model_rel_posix, _, rmlp_bytes = _resolve_policy_dir_files(p)
+            policy_sha256 = compute_policy_bundle_digest_bytes(
+                policy_json_bytes, rmlp_bytes, model_rel_posix, reject_external_onnx=False
+            )
+        except ReleaseGateError as exc:
+            raise RunnerError(str(exc)) from exc
+
+        try:
+            raw_manifest = json.loads(policy_json_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Failed to read {dir_path / 'policy.json'}: {exc}") from exc
+        manifest = OnnxPolicyManifest.from_dict(raw_manifest)
+
+        if manifest.action_space != "joint_positions":
+            raise RunnerError(
+                f"RMLP policy {manifest.name!r} has action_space={manifest.action_space!r}; "
+                "only 'joint_positions' is supported by joint-servo RmlpPolicy"
+            )
+        if not str(manifest.model_file).lower().endswith(".rmlp"):
+            raise RunnerError(
+                f"RMLP policy {manifest.name!r} declares model_file={manifest.model_file!r}; expected a .rmlp file"
+            )
+
+        layers = validate_rmlp_against_manifest(rmlp_bytes, raw_manifest)
+        self.layers = layers
+        self._init_manifest_attrs(manifest, dir_path, policy_sha256, "rmlp")
+        self.image_key = None
+        self.image_size = None
+        self.embedding_key = EMBEDDING_KEY
+        self.inputs = (STATE_KEY, EMBEDDING_KEY) if self.is_video_embedding else (STATE_KEY,)
+
+    def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
+        state = self._normalize_state(obs)
+        if self.is_video_embedding:
+            raw_emb = _extract_embedding_from_obs(obs, self.embedding_key, self.embedding_dim, self.history_len)
+            model_in = assemble_embedding_input(
+                state,
+                raw_emb,
+                embedding_dim=self.embedding_dim,
+                history_len=self.history_len,
+                embedding_norm=self._embedding_norm,
+            )
+        elif self._is_top1_box:
+            if VISION_KEY not in obs:
+                raise ValueError(f"Missing vision observation key {VISION_KEY!r} for top1_box_norm_v1")
+            vis = np.asarray(obs[VISION_KEY], dtype=np.float32).reshape(-1)
+            if vis.shape != (6,) or not np.all(np.isfinite(vis)):
+                raise ValueError(f"top1_box_norm_v1 requires 6 finite floats, got {vis.shape}")
+            model_in = np.ascontiguousarray(np.concatenate([state, vis], axis=0), dtype=np.float32)
+        else:
+            model_in = np.ascontiguousarray(state, dtype=np.float32)
+
+        raw_action = eval_rmlp_numpy(self.layers, model_in.reshape(1, -1))
+        return self._denormalize_action(np.asarray(raw_action, dtype=np.float32))
 
 
 def _fps_field(container: Any, where: str) -> int | None:
@@ -850,9 +1041,20 @@ def pretrained_info(path: str | Path) -> dict | None:
 _PREFIX = re.compile(r"[A-Za-z][\w.+-]*:")
 
 
+def _policy_from_manifest_path(path: Path) -> Policy:
+    manifest_file = path if path.is_file() else (path / "policy.json")
+    try:
+        raw = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return OnnxPolicy(path)
+    if isinstance(raw, dict) and str(raw.get("model_file", "model.onnx")).lower().endswith(".rmlp"):
+        return RmlpPolicy(path)
+    return OnnxPolicy(path)
+
+
 def parse_policy(spec: str, device: str | None = None, task: str = "") -> Policy:
     """``replay:<root>:<episode>``, ``sine:<joint>:<amp>:<period>`` (optional ``scripted:`` prefix),
-    ``onnx:<dir>``, a local directory containing ``policy.json``, or a LeRobot pretrained path / repo id."""
+    ``onnx:<dir>``, ``rmlp:<dir>``, a directory with ``policy.json``, or a LeRobot pretrained path / repo id."""
     s = spec[len("scripted:") :] if spec.startswith("scripted:") else spec
     if s.startswith("replay:"):
         root, sep, ep = s[len("replay:") :].rpartition(":")
@@ -869,19 +1071,21 @@ def parse_policy(spec: str, device: str | None = None, task: str = "") -> Policy
         return SinePolicy(j, amp, period)
     if s.startswith("onnx:") and not spec.startswith("scripted:"):
         return OnnxPolicy(s[len("onnx:") :])
+    if s.startswith("rmlp:") and not spec.startswith("scripted:"):
+        return RmlpPolicy(s[len("rmlp:") :])
     if spec.startswith("scripted:"):
         raise ValueError(f"unknown scripted policy {spec!r}: replay:<root>:<episode> or sine:<joint>:<amp>:<period>")
     local = Path(spec).expanduser()
     if local.is_dir() and (local / "policy.json").is_file():
         if not (local / "config.json").is_file() and not (local / "pretrained_model").is_dir():
-            return OnnxPolicy(local)
+            return _policy_from_manifest_path(local)
     elif local.is_file() and local.name == "policy.json":
-        return OnnxPolicy(local)
+        return _policy_from_manifest_path(local)
     # a Hub repo id ("org/name") has no colon: "<word>:..." is a mistyped prefix unless it is a local directory
     if _PREFIX.match(spec) and not local.is_dir():
         raise ValueError(
-            f"unknown policy prefix in {spec!r}: use onnx:<dir>, replay:<root>:<episode>, sine:<joint>:<amp>:<period>, "
-            "a LeRobot pretrained directory or a Hub repo id"
+            f"unknown policy prefix in {spec!r}: use onnx:<dir>, rmlp:<dir>, replay:<root>:<episode>, "
+            "sine:<joint>:<amp>:<period>, a LeRobot pretrained directory or a Hub repo id"
         )
     return LeRobotPolicy(spec, device=device, task=task)
 
@@ -1195,6 +1399,7 @@ class PolicyRunner:
         scene_id: str | None = None,
         tool_id: str | None = None,
         calibration_digest: str | None = None,
+        embedding_publisher: EmbeddingPublisher | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -1236,6 +1441,11 @@ class PolicyRunner:
         self.client = client
         self.policy = policy
         self.camera = camera
+        self.embedding_publisher = embedding_publisher
+        self._last_emb_cam_seq: Any = None
+        self._last_emb_cam_rx: float | None = None
+        self._emb_max_staleness_ms: float | None = None
+        self._emb_max_window_span_ms: float | None = None
         self.park = park
         self.operator_present = operator_present
         self.log_path = Path(log_path) if log_path else None
@@ -1283,6 +1493,58 @@ class PolicyRunner:
             )
         if policy.image_key and camera is None:
             raise RunnerError(f"policy reads {policy.image_key}: a camera is required")
+        if getattr(policy, "is_video_embedding", False):
+            if embedding_publisher is None:
+                raise RunnerError(f"policy {policy.name} uses video_embedding: an EmbeddingPublisher is required")
+            p_enc_sha = getattr(policy, "encoder_artifact_sha256", None)
+            p_prep_sha = getattr(policy, "preprocess_config_sha256", None)
+            if p_enc_sha and embedding_publisher.encoder_artifact_sha256 != p_enc_sha:
+                raise RunnerError(
+                    f"EmbeddingPublisher encoder_artifact_sha256 ({embedding_publisher.encoder_artifact_sha256}) "
+                    f"does not match policy ({p_enc_sha})"
+                )
+            if p_prep_sha and embedding_publisher.preprocess_config_sha256 != p_prep_sha:
+                raise RunnerError(
+                    f"EmbeddingPublisher preprocess_config_sha256 ({embedding_publisher.preprocess_config_sha256}) "
+                    f"does not match policy ({p_prep_sha})"
+                )
+            if embedding_publisher.embedding_dim != int(getattr(policy, "embedding_dim", 0)):
+                raise RunnerError(
+                    f"EmbeddingPublisher embedding_dim ({embedding_publisher.embedding_dim}) "
+                    f"does not match policy ({getattr(policy, 'embedding_dim', None)})"
+                )
+            if embedding_publisher.history_len != int(getattr(policy, "history_len", 0)):
+                raise RunnerError(
+                    f"EmbeddingPublisher history_len ({embedding_publisher.history_len}) "
+                    f"does not match policy ({getattr(policy, 'history_len', None)})"
+                )
+            manifest_vis = getattr(getattr(policy, "manifest", None), "vision", None)
+            if isinstance(manifest_vis, dict):
+                manifest_stale = float(manifest_vis["max_staleness_ms"])
+                manifest_span = float(manifest_vis["max_window_span_ms"])
+                fps_budget_raw = manifest_vis.get("fps_staleness_budget_ms")
+                if fps_budget_raw is not None:
+                    fps_budget_ms = float(fps_budget_raw)
+                    if not math.isfinite(fps_budget_ms) or fps_budget_ms <= 0.0:
+                        raise RunnerError(
+                            f"policy vision.fps_staleness_budget_ms must be > 0, got {fps_budget_raw!r}"
+                        )
+                    manifest_stale = min(manifest_stale, fps_budget_ms)
+                else:
+                    period_derived_ms = min(500.0, max(50.0, float(round(2000.0 / float(self.fps)))))
+                    manifest_stale = min(manifest_stale, period_derived_ms)
+                with embedding_publisher.ring_buffer._lock:
+                    eff_stale = min(float(embedding_publisher.ring_buffer.max_staleness_ms), manifest_stale)
+                    eff_span = min(float(embedding_publisher.ring_buffer.max_window_span_ms), manifest_span)
+                    if embedding_publisher.history_len > 1 and eff_span < eff_stale:
+                        raise RunnerError(
+                            f"Clamped max_window_span_ms ({eff_span:g}) < max_staleness_ms ({eff_stale:g}) "
+                            "for history_len > 1"
+                        )
+                    embedding_publisher.ring_buffer.max_staleness_ms = eff_stale
+                    embedding_publisher.ring_buffer.max_window_span_ms = eff_span
+                self._emb_max_staleness_ms = eff_stale
+                self._emb_max_window_span_ms = eff_span
 
         self.session: ArmSession | None = None
         self._obs_stream: _ObservationStream | None = None
@@ -1427,6 +1689,27 @@ class PolicyRunner:
             log.info("no safety description (%s); follower unknown", exc)
         self.result.follower = follower
         if not self.dry_run and follower not in SIM_FOLLOWERS:
+            policy_manifest = getattr(self.policy, "manifest", None)
+            is_rmlp = isinstance(self.policy, RmlpPolicy) or (
+                isinstance(policy_manifest, OnnxPolicyManifest)
+                and str(policy_manifest.model_file).lower().endswith(".rmlp")
+            )
+            is_video_emb = bool(getattr(self.policy, "is_video_embedding", False)) or (
+                isinstance(policy_manifest, OnnxPolicyManifest) and policy_manifest.is_video_embedding
+            )
+            if is_video_emb:
+                extra = " (and RMLP_PC_LIVE_FORBIDDEN)" if is_rmlp else ""
+                raise PolicyGateError(
+                    f"VIDEO_EMBEDDING_PC_LIVE_FORBIDDEN{extra}: armd follower is {follower or 'unknown'} "
+                    "(not mock/sim); PC live execution of video_embedding policies is forbidden. "
+                    "Use --dry-run (shadow mode) on PC, or run onboard via armd live_gated."
+                )
+            if is_rmlp:
+                raise PolicyGateError(
+                    f"RMLP_PC_LIVE_FORBIDDEN: armd follower is {follower or 'unknown'} "
+                    "(not mock/sim); PC live execution of .rmlp policies is forbidden. "
+                    "Use --dry-run (shadow mode) on PC, or run onboard via armd live_gated."
+                )
             if self._is_learned_policy():
                 if self.release_gate is None:
                     raise RunnerError(
@@ -1582,7 +1865,7 @@ class PolicyRunner:
             or schema.arm_dof == 5
             or (self.dof == 6 and self.gripper_joint is not None)
         )
-        is_learned_or_replay = isinstance(self.policy, (LeRobotPolicy, ReplayPolicy, OnnxPolicy))
+        is_learned_or_replay = isinstance(self.policy, (LeRobotPolicy, ReplayPolicy, OnnxPolicy, RmlpPolicy))
         require_meta = is_learned_or_replay and is_so_arm
 
         policy_info = getattr(self.policy, "info", None)
@@ -1623,7 +1906,8 @@ class PolicyRunner:
                     if self.action_units_requested != "auto" and self.action_units_requested != meta_unit_str:
                         if not self.override_unit_mode:
                             raise RunnerError(
-                                f"explicit action_units {self.action_units_requested!r} conflicts with policy metadata unit_mode {meta_unit_str!r}; pass --override-unit-mode to force"
+                                f"explicit action_units {self.action_units_requested!r} conflicts with policy "
+                                f"metadata unit_mode {meta_unit_str!r}; pass --override-unit-mode to force"
                             )
                         log.warning(
                             "explicit action_units %r differs from policy metadata unit_mode %r",
@@ -1633,7 +1917,8 @@ class PolicyRunner:
                     if self.state_units_requested != "auto" and self.state_units_requested != meta_unit_str:
                         if not self.override_unit_mode:
                             raise RunnerError(
-                                f"explicit state_units {self.state_units_requested!r} conflicts with policy metadata unit_mode {meta_unit_str!r}; pass --override-unit-mode to force"
+                                f"explicit state_units {self.state_units_requested!r} conflicts with policy "
+                                f"metadata unit_mode {meta_unit_str!r}; pass --override-unit-mode to force"
                             )
                         log.warning(
                             "explicit state_units %r differs from policy metadata unit_mode %r",
@@ -1722,7 +2007,9 @@ class PolicyRunner:
             policy_sha256 = getattr(self.policy, "policy_sha256", None)
             policy_manifest = getattr(self.policy, "manifest", None)
             if not isinstance(policy_sha256, str) or not isinstance(policy_manifest, OnnxPolicyManifest):
-                raise RunnerError("OnnxPolicy is missing immutable snapshot digest/manifest; cannot verify release gate")
+                raise RunnerError(
+                    "OnnxPolicy is missing immutable snapshot digest/manifest; cannot verify release gate"
+                )
             if self.action_units != self.state_units:
                 raise RunnerError(
                     f"action_units ({self.action_units!r}) and state_units ({self.state_units!r}) "
@@ -1878,6 +2165,99 @@ class PolicyRunner:
             self.result.camera_repeats += 1
         self._last_seq = seq
         return to_image(frame, self.policy.image_size)
+
+    @staticmethod
+    def _resolve_frame_captured_at_ms(frame: Any, fallback_rx_s: float) -> float:
+        """Resolve frame capture timestamp (monotonic ms) from frame metadata, falling back to receive time."""
+        for attr, scale in (
+            ("captured_at_ms", 1.0),
+            ("captured_at_s", 1000.0),
+            ("capture_monotonic_s", 1000.0),
+            ("monotonic_s", 1000.0),
+        ):
+            val = getattr(frame, attr, None)
+            if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
+                fval = float(val) * scale
+                if math.isfinite(fval) and fval >= 0.0:
+                    return fval
+        fallback_ms = float(fallback_rx_s) * 1000.0
+        dev_ts = getattr(frame, "device_ts_ms", None)
+        if dev_ts is not None and not isinstance(dev_ts, bool) and isinstance(dev_ts, (int, float)):
+            fdev = float(dev_ts)
+            if math.isfinite(fdev) and fdev > 0.0 and abs(fdev - fallback_ms) <= 10_000.0:
+                return fdev
+        return fallback_ms
+
+    def _feed_embedding_camera_frame(self) -> None:
+        if self.camera is None or self.embedding_publisher is None:
+            return
+        item = self.camera.latest()
+        if item is None:
+            return
+        cam_rx, frame = item
+        seq = getattr(frame, "seq", None)
+        if (seq is not None and seq != self._last_emb_cam_seq) or (seq is None and cam_rx != self._last_emb_cam_rx):
+            cap_ms = self._resolve_frame_captured_at_ms(frame, cam_rx)
+            self.embedding_publisher.publish_frame(frame, captured_at_ms=cap_ms, mode="inprocess")
+            self._last_emb_cam_seq = seq
+            self._last_emb_cam_rx = cam_rx
+
+    def _wait_for_embedding_window(self) -> bool:
+        """Hold cleanly during T > 1 startup warm-up until the ring buffer fills, without emitting zero-padding."""
+        if not (getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None):
+            return True
+        pub = self.embedding_publisher
+        needed = pub.history_len
+        if len(pub.ring_buffer) >= needed:
+            return True
+        wait_budget_s = max(self.connect_timeout, float(needed) / max(1, self.fps) + 0.5)
+        deadline = time.monotonic() + wait_budget_s
+        poll_s = min(0.01, max(0.001, 0.25 / max(1, self.fps)))
+        while not self._stop.is_set():
+            try:
+                self._feed_embedding_camera_frame()
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return False
+            if len(pub.ring_buffer) >= needed:
+                return True
+            if time.monotonic() >= deadline:
+                self.request_stop(
+                    "embedding_stale",
+                    f"Embedding ring buffer warm-up timed out ({len(pub.ring_buffer)}/{needed} frames)",
+                )
+                return False
+            self._stop.wait(poll_s)
+        return False
+
+    def _attach_vision_inputs(
+        self,
+        o: dict[str, np.ndarray],
+        now: float,
+        obs_rx: float,
+    ) -> bool:
+        if self.policy.image_key:
+            image = self._camera_image(now)
+            if image is None:
+                return False
+            o[self.policy.image_key] = image
+        if getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None:
+            emb_key = getattr(self.policy, "embedding_key", EMBEDDING_KEY)
+            try:
+                self._feed_embedding_camera_frame()
+                # Re-sample monotonic clock after encoding finishes so encoding latency counts against staleness.
+                post_now_ms = time.monotonic() * 1000.0
+                emb = self.embedding_publisher.get_window(
+                    now_ms=post_now_ms,
+                    state_captured_at_ms=obs_rx * 1000.0,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return False
+            o[emb_key] = emb
+        return True
 
     # ---- servo sender --------------------------------------------------------
 
@@ -2260,7 +2640,7 @@ class PolicyRunner:
         cam_started = False
         t_start = time.monotonic()
         try:
-            if self.camera is not None and self.policy.image_key:
+            if self.camera is not None and (self.policy.image_key or getattr(self.policy, "is_video_embedding", False)):
                 if hasattr(self.camera, "start"):
                     self.camera.start()
                 cam_started = True
@@ -2341,7 +2721,7 @@ class PolicyRunner:
             if self.log_path:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 self._log_file = open(self.log_path, "w", encoding="utf-8")
-            if self.camera is not None and self.policy.image_key:
+            if self.camera is not None and (self.policy.image_key or getattr(self.policy, "is_video_embedding", False)):
                 if hasattr(self.camera, "start"):
                     self.camera.start()
                 cam_started = True
@@ -2451,12 +2831,15 @@ class PolicyRunner:
         obs = stream.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
         self.policy.reset()
+        if not self._wait_for_embedding_window():
+            return
         if self.policy.warmup:
+            timed = stream.latest_observation_timed()
+            obs_rx = timed[0] if timed is not None else time.monotonic()
+            obs = timed[1] if timed is not None else obs
             o = self._observation(obs)
-            if self.policy.image_key:
-                image = self._camera_image(time.monotonic())
-                if image is not None:
-                    o[self.policy.image_key] = image
+            if not self._attach_vision_inputs(o, time.monotonic(), obs_rx):
+                return
             t = time.perf_counter()
             ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
             if not ok:
@@ -2492,11 +2875,8 @@ class PolicyRunner:
             rx, obs = timed
             self._lat["obs_age"].append(now - rx)
             o = self._observation(obs)
-            if self.policy.image_key:
-                image = self._camera_image(now)
-                if image is None:
-                    break
-                o[self.policy.image_key] = image
+            if not self._attach_vision_inputs(o, now, rx):
+                break
             t_inf = time.perf_counter()
             ok, action = self._infer((o, k, k * period), min(self._deadline - time.monotonic(), self.stall_s))
             inf = time.perf_counter() - t_inf
@@ -2588,12 +2968,15 @@ class PolicyRunner:
                 obs = s.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
         self.policy.reset()
+        if not self._wait_for_embedding_window():
+            return
         if self.policy.warmup:
-            o = self._observation(obs)
-            if self.policy.image_key:
-                image = self._camera_image(time.monotonic())
-                if image is not None:
-                    o[self.policy.image_key] = image
+            timed_w = s.latest_observation_timed()
+            obs_rx_w = timed_w[0] if timed_w is not None else time.monotonic()
+            obs_w = timed_w[1] if timed_w is not None else obs
+            o = self._observation(obs_w)
+            if not self._attach_vision_inputs(o, time.monotonic(), obs_rx_w):
+                return
             t = time.perf_counter()
             ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
             if not ok:
@@ -2614,11 +2997,8 @@ class PolicyRunner:
             self.request_stop(*stop)
             return
         o = self._observation(obs)
-        if self.policy.image_key:
-            image = self._camera_image(now)
-            if image is None:
-                return
-            o[self.policy.image_key] = image
+        if not self._attach_vision_inputs(o, now, rx):
+            return
 
         self._deadline = time.monotonic() + self.max_seconds
         t_inf = time.perf_counter()
@@ -2757,11 +3137,8 @@ class PolicyRunner:
                 self.request_stop(*stop)
                 break
             o = self._observation(obs)
-            if self.policy.image_key:
-                image = self._camera_image(now)
-                if image is None:
-                    break
-                o[self.policy.image_key] = image
+            if not self._attach_vision_inputs(o, now, rx):
+                break
             t_inf = time.perf_counter()
             # bounded wait: inference that blocks past the deadline or stall_s does not block the stop
             ok, action = self._infer((o, k, k * period), min(self._deadline - time.monotonic(), self.stall_s))
@@ -2993,6 +3370,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="write shadow-mode verification receipt JSON to this path (requires --dry-run)",
     )
     p.add_argument(
+        "--encoder",
+        help="path to frozen encoder.onnx for video_embedding policies (default: <policy_dir>/encoder.onnx)",
+    )
+    p.add_argument(
+        "--preprocess",
+        help="path to preprocess.json for video_embedding policies (default: <policy_dir>/preprocess.json)",
+    )
+    p.add_argument(
         "--i-am-at-the-arm",
         action="store_true",
         help="required when armd drives a real arm (follower not mock/sim): you watch it and can cut power",
@@ -3087,12 +3472,48 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
     shadow_run_started = False
     try:
         policy = parse_policy(args.policy, device=args.device, task=args.task)
+        embedding_publisher: EmbeddingPublisher | None = None
+        if getattr(policy, "is_video_embedding", False):
+            pol_dir = Path(getattr(policy, "policy_dir", "."))
+            enc_path = Path(args.encoder).expanduser() if args.encoder else (pol_dir / "encoder.onnx")
+            prep_path = Path(args.preprocess).expanduser() if args.preprocess else (pol_dir / "preprocess.json")
+            if not enc_path.is_file():
+                raise RunnerError(
+                    f"video_embedding policy requires encoder artifact ({enc_path} not found; pass --encoder)"
+                )
+            if not prep_path.is_file():
+                raise RunnerError(
+                    f"video_embedding policy requires preprocess config ({prep_path} not found; pass --preprocess)"
+                )
+            vis = getattr(getattr(policy, "manifest", None), "vision", None) or {}
+            max_stale_ms = int(vis["max_staleness_ms"])
+            if vis.get("fps_staleness_budget_ms") is not None:
+                max_stale_ms = min(max_stale_ms, int(vis["fps_staleness_budget_ms"]))
+            else:
+                eff_fps = args.fps if args.fps is not None else policy.fps
+                if eff_fps:
+                    max_stale_ms = min(max_stale_ms, min(500, max(50, int(round(2000.0 / float(eff_fps))))))
+            embedding_publisher = EmbeddingPublisher(
+                encoder_path=enc_path,
+                preprocess_path=prep_path,
+                embedding_dim=int(policy.embedding_dim),
+                history_len=int(policy.history_len),
+                max_staleness_ms=max_stale_ms,
+                max_window_span_ms=int(vis["max_window_span_ms"]),
+                expected_encoder_sha256=getattr(policy, "encoder_artifact_sha256", None),
+                expected_preprocess_sha256=getattr(policy, "preprocess_config_sha256", None),
+            )
+            if args.camera:
+                from .lerobot_recorder import CameraStream
+
+                camera = CameraStream(args.camera)
         if policy.image_key:
             if not args.camera:
                 raise RunnerError(f"policy reads {policy.image_key}: pass --camera")
-            from .lerobot_recorder import CameraStream
+            if camera is None:
+                from .lerobot_recorder import CameraStream
 
-            camera = CameraStream(args.camera)
+                camera = CameraStream(args.camera)
         runner = PolicyRunner(
             ArmdClient(armd_url(args.armd)),
             policy,
@@ -3122,6 +3543,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             scene_id=args.scene_id,
             tool_id=args.tool_id,
             calibration_digest=args.calibration_digest,
+            embedding_publisher=embedding_publisher,
         )
         print(
             f"policy {policy.name}"

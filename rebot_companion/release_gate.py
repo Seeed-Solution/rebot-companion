@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .onnx_policy import OnnxPolicyManifest, canonical_robot_id
+from .onnx_policy import OnnxPolicyManifest, canonical_robot_id, load_onnx_manifest
 
 RELEASE_GATE_SCHEMA_VERSION = "rebot-release-gate/v1"
 SHADOW_EVIDENCE_SCHEMA_VERSION = "rebot-shadow-evidence/v1"
@@ -32,6 +32,14 @@ _MAX_ONNX_PROTO_DEPTH = 32
 
 class ReleaseGateError(RuntimeError):
     """Raised when a release gate artifact or runtime check fails closed."""
+
+
+class RunnerError(RuntimeError):
+    """The run could not start."""
+
+
+class PolicyGateError(ReleaseGateError, RunnerError):
+    """Raised when policy execution violates the PC/onboard permission matrix."""
 
 
 def _require_dict(value: Any, label: str) -> dict[str, Any]:
@@ -383,6 +391,8 @@ class ReleaseGate:
     sim_eval: dict[str, Any]
     prerequisites: dict[str, Any]
     supervised_real_run_record: dict[str, Any] | None = None
+    encoder_artifact_sha256: str | None = None
+    preprocess_config_sha256: str | None = None
     source_path: Path | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -401,6 +411,10 @@ class ReleaseGate:
         }
         if self.supervised_real_run_record is not None:
             d["supervised_real_run_record"] = dict(self.supervised_real_run_record)
+        if self.encoder_artifact_sha256 is not None:
+            d["encoder_artifact_sha256"] = self.encoder_artifact_sha256
+        if self.preprocess_config_sha256 is not None:
+            d["preprocess_config_sha256"] = self.preprocess_config_sha256
         return d
 
     def save(self, path: str | Path) -> Path:
@@ -501,6 +515,19 @@ class ReleaseGate:
                 "authorization_tier 'production_release' requires a non-empty 'supervised_real_run_record'"
             )
 
+        raw_enc_sha = raw.get("encoder_artifact_sha256")
+        raw_prep_sha = raw.get("preprocess_config_sha256")
+        if (raw_enc_sha is not None) != (raw_prep_sha is not None):
+            raise ReleaseGateError(
+                "Both encoder_artifact_sha256 and preprocess_config_sha256 must be provided together"
+            )
+        encoder_artifact_sha256 = (
+            _require_sha256_hex(raw_enc_sha, "encoder_artifact_sha256") if raw_enc_sha is not None else None
+        )
+        preprocess_config_sha256 = (
+            _require_sha256_hex(raw_prep_sha, "preprocess_config_sha256") if raw_prep_sha is not None else None
+        )
+
         return cls(
             schema_version=schema_version,
             authorization_tier=authorization_tier,
@@ -513,6 +540,8 @@ class ReleaseGate:
             sim_eval=sim_eval,
             prerequisites=prerequisites,
             supervised_real_run_record=supervised_real_run_record,
+            encoder_artifact_sha256=encoder_artifact_sha256,
+            preprocess_config_sha256=preprocess_config_sha256,
             source_path=source_path,
         )
 
@@ -613,6 +642,83 @@ def _verify_shadow_evidence_file(
         )
 
 
+def record_video_embedding_digests(
+    gate_or_dict: ReleaseGate | dict[str, Any],
+    policy_dir_or_manifest: str | Path | OnnxPolicyManifest,
+) -> ReleaseGate | dict[str, Any]:
+    """Record ``encoder_artifact_sha256`` and ``preprocess_config_sha256`` onto a ``rebot-release-gate/v1`` artifact.
+
+    When ``policy_dir_or_manifest`` is a ``video_embedding`` policy, extracts both SHA-256 digests
+    from ``manifest.vision`` and binds them to ``gate_or_dict`` (failing closed on conflict).
+    For non-``video_embedding`` policies, verifies no encoder/preprocess digests are bound and
+    returns ``gate_or_dict`` unchanged.
+    """
+    manifest = (
+        policy_dir_or_manifest
+        if isinstance(policy_dir_or_manifest, OnnxPolicyManifest)
+        else load_onnx_manifest(policy_dir_or_manifest)
+    )
+    if not manifest.is_video_embedding:
+        existing_enc = (
+            gate_or_dict.encoder_artifact_sha256
+            if isinstance(gate_or_dict, ReleaseGate)
+            else gate_or_dict.get("encoder_artifact_sha256")
+        )
+        existing_prep = (
+            gate_or_dict.preprocess_config_sha256
+            if isinstance(gate_or_dict, ReleaseGate)
+            else gate_or_dict.get("preprocess_config_sha256")
+        )
+        if existing_enc is not None or existing_prep is not None:
+            raise ReleaseGateError(
+                "Non-video_embedding policy cannot bind encoder_artifact_sha256 or preprocess_config_sha256"
+            )
+        return gate_or_dict
+
+    assert manifest.vision is not None
+    enc_sha = _require_sha256_hex(
+        manifest.vision.get("encoder_artifact_sha256"), "manifest.vision.encoder_artifact_sha256"
+    )
+    prep_sha = _require_sha256_hex(
+        manifest.vision.get("preprocess_config_sha256"), "manifest.vision.preprocess_config_sha256"
+    )
+
+    if isinstance(gate_or_dict, ReleaseGate):
+        if gate_or_dict.encoder_artifact_sha256 is not None and gate_or_dict.encoder_artifact_sha256 != enc_sha:
+            raise ReleaseGateError(
+                f"ReleaseGate encoder_artifact_sha256 ({gate_or_dict.encoder_artifact_sha256}) "
+                f"conflicts with manifest ({enc_sha})"
+            )
+        if gate_or_dict.preprocess_config_sha256 is not None and gate_or_dict.preprocess_config_sha256 != prep_sha:
+            raise ReleaseGateError(
+                f"ReleaseGate preprocess_config_sha256 ({gate_or_dict.preprocess_config_sha256}) "
+                f"conflicts with manifest ({prep_sha})"
+            )
+        d = gate_or_dict.to_dict()
+        d["encoder_artifact_sha256"] = enc_sha
+        d["preprocess_config_sha256"] = prep_sha
+        return ReleaseGate.from_dict(d, source_path=gate_or_dict.source_path)
+
+    if not isinstance(gate_or_dict, dict):
+        raise ReleaseGateError(f"Expected ReleaseGate or dict, got {type(gate_or_dict).__name__}")
+    out = dict(gate_or_dict)
+    if out.get("encoder_artifact_sha256") is not None:
+        cur_enc = _require_sha256_hex(out["encoder_artifact_sha256"], "encoder_artifact_sha256")
+        if cur_enc != enc_sha:
+            raise ReleaseGateError(
+                f"ReleaseGate encoder_artifact_sha256 ({cur_enc}) conflicts with manifest ({enc_sha})"
+            )
+    if out.get("preprocess_config_sha256") is not None:
+        cur_prep = _require_sha256_hex(out["preprocess_config_sha256"], "preprocess_config_sha256")
+        if cur_prep != prep_sha:
+            raise ReleaseGateError(
+                f"ReleaseGate preprocess_config_sha256 ({cur_prep}) conflicts with manifest ({prep_sha})"
+            )
+    out["encoder_artifact_sha256"] = enc_sha
+    out["preprocess_config_sha256"] = prep_sha
+    return out
+
+
 def verify_release_gate(
     gate: ReleaseGate,
     *,
@@ -628,9 +734,13 @@ def verify_release_gate(
     tool_id: str | None = None,
     calibration_digest: str | None = None,
     shadow_evidence_path: str | Path | None = None,
+    pc_live: bool = True,
 ) -> str:
     """Fail-closed verification of a :class:`ReleaseGate` against policy snapshot and runtime bindings.
 
+    When ``pc_live=True`` (the default for PC ``rebot-policy``), ``video_embedding`` policies
+    (ONNX and RMLP) and all ``.rmlp`` policies are rejected with :class:`PolicyGateError`,
+    directing real-arm execution to ``armd`` onboard ``live_gated``.
     Returns the verified ``policy_sha256`` digest on success; raises :class:`ReleaseGateError` on any violation.
     """
     if not isinstance(gate, ReleaseGate):
@@ -645,7 +755,8 @@ def verify_release_gate(
     else:
         if policy_dir is None:
             raise ReleaseGateError("Either (policy_sha256, manifest) or policy_dir is required")
-        _, policy_json_bytes, _, _, snap_digest = load_immutable_onnx_snapshot(policy_dir)
+        _, _, policy_json_bytes, model_rel_posix, _, model_bytes = _resolve_policy_dir_files(policy_dir)
+        snap_digest = compute_policy_bundle_digest_bytes(policy_json_bytes, model_bytes, model_rel_posix)
         actual_digest = (
             _require_sha256_hex(policy_sha256, "runtime policy_sha256")
             if policy_sha256 is not None
@@ -659,6 +770,49 @@ def verify_release_gate(
                 resolved_manifest = OnnxPolicyManifest.from_dict(raw_m)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 raise ReleaseGateError(f"Failed to parse ONNX policy manifest in {policy_dir}: {exc}") from exc
+
+    is_rmlp = str(resolved_manifest.model_file).lower().endswith(".rmlp")
+    is_video_emb = resolved_manifest.is_video_embedding
+    if pc_live:
+        if is_video_emb:
+            extra = " (and RMLP_PC_LIVE_FORBIDDEN)" if is_rmlp else ""
+            raise PolicyGateError(
+                f"VIDEO_EMBEDDING_PC_LIVE_FORBIDDEN{extra}: PC live execution of video_embedding policies "
+                "is forbidden; run onboard via armd live_gated"
+            )
+        if is_rmlp:
+            raise PolicyGateError(
+                "RMLP_PC_LIVE_FORBIDDEN: PC live execution of .rmlp policies is forbidden; "
+                "run onboard via armd live_gated"
+            )
+
+    if is_video_emb:
+        assert resolved_manifest.vision is not None
+        expected_enc = _require_sha256_hex(
+            resolved_manifest.vision.get("encoder_artifact_sha256"), "manifest.vision.encoder_artifact_sha256"
+        )
+        expected_prep = _require_sha256_hex(
+            resolved_manifest.vision.get("preprocess_config_sha256"), "manifest.vision.preprocess_config_sha256"
+        )
+        if validated.encoder_artifact_sha256 is None or validated.preprocess_config_sha256 is None:
+            raise ReleaseGateError(
+                "Release gate for video_embedding policy must record encoder_artifact_sha256 "
+                "and preprocess_config_sha256"
+            )
+        if validated.encoder_artifact_sha256 != expected_enc:
+            raise ReleaseGateError(
+                f"Release gate encoder_artifact_sha256 ({validated.encoder_artifact_sha256}) "
+                f"does not match manifest ({expected_enc})"
+            )
+        if validated.preprocess_config_sha256 != expected_prep:
+            raise ReleaseGateError(
+                f"Release gate preprocess_config_sha256 ({validated.preprocess_config_sha256}) "
+                f"does not match manifest ({expected_prep})"
+            )
+    elif validated.encoder_artifact_sha256 is not None or validated.preprocess_config_sha256 is not None:
+        raise ReleaseGateError(
+            "Non-video_embedding policy cannot bind encoder_artifact_sha256 / preprocess_config_sha256"
+        )
 
     if actual_digest != validated.policy_sha256:
         raise ReleaseGateError(
