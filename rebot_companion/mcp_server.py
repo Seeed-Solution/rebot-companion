@@ -1462,11 +1462,13 @@ class Controller:
         box_norm: list[float] | None,
         frame_id: int | None,
         min_score: float,
-        views: int,
+        views: int | None,
         baseline_m: float,
         speed_scale: float,
         return_to_start: bool,
         timeout_s: float | None,
+        motion: str | None = None,
+        axes: str | None = None,
     ) -> dict:
         self._require_control_allowed("measure_objects_multiview")
         if box_norm is None and frame_id is not None:
@@ -1487,6 +1489,8 @@ class Controller:
             return_to_start=return_to_start,
             min_score=min_score,
             timeout=timeout_s,
+            motion=motion,
+            axes=axes,
         )
         out = self._action_dict(res.action)
         out["measurement"] = res.to_dict()
@@ -2231,6 +2235,8 @@ def build_server(
                     await anyio.to_thread.run_sync(ctrl.stop_quiet, limiter=stop_limiter)
                 raise
 
+    run_motion = motion  # for tools with a parameter named `motion`
+
     async def policy_motion(fn: Callable[..., Any], *args: Any) -> Any:
         if motion_lock.locked():
             raise ToolFail("BUSY", "another motion or policy tool call is running")
@@ -2590,7 +2596,10 @@ def build_server(
         @tool(
             "MOVES THE ARM. Measure an object by moving the camera around it and triangulating: from the current "
             "pose (the camera must see the object) the arm moves slowly (speed_scale 0.1..0.5) to views (2..5) "
-            "view poses up to baseline_m (0.03..0.12) sideways, then back to the start (return_to_start). Uses "
+            "view poses up to baseline_m (0.03..0.12) sideways, then back to the start (return_to_start). motion "
+            "'orbit' (default, turn about the object) or 'translate' (keep the orientation, shift the camera); axes "
+            "'x' (default for orbit) or 'xy' (default for translate, 3..5 views, default 5; better for plain "
+            "objects). Uses "
             "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
             "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "
             "the action plus measurement{method, objects[{label, score, centroid_m, top_z_m, height_m, width_m, "
@@ -2604,13 +2613,15 @@ def build_server(
             box_norm: Annotated[list[float] | None, Field(min_length=4, max_length=4)] = None,
             frame_id: int | None = None,
             min_score: Annotated[float, Field(ge=0, le=1)] = 0.3,
-            views: Annotated[int, Field(ge=2, le=5)] = 3,
+            views: Annotated[int | None, Field(ge=2, le=5)] = None,
             baseline_m: Annotated[float, Field(ge=0.03, le=0.12)] = 0.08,
             speed_scale: Annotated[float, Field(ge=0.1, le=0.5)] = 0.3,
             return_to_start: bool = True,
             timeout_s: Annotated[float | None, Field(gt=0, le=600)] = None,
+            motion: Literal["orbit", "translate"] | None = None,
+            axes: Literal["x", "xy"] | None = None,
         ) -> dict:
-            return await motion(
+            return await run_motion(
                 ctrl.measure_objects_multiview,
                 label,
                 box_norm,
@@ -2621,6 +2632,8 @@ def build_server(
                 speed_scale,
                 return_to_start,
                 timeout_s,
+                motion,
+                axes,
             )
 
         @tool(
