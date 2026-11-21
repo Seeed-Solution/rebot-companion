@@ -175,6 +175,7 @@ class FakeArmd:
         self.action_failure: tuple[str, str] | None = None
         self.action_reject: tuple[int, str] | None = None
         self.grasp_tasks_cap = False  # capabilities.grasp_tasks
+        self.yaw_outward_cap = False  # capabilities.yaw_outward (move_to / move_relative yaw: "outward")
         self.dry_run_reply: dict = {"reachable": True}  # ack fields of a grasp dry run
         self.unsupported_tasks: set[str] = set()  # tasks armd rejects with TASK_UNSUPPORTED
         self.gripper_contact: float | None = -2.0
@@ -454,6 +455,8 @@ class FakeArmd:
             caps.update(speed_cap=False, residual_torques=True, tick_stats=False)
         if self.grasp_tasks_cap:
             caps["grasp_tasks"] = True
+        if self.yaw_outward_cap:
+            caps["yaw_outward"] = True
         if self.gripper_zero_cap:
             caps["gripper_zero"] = True
         if self.sandbox_supported and self.sandbox_honors_policy_null_clear:

@@ -138,3 +138,28 @@ def test_exit_parks_a_torqued_arm(armd_url):
     print(f"\nexit: {arm.exit_outcome}")
     assert arm.exit_outcome == "parked (torque off)"
     assert not ArmdClient(armd_url).get_observation().is_torqued
+
+
+def test_yaw_outward_fixes_the_off_axis_sequence(armd_url):
+    """B601-DM: yaw 0 at (0.18, 0.10, 0.30) ends twisted and the move to y = -0.10 flips;
+    yaw="outward" reaches every point with J1 at atan2(y, x)."""
+    import math
+
+    if not ArmdClient(armd_url).get_schema().capabilities.get("yaw_outward"):
+        pytest.skip("armd without capability yaw_outward")
+    rpy = (0.0, math.radians(40), 0.0)
+    with Arm(armd_url) as arm:
+        arm.home()
+        arm.move_to((0.18, 0.10, 0.30), rpy=rpy)
+        j1 = arm.state().positions[0]
+        print(f"\nyaw 0 at (0.18, 0.10, 0.30): J1 {j1:.3f} (atan2 {math.atan2(0.10, 0.18):.3f})")
+        with pytest.raises(ArmCommandRejected) as info:
+            arm.move_to((0.18, -0.10, 0.30), rpy=rpy)
+        print(f"yaw 0 to (0.18, -0.10, 0.30): {info.value}")
+        assert info.value.code == "IK_BRANCH_FLIP" and 'yaw="outward"' in str(info.value)
+        arm.home()
+        for y in (0.10, -0.10, 0.0, 0.10):
+            res = arm.move_to((0.18, y, 0.30), rpy=rpy, yaw="outward")
+            j1 = arm.state().positions[0]
+            print(f'yaw="outward" to (0.18, {y}, 0.30): {res.action.state}, J1 {j1:.3f}')
+            assert res.ok and abs(j1 - math.atan2(y, 0.18)) < 0.03
