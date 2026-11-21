@@ -65,6 +65,10 @@ _HINTS = {
     "ESTOP_ACTIVE": "cannot be reached while the E-stop is latched",
     "COLLISION_HOLD": "is refused while the arm holds after a collision; call arm.wait_until_clear() first",
     "OBJECT_HELD": "cannot run while an object is held; open the gripper first",
+    "TORQUE_LIMIT": (
+        "stopped because a joint pushed against an obstacle or a stop; the arm holds slightly backed off; "
+        "check the workspace, then park() or move away"
+    ),
     "OPERATOR_REQUIRED": (
         "requires operator authentication; set REBOT_OPERATOR_PIN (or REBOT_OPERATOR_TOKEN) or unlock first"
     ),
@@ -530,7 +534,7 @@ class Arm:
 
         def go() -> ArmStatus:
             self._ready()
-            return self.session.move_to(positions, duration=duration)  # type: ignore[return-value]
+            return _call_with_hints(lambda: self.session.move_to(positions, duration=duration), "joint move")
 
         return self._run(go, ArmSession._timeout_for(duration, None))
 
