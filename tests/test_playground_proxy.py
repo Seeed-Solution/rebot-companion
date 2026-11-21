@@ -1,0 +1,660 @@
+"""Integration tests for Contract A.1: scheme-aware Origin validation in PlaygroundProxyServer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+import websockets.asyncio.client
+import websockets.exceptions
+from websockets.asyncio.server import serve as ws_serve
+
+from rebot_companion.scenes.playground_proxy import PlaygroundProxyServer, parse_origin
+
+
+def _get_free_port(host: str = "127.0.0.1", family: socket.AddressFamily = socket.AF_INET) -> int:
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+class _MockUpstream:
+    """Local mock upstream server recording every HTTP request and WebSocket connection."""
+
+    def __init__(self) -> None:
+        self.http_requests: list[dict[str, Any]] = []
+        self.ws_connections: list[dict[str, Any]] = []
+        self.ws_messages: list[str] = []
+        self._http_server: asyncio.Server | None = None
+        self._ws_server: Any = None
+        self.http_port: int = 0
+        self.ws_port: int = 0
+
+    async def start(self) -> None:
+        self.http_port = _get_free_port()
+        self._http_server = await asyncio.start_server(self._handle_http, "127.0.0.1", self.http_port)
+
+        self.ws_port = _get_free_port()
+        self._ws_server = await ws_serve(self._handle_ws, "127.0.0.1", self.ws_port)
+
+    async def stop(self) -> None:
+        if self._http_server is not None:
+            self._http_server.close()
+            await self._http_server.wait_closed()
+            self._http_server = None
+        if self._ws_server is not None:
+            self._ws_server.close()
+            await self._ws_server.wait_closed()
+            self._ws_server = None
+
+    async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await reader.readline()
+            if not line:
+                return
+            method, path, _ = line.decode("latin1").strip().split(" ", 2)
+            headers: dict[str, str] = {}
+            while True:
+                hline = await reader.readline()
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = hline.decode("latin1").rstrip("\r\n").partition(":")
+                headers[k.strip().lower()] = v.strip()
+            cl = int(headers.get("content-length") or 0)
+            body = await reader.readexactly(cl) if cl > 0 else b""
+            self.http_requests.append({"method": method, "path": path, "headers": headers, "body": body})
+
+            payload = json.dumps({"ok": True, "method": method, "path": path}).encode("utf-8")
+            writer.write(
+                (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin1")
+                + payload
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    async def _handle_ws(self, websocket: websockets.asyncio.server.ServerConnection) -> None:
+        req_headers = {k.lower(): v for k, v in websocket.request.headers.items()}
+        self.ws_connections.append({"path": websocket.request.path, "headers": req_headers})
+        async for msg in websocket:
+            self.ws_messages.append(str(msg))
+            await websocket.send(f"echo:{msg}")
+
+
+async def _raw_http_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    headers: list[tuple[str, str]],
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        lines = [f"{method} {path} HTTP/1.1\r\n"]
+        has_cl = any(k.lower() == "content-length" for k, _ in headers)
+        for k, v in headers:
+            lines.append(f"{k}: {v}\r\n")
+        if body and not has_cl:
+            lines.append(f"Content-Length: {len(body)}\r\n")
+        lines.append("Connection: close\r\n\r\n")
+        writer.write("".join(lines).encode("latin1") + body)
+        await writer.drain()
+
+        status_line = (await reader.readline()).decode("latin1").strip()
+        status_code = int(status_line.split(" ", 2)[1])
+        resp_headers: dict[str, str] = {}
+        while True:
+            hline = await reader.readline()
+            if hline in (b"\r\n", b"\n", b""):
+                break
+            k, _, v = hline.decode("latin1").rstrip("\r\n").partition(":")
+            resp_headers[k.strip().lower()] = v.strip()
+        resp_body = await reader.read()
+        return status_code, resp_headers, resp_body
+    finally:
+        writer.close()
+
+
+def _assert_forbidden_origin(status: int, body: bytes) -> None:
+    assert status == 403
+    data = json.loads(body.decode("utf-8"))
+    assert data["error"] == "FORBIDDEN_ORIGIN"
+    assert data["code"] == "FORBIDDEN_ORIGIN"
+
+
+def test_parse_origin_normalization_and_malformed():
+    assert parse_origin("http://127.0.0.1:4173") == ("http", "127.0.0.1", 4173)
+    assert parse_origin("HTTP://127.0.0.1:80") == ("http", "127.0.0.1", 80)
+    assert parse_origin("http://127.0.0.1") == ("http", "127.0.0.1", 80)
+    assert parse_origin("https://Example.COM") == ("https", "example.com", 443)
+    assert parse_origin("https://example.com:443") == ("https", "example.com", 443)
+    assert parse_origin("http://[::1]:4173") == ("http", "::1", 4173)
+    assert parse_origin("https://[0:0:0:0:0:0:0:1]") == ("https", "::1", 443)
+
+    for bad in (
+        "null",
+        "NULL",
+        "",
+        "   ",
+        "127.0.0.1:4173",
+        "http://",
+        "ftp://127.0.0.1:4173",
+        "ws://127.0.0.1:4173",
+        "http://127.0.0.1:4173/",
+        "http://127.0.0.1:4173/api",
+        "http://127.0.0.1:4173?x=1",
+        "http://127.0.0.1:4173?",
+        "http://127.0.0.1:4173#frag",
+        "http://127.0.0.1:4173#",
+        "http://user@127.0.0.1:4173",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:abc",
+    ):
+        assert parse_origin(bad) is None, f"expected {bad!r} to be rejected"
+
+
+@pytest.mark.asyncio
+async def test_matching_origin_http_methods_and_ws_upgrade(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            port=0,
+        )
+        async with http_proxy, ws_proxy:
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                status, _, body = await _raw_http_request(
+                    "127.0.0.1",
+                    http_proxy.port,
+                    method,
+                    "/api/v1/sandbox/io",
+                    [
+                        ("Host", f"127.0.0.1:{http_proxy.port}"),
+                        ("Origin", f"http://127.0.0.1:{http_proxy.port}"),
+                        ("Content-Type", "application/json"),
+                    ],
+                    b'{"vacuum": true}',
+                )
+                assert status == 200
+                assert json.loads(body)["method"] == method
+
+            assert len(upstream.http_requests) == 4
+            for rec in upstream.http_requests:
+                assert rec["headers"]["origin"] == f"http://127.0.0.1:{upstream.http_port}"
+                assert rec["headers"]["host"] == f"127.0.0.1:{upstream.http_port}"
+
+            # GET without Origin or with cross-origin remains allowed for read behavior
+            get_status, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "GET",
+                "/api/v1/sandbox/state",
+                [("Host", f"127.0.0.1:{http_proxy.port}"), ("Origin", "https://other.example")],
+            )
+            assert get_status == 200
+            assert len(upstream.http_requests) == 5
+
+            uri = f"ws://127.0.0.1:{ws_proxy.port}/api/v1/ws"
+            async with websockets.asyncio.client.connect(
+                uri,
+                origin=f"http://127.0.0.1:{ws_proxy.port}",
+            ) as client_ws:
+                await client_ws.send("ping")
+                assert await client_ws.recv() == "echo:ping"
+
+            assert len(upstream.ws_connections) == 1
+            assert upstream.ws_connections[0]["headers"]["origin"] == f"http://127.0.0.1:{upstream.ws_port}"
+            assert upstream.ws_messages == ["ping"]
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_same_host_same_port_wrong_scheme_rejected_http_and_ws(tmp_path: Path):
+    """Contract A.1 core: https://127.0.0.1:<port> against http://127.0.0.1:<port> -> 403, 0 upstream requests."""
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            port=0,
+        )
+        async with http_proxy, ws_proxy:
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                status, _, body = await _raw_http_request(
+                    "127.0.0.1",
+                    http_proxy.port,
+                    method,
+                    "/api/v1/action/move_to",
+                    [
+                        ("Host", f"127.0.0.1:{http_proxy.port}"),
+                        ("Origin", f"https://127.0.0.1:{http_proxy.port}"),
+                        ("Content-Type", "application/json"),
+                    ],
+                    b'{"x": 0.2}',
+                )
+                _assert_forbidden_origin(status, body)
+
+            assert upstream.http_requests == []
+
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc_info:
+                async with websockets.asyncio.client.connect(
+                    f"ws://127.0.0.1:{ws_proxy.port}/api/v1/ws",
+                    origin=f"https://127.0.0.1:{ws_proxy.port}",
+                ):
+                    pass
+            assert exc_info.value.response.status_code == 403
+            _assert_forbidden_origin(403, exc_info.value.response.body)
+            assert upstream.ws_connections == []
+            assert upstream.ws_messages == []
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_spoofed_x_forwarded_proto_ignored_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("REBOT_PROXY_TRUST_FORWARDED_PROTO", raising=False)
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            port=0,
+        )
+        assert http_proxy.trust_forwarded_proto is False
+        async with http_proxy, ws_proxy:
+            status, _, body = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/action/move_to",
+                [
+                    ("Host", f"127.0.0.1:{http_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"https://127.0.0.1:{http_proxy.port}"),
+                    ("Content-Type", "application/json"),
+                ],
+                b'{"x": 0.2}',
+            )
+            _assert_forbidden_origin(status, body)
+            assert upstream.http_requests == []
+
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc_info:
+                async with websockets.asyncio.client.connect(
+                    f"ws://127.0.0.1:{ws_proxy.port}/api/v1/ws",
+                    origin=f"https://127.0.0.1:{ws_proxy.port}",
+                    additional_headers={"X-Forwarded-Proto": "https"},
+                ):
+                    pass
+            assert exc_info.value.response.status_code == 403
+            assert upstream.ws_connections == []
+
+            # Spoofed X-Forwarded-Proto cannot downgrade/break a valid same-origin http request
+            ok_status, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/action/move_to",
+                [
+                    ("Host", f"127.0.0.1:{http_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"http://127.0.0.1:{http_proxy.port}"),
+                    ("Content-Type", "application/json"),
+                ],
+                b'{"x": 0.2}',
+            )
+            assert ok_status == 200
+            assert len(upstream.http_requests) == 1
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_trusted_forwarded_proto_mode_constructor_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        # 1. Constructor opt-in: trust_forwarded_proto=True
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            trust_forwarded_proto=True,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            port=0,
+            trust_forwarded_proto=True,
+        )
+        async with http_proxy, ws_proxy:
+            # https Origin accepted when X-Forwarded-Proto: https
+            status, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{http_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"https://127.0.0.1:{http_proxy.port}"),
+                ],
+            )
+            assert status == 200
+            assert len(upstream.http_requests) == 1
+
+            # http Origin rejected when X-Forwarded-Proto: https
+            rej_status, _, rej_body = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{http_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"http://127.0.0.1:{http_proxy.port}"),
+                ],
+            )
+            _assert_forbidden_origin(rej_status, rej_body)
+            assert len(upstream.http_requests) == 1
+
+            # Default port normalization behind reverse proxy (https -> 443)
+            norm_ok, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", "robot.example.com"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", "https://ROBOT.example.com:443"),
+                ],
+            )
+            assert norm_ok == 200
+            assert len(upstream.http_requests) == 2
+
+            norm_bad, _, norm_bad_body = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", "robot.example.com"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", "http://robot.example.com"),
+                ],
+            )
+            _assert_forbidden_origin(norm_bad, norm_bad_body)
+            assert len(upstream.http_requests) == 2
+
+            # WS upgrade with X-Forwarded-Proto: https
+            async with websockets.asyncio.client.connect(
+                f"ws://127.0.0.1:{ws_proxy.port}/api/v1/ws",
+                origin=f"https://127.0.0.1:{ws_proxy.port}",
+                additional_headers={"X-Forwarded-Proto": "https"},
+            ) as client_ws:
+                await client_ws.send("tls-ok")
+                assert await client_ws.recv() == "echo:tls-ok"
+
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc_ws_http:
+                async with websockets.asyncio.client.connect(
+                    f"ws://127.0.0.1:{ws_proxy.port}/api/v1/ws",
+                    origin=f"http://127.0.0.1:{ws_proxy.port}",
+                    additional_headers={"X-Forwarded-Proto": "https"},
+                ):
+                    pass
+            assert exc_ws_http.value.response.status_code == 403
+            assert len(upstream.ws_connections) == 1
+
+        # 2. Env opt-in: REBOT_PROXY_TRUST_FORWARDED_PROTO=1
+        monkeypatch.setenv("REBOT_PROXY_TRUST_FORWARDED_PROTO", "1")
+        env_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+        )
+        assert env_proxy.trust_forwarded_proto is True
+        async with env_proxy:
+            env_ok, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                env_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{env_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"https://127.0.0.1:{env_proxy.port}"),
+                ],
+            )
+            assert env_ok == 200
+            env_rej, _, env_rej_body = await _raw_http_request(
+                "127.0.0.1",
+                env_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{env_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"http://127.0.0.1:{env_proxy.port}"),
+                ],
+            )
+            _assert_forbidden_origin(env_rej, env_rej_body)
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_cross_port_cross_host_and_malformed_origins_rejected(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            port=0,
+        )
+        async with http_proxy, ws_proxy:
+            other_http_port = http_proxy.port + 1
+            other_ws_port = ws_proxy.port + 1
+
+            bad_http_origins = [
+                f"http://127.0.0.1:{other_http_port}",
+                f"http://evil.example:{http_proxy.port}",
+                f"http://localhost:{http_proxy.port}",  # Host is 127.0.0.1 != localhost
+                "null",
+                "",
+                f"127.0.0.1:{http_proxy.port}",
+                "http://",
+                f"http://127.0.0.1:{http_proxy.port}/path",
+                f"http://127.0.0.1:{http_proxy.port}/",
+                f"http://127.0.0.1:{http_proxy.port}?q=1",
+                f"http://127.0.0.1:{http_proxy.port}#frag",
+                f"http://user@127.0.0.1:{http_proxy.port}",
+                f"ws://127.0.0.1:{http_proxy.port}",
+                "http://127.0.0.1:99999",
+            ]
+            for bad_origin in bad_http_origins:
+                status, _, body = await _raw_http_request(
+                    "127.0.0.1",
+                    http_proxy.port,
+                    "POST",
+                    "/api/v1/action/move_to",
+                    [
+                        ("Host", f"127.0.0.1:{http_proxy.port}"),
+                        ("Origin", bad_origin),
+                    ],
+                    b"{}",
+                )
+                _assert_forbidden_origin(status, body)
+
+            # Duplicate Origin header rejected
+            dup_status, _, dup_body = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/action/move_to",
+                [
+                    ("Host", f"127.0.0.1:{http_proxy.port}"),
+                    ("Origin", f"http://127.0.0.1:{http_proxy.port}"),
+                    ("Origin", "http://evil.example"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(dup_status, dup_body)
+
+            # Spoofed Host header in direct mode rejected
+            spoof_status, _, spoof_body = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/action/move_to",
+                [
+                    ("Host", f"evil.example:{http_proxy.port}"),
+                    ("Origin", f"http://evil.example:{http_proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(spoof_status, spoof_body)
+
+            assert upstream.http_requests == []
+
+            for bad_ws_origin in (
+                f"http://127.0.0.1:{other_ws_port}",
+                f"http://evil.example:{ws_proxy.port}",
+                "null",
+                f"http://127.0.0.1:{ws_proxy.port}/extra",
+                f"http://127.0.0.1:{ws_proxy.port}?a=1",
+            ):
+                with pytest.raises(websockets.exceptions.InvalidStatus) as exc_ws:
+                    async with websockets.asyncio.client.connect(
+                        f"ws://127.0.0.1:{ws_proxy.port}/api/v1/ws",
+                        origin=bad_ws_origin,
+                    ):
+                        pass
+                assert exc_ws.value.response.status_code == 403
+            assert upstream.ws_connections == []
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_ipv6_and_public_origin_and_allowed_origins(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        # IPv6 listener + origin check (skip if IPv6 loopback bind unsupported)
+        try:
+            _get_free_port("::1", socket.AF_INET6)
+        except OSError:
+            ipv6_supported = False
+        else:
+            ipv6_supported = True
+
+        if ipv6_supported:
+            v6_proxy = PlaygroundProxyServer(
+                static_dir=tmp_path,
+                armd_url=f"http://127.0.0.1:{upstream.http_port}",
+                host="::1",
+                port=0,
+            )
+            async with v6_proxy:
+                ok_v6, _, _ = await _raw_http_request(
+                    "::1",
+                    v6_proxy.port,
+                    "POST",
+                    "/api/v1/sandbox/io",
+                    [
+                        ("Host", f"[::1]:{v6_proxy.port}"),
+                        ("Origin", f"http://[0:0:0:0:0:0:0:1]:{v6_proxy.port}"),
+                    ],
+                    b"{}",
+                )
+                assert ok_v6 == 200
+
+                bad_v6, _, bad_v6_body = await _raw_http_request(
+                    "::1",
+                    v6_proxy.port,
+                    "POST",
+                    "/api/v1/sandbox/io",
+                    [
+                        ("Host", f"[::1]:{v6_proxy.port}"),
+                        ("Origin", f"https://[::1]:{v6_proxy.port}"),
+                    ],
+                    b"{}",
+                )
+                _assert_forbidden_origin(bad_v6, bad_v6_body)
+
+        # public_origin + allowed_origins
+        pub_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            public_origin="https://robot.local",
+            allowed_origins=["https://studio.local:8443"],
+        )
+        async with pub_proxy:
+            count_before = len(upstream.http_requests)
+
+            def _urllib_post(origin: str) -> tuple[int, bytes]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{pub_proxy.port}/api/v1/sandbox/io",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        return resp.status, resp.read()
+                except urllib.error.HTTPError as err:
+                    return err.code, err.read()
+
+            s1, _ = await asyncio.to_thread(_urllib_post, "https://robot.local:443")
+            assert s1 == 200
+            s2, _ = await asyncio.to_thread(_urllib_post, "https://studio.local:8443")
+            assert s2 == 200
+            s3, b3 = await asyncio.to_thread(_urllib_post, "http://robot.local")
+            _assert_forbidden_origin(s3, b3)
+            s4, b4 = await asyncio.to_thread(_urllib_post, "https://robot.local:8443")
+            _assert_forbidden_origin(s4, b4)
+
+            assert len(upstream.http_requests) == count_before + 2
+    finally:
+        await upstream.stop()

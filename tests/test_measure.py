@@ -288,3 +288,8 @@ def test_measure_multiview_sends_motion_and_axes(armd):
         arm.measure_multiview("banana", motion="translate", axes="xy", views=5)
         _, body = armd.action_bodies[-1]
     assert (body["motion"], body["axes"], body["views"]) == ("translate", "xy", 5)
+
+
+def test_multiview_body_debug():
+    assert "debug" not in multiview_body()
+    assert multiview_body(debug=True)["debug"] is True

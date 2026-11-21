@@ -1130,6 +1130,7 @@ class Arm:
         timeout: Optional[float] = None,
         motion: Optional[str] = None,
         axes: Optional[str] = None,
+        debug: bool = False,
     ) -> MultiViewResult:
         """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
 
@@ -1171,6 +1172,7 @@ class Arm:
                 on_ack=lambda ack, wait_s: self._extend_busy(wait_s),
                 motion=motion,
                 axes=axes,
+                debug=debug,
             )
 
         return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]

@@ -2751,6 +2751,7 @@ class ArmSession:
         on_ack: Callable[[dict, float], None] | None = None,
         motion: str | None = None,
         axes: str | None = None,
+        debug: bool = False,
     ) -> MultiViewResult:
         """``/api/v1/action/measure_multiview`` (lease, operator session, capability ``measure_multiview``).
 
@@ -2765,7 +2766,7 @@ class ArmSession:
         A failed run raises :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``,
         ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability :class:`UnsupportedError`.
         """
-        body = multiview_body(label, target, views, baseline_m, speed_scale, return_to_start, min_score, motion, axes)
+        body = multiview_body(label, target, views, baseline_m, speed_scale, return_to_start, min_score, motion, axes, debug)
         self._require_measure_multiview()
         res = self._action(MULTIVIEW_PATH, body, timeout, legacy_wait=None, timeout_cap=None, on_ack=on_ack)
         return MultiViewResult.from_dict(res.action.measurement if res.action is not None else None, action=res)
