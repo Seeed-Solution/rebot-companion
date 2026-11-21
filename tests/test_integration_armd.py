@@ -163,3 +163,29 @@ def test_yaw_outward_fixes_the_off_axis_sequence(armd_url):
             j1 = arm.state().positions[0]
             print(f'yaw="outward" to (0.18, {y}, 0.30): {res.action.state}, J1 {j1:.3f}')
             assert res.ok and abs(j1 - math.atan2(y, 0.18)) < 0.03
+
+
+def test_path_joint_reaches_a_sweep_pose_the_straight_line_refuses(armd_url):
+    """B601-DM: from the joints the real camera sweep recorded at pose 5 (2026-11-21), the straight
+    line to (0.217, -0.038, 0.30) pitch 35° yaw outward is refused with IK_BRANCH_FLIP and the path
+    hint; path="joint" reaches the pose."""
+    import math
+
+    if not ArmdClient(armd_url).get_schema().capabilities.get("move_path_joint"):
+        pytest.skip("armd without capability move_path_joint")
+    q5 = [-0.21095562, -1.4457922, -2.2911425, 1.9405661, 0.017929077, -0.029373169, 0.0]
+    target, rpy = (0.217, -0.038, 0.30), (0.0, math.radians(35), 0.0)
+    with Arm(armd_url) as arm:
+        arm.home()
+        arm.move_joints(q5)
+        with pytest.raises(ArmCommandRejected) as info:
+            arm.move_to(target, rpy=rpy, yaw="outward")
+        print(f"\nstraight line from sweep pose 5: {info.value}")
+        assert info.value.code == "IK_BRANCH_FLIP" and 'path="joint" reaches it' in str(info.value)
+        res = arm.move_to(target, rpy=rpy, yaw="outward", path="joint", speed_scale=1.0)
+        tcp = arm.state().tcp
+        err = math.dist(tcp.xyz_m, target)
+        print(f'path="joint": {res.action.state} ({res.action.kind}), TCP {tcp.xyz_m}, error {err * 1000:.2f} mm')
+        assert res.ok and res.action.kind == "move_to" and err < 2e-3
+        assert tcp.rpy_rad[1] == pytest.approx(rpy[1], abs=0.01)
+        assert tcp.rpy_rad[2] == pytest.approx(math.atan2(target[1], target[0]), abs=0.01)

@@ -132,6 +132,10 @@ async def test_list_tools(make_ctrl):
     mv = tools["move_to"].input_schema
     assert mv["required"] == ["x", "y", "z"]
     assert mv["properties"]["speed_mps"]["anyOf"][0]["maximum"] == 0.15
+    assert mv["properties"]["path"]["anyOf"][0]["enum"] == ["linear", "joint"]
+    scale = mv["properties"]["speed_scale"]["anyOf"][0]
+    assert (scale["minimum"], scale["maximum"]) == (0.1, 1.0)
+    assert 'try path: "joint"' in tools["move_to"].description
     rel = tools["move_relative"].input_schema["properties"]
     assert rel["frame"]["enum"] == ["base", "tool", "camera"] and rel["dx"]["anyOf"][0]["maximum"] == 0.3
     assert rel["dyaw_deg"]["anyOf"][0]["maximum"] == 90.0
@@ -161,6 +165,20 @@ async def test_get_state_shape(make_ctrl):
         "sandbox_mode": "none",
         "profile_id": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_move_to_path_joint_reaches_armd(make_ctrl, armd):
+    armd.move_path_joint_cap = True
+    async with Client(build_server(make_ctrl())) as c:
+        assert body(await c.call_tool("enable", {}))["is_torqued"] is True
+        args = {"x": 0.25, "y": 0.0, "z": 0.25, "pitch_deg": 30, "path": "joint", "speed_scale": 0.4}
+        res = await c.call_tool("move_to", args)
+        assert not res.is_error, res
+        path, sent = armd.action_bodies[-1]
+        assert path.endswith("/action/move_to") and sent["path"] == "joint" and sent["speed_scale"] == 0.4
+        res = await c.call_tool("move_to", {"x": 0.25, "y": 0.0, "z": 0.25, "path": "joint", "speed_mps": 0.05})
+        assert res.is_error and "INVALID_ARGUMENT" in res.content[0].text
 
 
 @pytest.mark.asyncio
