@@ -1467,6 +1467,15 @@ def _json_dict(response: Any) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+YAW_MODES = ("outward",)
+
+
+def check_yaw_mode(yaw: Optional[str]) -> None:
+    """``yaw`` of a Cartesian move: None or ``"outward"``; anything else is a ValueError."""
+    if yaw is not None and (not isinstance(yaw, str) or yaw not in YAW_MODES):
+        raise ValueError(f'yaw must be "outward" or None, got {type(yaw).__name__}: {yaw!r}')
+
+
 def _vec(v: Sequence[float] | None, n: int, name: str) -> list[float]:
     if v is None:
         raise ValueError(f"{name} cannot be None; needs {n} values")
@@ -2350,6 +2359,7 @@ class ArmSession:
         tag: str | None = None,
         timeout: float | None = None,
         auto_yaw: Optional[bool] = None,
+        yaw: Optional[str] = None,
     ) -> ActionResult:
         """Straight-line Cartesian move of ``end_link`` to ``position`` (m, base frame).
 
@@ -2357,9 +2367,14 @@ class ArmSession:
         neither keeps the current orientation. armd defaults: 0.05 m/s, 0.5 rad/s.
         (:meth:`move_to` is the joint-space jog.)
         ``auto_yaw``: when True on 5-DOF arms (orient_dof=2), armd solves yaw from position.
+        ``yaw="outward"``: armd replaces the yaw of the orientation with atan2(y, x) of ``position``
+        (roll and pitch kept) and keeps the yaw outward along the path (capability ``yaw_outward``).
         """
         if auto_yaw is not None and not isinstance(auto_yaw, bool):
             raise ValueError(f"auto_yaw must be bool or None, got {type(auto_yaw).__name__}: {auto_yaw!r}")
+        check_yaw_mode(yaw)
+        if yaw is not None:
+            self._require_yaw_outward()
         if auto_yaw is False:
             auto_yaw = None
         if auto_yaw is not None and getattr(self, "_schema", None) is None:
@@ -2387,7 +2402,23 @@ class ArmSession:
             body["tag"] = str(tag)
         if auto_yaw is not None:
             body["auto_yaw"] = bool(auto_yaw)
+        if yaw is not None:
+            body["yaw"] = yaw
         return self._action("/api/v1/action/move_to", body, timeout, legacy_wait=None)
+
+    def _require_yaw_outward(self) -> None:
+        """Raise :class:`UnsupportedError` unless armd advertises capability ``yaw_outward``."""
+        if getattr(self, "_schema", None) is None and callable(getattr(self, "schema", None)):
+            try:
+                self.schema(timeout=1.0)
+            except Exception as exc:
+                log.debug("schema fetch failed: %s", exc)
+        caps = getattr(getattr(self, "_schema", None), "capabilities", None) or {}
+        if not (isinstance(caps, dict) and caps.get("yaw_outward") is True):
+            raise UnsupportedError(
+                'armd does not advertise the yaw_outward capability; update rebot-armd to use yaw="outward"',
+                code="UNSUPPORTED",
+            )
 
     def move_relative(
         self,
@@ -2401,15 +2432,22 @@ class ArmSession:
         angular_speed: float | None = None,
         tag: str | None = None,
         timeout: float | None = None,
+        yaw: Optional[str] = None,
     ) -> ActionResult:
         """Relative Cartesian move in ``frame`` (``base`` | ``tool`` | ``camera``); rotations in rad.
 
         Rotations are centred on the ``end_link`` origin. In the ``camera`` frame translation uses
         OpenCV axes (x right, y down, z optical); ``dpitch > 0`` looks down, ``dyaw > 0`` looks
         right, and ``level`` (armd default true) keeps the image level.
+        ``yaw="outward"``: as in :meth:`move_pose`; armd refuses it together with a non-zero ``dyaw``.
         """
         if frame not in ("base", "tool", "camera"):
             raise ValueError("frame must be base, tool or camera")
+        check_yaw_mode(yaw)
+        if yaw is not None and dyaw:
+            raise ValueError('dyaw cannot be combined with yaw="outward"')
+        if yaw is not None:
+            self._require_yaw_outward()
         body: dict = {"frame": frame, "d": _vec(d, 3, "d")}
         for key, val in (("dyaw", dyaw), ("dpitch", dpitch), ("droll", droll)):
             if val is not None:
@@ -2419,6 +2457,8 @@ class ArmSession:
         _put_speed(body, linear_speed, angular_speed)
         if tag is not None:
             body["tag"] = str(tag)
+        if yaw is not None:
+            body["yaw"] = yaw
         return self._action("/api/v1/action/move_relative", body, timeout, legacy_wait=None)
 
     def gripper(

@@ -60,8 +60,8 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `Arm(host, port, enable=True, park_on_exit=True, force=False, obs_hz=10, handle_sigterm=True, operator_token=None, allow_insecure_operator_auth=None, operator_pin=None)` | one `Arm` per program; `operator_token` defaults to `$REBOT_OPERATOR_TOKEN`, `operator_pin` to `$REBOT_OPERATOR_PIN` |
 | `unlock(pin=None)` (= `unlock_operator`), `lock()` (= `lock_operator`), `auth_status()` | operator session on armd (see "Operator PIN"); `auth_status()` gives `auth_enforced`, `role`, `expires_in_s` |
 | `home()`, `park()` | `park` ends with torque off; the next motion turns it on |
-| `move_to(xyz, rpy=None, speed=None, auto_yaw=None)` | straight line; `speed` m/s (default 0.05); `auto_yaw=True` solves yaw on 5-DOF arms |
-| `move_relative(dx, dy, dz, frame="base"\|"tool"\|"camera")` | relative move |
+| `move_to(xyz, rpy=None, speed=None, auto_yaw=None, yaw=None)` | straight line; `speed` m/s (default 0.05); `auto_yaw=True` solves yaw on 5-DOF arms; `yaw="outward"` replaces the yaw of `rpy` (or of the current orientation) with atan2(y, x) of `xyz`, keeps roll and pitch, and keeps the yaw outward along the line (capability `yaw_outward`, else `UnsupportedError`) |
+| `move_relative(dx, dy, dz, frame="base"\|"tool"\|"camera", yaw=None)` | relative move; `yaw="outward"` as in `move_to`, not with `dyaw` |
 | `move_joints(positions)` | 7 values in radians |
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale)` | capability `poses` |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | exactly one of `pose` / `position`; capability `place` |
@@ -113,6 +113,12 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
   stops exist, so someone must be able to cut power.
 - **After torque off.** `park()` or a thermal trip turns torque off and the wrist may droop. Call
   `home()` before the first `move_to` of a program; without it the simulator reported `IK_BRANCH_FLIP`.
+- **Off-axis targets on 6-DOF arms.** An `rpy` with yaw 0 at a target beside the x axis (y != 0) can
+  leave the arm in a twisted configuration (J1 far from atan2(y, x), wrist turned back); the next
+  straight move then fails with `IK_BRANCH_FLIP` (measured on mock armd, B601-DM: yaw 0 at
+  (0.18, 0.10, 0.30) ends at J1 68° instead of 29°). Pass `yaw="outward"` to `move_to` for targets the
+  gripper should reach pointing away from the base. armd adds `try yaw: "outward"` to `IK_BRANCH_FLIP`
+  and `IK_UNREACHABLE` messages when the yaw is more than 15° off atan2(y, x).
 - **Speed.** Use `speed_scale` <= 0.5 for the first real runs of any new script or pose, 0.3 when
   the arm moves near people, bins or the table. Raise it only after a successful run.
 - **SO-ARM101 follower.** Serial `/dev/ttySC0` (`--follower so-arm101` in armd), 6 DOF (5 arm + 1 gripper).
@@ -186,7 +192,7 @@ enforces it.
 |---|---|---|
 | `NOT_HOLDING` | grasp closed on nothing | open the gripper, scan again, continue; count it |
 | `TARGET_LOST` | the object disappeared during the grasp | same as `NOT_HOLDING` |
-| `IK_UNREACHABLE`, `IK_BRANCH_FLIP` | target out of reach | move the object or the pose closer; do not loop on the same target |
+| `IK_UNREACHABLE`, `IK_BRANCH_FLIP` | target out of reach | move the object or the pose closer; do not loop on the same target. When the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`) |
 | `WORKSPACE_VIOLATION` | target outside the workspace or inside a keep-out box | change the target or the box |
 | `TASK_UNSUPPORTED` | the loaded vision model or depth cannot serve this grasp task | load the model the task requires or use another task; do not retry the same task |
 | `POSE_NOT_FOUND` | pose name not saved | `list_poses`; teach the pose |
@@ -230,7 +236,8 @@ enforces it.
 `sandbox_status`, `upload_sandbox_pack`, `activate_sandbox`, `list_sequences`, `run_sequence` and
 `list_episodes`, `policy_runtime_status`, `run_onboard_policy` (modes `shadow` / `live_sim` only) and
 `stop_onboard_policy` (`set_keepout` and `set_collision_guard` are disabled by default and require
-`--allow-safety-config`). `get_state.collision` shows a collision
+`--allow-safety-config`). `move_to` takes `yaw_outward=true` (as `yaw="outward"` in `Arm.move_to`).
+`get_state.collision` shows a collision
 stop in progress. With an operator PIN on armd, the server gets it from `--operator-pin` or
 `$REBOT_OPERATOR_PIN` (or a token from `--operator-token` / `$REBOT_OPERATOR_TOKEN`); no tool unlocks or
 shows it, and without it operator-only tools return `OPERATOR_REQUIRED`. Never ask the user for the PIN in

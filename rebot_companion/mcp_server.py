@@ -141,8 +141,10 @@ HINTS = {
     "ESTOP_ACTIVE": "check the scene with the user, then clear_fault and enable",
     "NOT_ARMED": "call enable",
     "WORKSPACE_VIOLATION": "choose a closer or higher target",
-    "IK_UNREACHABLE": "choose a closer or higher target",
-    "IK_BRANCH_FLIP": "choose a closer or higher target",
+    "IK_UNREACHABLE": 'choose a closer or higher target; if the message says try yaw: "outward", '
+    "call move_to with yaw_outward=true",
+    "IK_BRANCH_FLIP": 'choose a closer or higher target; if the message says try yaw: "outward", '
+    "call move_to with yaw_outward=true",
     "MOTION_TIMEOUT": "stop was sent",
     "TRACKING_STALL": "arm may be blocked; check with snapshot",
     "EPOCH_MISMATCH": "the arm was e-stopped or faulted meanwhile; check get_state",
@@ -899,12 +901,19 @@ class Controller:
         quat: list[float] | None,
         speed_mps: float | None,
         timeout_s: float | None,
+        yaw_outward: bool | None = None,
     ) -> dict:
         s = self.actuator()
         rpy = None
         if quat is not None and any(v is not None for v in (roll_deg, pitch_deg, yaw_deg)):
             raise ToolFail("INVALID_ARGUMENT", "give roll/pitch/yaw or quat, not both")
+        if yaw_outward and yaw_deg is not None:
+            raise ToolFail("INVALID_ARGUMENT", "give yaw_deg or yaw_outward, not both")
         sch = self.schema()
+        if yaw_outward and (sch.capabilities or {}).get("yaw_outward") is not True:
+            raise ToolFail(
+                "UNSUPPORTED", "armd does not advertise the yaw_outward capability; update rebot-armd on the device"
+            )
         orient_dof = (
             sch.orientation_dof
             if sch.orientation_dof is not None
@@ -1005,6 +1014,8 @@ class Controller:
         move_kwargs = {}
         if auto_yaw is not None:
             move_kwargs["auto_yaw"] = auto_yaw
+        if yaw_outward:
+            move_kwargs["yaw"] = "outward"
         res = s.move_pose([x, y, z], rpy=rpy, quat=quat, linear_speed=speed_mps, timeout=timeout_s, **move_kwargs)
         return self._action_dict(res)
 
@@ -2323,7 +2334,10 @@ def build_server(
             "in degrees (URDF fixed-axis; missing angles keep the current value) or quat [w, x, y, z]; "
             "omit both to keep the current orientation (on 5-DOF arms with orient_dof=2, yaw is coupled: "
             "omitted yaw or omitted orientation uses auto_yaw to solve yaw while maintaining pitch/roll). "
-            "Blocks until done."
+            "yaw_outward=true sets the yaw to atan2(y, x) of the target (gripper pointing away from the base; "
+            "roll/pitch kept, the yaw stays outward along the line); use it instead of yaw_deg when an "
+            "off-axis target fails with IK_BRANCH_FLIP or IK_UNREACHABLE and the message says "
+            "'try yaw: \"outward\"'. Blocks until done."
         )
         async def move_to(
             x: float,
@@ -2335,8 +2349,11 @@ def build_server(
             quat: Annotated[list[float] | None, Field(min_length=4, max_length=4)] = None,
             speed_mps: Speed = None,
             timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
+            yaw_outward: bool | None = None,
         ) -> dict:
-            return await motion(ctrl.move_to, x, y, z, roll_deg, pitch_deg, yaw_deg, quat, speed_mps, timeout_s)
+            return await motion(
+                ctrl.move_to, x, y, z, roll_deg, pitch_deg, yaw_deg, quat, speed_mps, timeout_s, yaw_outward
+            )
 
         @tool(
             "Relative move of end_link. frame: base (base axes), tool (end_link axes) or camera (x right, "

@@ -40,6 +40,7 @@ from .client import (
     ObservationSchema,
     PolicyHandle,
     _checked_finite_float,
+    check_yaw_mode,
 )
 from .detection import PIPELINES, Detection, DetectionClient, parse_detections
 from .errors import (
@@ -105,12 +106,23 @@ _HINTS = {
 
 SENSITIVITIES = ("low", "medium", "high")
 
+# armd (capability yaw_outward) ends IK_UNREACHABLE / IK_BRANCH_FLIP messages with this when the
+# planned yaw is more than 15 degrees off atan2(y, x)
+_ARMD_YAW_HINT = 'try yaw: "outward"'
+_YAW_HINT = 'is planned with the gripper yaw away from the base direction; try yaw="outward"'
+
+
+def _hint(code: str, message: Optional[str]) -> Optional[str]:
+    if code in ("IK_UNREACHABLE", "IK_BRANCH_FLIP") and _ARMD_YAW_HINT in (message or ""):
+        return _YAW_HINT
+    return _HINTS.get(code)
+
 
 def _call_with_hints(fn: Callable[[], Any], what: str) -> Any:
     try:
         return fn()
     except ArmCommandRejected as exc:
-        hint = _HINTS.get(exc.code)
+        hint = _hint(exc.code, exc.message)
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raw = dict(exc.raw, message=msg)
@@ -119,7 +131,7 @@ def _call_with_hints(fn: Callable[[], Any], what: str) -> Any:
     except ActionFailed as exc:
         if exc.code == "COLLISION":
             raise ActionFailed("COLLISION", _collision_message(exc), exc.status, exc.obs) from None
-        hint = _HINTS.get(exc.code)
+        hint = _hint(exc.code, exc.message)
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raise ActionFailed(exc.code, msg, exc.status, exc.obs) from None
@@ -472,15 +484,21 @@ class Arm:
         timeout: Optional[float] = None,
         auto_yaw: Optional[bool] = None,
         tag: Optional[str] = None,
+        yaw: Optional[str] = None,
     ) -> ActionResult:
         """Straight-line move of the gripper to ``xyz`` (metres, arm base frame: x forward, y left, z up).
 
         ``rpy``: orientation in radians (roll, pitch, yaw); None keeps the current one.
         ``speed``: m/s (armd default 0.05).
         ``auto_yaw``: when True on 5-DOF arms (orient_dof=2), armd solves yaw from position.
+        ``yaw="outward"``: the gripper points away from the base: armd replaces the yaw of ``rpy``
+        (or of the current orientation) with atan2(y, x) of ``xyz``, keeps roll and pitch, and keeps
+        the yaw outward along the straight line (capability ``yaw_outward``, else ``UnsupportedError``).
         """
         if auto_yaw is not None and not isinstance(auto_yaw, bool):
             raise ValueError(f"auto_yaw must be bool or None, got {type(auto_yaw).__name__}: {auto_yaw!r}")
+        check_yaw_mode(yaw)
+        yaw_kw = {} if yaw is None else {"yaw": yaw}
         schema_obj = getattr(self, "schema", None) or getattr(getattr(self, "session", None), "_schema", None)
         caps = getattr(schema_obj, "capabilities", None) or {}
         has_auto_yaw_cap = bool(isinstance(caps, dict) and caps.get("auto_yaw") is True)
@@ -494,7 +512,7 @@ class Arm:
                 auto_yaw = None
         return self._motion(
             lambda: self.session.move_pose(
-                xyz, rpy=rpy, linear_speed=speed, timeout=timeout, auto_yaw=auto_yaw, **_tag_kw(tag)
+                xyz, rpy=rpy, linear_speed=speed, timeout=timeout, auto_yaw=auto_yaw, **_tag_kw(tag), **yaw_kw
             ),
             f"target {_fmt(xyz)}",
             timeout,
@@ -512,8 +530,16 @@ class Arm:
         speed: Optional[float] = None,
         timeout: Optional[float] = None,
         tag: Optional[str] = None,
+        yaw: Optional[str] = None,
     ) -> ActionResult:
-        """Move by ``(dx, dy, dz)`` metres in ``frame`` (``base``, ``tool`` or ``camera``); rotations in radians."""
+        """Move by ``(dx, dy, dz)`` metres in ``frame`` (``base``, ``tool`` or ``camera``); rotations in radians.
+
+        ``yaw="outward"``: as in :meth:`move_to` (not with ``dyaw``).
+        """
+        check_yaw_mode(yaw)
+        if yaw is not None and dyaw:
+            raise ValueError('dyaw cannot be combined with yaw="outward"')
+        yaw_kw = {} if yaw is None else {"yaw": yaw}
         return self._motion(
             lambda: self.session.move_relative(
                 frame,
@@ -524,6 +550,7 @@ class Arm:
                 linear_speed=speed,
                 timeout=timeout,
                 **_tag_kw(tag),
+                **yaw_kw,
             ),
             f"offset {_fmt((dx, dy, dz))} ({frame} frame)",
             timeout,
