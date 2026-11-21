@@ -2249,8 +2249,10 @@ class ArmSession:
         """Plan a quintic trajectory to joint targets (``/api/v1/motion/jog``) and wait for arrival.
 
         ``duration`` is a request; armd stretches it to respect velocity and
-        acceleration limits. Arrival means armd reports the trajectory finished
-        (state left ``Moving``) and measured positions are within ``tolerance``.
+        acceleration limits. Arrival means armd reports the ``joint_move`` action
+        ``done``; a ``failed`` / ``cancelled`` action raises :class:`ActionFailed`
+        with armd's code (``TORQUE_LIMIT``, ...). An armd without action records:
+        state left ``Moving`` and measured positions within ``tolerance``.
         """
         if target_positions is None:
             raise ValueError("target_positions cannot be None")
@@ -3402,13 +3404,14 @@ class ArmSession:
         """Wait for a jog / home: state left ``Moving`` and positions within ``tolerance``.
 
         With ``watch``, the armd action ending ``failed`` / ``cancelled`` raises :class:`ActionFailed`
-        at once (``TORQUE_LIMIT``, ``COLLISION``, ``FOLLOWING_ERROR``, ...).
+        at once (``TORQUE_LIMIT``, ``COLLISION``, ``FOLLOWING_ERROR``, ...). Once the action is known,
+        only its ``done`` counts as arrival: positions inside ``tolerance`` do not.
         """
         tol = self._tolerances(target, tolerance) if target is not None else None
 
         def arrived(o: ArmStatus) -> bool:
-            if watch is not None:
-                watch.failed(o)
+            if watch is not None and watch.known(o):
+                return _action_outcome(o, watch.id)  # type: ignore[arg-type]
             if o.safety_state == "Moving":
                 return False
             if target is None or tol is None:
