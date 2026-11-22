@@ -26,12 +26,47 @@ defaults 1 / 0). Index 6 is the gripper and is not part of the FK.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+import numbers
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
 from .transforms import Transform
+
+MAX_TCP_OFFSET_NORM_M = 0.30
+
+
+def validate_tcp_offset(raw: Any, label: str = "tcp_offset") -> tuple[float, float, float]:
+    """Validate and normalize a finite 3-element real TCP offset (``||v|| <= 0.30`` m, no bool/str)."""
+    if isinstance(raw, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a 3-element real sequence, got {raw!r}")
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1 or raw.shape[0] != 3:
+            raise ValueError(f"{label} must have 3 elements, got shape {raw.shape!r}")
+        elems = list(raw)
+    elif isinstance(raw, Sequence):
+        if len(raw) != 3:
+            raise ValueError(f"{label} must have 3 elements, got {len(raw)}")
+        elems = list(raw)
+    else:
+        raise ValueError(f"{label} must be a 3-element real sequence, got {raw!r}")
+    coords: list[float] = []
+    for idx, comp in enumerate(elems):
+        if isinstance(comp, (bool, np.bool_)) or not isinstance(comp, (numbers.Real, np.floating, np.integer)):
+            raise ValueError(f"{label}[{idx}] must be a finite real number, got {comp!r}")
+        try:
+            val = float(comp)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label}[{idx}] is not a finite float: {comp!r}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"{label}[{idx}] must be finite, got {comp!r}")
+        coords.append(val)
+    norm = math.sqrt(coords[0] * coords[0] + coords[1] * coords[1] + coords[2] * coords[2])
+    if norm > MAX_TCP_OFFSET_NORM_M:
+        raise ValueError(f"|{label}|={norm:.4f} m exceeds maximum {MAX_TCP_OFFSET_NORM_M:.2f} m")
+    return (coords[0], coords[1], coords[2])
 
 # Geometry, (r, z) in the arm plane -- identical to the Web constants.
 S0 = (0.0200, 0.1402)  # J2 axis (r, z) at J1 = 0
@@ -101,36 +136,60 @@ class JointMap:
 
     sign: tuple[float, ...] = (1.0,) * 6
     offset_rad: tuple[float, ...] = B601DM_MODEL_OFFSETS_RAD
+    _all_slots: tuple[tuple[float, float], ...] = field(default=(), repr=False, compare=False)
 
     def to_model(self, positions: Sequence[float]) -> list[float]:
-        """Motor positions (index 0..5; missing = 0) -> URDF angles J1..J6."""
-        return [
-            self.sign[i] * (float(positions[i]) if i < len(positions) else 0.0) + self.offset_rad[i] for i in range(6)
-        ]
+        """Motor positions (J1..J6; all 6 joints required) -> URDF angles J1..J6."""
+        if len(positions) < 6:
+            raise ValueError(f"need at least 6 joint positions for JointMap.to_model, got {len(positions)}")
+        return [self.sign[i] * float(positions[i]) + self.offset_rad[i] for i in range(6)]
 
     def to_motor(self, q: Sequence[float]) -> list[float]:
         """URDF angles J1..J6 -> motor positions."""
         return [(float(q[i]) - self.offset_rad[i]) / self.sign[i] for i in range(6)]
 
     @classmethod
-    def from_schema(cls, schema) -> JointMap:
+    def from_schema(cls, schema) -> JointMap | None:
         """From an observation schema (dict or :class:`rebot.client.ObservationSchema`).
 
-        Falls back to :data:`B601DM_JOINT_MAP` when the schema has no ``model_joint_map``
-        (armd before 2026-11-12) or a malformed one.
+        Returns ``None`` when the schema has no ``model_joint_map`` or a malformed one so
+        callers never silently assume B601-DM defaults on an unverified or different profile.
         """
         entries = (
             schema.get("model_joint_map") if isinstance(schema, dict) else getattr(schema, "model_joint_map", None)
         )
         try:
-            if entries and len(entries) >= 6:
-                sign = tuple(float(e["sign"]) for e in entries[:6])
-                off = tuple(float(e["offset_rad"]) for e in entries[:6])
-                if all(s in (1.0, -1.0) for s in sign) and all(math.isfinite(o) for o in off):
-                    return cls(sign, off)
-        except (KeyError, TypeError, ValueError):
+            if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)) and len(entries) >= 6:
+                parsed_sign: list[float] = []
+                parsed_off: list[float] = []
+                for e in entries:
+                    if not isinstance(e, Mapping):
+                        return None
+                    raw_s = e["sign"]
+                    raw_o = e["offset_rad"]
+                    if (
+                        isinstance(raw_s, bool)
+                        or isinstance(raw_o, bool)
+                        or (type(raw_s).__name__ in ("bool", "bool_") and type(raw_s).__module__.split(".")[0] == "numpy")
+                        or (type(raw_o).__name__ in ("bool", "bool_") and type(raw_o).__module__.split(".")[0] == "numpy")
+                        or not isinstance(raw_s, numbers.Real)
+                        or not isinstance(raw_o, numbers.Real)
+                    ):
+                        return None
+                    s = float(raw_s)
+                    o = float(raw_o)
+                    if s not in (1.0, -1.0) or not math.isfinite(o):
+                        return None
+                    parsed_sign.append(s)
+                    parsed_off.append(o)
+                return cls(
+                    tuple(parsed_sign[:6]),
+                    tuple(parsed_off[:6]),
+                    _all_slots=tuple(zip(parsed_sign, parsed_off)),
+                )
+        except (KeyError, TypeError, ValueError, OverflowError):
             pass
-        return B601DM_JOINT_MAP
+        return None
 
 
 B601DM_JOINT_MAP = JointMap()
@@ -197,14 +256,20 @@ def fk(q: Sequence[float]) -> TcpPoint:
     return TcpPoint(x=r * math.cos(q[0]), y=r * math.sin(q[0]), z=z, pitch=p4 - DW)
 
 
-def tcp_pose(q: Sequence[float]) -> Transform:
-    """Full URDF FK ``T_base_tcp`` (``end_link`` in base) from model angles [q1..q4] or [q1..q6].
+def tcp_pose(
+    q: Sequence[float],
+    *,
+    tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
+) -> Transform:
+    """Full URDF FK ``T_base_tcp`` from model angles [q1..q4] or [q1..q6].
 
     Missing q5 / q6 are taken as 0. With q5 = q6 = 0 the rotation equals the planar model's
-    ``Rz(q1) @ Ry(-q2 + q3 + q4)`` to < 1e-4.
+    ``Rz(q1) @ Ry(-q2 + q3 + q4)`` to < 1e-4. ``tcp_offset`` translates the TCP in the
+    ``end_link`` frame (``p = p_end + R_end @ tcp_offset``).
     """
     if len(q) < 4:
         raise ValueError(f"need at least 4 joint angles, got {len(q)}")
+    offset_arr = np.asarray(validate_tcp_offset(tcp_offset, "tcp_offset"), dtype=np.float64)
     qs = [float(v) for v in q[:6]] + [0.0] * (6 - min(len(q), 6))
     M = np.eye(4)
     i = 0
@@ -213,7 +278,10 @@ def tcp_pose(q: Sequence[float]) -> Transform:
         if axis is not None:
             M[:3, :3] = M[:3, :3] @ _axis_rot(axis, qs[i])
             i += 1
-    return Transform.from_matrix(M)
+    T = Transform.from_matrix(M)
+    if np.any(offset_arr != 0.0):
+        return Transform.from_rot_trans(T.rotation, T.translation + T.rotation @ offset_arr)
+    return T
 
 
 def tcp_pose_from_joints(
@@ -221,17 +289,25 @@ def tcp_pose_from_joints(
     sign: Sequence[float] = DEFAULT_SIGN,
     offset: Sequence[float] = DEFAULT_OFFSET,
     joint_map: JointMap = B601DM_JOINT_MAP,
+    *,
+    tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
 ) -> Transform:
     """Raw motor positions (as returned by armd observation) -> ``T_base_tcp``.
 
-    J1..J4 go through ``joint_map`` and then the Web ``sign`` / ``offset`` overrides
-    (:func:`to_model`; defaults leave them unchanged); J5 / J6 (indices 4, 5) through ``joint_map``
-    (B601-DM: URDF joint6 = motor - pi/2), 0 motor when absent; the gripper (index 6) is ignored.
+    Requires at least 6 joint positions (J1..J6): J1..J4 go through ``joint_map`` and then the Web
+    ``sign`` / ``offset`` overrides (:func:`to_model`; defaults leave them unchanged); J5 / J6
+    (indices 4, 5) go through ``joint_map`` (B601-DM: URDF joint6 = motor - pi/2); the gripper
+    (index 6) is ignored. ``tcp_offset`` translates the TCP in the ``end_link`` frame.
     """
-    if len(positions) < 4:
-        raise ValueError(f"need at least 4 joint positions, got {len(positions)}")
+    if joint_map is None:
+        raise ValueError(
+            "joint_map is required (observation schema has no valid model_joint_map; "
+            "pass B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
+        )
+    if len(positions) < 6:
+        raise ValueError(f"need at least 6 joint positions, got {len(positions)}")
     q = joint_map.to_model(positions)
-    return tcp_pose(to_model(q[:4], sign, offset) + q[4:6])
+    return tcp_pose(to_model(q[:4], sign, offset) + q[4:6], tcp_offset=tcp_offset)
 
 
 def reach(p: TcpPoint) -> float:

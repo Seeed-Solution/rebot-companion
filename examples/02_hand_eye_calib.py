@@ -23,8 +23,9 @@ from pathlib import Path
 
 import numpy as np
 
+from rebot.client import ActiveTool
 from rebot_companion import ArmdClient, CalibrationError, HandEyeCalibration, ReCameraClient, kinematics
-from rebot_companion.calibration import rotation_spread_deg
+from rebot_companion.calibration import check_b601_compatibility, rotation_spread_deg
 from rebot_companion.ik import pitch_from_rotation
 
 GUIDE = """
@@ -97,12 +98,98 @@ def velocities_of(obs) -> list[float]:
     return list(v or [])
 
 
+def _validate_capture_schema(
+    schema,
+) -> tuple[
+    kinematics.JointMap,
+    tuple[str, int, str, str, str | None, tuple[float, float, float]],
+    tuple[float, float, float],
+    int,
+]:
+    """Validate observation schema, joint map, and active_tool identity for capture()."""
+    raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
+    if not isinstance(raw_profile, str) or not raw_profile.strip():
+        raise ValueError(f"observation schema has missing/invalid profile_id={raw_profile!r}")
+    check_b601_compatibility(schema, require_profile=True)
+
+    dof = schema.get("dof") if isinstance(schema, dict) else getattr(schema, "dof", None)
+    arm_dof = schema.get("arm_dof") if isinstance(schema, dict) else getattr(schema, "arm_dof", None)
+    if isinstance(dof, bool) or not isinstance(dof, int) or dof not in (6, 7):
+        raise ValueError(f"unsupported observation schema dof={dof!r}")
+    if arm_dof is not None and (isinstance(arm_dof, bool) or not isinstance(arm_dof, int) or arm_dof != 6):
+        raise ValueError(f"unsupported observation schema arm_dof={arm_dof!r}")
+
+    profile_id = raw_profile.strip().lower().replace("_", "-")
+    b601_dm_profiles = {"b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
+    b601_rs_profiles = {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"}
+    if profile_id in b601_rs_profiles and dof != 6:
+        raise ValueError(f"B601-RS profile {raw_profile!r} requires dof=6, got {dof!r}")
+    if profile_id in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and dof != 7:
+        raise ValueError(f"B601-DM profile {raw_profile!r} requires dof=7, got {dof!r}")
+
+    joint_map = kinematics.JointMap.from_schema(schema)
+    if joint_map is None:
+        has_map_key = (
+            "model_joint_map" in schema
+            if isinstance(schema, dict)
+            else getattr(schema, "_has_model_joint_map", bool(getattr(schema, "model_joint_map", None)))
+        )
+        if not has_map_key and profile_id in b601_dm_profiles and dof == 7:
+            joint_map = kinematics.B601DM_JOINT_MAP
+        else:
+            raise ValueError(f"observation schema (profile={raw_profile!r}) has no valid model_joint_map")
+
+    if isinstance(schema, dict):
+        if "active_tool" not in schema:
+            return joint_map, (profile_id, dof, "legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0), dof
+        raw_active_tool = schema["active_tool"]
+        if isinstance(raw_active_tool, ActiveTool):
+            validated = ActiveTool.from_dict(raw_active_tool.to_dict())
+        elif isinstance(raw_active_tool, dict):
+            validated = ActiveTool.from_dict(raw_active_tool)
+        else:
+            raise ValueError(f"invalid observation schema active_tool={raw_active_tool!r}")
+    else:
+        if getattr(schema, "_active_tool_invalid", False):
+            raise ValueError("observation schema has invalid active_tool")
+        raw_active_tool = getattr(schema, "active_tool", None)
+        if raw_active_tool is None:
+            return joint_map, (profile_id, dof, "legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0), dof
+        if isinstance(raw_active_tool, ActiveTool):
+            validated = ActiveTool.from_dict(raw_active_tool.to_dict())
+        else:
+            raise ValueError(f"invalid observation schema active_tool={raw_active_tool!r}")
+
+    tcp_offset = kinematics.validate_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
+    return (
+        joint_map,
+        (profile_id, dof, validated.id, validated.config_digest, validated.pack_digest, tcp_offset),
+        tcp_offset,
+        dof,
+    )
+
+
 def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibration, sign, offset) -> str:
     """Capture one sample. Returns a status message."""
+    # Pre-check schema, profile/DOF compatibility, and motor -> URDF joint map before reading/triggering camera.
+    schema = arm.get_schema()
+    try:
+        joint_map, schema_identity, tcp_offset, expected_dof = _validate_capture_schema(schema)
+    except ValueError as exc:
+        return f"rejected: {exc}"
+
+    if calib.samples and not np.allclose(calib.tcp_offset_m, tcp_offset, rtol=0.0, atol=1e-9):
+        return (
+            f"rejected: active_tool tcp_offset_m {tcp_offset} does not match "
+            f"existing samples {calib.tcp_offset_m}; restart or finish calibration"
+        )
+
     obs = arm.get_observation()
     pos = list(obs.joint_positions)
-    if len(pos) < 4:
-        return f"rejected: observation has {len(pos)} joints (< 4); is armd connected to the arm?"
+    if len(pos) < 6:
+        return f"rejected: observation has {len(pos)} joints (< 6); all 6 arm joints are required"
+    if len(pos) != expected_dof:
+        return f"rejected: observation has {len(pos)} joints (expected {expected_dof} for schema dof={expected_dof})"
     if any(abs(v) > args.vel_threshold for v in velocities_of(obs)):
         return "rejected: arm is moving; hold it still and retry"
 
@@ -118,16 +205,36 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
 
     obs2 = arm.get_observation()
     pos2 = list(obs2.joint_positions)
-    if len(pos2) < 4 or max(abs(a - b) for a, b in zip(pos[:6], pos2[:6])) > 0.002:
+    if len(pos2) < 6:
+        return f"rejected: observation has {len(pos2)} joints (< 6); all 6 arm joints are required"
+    if len(pos2) != expected_dof:
+        return f"rejected: observation has {len(pos2)} joints (expected {expected_dof} for schema dof={expected_dof})"
+    if max(abs(a - b) for a, b in zip(pos[:6], pos2[:6])) > 0.002:
         return "rejected: arm moved during detection; retry"
     if any(abs(v) > args.vel_threshold for v in velocities_of(obs2)):
         return "rejected: arm is moving; hold it still and retry"
 
-    # armd's motor -> URDF map (B601-DM: URDF joint6 = motor - pi/2)
-    G = kinematics.tcp_pose_from_joints(pos, sign, offset, kinematics.JointMap.from_schema(arm.get_schema()))
+    schema2 = arm.get_schema()
+    try:
+        joint_map2, schema_identity2, _, _ = _validate_capture_schema(schema2)
+    except ValueError as exc:
+        return f"rejected: observation schema became invalid during capture: {exc}"
+    if (
+        joint_map2 != joint_map
+        or joint_map2._all_slots != joint_map._all_slots
+        or schema_identity2 != schema_identity
+    ):
+        return "rejected: observation schema or active_tool changed during capture; retry"
+
+    G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map, tcp_offset=tcp_offset)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:
             return f"rejected: TCP within 10 mm of sample #{i + 1}; move further"
+    prev_tcp_offset = calib.tcp_offset_m
+    prev_marker_id = calib.marker_id
+    prev_result = calib.result
+    if not calib.samples:
+        calib.tcp_offset_m = tcp_offset
     if calib.marker_id is None:
         calib.marker_id = m.id
     calib.add_sample(
@@ -140,7 +247,14 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         corners=m.corners,
         ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     )
-    calib.save_to_file(args.samples, allow_unsolved=True)
+    try:
+        calib.save_to_file(args.samples, allow_unsolved=True)
+    except BaseException:
+        calib.samples.pop()
+        calib.tcp_offset_m = prev_tcp_offset
+        calib.marker_id = prev_marker_id
+        calib.result = prev_result
+        raise
     s = calib.samples[-1]
     return (
         f"captured #{len(calib.samples)}: marker {m.id} at Zc {s.p_cam[2]:.3f} m, "

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,21 +54,34 @@ ASSUMPTIONS = {
 }
 
 
+_JOINT_MAP_UNSET: Any = object()
+
+
+def _normalize_tcp_offset(raw: Any, label: str = "tcp_offset_m") -> tuple[float, float, float]:
+    try:
+        return kinematics.validate_tcp_offset(raw, label)
+    except ValueError as exc:
+        raise CalibrationError(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class HandEyeResult:
     """A solved hand-eye transform together with the setup it belongs to.
 
     * ``eye_to_hand``: ``transform`` is ``T_cam_to_base`` (camera fixed in the scene).
-    * ``eye_in_hand``: ``transform`` is ``T_cam_to_gripper`` (camera on the gripper); the camera
-      pose in the base frame depends on the arm pose, ``T_base_gripper(q) @ transform``.
+    * ``eye_in_hand``: ``transform`` is ``T_cam_to_gripper`` (camera on the gripper) relative to the
+      calibrated TCP frame (at ``tcp_offset_m`` from the wrist flange); the camera pose in the base
+      frame is ``T_base_gripper(q, tcp_offset=self.tcp_offset_m) @ transform``.
     """
 
     setup: str
     transform: Transform
+    tcp_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
         if self.setup not in MODES:
             raise ValueError(f"setup must be one of {MODES}, got {self.setup!r}")
+        object.__setattr__(self, "tcp_offset_m", _normalize_tcp_offset(self.tcp_offset_m, "tcp_offset_m"))
 
     @property
     def needs_joints(self) -> bool:
@@ -79,63 +92,144 @@ class HandEyeResult:
         joints: Sequence[float] | None = None,
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+        joint_map: Any = _JOINT_MAP_UNSET,
         schema: Any = None,
+        tcp_offset: Sequence[float] | None = None,
     ) -> Transform:
         """``T_cam_to_base``. For eye_in_hand, ``joints`` are the raw armd positions when the image was taken."""
         if self.setup == "eye_to_hand":
             return self.transform
         if joints is None:
             raise ValueError("eye_in_hand calibration needs the arm joints at detection time")
-        return gripper_pose(joints, sign, offset, joint_map, schema=schema) @ self.transform
+        eff_tcp = self.tcp_offset_m if tcp_offset is None else tcp_offset
+        return gripper_pose(joints, sign, offset, joint_map, schema=schema, tcp_offset=eff_tcp) @ self.transform
 
 
-B601_COMPATIBLE_PROFILES = frozenset(
-    {
-        "b601",
-        "b601-dm",
-        "b601-rs",
-        "b601dm",
-        "b601rs",
-        "rebot-b601",
-        "rebot-b601dm",
-        "rebot-b601-dm",
-        "rebot-b601rs",
-        "rebot-b601-rs",
-        "rebot-dm",
-        "rebot-rs",
-        "rebot-devarm",
-    }
+B601_RS_PROFILES = frozenset({"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"})
+B601_DM_PROFILES = frozenset({"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"})
+B601_COMPATIBLE_PROFILES = B601_RS_PROFILES | B601_DM_PROFILES | frozenset(
+    {"b601", "rebot-b601", "rebot-devarm"}
 )
 
 
-def check_b601_compatibility(schema_or_profile: Any) -> None:
-    """Refuse B601 kinematics/IK when profile_id indicates non-B601 or arm_dof != 6."""
-    profile_id = getattr(schema_or_profile, "profile_id", None)
-    arm_dof = getattr(schema_or_profile, "arm_dof", None)
+def check_b601_compatibility(
+    schema_or_profile: Any,
+    *,
+    require_profile: bool = False,
+    require_dof: bool = False,
+) -> None:
+    """Refuse B601 kinematics/IK when profile_id indicates non-B601 or arm_dof != 6.
+
+    When ``require_profile=True``, ``profile_id`` must be present and resolve to a supported
+    B601 profile so unlabeled 6-axis schemas cannot pass host-FK checks.
+
+    ``require_dof=False`` is for profile-only prechecks (e.g. ``{"profile_id": ...}`` dicts);
+    omitted ``dof`` is allowed unless a ``dof`` key/attribute is explicitly present with ``None``.
+    ``require_dof=True`` (enforced by :func:`_require_joint_map` and :func:`gripper_pose`)
+    requires full schema validation including non-null ``dof`` matching the profile.
+    """
     if isinstance(schema_or_profile, dict):
         profile_id = schema_or_profile.get("profile_id")
         arm_dof = schema_or_profile.get("arm_dof")
+        has_dof_field = "dof" in schema_or_profile
+        dof = schema_or_profile.get("dof")
+    else:
+        profile_id = getattr(schema_or_profile, "profile_id", None)
+        arm_dof = getattr(schema_or_profile, "arm_dof", None)
+        has_dof_field = hasattr(schema_or_profile, "dof")
+        dof = getattr(schema_or_profile, "dof", None)
+
+    norm = ""
     if profile_id is not None:
         norm = str(profile_id).strip().lower().replace("_", "-")
         if norm not in B601_COMPATIBLE_PROFILES:
             raise ValueError(f"Local B601 kinematics cannot be used for arm with profile_id '{profile_id}'")
+    elif require_profile:
+        raise ValueError("Local B601 kinematics requires an identified B601 profile_id")
     if arm_dof is not None and arm_dof != 6:
         raise ValueError(f"Local B601 kinematics requires arm_dof=6, got {arm_dof}")
-    if profile_id is None and arm_dof is None:
-        dof = getattr(schema_or_profile, "dof", None)
-        if isinstance(schema_or_profile, dict):
-            dof = schema_or_profile.get("dof")
-        if dof is not None and dof != 7:
-            raise ValueError("Local B601 kinematics cannot be used for unlabeled non-7-DOF arm")
+    if dof is not None:
+        if isinstance(dof, bool) or not isinstance(dof, int) or dof not in (6, 7):
+            raise ValueError(f"Local B601 kinematics requires dof in (6, 7), got {dof!r}")
+        if profile_id is not None:
+            if norm in B601_RS_PROFILES and dof != 6:
+                raise ValueError(f"B601-RS profile '{profile_id}' requires dof=6, got {dof}")
+            if norm in B601_DM_PROFILES and dof != 7:
+                raise ValueError(f"B601-DM profile '{profile_id}' requires dof=7, got {dof}")
+    elif require_dof or has_dof_field:
+        raise ValueError("Local B601 kinematics requires non-null dof")
+    if profile_id is None and arm_dof is None and dof is not None and dof != 7:
+        raise ValueError("Local B601 kinematics cannot be used for unlabeled non-7-DOF arm")
+
+
+def _require_joint_map(
+    joint_map: Any,
+    schema: Any = None,
+) -> kinematics.JointMap:
+    """Resolve an explicit/schema JointMap or raise CalibrationError instead of AttributeError."""
+    if schema is not None:
+        check_b601_compatibility(schema, require_profile=True, require_dof=True)
+    if joint_map is _JOINT_MAP_UNSET or joint_map is None:
+        if schema is not None:
+            resolved = kinematics.JointMap.from_schema(schema)
+            if resolved is not None:
+                return resolved
+        elif joint_map is _JOINT_MAP_UNSET:
+            return kinematics.B601DM_JOINT_MAP
+        raise CalibrationError(
+            "joint_map is required (observation schema has no valid model_joint_map; "
+            "pass kinematics.B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
+        )
+    return joint_map
+
+
+def _extract_tool_tcp_offset(raw_tool: Any) -> tuple[float, float, float]:
+    from rebot.client import ActiveTool
+
+    if isinstance(raw_tool, ActiveTool):
+        raw_dict: Any = raw_tool.to_dict()
+    elif isinstance(raw_tool, dict):
+        raw_dict = raw_tool
+    else:
+        raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
+    try:
+        validated = ActiveTool.from_dict(raw_dict)
+    except ValueError as exc:
+        raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
+    return _normalize_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
+
+
+def _resolve_tcp_offset(
+    tcp_offset: Sequence[float] | None,
+    schema: Any = None,
+) -> tuple[float, float, float]:
+    """Resolve explicit ``tcp_offset`` or ``schema.active_tool.tcp_offset_m`` (rejecting invalid tools)."""
+    schema_tcp: tuple[float, float, float] | None = None
+    if schema is not None:
+        if getattr(schema, "_active_tool_invalid", False):
+            raise CalibrationError("observation schema has invalid active_tool")
+        if isinstance(schema, dict):
+            if "active_tool" in schema:
+                raw_tool = schema["active_tool"]
+                if raw_tool is None:
+                    raise CalibrationError("observation schema has invalid active_tool=None")
+                schema_tcp = _extract_tool_tcp_offset(raw_tool)
+        else:
+            raw_tool = getattr(schema, "active_tool", None)
+            if raw_tool is not None:
+                schema_tcp = _extract_tool_tcp_offset(raw_tool)
+    if tcp_offset is not None:
+        return _normalize_tcp_offset(tcp_offset, "tcp_offset")
+    return schema_tcp if schema_tcp is not None else (0.0, 0.0, 0.0)
 
 
 def gripper_pose(
     joints: Sequence[float],
     sign: Sequence[float] = kinematics.DEFAULT_SIGN,
     offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-    joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+    joint_map: Any = _JOINT_MAP_UNSET,
     schema: Any = None,
+    tcp_offset: Sequence[float] | None = None,
 ) -> Transform:
     """``T_base_gripper`` from raw armd joint positions (J1..J6 via the URDF chain; gripper ignored).
 
@@ -144,8 +238,15 @@ def gripper_pose(
     armd publishes its map as ``model_joint_map``, :meth:`kinematics.JointMap.from_schema`).
     """
     if schema is not None:
-        check_b601_compatibility(schema)
-    return kinematics.tcp_pose_from_joints(joints, sign, offset, joint_map)
+        check_b601_compatibility(schema, require_profile=True, require_dof=True)
+        sch_dof = schema.get("dof") if isinstance(schema, dict) else getattr(schema, "dof", None)
+        if len(joints) != sch_dof:
+            raise CalibrationError(
+                f"gripper_pose requires {sch_dof} joint positions for schema dof={sch_dof}, got {len(joints)}"
+            )
+    jm = _require_joint_map(joint_map, schema)
+    eff_tcp = _resolve_tcp_offset(tcp_offset, schema)
+    return kinematics.tcp_pose_from_joints(joints, sign, offset, jm, tcp_offset=eff_tcp)
 
 
 class CalibrationError(ValueError):
@@ -197,7 +298,7 @@ class CalibrationSample:
         d: dict[str, Any],
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+        joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
     ) -> CalibrationSample:
         """Parse an SDK sample or a rebot-armd Web export sample.
 
@@ -208,8 +309,9 @@ class CalibrationSample:
         if d.get("T_base_gripper") is not None:
             G = Transform.from_matrix(d["T_base_gripper"])
         elif joints is not None and len(joints) >= 4:
+            jm = _require_joint_map(joint_map)
             G = Transform.from_rot_trans(
-                kinematics.tcp_pose_from_joints(joints, sign, offset, joint_map).rotation, d["p_base"]
+                kinematics.tcp_pose_from_joints(joints, sign, offset, jm).rotation, d["p_base"]
             )
         else:
             G = Transform.from_rot_trans(np.eye(3), d["p_base"])
@@ -245,6 +347,7 @@ class CalibrationResult:
     marker_offset: Transform | None = None  # axxb only, see module docstring
     n: int = 0
     solved_at: str = ""
+    tcp_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def _hom(R: np.ndarray, t: Sequence[float]) -> np.ndarray:
@@ -342,7 +445,13 @@ def _mean_transform(Ts: Sequence[Transform]) -> Transform:
 class HandEyeCalibration:
     """Collects samples and solves the hand-eye transform. See the module docstring for conventions."""
 
-    def __init__(self, mode: str = "eye_to_hand", method: str = "point", min_rotation_deg: float = 5.0) -> None:
+    def __init__(
+        self,
+        mode: str = "eye_to_hand",
+        method: str = "point",
+        min_rotation_deg: float = 5.0,
+        tcp_offset_m: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> None:
         if mode not in MODES:
             raise ValueError(f"Unknown calibration mode: {mode}")
         if method not in METHODS:
@@ -352,6 +461,7 @@ class HandEyeCalibration:
         self.mode = mode
         self.method = method
         self.min_rotation_deg = min_rotation_deg
+        self.tcp_offset_m = _normalize_tcp_offset(tcp_offset_m, "tcp_offset_m")
         self.samples: list[CalibrationSample] = []
         self.result: CalibrationResult | None = None
         self.marker_id: int | None = None
@@ -402,6 +512,7 @@ class HandEyeCalibration:
             self.result = self._solve_axxb()
         self.result.n = len(self.samples)
         self.result.solved_at = datetime.now(timezone.utc).isoformat()
+        self.result.tcp_offset_m = self.tcp_offset_m
         return self.result.transform
 
     def _solve_axxb(self) -> CalibrationResult:
@@ -452,6 +563,7 @@ class HandEyeCalibration:
             "units": {"length": "m", "angle": "deg"},
             "created": datetime.now(timezone.utc).isoformat(),
             "marker_id": self.marker_id,
+            "tcp_offset_m": list(self.tcp_offset_m),
             "result": None,
             "samples": [s.to_dict() for s in self.samples],
         }
@@ -468,6 +580,7 @@ class HandEyeCalibration:
                 "residuals_m": r.residuals,
                 "samples": r.n,
                 "solved_at": r.solved_at,
+                "tcp_offset_m": list(r.tcp_offset_m),
             }
             if r.rot_residuals_deg is not None:
                 res["rot_residuals_deg"] = r.rot_residuals_deg
@@ -494,6 +607,27 @@ class HandEyeCalibration:
     def _read(filepath: str | Path) -> dict[str, Any]:
         return json.loads(Path(filepath).read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _read_persisted_tcp_offset(data: Mapping[str, Any], filepath: str | Path) -> tuple[float, float, float]:
+        res = data.get("result")
+        extracted: list[tuple[float, float, float] | None] = []
+        for container, label in ((data, "tcp_offset_m"), (res, "result.tcp_offset_m")):
+            if isinstance(container, Mapping) and "tcp_offset_m" in container:
+                raw_val = container["tcp_offset_m"]
+                if raw_val is None:
+                    raise CalibrationError(f"{filepath}: invalid {label}=None")
+                extracted.append(_normalize_tcp_offset(raw_val, label))
+            else:
+                extracted.append(None)
+        top_tcp, res_tcp = extracted
+        if top_tcp is not None and res_tcp is not None:
+            if not np.allclose(top_tcp, res_tcp, rtol=0.0, atol=1e-12):
+                raise CalibrationError(
+                    f"{filepath}: conflicting tcp_offset_m {top_tcp} vs result.tcp_offset_m {res_tcp}"
+                )
+            return res_tcp
+        return res_tcp if res_tcp is not None else (top_tcp if top_tcp is not None else (0.0, 0.0, 0.0))
+
     @classmethod
     def load_result(cls, filepath: str | Path) -> HandEyeResult:
         """Load a solved calibration (SDK file or rebot-armd Web export) together with its setup.
@@ -506,19 +640,20 @@ class HandEyeCalibration:
         if declared is not None and declared not in MODES:
             raise ValueError(f"{filepath}: unknown setup {declared!r}, expected one of {MODES}")
         res = data.get("result")
+        tcp_off = cls._read_persisted_tcp_offset(data, filepath)
         if isinstance(res, dict):
             for setup, key in TRANSFORM_KEYS.items():
                 if res.get(key) is None:
                     continue
                 if declared is not None and declared != setup:
                     raise ValueError(f"{filepath}: setup {declared!r} does not match result key {key!r}")
-                return HandEyeResult(setup=setup, transform=Transform.from_matrix(res[key]))
+                return HandEyeResult(setup=setup, transform=Transform.from_matrix(res[key]), tcp_offset_m=tcp_off)
         if isinstance(data.get("transform"), dict):
             if declared is None:
                 raise ValueError(
                     f"{filepath}: legacy file has no 'mode'/'setup'; cannot tell eye_to_hand from eye_in_hand"
                 )
-            return HandEyeResult(setup=declared, transform=Transform.from_dict(data["transform"]))
+            return HandEyeResult(setup=declared, transform=Transform.from_dict(data["transform"]), tcp_offset_m=tcp_off)
         if data.get("kind") == "hand_eye_calibration":
             raise ValueError(
                 f"{filepath}: file has no solved result; use HandEyeCalibration.load_samples() and solve()"
@@ -549,12 +684,13 @@ class HandEyeCalibration:
         mode: str | None = None,
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+        joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
     ) -> HandEyeCalibration:
         """Create a calibration populated with the samples of an SDK file or Web export (not solved)."""
         data = cls._read(filepath)
         mode = mode or data.get("setup") or data.get("mode") or "eye_to_hand"
-        calib = cls(mode=mode, method=method)
+        tcp_off = cls._read_persisted_tcp_offset(data, filepath)
+        calib = cls(mode=mode, method=method, tcp_offset_m=tcp_off)
         calib.marker_id = data.get("marker_id")
         calib.samples = [CalibrationSample.from_dict(s, sign, offset, joint_map) for s in data.get("samples", [])]
         return calib

@@ -8,6 +8,7 @@ embedded manifests, and zero hardcoded `/assets/wasm/` or `/api/v1/` URLs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -16,10 +17,13 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from ..tool_digest import validate_reserved_default_tool
 from .spec import (
     SceneManifest,
     ToolManifest,
+    pack_lock,
     resolve_builtin_path,
+    resolve_effective_tcp_offset,
     validate_scene_dir,
     validate_tool_dir,
 )
@@ -112,6 +116,416 @@ def resolve_armd_wasm(explicit_path: str | Path | None = None) -> Path | None:
     return None
 
 
+def _parse_mjcf_vec3(raw: str, attr: str) -> list[float]:
+    parts = raw.split()
+    if len(parts) != 3:
+        raise ValueError(f"base MJCF <site name=\"tcp\"> {attr} must have 3 floats, got {raw!r}")
+    vals = [float(p) for p in parts]
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"base MJCF <site name=\"tcp\"> {attr} contains non-finite float: {raw!r}")
+    return vals
+
+
+def _parse_mjcf_compiler(root: ET.Element) -> tuple[str, str]:
+    angle = "degree"
+    eulerseq = "xyz"
+    for comp in root.findall("compiler"):
+        if "angle" in comp.attrib:
+            angle = comp.attrib["angle"].strip().lower()
+        if "eulerseq" in comp.attrib:
+            eulerseq = comp.attrib["eulerseq"].strip()
+    if angle not in ("degree", "radian"):
+        raise ValueError(f"Unsupported MuJoCo <compiler angle={angle!r}>")
+    if len(eulerseq) != 3 or not all(c in "xyzXYZ" for c in eulerseq):
+        raise ValueError(f"Unsupported MuJoCo <compiler eulerseq={eulerseq!r}>")
+    return angle, eulerseq
+
+
+def _axis_mat3(axis: str, theta: float) -> list[list[float]]:
+    c, s = math.cos(theta), math.sin(theta)
+    ax = axis.lower()
+    if ax == "x":
+        return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+    if ax == "y":
+        return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _collect_default_site_chains(root: ET.Element) -> dict[str, list[ET.Element]]:
+    chains: dict[str, list[ET.Element]] = {}
+
+    def _walk(elem: ET.Element, inherited: list[ET.Element]) -> None:
+        cls_name = elem.get("class")
+        site_defaults = elem.findall("site")
+        if not cls_name or cls_name == "main":
+            main_chain = chains.get("main", []) + site_defaults
+            chains["main"] = main_chain
+            cur_chain = main_chain
+        else:
+            cur_chain = (chains[cls_name] + site_defaults) if cls_name in chains else (inherited + site_defaults)
+            chains[cls_name] = cur_chain
+        for sub in elem.findall("default"):
+            _walk(sub, cur_chain)
+
+    for top in root.findall("default"):
+        _walk(top, [])
+    return chains
+
+
+_SITE_ORIENT_ATTRS = ("quat", "euler", "axisangle", "xyaxes", "zaxis")
+
+
+def _parent_map(root: ET.Element) -> dict[ET.Element, ET.Element]:
+    return {child: parent for parent in root.iter() for child in parent}
+
+
+def _fmt_mjcf_vec(vals: list[float]) -> str:
+    return " ".join(str(0.0 if v == 0.0 else v) for v in vals)
+
+
+def _merge_site_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
+    for k, v in src.items():
+        if k in _SITE_ORIENT_ATTRS:
+            for orient_k in _SITE_ORIENT_ATTRS:
+                dst.pop(orient_k, None)
+        dst[k] = v
+
+
+def _merge_xml_section(dst_root: ET.Element, src_root: ET.Element, tag: str) -> None:
+    src_sec = src_root.find(tag)
+    if src_sec is None:
+        return
+    dst_sec = dst_root.find(tag)
+    if dst_sec is None:
+        dst_sec = ET.SubElement(dst_root, tag)
+    for child in list(src_sec):
+        dst_sec.append(child)
+
+
+def _ensure_tcp_site_not_in_frame(
+    site_elem: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+) -> None:
+    anc = parent_map.get(site_elem)
+    while anc is not None:
+        if anc.tag == "frame":
+            raise ValueError(
+                'base MJCF <site name="tcp"> inside <frame> is unsupported; place it directly under attach_body'
+            )
+        anc = parent_map.get(anc)
+
+
+def _resolve_site_effective_attribs(
+    site_elem: ET.Element,
+    *,
+    root: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+) -> dict[str, str]:
+    chains = _collect_default_site_chains(root)
+    cls_name = site_elem.get("class")
+    if cls_name is None:
+        cur: ET.Element | None = parent_map.get(site_elem)
+        while cur is not None:
+            childcls = cur.get("childclass")
+            if childcls:
+                cls_name = childcls
+                break
+            cur = parent_map.get(cur)
+
+    if cls_name is not None:
+        if cls_name not in chains:
+            if cls_name == "main":
+                return dict(site_elem.attrib)
+            raise ValueError(
+                f"base MJCF <site name=\"tcp\"> references unknown <default class={cls_name!r}>"
+            )
+        default_chain: list[ET.Element] = chains[cls_name]
+    else:
+        default_chain = chains.get("main", [])
+
+    merged: dict[str, str] = {}
+    for def_site in default_chain:
+        _merge_site_attrs(merged, def_site.attrib)
+    _merge_site_attrs(merged, site_elem.attrib)
+    return merged
+
+
+def _resolve_tcp_site_attrs_and_pos(
+    site_elem: ET.Element,
+    *,
+    root: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+) -> tuple[dict[str, str], list[float]]:
+    site_attrs = _resolve_site_effective_attribs(site_elem, root=root, parent_map=parent_map)
+    if "fromto" in site_attrs:
+        raise ValueError("base MJCF <site name=\"tcp\"> uses unsupported 'fromto' attribute")
+    raw_base_pos = site_attrs.get("pos")
+    base_pos = _parse_mjcf_vec3(raw_base_pos, "pos") if raw_base_pos is not None else [0.0, 0.0, 0.0]
+    return site_attrs, base_pos
+
+
+def _parse_mjcf_site_rotation_attrs(attrs: dict[str, str], *, root: ET.Element | None = None) -> list[list[float]]:
+    q_raw = attrs.get("quat")
+    if q_raw is not None:
+        parts = q_raw.split()
+        if len(parts) != 4:
+            raise ValueError("base MJCF <site name=\"tcp\"> quat must have 4 finite numbers")
+        vals = [float(p) for p in parts]
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("base MJCF <site name=\"tcp\"> quat must have 4 finite numbers")
+        norm = math.sqrt(vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2] + vals[3] * vals[3])
+        if norm <= 1e-12:
+            raise ValueError("base MJCF <site name=\"tcp\"> quat has zero norm")
+        w, x, y, z = vals[0] / norm, vals[1] / norm, vals[2] / norm, vals[3] / norm
+        return [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ]
+    e_raw = attrs.get("euler")
+    if e_raw is not None:
+        angles = _parse_mjcf_vec3(e_raw, "euler")
+        angle_unit, eulerseq = _parse_mjcf_compiler(root) if root is not None else ("degree", "xyz")
+        if angle_unit == "degree":
+            angles = [math.radians(a) for a in angles]
+        r_mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        for ax, ang in zip(eulerseq, angles):
+            rot = _axis_mat3(ax, ang)
+            if ax.islower():
+                r_mat = _mat3_mul(r_mat, rot)
+            else:
+                r_mat = _mat3_mul(rot, r_mat)
+        return r_mat
+    for unsupported in ("axisangle", "xyaxes", "zaxis"):
+        if attrs.get(unsupported) is not None:
+            raise ValueError(
+                f"base MJCF <site name=\"tcp\"> uses unsupported orientation attribute {unsupported!r}"
+            )
+    return [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+
+
+def _mat3_to_quat_wxyz(r: list[list[float]]) -> list[float]:
+    s0 = r[0][0] + r[1][1] + r[2][2]
+    if s0 > 0.0:
+        s = math.sqrt(s0 + 1.0) * 2.0
+        q = [s / 4.0, (r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s]
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2.0
+        q = [(r[2][1] - r[1][2]) / s, s / 4.0, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s]
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2.0
+        q = [(r[0][2] - r[2][0]) / s, (r[0][1] + r[1][0]) / s, s / 4.0, (r[1][2] + r[2][1]) / s]
+    else:
+        s = math.sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2.0
+        q = [(r[1][0] - r[0][1]) / s, (r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, s / 4.0]
+    n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if q[0] < 0.0:
+        n = -n
+    return [c / n for c in q]
+
+
+def _resolve_attach_body_name(
+    root: ET.Element,
+    requested: str,
+    parent_map: dict[ET.Element, ET.Element],
+) -> str:
+    req = (requested or "").strip()
+    if not req or req == "end_link":
+        for site in root.iter("site"):
+            if site.get("name") != "tcp":
+                continue
+            _ensure_tcp_site_not_in_frame(site, parent_map)
+            cur = parent_map.get(site)
+            while cur is not None and cur.tag != "body":
+                cur = parent_map.get(cur)
+            if cur is None:
+                raise ValueError(
+                    'base MJCF <site name="tcp"> has no host <body>; place it directly under an attach <body>'
+                )
+            bname = (cur.get("name") or "").strip()
+            if not bname:
+                raise ValueError(
+                    'base MJCF <site name="tcp"> is directly inside an unnamed <body>; give its host <body> a non-empty name'
+                )
+            return bname
+        if any(elem.get("name") == "end_link" for elem in root.iter("body")):
+            return "end_link"
+    elif any(elem.get("name") == req for elem in root.iter("body")):
+        return req
+    label = req or "end_link"
+    raise ValueError(f"Base MJCF is missing <body name={label!r}>")
+
+
+def _prepare_compose_tool_args(
+    tool_manifest: dict[str, Any] | ToolManifest | None,
+    tool_xml: str | None,
+    tool_preset: str | None,
+) -> tuple[ToolManifest | None, dict[str, Any] | None, str, list[float] | None]:
+    if tool_manifest is not None:
+        raw_tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
+        parsed_tm = ToolManifest.from_dict(raw_tm)
+        tm = parsed_tm.to_dict()
+        tool_id = parsed_tm.id
+        if tool_id == "default":
+            validate_reserved_default_tool(tm, tool_xml=tool_xml)
+            return parsed_tm, tm, tool_id, None
+        eff_tcp = resolve_effective_tcp_offset(parsed_tm, tool_xml=tool_xml)
+        return parsed_tm, tm, tool_id, eff_tcp
+    tool_id = tool_preset or "default"
+    if tool_id == "default":
+        if tool_xml and tool_xml.strip():
+            raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
+        return None, None, tool_id, None
+    raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
+
+
+def _compose_tool_xml(
+    root: ET.Element,
+    attach_node: ET.Element,
+    attach_body_name: str,
+    parsed_tm: ToolManifest | None,
+    tm: dict[str, Any] | None,
+    tool_xml: str,
+) -> None:
+    tool_root = ET.fromstring(tool_xml)
+    replace_bodies = set((tm or {}).get("replace_bodies", ["finger_left", "finger_right"]))
+    replace_geoms = set((tm or {}).get("replace_geoms", ["palm", "motor_housing"]))
+    replace_equalities = set((tm or {}).get("replace_equalities", ["jaw_coupling"]))
+    replace_actuators = set((tm or {}).get("replace_actuators", ["m7"]))
+
+    # Reject replace_bodies containing attach_body itself or any of its ancestor bodies
+    parent_map = _parent_map(root)
+    attach_lineage_names: set[str] = set()
+    cur: ET.Element | None = attach_node
+    while cur is not None:
+        if cur.tag == "body" and cur.get("name"):
+            attach_lineage_names.add(cur.get("name") or "")
+        cur = parent_map.get(cur)
+    conflicting_bodies = sorted(replace_bodies & attach_lineage_names)
+    if conflicting_bodies:
+        raise ValueError(
+            f"replace_bodies {conflicting_bodies!r} cannot delete attach_body {attach_body_name!r} or its ancestors"
+        )
+
+    for elem in list(root.iter()):
+        for child in list(elem):
+            cname = child.get("name")
+            if (
+                (child.tag == "body" and cname in replace_bodies)
+                or (child.tag == "geom" and cname in replace_geoms)
+                or (elem.tag == "equality" and cname in replace_equalities)
+                or (elem.tag == "actuator" and cname in replace_actuators)
+            ):
+                elem.remove(child)
+
+    strip_site_names = {"tcp"}
+    if parsed_tm is not None and parsed_tm.tcp_site:
+        strip_site_names.add(parsed_tm.tcp_site)
+    tool_wb = tool_root.find("worldbody") if tool_root.tag != "worldbody" else tool_root
+    if tool_wb is not None:
+        for parent in list(tool_wb.iter()):
+            for site_elem in list(parent.findall("site")):
+                if site_elem.get("name") in strip_site_names:
+                    parent.remove(site_elem)
+        tool_children = list(tool_wb)
+        if tool_children:
+            mount_parent: ET.Element = attach_node
+            base_tcp_site = next((s for s in attach_node.findall("site") if s.get("name") == "tcp"), None)
+            if base_tcp_site is not None:
+                site_attrs, base_pos = _resolve_tcp_site_attrs_and_pos(
+                    base_tcp_site, root=root, parent_map=_parent_map(root)
+                )
+                r_site = _parse_mjcf_site_rotation_attrs(site_attrs, root=root)
+                has_pos = any(abs(v) > 1e-12 for v in base_pos)
+                has_rot = any(
+                    abs(r_site[r][c] - (1.0 if r == c else 0.0)) > 1e-9 for r in range(3) for c in range(3)
+                )
+                if has_pos or has_rot:
+                    q = _mat3_to_quat_wxyz(r_site)
+                    existing_body_names = {
+                        b.get("name") for container in (root, tool_wb) for b in container.iter("body") if b.get("name")
+                    }
+                    mount_name = "__tool_mount_frame"
+                    if mount_name in existing_body_names:
+                        idx = 1
+                        while f"__tool_mount_frame_{idx}" in existing_body_names:
+                            idx += 1
+                        mount_name = f"__tool_mount_frame_{idx}"
+                    mount_parent = ET.SubElement(
+                        attach_node,
+                        "body",
+                        {
+                            "name": mount_name,
+                            "pos": _fmt_mjcf_vec(base_pos),
+                            "quat": _fmt_mjcf_vec(q),
+                        },
+                    )
+            for child in tool_children:
+                mount_parent.append(child)
+
+    for tag in ("actuator", "equality", "asset"):
+        _merge_xml_section(root, tool_root, tag)
+
+
+def _finalize_tcp_site(
+    root: ET.Element,
+    attach_node: ET.Element,
+    attach_body_name: str,
+    tool_id: str,
+    eff_tcp: list[float] | None,
+    has_tool_xml: bool,
+) -> None:
+    parent_map = _parent_map(root)
+    for site_elem in root.iter("site"):
+        if site_elem.get("name") == "tcp":
+            _ensure_tcp_site_not_in_frame(site_elem, parent_map)
+
+    for parent in list(root.iter()):
+        if parent is attach_node:
+            continue
+        for site_elem in list(parent.findall("site")):
+            if site_elem.get("name") == "tcp":
+                parent.remove(site_elem)
+
+    direct_tcp = [s for s in attach_node.findall("site") if s.get("name") == "tcp"]
+    for extra_site in direct_tcp[1:]:
+        attach_node.remove(extra_site)
+
+    if eff_tcp is None:
+        return
+    if direct_tcp:
+        site_elem = direct_tcp[0]
+        site_attrs, base_pos = _resolve_tcp_site_attrs_and_pos(site_elem, root=root, parent_map=parent_map)
+        if any(c != 0.0 for c in eff_tcp):
+            r_site = _parse_mjcf_site_rotation_attrs(site_attrs, root=root)
+            composed = [
+                base_pos[i] + r_site[i][0] * eff_tcp[0] + r_site[i][1] * eff_tcp[1] + r_site[i][2] * eff_tcp[2]
+                for i in range(3)
+            ]
+        else:
+            composed = list(base_pos)
+        site_elem.set("pos", _fmt_mjcf_vec(composed))
+    elif has_tool_xml:
+        new_site = ET.SubElement(attach_node, "site", {"name": "tcp", "pos": _fmt_mjcf_vec(eff_tcp)})
+        parent_map[new_site] = attach_node
+        new_site_attrs = _resolve_site_effective_attribs(new_site, root=root, parent_map=parent_map)
+        if "fromto" in new_site_attrs:
+            raise ValueError('base MJCF <site name="tcp"> inherits unsupported \'fromto\' attribute')
+    else:
+        raise ValueError(
+            f"Base MJCF is missing <site name=\"tcp\"> under <body name={attach_body_name!r}> "
+            f"required to apply tcp_offset for tool '{tool_id}'"
+        )
+
+
 def compose_mjcf_fallback(
     base_xml: str,
     scene_world_xml: str | None = None,
@@ -121,12 +535,37 @@ def compose_mjcf_fallback(
 ) -> str:
     """Pure-Python fallback composition strictly matching armd Rust mjcf_compose."""
     root = ET.fromstring(base_xml)
-
     worldbody = root.find("worldbody")
     if worldbody is None:
         worldbody = ET.SubElement(root, "worldbody")
 
-    # 1. Remove cube if scene is active
+    parsed_tm, tm, tool_id, eff_tcp = _prepare_compose_tool_args(tool_manifest, tool_xml, tool_preset)
+    has_tool_xml = bool(tool_xml and tool_xml.strip())
+    raw_attach_body = parsed_tm.attach_body if parsed_tm is not None else "end_link"
+    base_parent_map = _parent_map(root)
+
+    # Locate attach_body and validate base <site name="tcp"> BEFORE merging scene or deleting replace_bodies
+    attach_node: ET.Element | None = None
+    attach_body_name = raw_attach_body
+    if tool_id != "default":
+        attach_body_name = _resolve_attach_body_name(root, raw_attach_body, base_parent_map)
+        attach_node = next(
+            (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
+            None,
+        )
+        if attach_node is None:
+            raise ValueError(
+                f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
+            )
+        for site_elem in root.iter("site"):
+            if site_elem.get("name") != "tcp":
+                continue
+            _ensure_tcp_site_not_in_frame(site_elem, base_parent_map)
+            site_attrs = _resolve_site_effective_attribs(site_elem, root=root, parent_map=base_parent_map)
+            if "fromto" in site_attrs:
+                raise ValueError('base MJCF <site name="tcp"> uses unsupported \'fromto\' attribute')
+
+    # 1. Remove cube if scene is active and merge scene worldbody/asset
     if scene_world_xml and scene_world_xml.strip():
         for body in list(worldbody.findall("body")):
             if body.get("name") == "cube":
@@ -136,71 +575,15 @@ def compose_mjcf_fallback(
         if scene_wb is not None:
             for child in list(scene_wb):
                 worldbody.append(child)
-        scene_asset = scene_root.find("asset")
-        if scene_asset is not None:
-            base_asset = root.find("asset")
-            if base_asset is None:
-                base_asset = ET.SubElement(root, "asset")
-            for child in list(scene_asset):
-                base_asset.append(child)
+        _merge_xml_section(root, scene_root, "asset")
 
-    # 2. Tool composition
-    tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
-    tool_id = (tm or {}).get("id") or tool_preset or "default"
-    if tool_id != "default" and tool_xml and tool_xml.strip():
-        tool_root = ET.fromstring(tool_xml)
-
-        # Elements to replace
-        replace_bodies = set((tm or {}).get("replace_bodies", ["finger_left", "finger_right"]))
-        replace_geoms = set((tm or {}).get("replace_geoms", ["palm", "motor_housing"]))
-        replace_equalities = set((tm or {}).get("replace_equalities", ["jaw_coupling"]))
-        replace_actuators = set((tm or {}).get("replace_actuators", ["m7"]))
-
-        # Remove replaced elements from base
-        attach_body_name = (tm or {}).get("attach_body", "end_link")
-        attach_node = None
-        for elem in root.iter():
-            if elem.tag == "body" and elem.get("name") == attach_body_name:
-                attach_node = elem
-            for child in list(elem):
-                if child.tag == "body" and child.get("name") in replace_bodies:
-                    elem.remove(child)
-                elif child.tag == "geom" and child.get("name") in replace_geoms:
-                    elem.remove(child)
-                elif elem.tag == "equality" and child.get("name") in replace_equalities:
-                    elem.remove(child)
-                elif elem.tag == "actuator" and child.get("name") in replace_actuators:
-                    elem.remove(child)
-
-        # Inject tool elements
-        tool_wb = tool_root.find("worldbody") if tool_root.tag != "worldbody" else tool_root
-        if tool_wb is not None and attach_node is not None:
-            for child in list(tool_wb):
-                attach_node.append(child)
-
-        tool_act = tool_root.find("actuator")
-        if tool_act is not None:
-            base_act = root.find("actuator")
-            if base_act is None:
-                base_act = ET.SubElement(root, "actuator")
-            for child in list(tool_act):
-                base_act.append(child)
-
-        tool_eq = tool_root.find("equality")
-        if tool_eq is not None:
-            base_eq = root.find("equality")
-            if base_eq is None:
-                base_eq = ET.SubElement(root, "equality")
-            for child in list(tool_eq):
-                base_eq.append(child)
-
-        tool_asset = tool_root.find("asset")
-        if tool_asset is not None:
-            base_asset = root.find("asset")
-            if base_asset is None:
-                base_asset = ET.SubElement(root, "asset")
-            for child in list(tool_asset):
-                base_asset.append(child)
+    # 2. Tool composition and TCP finalization
+    if tool_id != "default":
+        assert attach_node is not None
+        if has_tool_xml:
+            assert tool_xml is not None
+            _compose_tool_xml(root, attach_node, attach_body_name, parsed_tm, tm, tool_xml)
+        _finalize_tcp_site(root, attach_node, attach_body_name, tool_id, eff_tcp, has_tool_xml)
 
     return ET.tostring(root, encoding="utf-8").decode("utf-8")
 
@@ -216,8 +599,8 @@ def compose_mjcf_via_wasm(
 ) -> str:
     """Compose complete MJCF model XML using armd.wasm via Node.js (or fallback)."""
     resolved_wasm = resolve_armd_wasm(wasm_path)
-
-    if resolved_wasm is None:
+    node_bin = shutil.which("node") if resolved_wasm is not None else None
+    if resolved_wasm is None or not node_bin:
         if allow_fallback and base_xml:
             return compose_mjcf_fallback(
                 base_xml=base_xml,
@@ -226,22 +609,18 @@ def compose_mjcf_via_wasm(
                 tool_xml=tool_xml,
                 tool_preset=tool_preset,
             )
-        where = wasm_path or f"${ARMD_DIR_ENV} ({os.environ.get(ARMD_DIR_ENV) or 'unset'})"
-        raise FileNotFoundError(f"armd.wasm not found at {where}")
-
-    node_bin = shutil.which("node")
-    if not node_bin:
-        if allow_fallback and base_xml:
-            return compose_mjcf_fallback(
-                base_xml=base_xml,
-                scene_world_xml=scene_world_xml,
-                tool_manifest=tool_manifest,
-                tool_xml=tool_xml,
-                tool_preset=tool_preset,
-            )
+        if resolved_wasm is None:
+            where = wasm_path or f"${ARMD_DIR_ENV} ({os.environ.get(ARMD_DIR_ENV) or 'unset'})"
+            raise FileNotFoundError(f"armd.wasm not found at {where}")
         raise RuntimeError("Node.js ('node') executable not found in PATH")
 
     tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
+    eff_tool_id = (tm or {}).get("id") or tool_preset or "default"
+    if eff_tool_id == "default":
+        if tm is not None:
+            validate_reserved_default_tool(tm, tool_xml=tool_xml)
+        elif tool_xml and tool_xml.strip():
+            raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
     req: dict[str, Any] = {
         "op": "compose_mjcf",
         "base_xml": base_xml,
@@ -275,6 +654,45 @@ def compose_mjcf_via_wasm(
     return str(reply["xml"])
 
 
+def _read_pack_snapshot(
+    pack_ref: str,
+    *,
+    kind: str,
+) -> tuple[SceneManifest, str] | tuple[ToolManifest, str | None] | None:
+    """Resolve and read a local or built-in pack under ``pack_lock`` before checking manifest existence."""
+    manifest_name = "scene.json" if kind == "scene" else "tool.json"
+    validate_fn = validate_scene_dir if kind == "scene" else validate_tool_dir
+
+    def _read_from(pack_dir: Path) -> tuple[SceneManifest, str] | tuple[ToolManifest, str | None] | None:
+        with pack_lock(pack_dir, exclusive=False):
+            if not (pack_dir / manifest_name).is_file():
+                return None
+            manifest = validate_fn(pack_dir)
+            if kind == "scene":
+                assert isinstance(manifest, SceneManifest)
+                world_xml = (
+                    (manifest.source_dir / manifest.world_xml).read_text(encoding="utf-8")
+                    if manifest.source_dir
+                    else ""
+                )
+                return manifest, world_xml
+            assert isinstance(manifest, ToolManifest)
+            tool_xml = (
+                (manifest.source_dir / manifest.tool_xml).read_text(encoding="utf-8")
+                if manifest.source_dir and manifest.tool_xml
+                else None
+            )
+            return manifest, tool_xml
+
+    local_dir = Path(pack_ref).expanduser()
+    if local_dir.is_dir():
+        loaded = _read_from(local_dir)
+        if loaded is not None:
+            return loaded
+    builtin_dir = resolve_builtin_path(kind, pack_ref)
+    return _read_from(builtin_dir) if builtin_dir is not None else None
+
+
 def export_static_bundle(
     out_dir: str | Path,
     *,
@@ -299,42 +717,25 @@ def export_static_bundle(
     eff_scene_id = scene_id or "default"
 
     if eff_scene_id not in ("default", "none"):
-        p = Path(eff_scene_id).expanduser()
-        if p.is_dir() and (p / "scene.json").is_file():
-            scene_manifest = validate_scene_dir(p)
-        else:
-            builtin_p = resolve_builtin_path("scene", eff_scene_id)
-            if builtin_p is not None:
-                scene_manifest = validate_scene_dir(builtin_p)
-            else:
-                raise FileNotFoundError(f"Scene pack not found: {eff_scene_id!r}")
-        eff_scene_id = scene_manifest.id
-        if scene_manifest.source_dir:
-            scene_world_xml = (scene_manifest.source_dir / scene_manifest.world_xml).read_text(encoding="utf-8")
+        scene_snap = _read_pack_snapshot(eff_scene_id, kind="scene")
+        if scene_snap is None:
+            raise FileNotFoundError(f"Scene pack not found: {eff_scene_id!r}")
+        scene_manifest, scene_world_xml = scene_snap  # type: ignore[assignment]
+        eff_scene_id = scene_manifest.id  # type: ignore[union-attr]
 
     # 2. Resolve tool manifest & tool XML
     eff_tool_id = tool_id or (scene_manifest.default_tool if scene_manifest else "default")
     tool_manifest: ToolManifest | None = None
     tool_xml: str | None = None
-    tool_preset: str | None = None
+    tool_preset: str | None = "default" if eff_tool_id in ("default", "none") else None
 
     if eff_tool_id not in ("default", "none"):
-        tp = Path(eff_tool_id).expanduser()
-        if tp.is_dir() and (tp / "tool.json").is_file():
-            tool_manifest = validate_tool_dir(tp)
-            eff_tool_id = tool_manifest.id
+        tool_snap = _read_pack_snapshot(eff_tool_id, kind="tool")
+        if tool_snap is not None:
+            tool_manifest, tool_xml = tool_snap  # type: ignore[assignment]
+            eff_tool_id = tool_manifest.id  # type: ignore[union-attr]
         else:
-            builtin_tp = resolve_builtin_path("tool", eff_tool_id)
-            if builtin_tp is not None:
-                tool_manifest = validate_tool_dir(builtin_tp)
-                eff_tool_id = tool_manifest.id
-            else:
-                tool_preset = eff_tool_id
-
-        if tool_manifest and tool_manifest.source_dir and tool_manifest.tool_xml:
-            tool_xml = (tool_manifest.source_dir / tool_manifest.tool_xml).read_text(encoding="utf-8")
-    else:
-        tool_preset = "default"
+            tool_preset = eff_tool_id
 
     # 3. Base robot XML
     base_xml_content = base_xml
@@ -345,7 +746,6 @@ def export_static_bundle(
         if candidate is not None and candidate.is_file():
             base_xml_content = candidate.read_text(encoding="utf-8")
         else:
-            # Fallback bare minimal XML
             base_xml_content = (
                 f'<mujoco model="{robot}"><worldbody><body name="end_link" pos="0 0 0.2"></body>'
                 '<body name="cube" pos="0.25 0 0.02"><freejoint/><geom type="box" size="0.02 0.02 0.02"/></body>'
@@ -365,11 +765,8 @@ def export_static_bundle(
         tool_preset=tool_preset,
         allow_fallback=allow_fallback,
     )
-
     if robot == "so-arm101":
         mjcf_xml = mjcf_xml.replace('meshdir="../../../assets/so101"', 'meshdir="so101"')
-
-    mesh_files: list[str] = sorted(set(re.findall(r'<mesh\s+[^>]*file="([^"]+)"', base_xml_content)))
 
     # 5. Build tool packs dictionary for runtime browser hot-swapping
     tool_packs: dict[str, Any] = {"default": {"tool_preset": "default"}}
@@ -377,29 +774,18 @@ def export_static_bundle(
     if scene_manifest and scene_manifest.recommended_tools:
         candidate_tools.update(scene_manifest.recommended_tools)
     if robot == "b601dm":
-        candidate_tools.update(["wide_cup_gripper", "suction", "screwdriver"])
-    if eff_tool_id not in ("default", "none"):
-        candidate_tools.add(eff_tool_id)
-
-    candidate_tools.discard("default")
-    candidate_tools.discard("none")
+        candidate_tools.update(["wide_cup_gripper", "suction", "screwdriver", "soft_finray_gripper"])
+    candidate_tools.add(eff_tool_id)
+    candidate_tools -= {"default", "none"}
 
     for t_name in sorted(candidate_tools):
-        t_manifest: ToolManifest | None = None
-        p = Path(t_name).expanduser()
-        if p.is_dir() and (p / "tool.json").is_file():
-            t_manifest = validate_tool_dir(p)
-        else:
-            bp = resolve_builtin_path("tool", t_name)
-            if bp is not None:
-                t_manifest = validate_tool_dir(bp)
-
-        if t_manifest is not None and t_manifest.source_dir and t_manifest.tool_xml:
-            t_xml_text = (t_manifest.source_dir / t_manifest.tool_xml).read_text(encoding="utf-8")
-            tool_packs[t_name] = {
-                "tool_manifest": t_manifest.to_dict(),
-                "tool_xml": t_xml_text,
-            }
+        if tool_manifest is not None and tool_xml is not None and t_name == eff_tool_id:
+            tool_packs[t_name] = {"tool_manifest": tool_manifest.to_dict(), "tool_xml": tool_xml}
+            continue
+        cand_snap = _read_pack_snapshot(t_name, kind="tool")
+        if cand_snap is not None and cand_snap[1] is not None:
+            t_manifest, t_xml_text = cand_snap
+            tool_packs[t_name] = {"tool_manifest": t_manifest.to_dict(), "tool_xml": t_xml_text}
 
     # 6. Handle optional policy
     policy_manifest_dict: dict[str, Any] | None = None
@@ -433,7 +819,7 @@ def export_static_bundle(
         "model_onnx_rel": model_onnx_rel,
     }
     if robot == "so-arm101":
-        bundle_data["mesh_files"] = mesh_files
+        bundle_data["mesh_files"] = sorted(set(re.findall(r'<mesh\s+[^>]*file="([^"]+)"', base_xml_content)))
 
     bundle_json_str = json.dumps(bundle_data, indent=2, ensure_ascii=False)
 
