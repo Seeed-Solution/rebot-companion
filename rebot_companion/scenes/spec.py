@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -623,10 +624,10 @@ def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> N
 
 @contextlib.contextmanager
 def pack_lock(pack_dir: Path, *, exclusive: bool = False):
-    """Acquire shared (reader) or exclusive (writer) ``flock`` on ``pack_dir``'s sibling lock file."""
+    """Acquire shared (reader) or exclusive (writer) ``flock`` for ``pack_dir`` in temp dir."""
     resolved = pack_dir.expanduser().resolve()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = resolved.parent / f".{resolved.name}.scaffold.lock"
+    digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:24]
+    lock_path = Path(tempfile.gettempdir()) / f"rebot-pack-{digest}.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
