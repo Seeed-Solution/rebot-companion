@@ -3356,6 +3356,28 @@ class PolicyRunner:
             self._ramp_duration = effective_ramp
             seg = _Segment(here.copy(), here.copy(), time.monotonic(), 0.0)
 
+        emb_target_deadline_ms: float | None = None
+        if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+            try:
+                check_ms = time.monotonic() * 1000.0
+                _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
+                    now_ms=check_ms,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+                step0_meta = self._last_attached_emb_meta or ring_meta
+                emb_target_deadline_ms = self._compute_window_deadline_ms(step0_meta)
+                with self._lock:
+                    self._emb_ramp_target_deadline_ms = emb_target_deadline_ms
+                if check_ms > emb_target_deadline_ms:
+                    raise EmbeddingStaleError(
+                        f"Step-0 embedding window expired before actuation "
+                        f"({check_ms - emb_target_deadline_ms:.1f} ms past deadline)"
+                    )
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return
+
         self._smoothed_target = first_target.copy()
         io_updates = getattr(self.policy, "last_io_updates", None)
         if io_updates:
@@ -3365,34 +3387,32 @@ class PolicyRunner:
                 self._send_io_update(io_updates)
             except Exception:
                 return
+
+        stream_t0 = time.monotonic()
+        if emb_target_deadline_ms is not None and self.embedding_publisher is not None:
+            try:
+                stream_ms = stream_t0 * 1000.0
+                self.embedding_publisher.ring_buffer.assemble(
+                    now_ms=stream_ms,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+                if stream_ms > emb_target_deadline_ms:
+                    raise EmbeddingStaleError(
+                        f"Step-0 embedding window expired before servo start "
+                        f"({stream_ms - emb_target_deadline_ms:.1f} ms past deadline)"
+                    )
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return
+
         self.result.steps = 1
         self._write_log_step(0, 0.0, now - rx, inf, 0.0, first_target, obs.positions)
 
-        stream_t0 = time.monotonic()
         with self._lock:
             self._segment = seg
             self._last_sent = here.copy()  # reference for the first segment: the measured position
             self._last_target_t = stream_t0
-        if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
-            try:
-                step0_meta = self._last_attached_emb_meta
-                if step0_meta is None:
-                    _, step0_meta = self.embedding_publisher.ring_buffer.assemble(
-                        now_ms=stream_t0 * 1000.0,
-                        max_staleness_ms=self._emb_max_staleness_ms,
-                        max_window_span_ms=self._emb_max_window_span_ms,
-                    )
-                target_deadline_ms = self._compute_window_deadline_ms(step0_meta)
-                if self._ramp_duration > 0.0 and stream_t0 * 1000.0 > target_deadline_ms:
-                    raise EmbeddingStaleError(
-                        f"Step-0 embedding window expired before startup ramp "
-                        f"({stream_t0 * 1000.0 - target_deadline_ms:.1f} ms past deadline)"
-                    )
-                with self._lock:
-                    self._emb_ramp_target_deadline_ms = target_deadline_ms
-            except EmbeddingError as exc:
-                self.request_stop("embedding_stale", str(exc))
-                return
         self._ramp_t0 = stream_t0
         self._sender = threading.Thread(target=self._send_loop, name="policy-servo", daemon=True)
         # absolute end of the stream, enforced by the sender whatever the policy's inference time
