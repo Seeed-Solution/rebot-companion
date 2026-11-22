@@ -272,6 +272,7 @@ class Arm:
         self.detector = DetectionClient(self.url, transport=transport, auth=self.client.auth)
         self.exit_outcome: Optional[str] = None
         self._busy_until: dict = {}  # call token -> monotonic deadline of its guard exemption
+        self._busy_since: Optional[float] = None  # start of the current run of overlapping calls
         self._busy_ids = iter(range(1, 1 << 62))
         self._busy_lock = threading.Lock()
         self._busy_tls = threading.local()  # token of the call running on this thread
@@ -394,10 +395,13 @@ class Arm:
         """Release control if the program stops calling :meth:`feed` for ``timeout_s`` seconds.
 
         Protects against a hung main loop: the SDK's heartbeat thread would otherwise keep the
-        lease alive. Time spent inside an ``Arm`` method counts as fed, but only up to that call's
-        own timeout (motions: ``timeout`` or 60 s; other calls: 30 s) plus a 15 s margin; a call
-        stuck longer trips the guard too. After a trip every call raises :class:`GuardTimeout`;
-        armd's lease watchdog handles the arm. ``None`` disables it.
+        lease alive. Time spent inside an ``Arm`` method does not count (the guard's clock pauses),
+        but only up to that call's own timeout (motions: ``timeout`` or 60 s; other calls: 30 s) plus a
+        15 s margin; a call stuck longer trips the guard too. Calling a method is not a :meth:`feed`:
+        a loop that only polls (``state()``, ``poses()``, ``detect()`` ...) waiting for a condition must
+        still call :meth:`feed` each cycle, else it trips after ``timeout_s`` of time outside calls.
+        After a trip every call raises :class:`GuardTimeout`; armd's lease watchdog handles the arm.
+        ``None`` disables it.
         """
         self._guard_timeout = None if timeout_s is None else float(timeout_s)
         self.feed()
@@ -443,6 +447,8 @@ class Arm:
         exempt = (GUARD_CALL_BUDGET_S if budget is None else budget) + GUARD_BUSY_MARGIN_S
         with self._busy_lock:
             token = next(self._busy_ids)
+            if not self._busy_until:
+                self._busy_since = time.monotonic()
             self._busy_until[token] = time.monotonic() + exempt
         outer = getattr(self._busy_tls, "token", None)
         self._busy_tls.token = token
@@ -456,7 +462,13 @@ class Arm:
             self._busy_tls.token = outer
             with self._busy_lock:
                 self._busy_until.pop(token, None)
-            self._last_feed = time.monotonic()
+                if not self._busy_until and self._busy_since is not None:
+                    # time inside calls does not count against the guard, but a call is not a
+                    # feed(): shift the last feed by the part of this busy run after it, so a loop
+                    # that only polls (state(), poses(), detect() ...) still trips the guard
+                    now = time.monotonic()
+                    self._last_feed += max(0.0, now - max(self._busy_since, self._last_feed))
+                    self._busy_since = None
 
     def _extend_busy(self, budget: float) -> None:
         """Give the call running on this thread ``budget`` seconds (plus the margin) from now."""
