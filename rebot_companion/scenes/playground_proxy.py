@@ -236,9 +236,11 @@ class PlaygroundProxyServer:
             if isinstance(trusted_proxy_peers, (str, bytes)):
                 raise ValueError("trusted_proxy_peers must be an iterable of IP/CIDR strings")
             raw_peers = [str(item).strip() for item in trusted_proxy_peers]
+        elif "REBOT_PROXY_TRUSTED_PEERS" in os.environ:
+            env_peers = os.environ["REBOT_PROXY_TRUSTED_PEERS"].strip()
+            raw_peers = [part.strip() for part in env_peers.split(",") if part.strip()] if env_peers else []
         else:
-            env_peers = os.environ.get("REBOT_PROXY_TRUSTED_PEERS", "").strip()
-            raw_peers = [part.strip() for part in env_peers.split(",")] if env_peers else None
+            raw_peers = None
         if raw_peers is None:
             raw_peers = ["127.0.0.1/32", "::1/128"] if self.trust_forwarded_proto else []
         self._trusted_proxy_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = tuple(
@@ -312,7 +314,7 @@ class PlaygroundProxyServer:
             candidates.append(addr.ipv4_mapped)
         return any(cand in net for cand in candidates for net in self._trusted_proxy_networks)
 
-    def _is_host_allowed_for_listener(self, req_host: str, *, local_ip: str | None = None) -> bool:
+    def _is_local_listener_host(self, req_host: str, *, local_ip: str | None = None) -> bool:
         if self._configured_host in ("0.0.0.0", "::", ""):
             if req_host in _LOOPBACK_HOSTS:
                 return True
@@ -320,13 +322,22 @@ class PlaygroundProxyServer:
                 norm_local = _normalize_host(local_ip)
                 if norm_local not in ("0.0.0.0", "::", "") and req_host == norm_local:
                     return True
-            if self._public_origin_tuple is not None and req_host == self._public_origin_tuple[1]:
-                return True
-            return any(req_host == o_host for _, o_host, _ in self._allowed_origins)
+            return False
         norm_cfg = _normalize_host(self._configured_host)
         if norm_cfg in _LOOPBACK_HOSTS:
             return req_host in _LOOPBACK_HOSTS
         return req_host == norm_cfg
+
+    def _is_host_allowed_for_listener(self, req_host: str, *, local_ip: str | None = None) -> bool:
+        if self._is_local_listener_host(req_host, local_ip=local_ip):
+            return True
+        if (
+            self._configured_host in ("0.0.0.0", "::", "")
+            and self._public_origin_tuple is not None
+            and req_host == self._public_origin_tuple[1]
+        ):
+            return True
+        return False
 
     def _is_untrusted_host_port_allowed(
         self,
@@ -348,12 +359,38 @@ class PlaygroundProxyServer:
         if include_allowed_origins:
             for o_scheme, o_host, o_port in self._allowed_origins:
                 if req_host == o_host and (
-                    effective_port == self.port
-                    or req_port == o_port
+                    req_port == o_port
                     or (req_port is None and o_port == _default_port(o_scheme))
                 ):
                     return True
         return False
+
+    def _local_listener_origin(
+        self,
+        headers: dict[str, str],
+        duplicate_headers: set[str] | None = None,
+        *,
+        local_ip: str | None = None,
+    ) -> tuple[str, str, int] | None:
+        if duplicate_headers and "host" in duplicate_headers:
+            return None
+        raw_host = headers.get("host")
+        if raw_host is None:
+            return None
+        parsed_host = _parse_host_header(raw_host)
+        if parsed_host is None:
+            return None
+        req_host, req_port = parsed_host
+        if not self._is_local_listener_host(req_host, local_ip=local_ip):
+            return None
+        effective_port = req_port if req_port is not None else _default_port(self._scheme)
+        if effective_port != self.port:
+            return None
+        if self._public_origin_tuple is not None:
+            pub_scheme, pub_host, pub_port = self._public_origin_tuple
+            if (req_host, effective_port) == (pub_host, pub_port) and self._scheme != pub_scheme:
+                return None
+        return (self._scheme, req_host, effective_port)
 
     def _is_request_authority_valid(
         self,
@@ -422,7 +459,8 @@ class PlaygroundProxyServer:
                 return None
             scheme = xfp
 
-        if "x-forwarded-host" in headers:
+        has_xfh = "x-forwarded-host" in headers
+        if has_xfh:
             if duplicate_headers and "x-forwarded-host" in duplicate_headers:
                 return None
             xfh = headers["x-forwarded-host"].split(",")[0].strip()
@@ -437,6 +475,13 @@ class PlaygroundProxyServer:
         if parsed_host is None:
             return None
         req_host, req_port = parsed_host
+        if (
+            not has_xfh
+            and self._public_origin_tuple is None
+            and self._configured_host in ("0.0.0.0", "::", "")
+            and not self._is_host_allowed_for_listener(req_host, local_ip=local_ip)
+        ):
+            return None
 
         if req_port is not None:
             effective_port = req_port
@@ -493,12 +538,24 @@ class PlaygroundProxyServer:
         # Never allow allowed_origins to bypass a scheme mismatch for the listener's own (host, effective_port).
         if (o_host, o_port) == (t_host, t_port) and o_scheme != t_scheme:
             return False
+
+        if self._public_origin_tuple is not None and not (
+            self._is_trusted_proxy_peer(peer_ip)
+            and any(h in headers for h in ("x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"))
+        ):
+            local_origin = self._local_listener_origin(
+                headers, duplicate_headers=duplicate_headers, local_ip=local_ip
+            )
+            if local_origin is not None:
+                if parsed_origin == local_origin:
+                    return True
+                if (o_host, o_port) == (local_origin[1], local_origin[2]) and o_scheme != local_origin[0]:
+                    return False
+
         if (
-            self._public_origin_tuple is None
-            and not self._is_trusted_proxy_peer(peer_ip)
-            and self._configured_host not in ("0.0.0.0", "::", "")
+            not self._is_trusted_proxy_peer(peer_ip)
             and o_port == self.port
-            and self._is_host_allowed_for_listener(o_host, local_ip=local_ip)
+            and self._is_local_listener_host(o_host, local_ip=local_ip)
             and o_scheme != self._scheme
         ):
             return False

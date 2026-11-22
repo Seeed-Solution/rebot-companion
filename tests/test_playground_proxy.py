@@ -998,3 +998,274 @@ async def test_trusted_proxy_peers_required_for_forwarded_headers(tmp_path: Path
         assert env_peer_proxy._is_trusted_proxy_peer("192.168.1.10") is False
     finally:
         await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_r1_m03_wildcard_trusted_proxy_without_xfh_rejects_external_host(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            host="0.0.0.0",
+            port=0,
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=["127.0.0.1"],
+        )
+        async with proxy:
+            # Without X-Forwarded-Host on wildcard listener, unapproved external Host is rejected
+            bad_st, _, bad_body = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", "evil.example"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", "https://evil.example"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(bad_st, bad_body)
+            assert upstream.http_requests == []
+
+            # With explicit X-Forwarded-Host from trusted proxy peer, it is accepted
+            ok_xfh, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Host", "robot.example.com"),
+                    ("Origin", "https://robot.example.com"),
+                ],
+                b"{}",
+            )
+            assert ok_xfh == 200
+            assert len(upstream.http_requests) == 1
+
+            # Without X-Forwarded-Host, local listener Host is still allowed
+            ok_local, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", f"https://127.0.0.1:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            assert ok_local == 200
+            assert len(upstream.http_requests) == 2
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_r1_m04_explicit_empty_trusted_proxy_peers_disables_all_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        empty_arg_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=[],
+        )
+        assert empty_arg_proxy._trusted_proxy_networks == ()
+        assert empty_arg_proxy._is_trusted_proxy_peer("127.0.0.1") is False
+
+        monkeypatch.setenv("REBOT_PROXY_TRUSTED_PEERS", "")
+        empty_env_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            trust_forwarded_proto=True,
+        )
+        assert empty_env_proxy._trusted_proxy_networks == ()
+        assert empty_env_proxy._is_trusted_proxy_peer("127.0.0.1") is False
+
+        async with empty_arg_proxy, empty_env_proxy:
+            for p in (empty_arg_proxy, empty_env_proxy):
+                rej_st, _, rej_body = await _raw_http_request(
+                    "127.0.0.1",
+                    p.port,
+                    "POST",
+                    "/api/v1/sandbox/reset",
+                    [
+                        ("Host", f"127.0.0.1:{p.port}"),
+                        ("X-Forwarded-Proto", "https"),
+                        ("Origin", f"https://127.0.0.1:{p.port}"),
+                    ],
+                    b"{}",
+                )
+                _assert_forbidden_origin(rej_st, rej_body)
+            assert upstream.http_requests == []
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_r1_m05_local_cockpit_access_coexists_with_public_origin(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            host="0.0.0.0",
+            port=0,
+            public_origin="https://robot.local",
+            allowed_origins=["https://studio.local:8443"],
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=["127.0.0.1"],
+        )
+        async with proxy:
+            # Direct loopback local cockpit access succeeds
+            st_loop, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("Origin", f"http://127.0.0.1:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            assert st_loop == 200
+
+            # Direct local interface IP (127.0.0.2) local cockpit access succeeds
+            st_lan, _, _ = await _raw_http_request(
+                "127.0.0.2",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.2:{proxy.port}"),
+                    ("Origin", f"http://127.0.0.2:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            assert st_lan == 200
+
+            # Configured public_origin and allowed_origins still succeed
+            st_pub, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("Origin", "https://robot.local:443"),
+                ],
+                b"{}",
+            )
+            assert st_pub == 200
+
+            # Unrelated origin on same listener port is still rejected
+            st_evil, _, body_evil = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("Origin", f"http://evil.example:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(st_evil, body_evil)
+            assert len(upstream.http_requests) == 3
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_r1_m06_allowed_origins_exact_tuple_and_wildcard_scheme_mismatch(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            host="0.0.0.0",
+            port=0,
+            allowed_origins=["https://alias.local:8443"],
+            trust_forwarded_proto=False,
+        )
+        async with proxy:
+            # Inject an https allowlist entry on the listener's own (127.0.0.1, port)
+            proxy._allowed_origins = frozenset(
+                {
+                    parse_origin("https://alias.local:8443"),
+                    parse_origin(f"https://127.0.0.1:{proxy.port}"),
+                }
+            )
+
+            # 1) Host: alias.local:<port> + Origin: http://alias.local:<port> MUST be 403
+            st1, _, b1 = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"alias.local:{proxy.port}"),
+                    ("Origin", f"http://alias.local:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(st1, b1)
+
+            # 2) Host: 127.0.0.1:<port> + Origin: http://alias.local:<port> MUST be 403
+            st2, _, b2 = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("Origin", f"http://alias.local:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(st2, b2)
+
+            # 3) Wildcard listener scheme mismatch on own (127.0.0.1, port) MUST be 403
+            st3, _, b3 = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("Origin", f"https://127.0.0.1:{proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(st3, b3)
+
+            # 4) Exact allowlist tuple https://alias.local:8443 succeeds
+            st4, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"127.0.0.1:{proxy.port}"),
+                    ("Origin", "https://alias.local:8443"),
+                ],
+                b"{}",
+            )
+            assert st4 == 200
+            assert len(upstream.http_requests) == 1
+    finally:
+        await upstream.stop()
