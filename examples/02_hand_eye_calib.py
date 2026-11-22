@@ -98,7 +98,9 @@ def velocities_of(obs) -> list[float]:
     return list(v or [])
 
 
-def _validate_capture_schema(schema) -> tuple[kinematics.JointMap, tuple[str, str, tuple[float, float, float]], tuple[float, float, float]]:
+def _validate_capture_schema(
+    schema,
+) -> tuple[kinematics.JointMap, tuple[str, str, str | None, tuple[float, float, float]], tuple[float, float, float]]:
     """Validate observation schema, joint map, and active_tool identity for capture()."""
     raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
     if not isinstance(raw_profile, str) or not raw_profile.strip():
@@ -134,7 +136,7 @@ def _validate_capture_schema(schema) -> tuple[kinematics.JointMap, tuple[str, st
 
     if isinstance(schema, dict):
         if "active_tool" not in schema:
-            return joint_map, ("legacy", "", (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0)
+            return joint_map, ("legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0)
         raw_active_tool = schema["active_tool"]
         if isinstance(raw_active_tool, ActiveTool):
             validated = ActiveTool.from_dict(raw_active_tool.to_dict())
@@ -147,14 +149,14 @@ def _validate_capture_schema(schema) -> tuple[kinematics.JointMap, tuple[str, st
             raise ValueError("observation schema has invalid active_tool")
         raw_active_tool = getattr(schema, "active_tool", None)
         if raw_active_tool is None:
-            return joint_map, ("legacy", "", (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0)
+            return joint_map, ("legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0)
         if isinstance(raw_active_tool, ActiveTool):
             validated = ActiveTool.from_dict(raw_active_tool.to_dict())
         else:
             raise ValueError(f"invalid observation schema active_tool={raw_active_tool!r}")
 
     tcp_offset = kinematics.validate_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
-    return joint_map, (validated.id, validated.config_digest, tcp_offset), tcp_offset
+    return joint_map, (validated.id, validated.config_digest, validated.pack_digest, tcp_offset), tcp_offset
 
 
 def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibration, sign, offset) -> str:
@@ -166,14 +168,11 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
     except ValueError as exc:
         return f"rejected: {exc}"
 
-    if calib.samples:
-        if not np.allclose(calib.tcp_offset_m, tcp_offset, atol=1e-9):
-            return (
-                f"rejected: active_tool tcp_offset_m {tcp_offset} does not match "
-                f"existing samples {calib.tcp_offset_m}; restart or finish calibration"
-            )
-    else:
-        calib.tcp_offset_m = tcp_offset
+    if calib.samples and not np.allclose(calib.tcp_offset_m, tcp_offset, rtol=0.0, atol=1e-9):
+        return (
+            f"rejected: active_tool tcp_offset_m {tcp_offset} does not match "
+            f"existing samples {calib.tcp_offset_m}; restart or finish calibration"
+        )
 
     obs = arm.get_observation()
     pos = list(obs.joint_positions)
@@ -206,13 +205,15 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         joint_map2, tool_identity2, _ = _validate_capture_schema(schema2)
     except ValueError as exc:
         return f"rejected: observation schema became invalid during capture: {exc}"
-    if joint_map2 != joint_map or tool_identity2 != tool_identity:
+    if joint_map2 != joint_map or joint_map2._all_slots != joint_map._all_slots or tool_identity2 != tool_identity:
         return "rejected: observation schema or active_tool changed during capture; retry"
 
     G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map, tcp_offset=tcp_offset)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:
             return f"rejected: TCP within 10 mm of sample #{i + 1}; move further"
+    if not calib.samples:
+        calib.tcp_offset_m = tcp_offset
     if calib.marker_id is None:
         calib.marker_id = m.id
     calib.add_sample(

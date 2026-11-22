@@ -913,7 +913,7 @@ class Controller:
         norm = math.sqrt(tx * tx + ty * ty + tz * tz)
         if norm > 0.30:
             return None
-        if len(positions) < 6:
+        if len(positions) != sch_dof:
             return None
         jm = self.joint_map()
         if jm is None:

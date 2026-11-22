@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import json
 import os
 import re
@@ -576,16 +577,21 @@ _STARTER_TOOL_XML = """<mujoco model="{pack_id}_tool">
 """
 
 
-def _stage_temp_bytes(target: Path, data: bytes, mode: int) -> Path:
-    """Write ``data`` to a same-directory temp regular file with ``mode`` and return its path."""
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".staged.tmp", dir=target.parent)
-    tmp_path = Path(tmp_name)
+def _stage_temp_bytes(target: Path, data: bytes, mode: int | None = None) -> Path:
+    """Write ``data`` to a same-directory temp regular file and return its path.
+
+    When ``mode`` is None, creates the temp file with ``0o666`` so the OS applies the
+    current process umask natively without mutating global umask state.
+    """
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.staged.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.chmod(tmp_path, mode)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         return tmp_path
-    except Exception:
+    except BaseException:
         try:
             tmp_path.unlink()
         except OSError:
@@ -595,14 +601,10 @@ def _stage_temp_bytes(target: Path, data: bytes, mode: int) -> Path:
 
 def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
     """Write ``data`` to a same-directory temp regular file and atomically replace ``target``."""
-    if mode is None:
-        umask = os.umask(0o022)
-        os.umask(umask)
-        mode = 0o666 & ~umask
     tmp_path = _stage_temp_bytes(target, data, mode)
     try:
         os.replace(tmp_path, target)
-    except Exception:
+    except BaseException:
         try:
             tmp_path.unlink()
         except OSError:
@@ -620,88 +622,103 @@ def _write_scaffold_files_atomically(
 ) -> Path:
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(f"Target path {dest} exists and is not a directory")
-    if not overwrite:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = dest.parent / f".{dest.name}.scaffold.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if not overwrite:
+            for p in files:
+                try:
+                    os.lstat(p)
+                except FileNotFoundError:
+                    continue
+                raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
+        orig_modes: dict[Path, int | None] = {}
         for p in files:
             try:
-                os.lstat(p)
+                st = os.lstat(p)
             except FileNotFoundError:
+                orig_modes[p] = None
                 continue
-            raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
-    orig_modes: dict[Path, int | None] = {}
-    for p in files:
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Refusing to scaffold over symlink target {p}")
+            if stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(f"Target file path {p} is a directory")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Target path {p} is not a regular file")
+            orig_modes[p] = stat.S_IMODE(st.st_mode)
+        dest_created = not dest.exists()
+        dest.mkdir(parents=True, exist_ok=True)
+        staged: dict[Path, Path] = {}
+        backups: dict[Path, Path] = {}
+        created_new: list[Path] = []
         try:
-            st = os.lstat(p)
-        except FileNotFoundError:
-            orig_modes[p] = None
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing to scaffold over symlink target {p}")
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(f"Target file path {p} is a directory")
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Target path {p} is not a regular file")
-        orig_modes[p] = stat.S_IMODE(st.st_mode)
-    umask = os.umask(0o022)
-    os.umask(umask)
-    default_new_mode = 0o666 & ~umask
-    dest_created = not dest.exists()
-    dest.mkdir(parents=True, exist_ok=True)
-    staged: dict[Path, Path] = {}
-    backups: dict[Path, Path] = {}
-    created_new: list[Path] = []
-    try:
-        # Phase 1: stage all new files into same-directory temp files before touching targets.
-        for p, content in files.items():
-            mode = orig_modes[p] if orig_modes[p] is not None else default_new_mode
-            staged[p] = _stage_temp_bytes(p, content.encode("utf-8"), mode)
-        # Phase 2: rename originals to backup paths so rollback uses zero-space os.replace.
-        for p, staged_path in list(staged.items()):
-            if orig_modes[p] is not None:
-                backup_path = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.bak.tmp"
-                os.replace(p, backup_path)
-                backups[p] = backup_path
-                os.replace(staged_path, p)
-                staged.pop(p)
-            else:
-                os.replace(staged_path, p)
-                staged.pop(p)
-                created_new.append(p)
-        out_dir = validate_fn(dest).source_dir or dest
-    except Exception as exc:
-        for tmp_path in staged.values():
+            # Phase 1: stage all new files into same-directory temp files before touching targets.
+            for p, content in files.items():
+                staged[p] = _stage_temp_bytes(p, content.encode("utf-8"), orig_modes[p])
+            # Phase 2: rename originals to backup paths so rollback uses zero-space os.replace.
+            for p, staged_path in list(staged.items()):
+                if orig_modes[p] is not None:
+                    backup_path = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.bak.tmp"
+                    os.replace(p, backup_path)
+                    backups[p] = backup_path
+                    os.replace(staged_path, p)
+                    staged.pop(p)
+                else:
+                    os.replace(staged_path, p)
+                    staged.pop(p)
+                    created_new.append(p)
+            out_dir = validate_fn(dest).source_dir or dest
+        except BaseException as exc:
+            cleanup_errors: list[str] = []
+            for tmp_path in staged.values():
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cu_exc:
+                    cleanup_errors.append(f"unlink staged {tmp_path}: {cu_exc}")
+            for p in created_new:
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as rb_exc:
+                    cleanup_errors.append(f"unlink {p}: {rb_exc}")
+            for p, backup_path in backups.items():
+                try:
+                    os.replace(backup_path, p)
+                except OSError as rb_exc:
+                    cleanup_errors.append(f"restore {p}: {rb_exc}")
+            if dest_created and not cleanup_errors:
+                try:
+                    dest.rmdir()
+                except FileNotFoundError:
+                    pass
+                except OSError as cu_exc:
+                    cleanup_errors.append(f"rmdir {dest}: {cu_exc}")
+            if cleanup_errors:
+                raise RuntimeError(
+                    f"Scaffold failed ({exc!r}) and rollback/cleanup failed: {'; '.join(cleanup_errors)}"
+                ) from exc
+            raise
+        post_cleanup_errors: list[str] = []
+        for backup_path in backups.values():
             try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        rollback_errors: list[str] = []
-        for p in created_new:
-            try:
-                p.unlink()
+                backup_path.unlink()
             except FileNotFoundError:
                 pass
-            except OSError as rb_exc:
-                rollback_errors.append(f"unlink {p}: {rb_exc}")
-        for p, backup_path in backups.items():
-            try:
-                os.replace(backup_path, p)
-            except OSError as rb_exc:
-                rollback_errors.append(f"restore {p}: {rb_exc}")
-        if dest_created and not rollback_errors:
-            try:
-                dest.rmdir()
-            except OSError:
-                pass
-        if rollback_errors:
-            raise RuntimeError(
-                f"Scaffold failed ({exc}) and rollback failed: {'; '.join(rollback_errors)}"
-            ) from exc
-        raise
-    for backup_path in backups.values():
+            except OSError as cu_exc:
+                post_cleanup_errors.append(f"unlink backup {backup_path}: {cu_exc}")
+        if post_cleanup_errors:
+            raise RuntimeError(f"Scaffold post-commit cleanup failed: {'; '.join(post_cleanup_errors)}")
+        return out_dir
+    finally:
         try:
-            backup_path.unlink()
-        except FileNotFoundError:
-            pass
-    return out_dir
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def scaffold_pack(

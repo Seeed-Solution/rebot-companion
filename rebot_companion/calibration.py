@@ -177,7 +177,7 @@ def _require_joint_map(
 ) -> kinematics.JointMap:
     """Resolve an explicit/schema JointMap or raise CalibrationError instead of AttributeError."""
     if schema is not None:
-        check_b601_compatibility(schema, require_dof=True)
+        check_b601_compatibility(schema, require_profile=True, require_dof=True)
     if joint_map is _JOINT_MAP_UNSET or joint_map is None:
         if schema is not None:
             resolved = kinematics.JointMap.from_schema(schema)
@@ -253,7 +253,7 @@ def gripper_pose(
     armd publishes its map as ``model_joint_map``, :meth:`kinematics.JointMap.from_schema`).
     """
     if schema is not None:
-        check_b601_compatibility(schema, require_dof=True)
+        check_b601_compatibility(schema, require_profile=True, require_dof=True)
     jm = _require_joint_map(joint_map, schema)
     eff_tcp = _resolve_tcp_offset(tcp_offset, schema)
     return kinematics.tcp_pose_from_joints(joints, sign, offset, jm, tcp_offset=eff_tcp)
@@ -620,12 +620,18 @@ class HandEyeCalibration:
     @staticmethod
     def _read_persisted_tcp_offset(data: Mapping[str, Any], filepath: str | Path) -> tuple[float, float, float]:
         res = data.get("result")
-        raw_top = data.get("tcp_offset_m")
-        raw_res = res.get("tcp_offset_m") if isinstance(res, dict) else None
-        top_tcp = _normalize_tcp_offset(raw_top, "tcp_offset_m") if raw_top is not None else None
-        res_tcp = _normalize_tcp_offset(raw_res, "result.tcp_offset_m") if raw_res is not None else None
+        top_tcp: tuple[float, float, float] | None = None
+        if "tcp_offset_m" in data:
+            if data["tcp_offset_m"] is None:
+                raise CalibrationError(f"{filepath}: invalid tcp_offset_m=None")
+            top_tcp = _normalize_tcp_offset(data["tcp_offset_m"], "tcp_offset_m")
+        res_tcp: tuple[float, float, float] | None = None
+        if isinstance(res, dict) and "tcp_offset_m" in res:
+            if res["tcp_offset_m"] is None:
+                raise CalibrationError(f"{filepath}: invalid result.tcp_offset_m=None")
+            res_tcp = _normalize_tcp_offset(res["tcp_offset_m"], "result.tcp_offset_m")
         if top_tcp is not None and res_tcp is not None:
-            if not np.allclose(top_tcp, res_tcp, atol=1e-12):
+            if not np.allclose(top_tcp, res_tcp, rtol=0.0, atol=1e-12):
                 raise CalibrationError(
                     f"{filepath}: conflicting tcp_offset_m {top_tcp} vs result.tcp_offset_m {res_tcp}"
                 )

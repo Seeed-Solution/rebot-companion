@@ -510,8 +510,8 @@ def _normalize_jaw_opening_alias(src: Mapping[str, Any] | None) -> dict[str, Any
     if "jaw_opening" in out:
         jo = out.pop("jaw_opening")
         if isinstance(jo, Mapping):
-            if "points" not in jo:
-                raise ValueError("Invalid gripper_policy.jaw_opening: mapping must contain 'points'")
+            if "points" not in jo or jo.get("points") is None:
+                raise ValueError("Invalid gripper_policy.jaw_opening: mapping must contain non-null 'points'")
             pts = jo.get("points")
         else:
             pts = jo

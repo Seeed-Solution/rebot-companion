@@ -3636,3 +3636,270 @@ def test_r10_review_fixes(tmp_path: Path, monkeypatch) -> None:
         HandEyeCalibration.load_result(mismatch_file)
     with pytest.raises(CalibrationError, match="conflicting tcp_offset_m"):
         HandEyeCalibration.load_samples(mismatch_file, method="axxb", mode="eye_in_hand")
+
+
+def test_r11_review_fixes(tmp_path: Path, monkeypatch) -> None:
+    """Regression coverage for R11 code review fixes (M1..M5, m1..m6)."""
+    import importlib.util
+    import os
+    import stat
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from rebot.client import ObservationSchema
+    from rebot_companion import calibration, kinematics, mcp_server as mcp_mod
+    from rebot_companion.calibration import CalibrationError, HandEyeCalibration, Transform
+    from rebot_companion.scenes import spec as scene_spec
+
+    # M1: KeyboardInterrupt between renames triggers full rollback and propagates
+    ki_dir = tmp_path / "ki_pack"
+    ki_dir.mkdir()
+    kp1 = ki_dir / "tool.json"
+    kp2 = ki_dir / "tool.xml"
+    kp1.write_text('{"id": "ki_orig_1"}', encoding="utf-8")
+    kp2.write_text('<mujoco model="ki_orig_2"/>', encoding="utf-8")
+    os.chmod(kp1, 0o640)
+    kp1_ino = kp1.stat().st_ino
+    kp2_ino = kp2.stat().st_ino
+    real_replace = os.replace
+    ki_calls = {"n": 0}
+
+    def _ki_on_second_staged(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(src).name.endswith(".staged.tmp") and Path(dst) in (kp1, kp2):
+            ki_calls["n"] += 1
+            if ki_calls["n"] == 2:
+                raise KeyboardInterrupt()
+        real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(scene_spec.os, "replace", _ki_on_second_staged)
+        with pytest.raises(KeyboardInterrupt):
+            scene_spec._write_scaffold_files_atomically(
+                ki_dir,
+                {kp1: '{"id": "ki_new_1"}', kp2: '<mujoco model="ki_new_2"/>'},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=lambda d: MagicMock(source_dir=d),
+            )
+    assert kp1.read_text(encoding="utf-8") == '{"id": "ki_orig_1"}'
+    assert kp2.read_text(encoding="utf-8") == '<mujoco model="ki_orig_2"/>'
+    assert stat.S_IMODE(kp1.stat().st_mode) == 0o640
+    assert kp1.stat().st_ino == kp1_ino
+    assert kp2.stat().st_ino == kp2_ino
+    assert [p.name for p in ki_dir.iterdir() if p.name.endswith(".tmp")] == []
+
+    # M2: concurrent writers on same target pack are serialized by flock so A's rollback never deletes B's files
+    conc_dir = tmp_path / "conc_pack"
+    entered_a = threading.Event()
+    errors_a: list[BaseException] = []
+    res_b: list[Path] = []
+
+    def _writer_a() -> None:
+        def _slow_fail_validate(d: Path):
+            entered_a.set()
+            time.sleep(0.15)
+            raise ValueError("writer A validation failed")
+
+        try:
+            scene_spec._write_scaffold_files_atomically(
+                conc_dir,
+                {conc_dir / "tool.json": '{"writer": "A"}'},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=_slow_fail_validate,
+            )
+        except BaseException as exc:
+            errors_a.append(exc)
+
+    def _writer_b() -> None:
+        assert entered_a.wait(timeout=2.0)
+        res_b.append(
+            scene_spec._write_scaffold_files_atomically(
+                conc_dir,
+                {conc_dir / "tool.json": '{"writer": "B"}'},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=lambda d: MagicMock(source_dir=d),
+            )
+        )
+
+    ta = threading.Thread(target=_writer_a)
+    tb = threading.Thread(target=_writer_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+    assert len(errors_a) == 1 and isinstance(errors_a[0], ValueError)
+    assert len(res_b) == 1
+    assert (conc_dir / "tool.json").read_text(encoding="utf-8") == '{"writer": "B"}'
+
+    # m4 + m5: umask untouched & cleanup OSError surfaced rather than swallowed
+    def _spy_umask(_mask: int) -> int:
+        raise AssertionError("os.umask should not be called by _write_scaffold_files_atomically")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(scene_spec.os, "umask", _spy_umask)
+        umask_dir = tmp_path / "no_umask_call"
+        scene_spec._write_scaffold_files_atomically(
+            umask_dir,
+            {umask_dir / "tool.json": '{"ok": true}'},
+            overwrite=False,
+            kind_label="tool",
+            validate_fn=lambda d: MagicMock(source_dir=d),
+        )
+        assert (umask_dir / "tool.json").exists()
+
+    cu_dir = tmp_path / "cleanup_err_pack"
+    cu_dir.mkdir()
+    cu_file = cu_dir / "tool.json"
+    cu_file.write_text('{"old": 1}', encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def _fail_backup_unlink(self_path: Path, *args, **kwargs) -> None:
+        if self_path.name.endswith(".bak.tmp"):
+            raise OSError("EACCES simulated backup unlink error")
+        return real_unlink(self_path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _fail_backup_unlink)
+        with pytest.raises(RuntimeError, match="post-commit cleanup failed"):
+            scene_spec._write_scaffold_files_atomically(
+                cu_dir,
+                {cu_file: '{"new": 2}'},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=lambda d: MagicMock(source_dir=d),
+            )
+    for leaked in cu_dir.glob("*.bak.tmp"):
+        real_unlink(leaked)
+
+    # M3 & m3: explicit "tcp_offset_m": null is rejected (only omitted key is legacy)
+    for null_payload in (
+        {
+            "kind": "hand_eye_calibration",
+            "setup": "eye_in_hand",
+            "tcp_offset_m": None,
+            "result": {"T_cam_to_gripper": np.eye(4).tolist()},
+            "samples": [],
+        },
+        {
+            "kind": "hand_eye_calibration",
+            "setup": "eye_in_hand",
+            "result": {"T_cam_to_gripper": np.eye(4).tolist(), "tcp_offset_m": None},
+            "samples": [],
+        },
+    ):
+        nf = tmp_path / "null_tcp.json"
+        nf.write_text(json.dumps(null_payload), encoding="utf-8")
+        with pytest.raises(CalibrationError, match="tcp_offset_m=None"):
+            HandEyeCalibration.load_result(nf)
+        with pytest.raises(CalibrationError, match="tcp_offset_m=None"):
+            HandEyeCalibration.load_samples(nf, method="axxb", mode="eye_in_hand")
+
+    # M4: gripper_pose requires profile_id when schema is supplied
+    no_prof_sch = {"dof": 7, "arm_dof": 6, "model_joint_map": _b601dm_joint_map(), "limits": []}
+    with pytest.raises(ValueError, match="profile_id"):
+        calibration.gripper_pose([0.0] * 7, schema=no_prof_sch)
+
+    # M5: _host_fk_tcp strictly requires len(positions) == sch.dof
+    dm_sch = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "0" * 64,
+                "commissioning_required": False,
+            },
+        }
+    )
+    c_m5 = MagicMock()
+    c_m5.get_schema.return_value = dm_sch
+    c_m5.get_safety_describe.return_value = {
+        "device": {"follower": "b601-dm"},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+    }
+    ctrl_m5 = mcp_mod.Controller(c_m5, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_m5._host_fk_tcp([0.0] * 6, probe=True) is None
+    assert ctrl_m5._host_fk_tcp([0.0] * 8, probe=True) is None
+    assert ctrl_m5._host_fk_tcp([0.0] * 7, probe=True) is not None
+
+    # m1 & m2: capture() compares JointMap._all_slots and pack_digest, and does not mutate calib.tcp_offset_m on reject
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("test_r11_hand_eye_calib", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    tool_p1 = {
+        "schema_version": 1,
+        "id": "ext_50mm",
+        "is_stock": False,
+        "kind": "gripper",
+        "tcp_offset_m": [0.05, 0.0, 0.0],
+        "config_digest": "v1:" + "a" * 64,
+        "pack_digest": "sha256:" + "1" * 64,
+        "commissioning_required": True,
+    }
+    tool_p2 = {**tool_p1, "pack_digest": "sha256:" + "2" * 64}
+    jmap_7a = _b601dm_joint_map() + [{"sign": 1.0, "offset_rad": 0.0}]
+    jmap_7b = _b601dm_joint_map() + [{"sign": -1.0, "offset_rad": 0.25}]
+    sch_7a = ObservationSchema.from_dict(
+        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "model_joint_map": jmap_7a, "limits": [], "active_tool": tool_p1}
+    )
+    sch_7b_slot7 = ObservationSchema.from_dict(
+        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "model_joint_map": jmap_7b, "limits": [], "active_tool": tool_p1}
+    )
+    sch_7b_pack = ObservationSchema.from_dict(
+        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "model_joint_map": jmap_7a, "limits": [], "active_tool": tool_p2}
+    )
+
+    q7 = [0.1, 0.2, -0.3, 0.4, 0.15, float(np.pi / 2), 0.0]
+    obs7 = MagicMock(joint_positions=q7, velocities=[0.0] * 7)
+    mk = MagicMock(id=5, pose=Transform(), reprojection_error=0.0, corners=[])
+
+    for mutated_sch in (sch_7b_slot7, sch_7b_pack):
+        calib_m1 = HandEyeCalibration(mode="eye_in_hand", method="axxb")
+        arm_m1 = MagicMock()
+        arm_m1.get_schema.side_effect = [sch_7a, mutated_sch]
+        arm_m1.get_observation.side_effect = [obs7, obs7]
+        cam_m1 = MagicMock()
+        cam_m1.trigger.return_value = [mk]
+        args_m1 = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "r11_m1.json")
+        msg = ex_mod.capture(args_m1, arm_m1, cam_m1, calib_m1, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+        assert msg.startswith("rejected:") and "changed" in msg
+        assert calib_m1.tcp_offset_m == (0.0, 0.0, 0.0)
+        assert len(calib_m1.samples) == 0
+
+    # m2: rejecting on missing marker does not mutate empty calib.tcp_offset_m
+    calib_nomk = HandEyeCalibration(mode="eye_in_hand", method="axxb")
+    arm_nomk = MagicMock()
+    arm_nomk.get_schema.return_value = sch_7a
+    arm_nomk.get_observation.return_value = obs7
+    cam_nomk = MagicMock()
+    cam_nomk.trigger.return_value = []
+    args_nomk = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "r11_nomk.json")
+    msg_nomk = ex_mod.capture(args_nomk, arm_nomk, cam_nomk, calib_nomk, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_nomk.startswith("rejected:")
+    assert calib_nomk.tcp_offset_m == (0.0, 0.0, 0.0)
+
+    # m6: {"jaw_opening": {"points": None}} raises ValueError
+    so101_tool = {"id": "so101_null_pts", "kind": "gripper", "robots": ["so101"], "tcp_offset": [0.01, 0.0, 0.0]}
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="points"):
+            compute_tool_config_digest(
+                so101_tool,
+                "so101",
+                resolved_gripper_policy={"jaw_opening": {"points": None}},
+            )
