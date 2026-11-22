@@ -35,8 +35,6 @@ Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
 import errno
 import functools
 import json
@@ -96,6 +94,8 @@ from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_d
 from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
 from .scenes.client import (
     SCENE_TOOL_MAX_TOTAL_BYTES,
+    decode_inline_pack_files,
+    encode_sandbox_wire_files,
     validate_scene_tool_pack_files,
 )
 from .scenes.spec import (
@@ -1776,8 +1776,7 @@ class Controller:
         if kind not in ("scene", "tool", "policy"):
             raise ToolFail("INVALID_ARGUMENT", f"unsupported pack kind {kind!r}; expected scene, tool, or policy")
         has_dir = pack_dir is not None and bool(str(pack_dir).strip())
-        has_files = files is not None
-        if (pack_dir is not None and files is not None) or (has_dir == has_files):
+        if (pack_dir is not None and files is not None) or (not has_dir and files is None):
             raise ToolFail(
                 "INVALID_ARGUMENT",
                 "PACK_INPUT_MUTUALLY_EXCLUSIVE: provide exactly one of pack_dir or files",
@@ -1859,7 +1858,6 @@ _SANDBOX_MAX_FILES = SANDBOX_MAX_FILES
 _SANDBOX_MAX_VISITED_ENTRIES = 512
 _SANDBOX_MAX_TOTAL_BYTES = SANDBOX_MAX_TOTAL_BYTES
 _SANDBOX_MAX_WIRE_BYTES = SANDBOX_MAX_WIRE_BYTES
-_SANDBOX_MAX_DATA_URI_HEADER = 256
 _SANDBOX_MAX_U64 = (1 << 64) - 1
 _ARMD_PACK_ID_RE = SANDBOX_PACK_ID_RE
 
@@ -2012,78 +2010,22 @@ def _validate_sandbox_dir(kind: str, root: Path) -> str:
     raise ValueError(f"Unsupported pack kind {kind!r}")
 
 
-def _decode_inline_file_bytes(
-    rel_path: str,
-    raw_value: Any,
-    remaining_bytes: int,
-    *,
-    max_total_bytes: int = _SANDBOX_MAX_TOTAL_BYTES,
-) -> bytes:
-    if isinstance(raw_value, (bytes, bytearray)):
-        if len(raw_value) > remaining_bytes:
-            raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
-        return bytes(raw_value)
-    if not isinstance(raw_value, str):
-        raise ToolFail("INVALID_ARGUMENT", f"files[{rel_path!r}] must be a string")
-    max_b64_compact = ((remaining_bytes + 2) // 3) * 4 if remaining_bytes > 0 else 0
-    max_b64_raw = max_b64_compact + (remaining_bytes // 24) + 256
-    b64_offset: int | None = None
-    if raw_value.startswith("base64:"):
-        b64_offset = len("base64:")
-    elif raw_value.startswith("data:"):
-        marker_idx = raw_value.find(";base64,", 0, _SANDBOX_MAX_DATA_URI_HEADER + 8)
-        if marker_idx >= 0:
-            b64_offset = marker_idx + len(";base64,")
-        elif ";base64," in raw_value[:4096]:
-            raise ToolFail(
-                "INVALID_ARGUMENT",
-                f"files[{rel_path!r}] data URI header exceeds {_SANDBOX_MAX_DATA_URI_HEADER} chars",
-            )
-    if b64_offset is None:
-        if len(raw_value) > remaining_bytes:
-            raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
-        if raw_value.isascii():
-            return raw_value.encode("ascii")
-        buf = bytearray()
-        chunk_chars = 65536
-        for start in range(0, len(raw_value), chunk_chars):
-            encoded_chunk = raw_value[start : start + chunk_chars].encode("utf-8")
-            if len(buf) + len(encoded_chunk) > remaining_bytes:
-                raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
-            buf.extend(encoded_chunk)
-        return bytes(buf)
-
-    if len(raw_value) - b64_offset > max_b64_raw:
-        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
-    compact = raw_value[b64_offset:].strip()
-    if len(compact) > max_b64_compact:
-        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
-    try:
-        decoded_bytes = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise ToolFail("INVALID_ARGUMENT", f"files[{rel_path!r}] has invalid base64 payload: {exc}") from None
-    if len(decoded_bytes) > remaining_bytes:
-        raise ToolFail("INVALID_ARGUMENT", f"inline pack exceeds {max_total_bytes} byte limit")
-    return decoded_bytes
-
-
 def _decode_inline_pack_files(
     files: dict[str, Any],
     *,
     max_total_bytes: int = _SANDBOX_MAX_TOTAL_BYTES,
 ) -> dict[str, bytes]:
-    if not isinstance(files, dict) or not (1 <= len(files) <= _SANDBOX_MAX_FILES):
-        raise ToolFail("INVALID_ARGUMENT", f"files must be a non-empty map with at most {_SANDBOX_MAX_FILES} entries")
-    remaining = max_total_bytes
-    decoded: dict[str, bytes] = {}
-    for rel_raw, raw_val in files.items():
-        rel = _validate_rel_path(rel_raw)
-        if rel in decoded:
-            raise ToolFail("INVALID_ARGUMENT", f"duplicate file path {rel!r}")
-        raw_bytes = _decode_inline_file_bytes(rel, raw_val, remaining, max_total_bytes=max_total_bytes)
-        remaining -= len(raw_bytes)
-        decoded[rel] = raw_bytes
-    return decoded
+    try:
+        return decode_inline_pack_files(
+            files,
+            max_total_bytes=max_total_bytes,
+            max_files=_SANDBOX_MAX_FILES,
+            field_name="files",
+            size_label="inline pack",
+            non_str_msg="files[{rel!r}] must be a string",
+        )
+    except ValueError as exc:
+        raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
 
 
 def _validate_and_encode_pack(
@@ -2120,15 +2062,15 @@ def _validate_and_encode_pack(
         ) as exc:
             raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
         outer_pack_id = pack_id
-        wire_files: dict[str, dict[str, str]] = {
-            rel_path: {"encoding": "base64", "data": base64.b64encode(content_bytes).decode("ascii")}
-            for rel_path, content_bytes in sorted(normalized_files.items())
-        }
-        wire_payload: dict[str, Any] = {"files": wire_files}
-        if outer_pack_id:
-            wire_payload["id"] = outer_pack_id
-        if len(json.dumps(wire_payload).encode("utf-8")) > _SANDBOX_MAX_WIRE_BYTES:
-            raise ToolFail("INVALID_ARGUMENT", f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit")
+        try:
+            wire_files = encode_sandbox_wire_files(
+                normalized_files,
+                pack_id=outer_pack_id,
+                max_wire_bytes=_SANDBOX_MAX_WIRE_BYTES,
+                size_msg=f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit",
+            )
+        except ValueError as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
         return wire_files, outer_pack_id
 
     manifest_name = "policy.json"
@@ -2162,17 +2104,14 @@ def _validate_and_encode_pack(
                 f"pack_id {pack_id!r} conflicts with {manifest_name} id {manifest_id!r}",
             )
         outer_pack_id = pack_id
-    else:
+    elif not manifest_id:
         raw_name = meta.get("name")
-        if manifest_id:
-            pass
-        elif isinstance(raw_name, str) and _ARMD_PACK_ID_RE.fullmatch(raw_name):
-            outer_pack_id = raw_name
-        else:
+        if not isinstance(raw_name, str) or not _ARMD_PACK_ID_RE.fullmatch(raw_name):
             raise ToolFail(
                 "INVALID_ARGUMENT",
                 f"invalid policy pack id {raw_name!r}; expected {_ARMD_PACK_ID_RE.pattern}",
             )
+        outer_pack_id = raw_name
 
     model_key = meta.get("model_file", "model.onnx")
     if not isinstance(model_key, str):
@@ -2239,15 +2178,15 @@ def _validate_and_encode_pack(
         ) as exc:
             raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
 
-    wire_files: dict[str, dict[str, str]] = {
-        rel_path: {"encoding": "base64", "data": base64.b64encode(content_bytes).decode("ascii")}
-        for rel_path, content_bytes in sorted(decoded.items())
-    }
-    wire_payload: dict[str, Any] = {"files": wire_files}
-    if outer_pack_id:
-        wire_payload["id"] = outer_pack_id
-    if len(json.dumps(wire_payload).encode("utf-8")) > _SANDBOX_MAX_WIRE_BYTES:
-        raise ToolFail("INVALID_ARGUMENT", f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit")
+    try:
+        wire_files = encode_sandbox_wire_files(
+            decoded,
+            pack_id=outer_pack_id,
+            max_wire_bytes=_SANDBOX_MAX_WIRE_BYTES,
+            size_msg=f"serialized pack exceeds {_SANDBOX_MAX_WIRE_BYTES} byte limit",
+        )
+    except ValueError as exc:
+        raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
     return wire_files, outer_pack_id
 
 

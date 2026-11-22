@@ -62,6 +62,31 @@ def _normalize_host(host: str) -> str:
         return h
 
 
+def _format_host_for_url(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _extract_host_port(raw_authority_url: str) -> tuple[str, str, int | None] | None:
+    """Validate URL-split authority (no userinfo, path, query, fragment, trailing colon, or invalid port)."""
+    try:
+        u = urllib.parse.urlsplit(raw_authority_url)
+        port = u.port
+    except ValueError:
+        return None
+    if not u.netloc or u.netloc.endswith(":") or "@" in u.netloc or "," in u.netloc:
+        return None
+    if u.username is not None or u.password is not None:
+        return None
+    if u.path != "" or u.query != "" or u.fragment != "" or not u.hostname:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host = _normalize_host(u.hostname)
+    if not host or any(c in host for c in (",", "\\")):
+        return None
+    return (u.scheme.lower(), host, port)
+
+
 def parse_origin(raw: str) -> tuple[str, str, int] | None:
     """Parse an Origin header into ``(scheme, normalized_host, effective_port)``.
 
@@ -71,35 +96,15 @@ def parse_origin(raw: str) -> tuple[str, str, int] | None:
     if not raw:
         return None
     s = raw.strip()
-    if not s or s.lower() == "null":
+    if not s or s.lower() == "null" or any(ch.isspace() for ch in s) or "?" in s or "#" in s:
         return None
-    if any(ch.isspace() for ch in s) or "?" in s or "#" in s:
+    parsed = _extract_host_port(s)
+    if parsed is None:
         return None
-    try:
-        u = urllib.parse.urlsplit(s)
-        port = u.port
-    except ValueError:
-        return None
-
-    scheme = u.scheme.lower()
+    scheme, host, port = parsed
     if scheme not in ("http", "https"):
         return None
-    if not u.netloc or u.netloc.endswith(":"):
-        return None
-    if "@" in u.netloc or u.username is not None or u.password is not None:
-        return None
-    if u.path != "" or u.query != "" or u.fragment != "":
-        return None
-    if not u.hostname or "," in u.netloc:
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-
-    host = _normalize_host(u.hostname)
-    if not host or any(c in host for c in (",", "\\")):
-        return None
-    effective_port = port if port is not None else _default_port(scheme)
-    return (scheme, host, effective_port)
+    return (scheme, host, port if port is not None else _default_port(scheme))
 
 
 def _parse_host_header(raw: str) -> tuple[str, int | None] | None:
@@ -107,22 +112,10 @@ def _parse_host_header(raw: str) -> tuple[str, int | None] | None:
     s = raw.strip()
     if not s or any(ch.isspace() for ch in s) or any(c in s for c in ("?", "#", "/", "@", ",")):
         return None
-    if s.endswith(":"):
+    parsed = _extract_host_port(f"//{s}")
+    if parsed is None:
         return None
-    try:
-        u = urllib.parse.urlsplit(f"//{s}")
-        port = u.port
-    except ValueError:
-        return None
-    if not u.hostname or u.path != "" or u.query != "" or u.fragment != "":
-        return None
-    if u.username is not None or u.password is not None:
-        return None
-    if port is not None and not (1 <= port <= 65535):
-        return None
-    host = _normalize_host(u.hostname)
-    if not host or "\\" in host:
-        return None
+    _, host, port = parsed
     return (host, port)
 
 
@@ -231,20 +224,18 @@ class PlaygroundProxyServer:
     @property
     def url(self) -> str:
         """Local plaintext listener URL."""
-        host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
-        return f"http://{host_fmt}:{self.port}"
+        return f"http://{_format_host_for_url(self.host)}:{self.port}"
 
     @property
     def public_url(self) -> str:
         """Public URL advertised to clients (uses public_origin when configured)."""
         if self._public_origin_tuple is not None:
             pub_scheme, pub_host, pub_port = self._public_origin_tuple
-            host_fmt = f"[{pub_host}]" if ":" in pub_host and not pub_host.startswith("[") else pub_host
+            host_fmt = _format_host_for_url(pub_host)
             if pub_port == _default_port(pub_scheme):
                 return f"{pub_scheme}://{host_fmt}"
             return f"{pub_scheme}://{host_fmt}:{pub_port}"
-        host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
-        return f"{self._scheme}://{host_fmt}:{self.port}"
+        return f"{self._scheme}://{_format_host_for_url(self.host)}:{self.port}"
 
     def _is_host_allowed_for_listener(self, req_host: str) -> bool:
         if self._configured_host in ("0.0.0.0", "::", ""):
@@ -432,27 +423,12 @@ class PlaygroundProxyServer:
                     return
 
             if is_ws:
-                await self._proxy_websocket(
-                    reader,
-                    writer,
-                    line,
-                    header_list,
-                    headers=headers,
-                    duplicate_headers=duplicate_headers,
-                )
+                await self._proxy_websocket(reader, writer, line, header_list)
                 return
 
             # 2. HTTP API proxy check (/api/v1/*)
             if pathname.startswith("/api/v1/"):
-                await self._proxy_http(
-                    reader,
-                    writer,
-                    line,
-                    method,
-                    headers,
-                    header_list,
-                    duplicate_headers=duplicate_headers,
-                )
+                await self._proxy_http(reader, writer, line, headers, header_list)
                 return
 
             # 3. Static asset serving
@@ -468,14 +444,7 @@ class PlaygroundProxyServer:
         writer: asyncio.StreamWriter,
         initial_line: bytes,
         header_list: list[tuple[str, str]],
-        headers: dict[str, str] | None = None,
-        duplicate_headers: set[str] | None = None,
     ) -> None:
-        if headers is not None and not self.is_origin_valid(headers, duplicate_headers=duplicate_headers):
-            _send_forbidden_origin(writer)
-            writer.close()
-            return
-
         try:
             u_reader, u_writer = await asyncio.open_connection(self._u_host, self._u_port)
         except Exception as exc:
@@ -519,16 +488,9 @@ class PlaygroundProxyServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         initial_line: bytes,
-        method: str,
         headers: dict[str, str],
         header_list: list[tuple[str, str]],
-        duplicate_headers: set[str] | None = None,
     ) -> None:
-        if method not in ("GET", "HEAD") and not self.is_origin_valid(headers, duplicate_headers=duplicate_headers):
-            _send_forbidden_origin(writer)
-            writer.close()
-            return
-
         # Read body if present
         cl_str = headers.get("content-length")
         content_length = int(cl_str) if cl_str and cl_str.isascii() and cl_str.isdigit() else 0

@@ -235,103 +235,97 @@ def validate_vision_spec(vision_spec: Any, *, state_dim: int | None = None) -> d
             )
         return copy.deepcopy(vision_spec)
 
-    if source == VIDEO_EMBEDDING_SOURCE or layout == EMBEDDING_V1_LAYOUT:
-        if source != VIDEO_EMBEDDING_SOURCE:
-            raise ValueError(
-                f"vision.source must be {VIDEO_EMBEDDING_SOURCE!r} when layout is {EMBEDDING_V1_LAYOUT!r}, "
-                f"got {source!r}"
-            )
-        if layout != EMBEDDING_V1_LAYOUT:
-            raise ValueError(
-                f"vision.layout must be {EMBEDDING_V1_LAYOUT!r} when source is {VIDEO_EMBEDDING_SOURCE!r}, "
-                f"got {layout!r}"
-            )
-
-        embedding_dim = _require_pos_int(vision_spec.get("embedding_dim"), "vision.embedding_dim")
-        history_len = _require_pos_int(vision_spec.get("history_len"), "vision.history_len")
-        max_staleness_ms = _require_bounded_ms(
-            vision_spec.get("max_staleness_ms"), "vision.max_staleness_ms", int(MAX_EMBEDDING_STALENESS_MS)
-        )
-        max_window_span_ms = _require_bounded_ms(
-            vision_spec.get("max_window_span_ms"), "vision.max_window_span_ms", int(MAX_EMBEDDING_WINDOW_SPAN_MS)
-        )
-        if history_len > 1 and max_window_span_ms < max_staleness_ms:
-            raise ValueError(
-                f"vision.max_window_span_ms ({max_window_span_ms}) must be >= "
-                f"vision.max_staleness_ms ({max_staleness_ms}) when history_len > 1"
-            )
-        fps_budget_ms: int | None = None
-        if "fps_staleness_budget_ms" in vision_spec and vision_spec["fps_staleness_budget_ms"] is not None:
-            fps_budget_ms = _require_pos_int(vision_spec["fps_staleness_budget_ms"], "vision.fps_staleness_budget_ms")
-
-        encoder_sha = _require_sha256_hex(
-            vision_spec.get("encoder_artifact_sha256"), "vision.encoder_artifact_sha256"
-        )
-        preprocess_sha = _require_sha256_hex(
-            vision_spec.get("preprocess_config_sha256"), "vision.preprocess_config_sha256"
+    if source != VIDEO_EMBEDDING_SOURCE and layout != EMBEDDING_V1_LAYOUT:
+        raise ValueError(
+            f"Unsupported vision specification (source={source!r}, layout={layout!r}); "
+            f"expected layout={TOP1_BOX_NORM_V1_LAYOUT!r} or "
+            f"(source={VIDEO_EMBEDDING_SOURCE!r}, layout={EMBEDDING_V1_LAYOUT!r})"
         )
 
-        if state_dim is not None:
-            total_width = int(state_dim) + embedding_dim * history_len
-            if total_width > MAX_POLICY_INPUT_DIM:
-                raise ValueError(
-                    f"Policy input width budget exceeded: state_dim ({state_dim}) + "
-                    f"embedding_dim ({embedding_dim}) * history_len ({history_len}) = {total_width} "
-                    f"> {MAX_POLICY_INPUT_DIM}"
-                )
+    if source != VIDEO_EMBEDDING_SOURCE:
+        raise ValueError(
+            f"vision.source must be {VIDEO_EMBEDDING_SOURCE!r} when layout is {EMBEDDING_V1_LAYOUT!r}, "
+            f"got {source!r}"
+        )
+    if layout != EMBEDDING_V1_LAYOUT:
+        raise ValueError(
+            f"vision.layout must be {EMBEDDING_V1_LAYOUT!r} when source is {VIDEO_EMBEDDING_SOURCE!r}, "
+            f"got {layout!r}"
+        )
 
-        normalized: dict[str, Any] = copy.deepcopy(vision_spec)
-        normalized["source"] = VIDEO_EMBEDDING_SOURCE
-        normalized["layout"] = EMBEDDING_V1_LAYOUT
-        normalized["embedding_dim"] = embedding_dim
-        normalized["history_len"] = history_len
-        normalized["max_staleness_ms"] = max_staleness_ms
-        normalized["max_window_span_ms"] = max_window_span_ms
-        if fps_budget_ms is not None:
-            normalized["fps_staleness_budget_ms"] = fps_budget_ms
-        normalized["encoder_artifact_sha256"] = encoder_sha
-        normalized["preprocess_config_sha256"] = preprocess_sha
-
-        if "embedding_norm" in vision_spec and vision_spec["embedding_norm"] is not None:
-            emb_norm = vision_spec["embedding_norm"]
-            if not isinstance(emb_norm, dict):
-                raise ValueError(f"vision.embedding_norm must be a dictionary, got {type(emb_norm).__name__}")
-            mean = emb_norm.get("mean")
-            std = emb_norm.get("std")
-            if mean is None or std is None:
-                raise ValueError("vision.embedding_norm must provide both 'mean' and 'std'")
-            if not isinstance(mean, (list, tuple, np.ndarray)) or not isinstance(std, (list, tuple, np.ndarray)):
-                raise ValueError("vision.embedding_norm mean and std must be sequences")
-            arr_mean = np.asarray(mean, dtype=np.float32).reshape(-1)
-            arr_std = np.asarray(std, dtype=np.float32).reshape(-1)
-            if arr_mean.shape[0] != embedding_dim:
-                raise ValueError(
-                    f"vision.embedding_norm mean length ({arr_mean.shape[0]}) does not match "
-                    f"embedding_dim ({embedding_dim})"
-                )
-            if arr_std.shape[0] != embedding_dim:
-                raise ValueError(
-                    f"vision.embedding_norm std length ({arr_std.shape[0]}) does not match "
-                    f"embedding_dim ({embedding_dim})"
-                )
-            if not np.all(np.isfinite(arr_mean)):
-                raise ValueError("All vision.embedding_norm mean values must be finite")
-            if not np.all(np.isfinite(arr_std)):
-                raise ValueError("All vision.embedding_norm std values must be finite")
-            if np.any(arr_std <= 0.0):
-                raise ValueError("All vision.embedding_norm std values must be strictly positive (> 0)")
-            normalized["embedding_norm"] = {
-                "mean": [float(v) for v in arr_mean.tolist()],
-                "std": [float(v) for v in arr_std.tolist()],
-            }
-
-        return normalized
-
-    raise ValueError(
-        f"Unsupported vision specification (source={source!r}, layout={layout!r}); "
-        f"expected layout={TOP1_BOX_NORM_V1_LAYOUT!r} or "
-        f"(source={VIDEO_EMBEDDING_SOURCE!r}, layout={EMBEDDING_V1_LAYOUT!r})"
+    embedding_dim = _require_pos_int(vision_spec.get("embedding_dim"), "vision.embedding_dim")
+    history_len = _require_pos_int(vision_spec.get("history_len"), "vision.history_len")
+    max_staleness_ms = _require_bounded_ms(
+        vision_spec.get("max_staleness_ms"), "vision.max_staleness_ms", int(MAX_EMBEDDING_STALENESS_MS)
     )
+    max_window_span_ms = _require_bounded_ms(
+        vision_spec.get("max_window_span_ms"), "vision.max_window_span_ms", int(MAX_EMBEDDING_WINDOW_SPAN_MS)
+    )
+    if history_len > 1 and max_window_span_ms < max_staleness_ms:
+        raise ValueError(
+            f"vision.max_window_span_ms ({max_window_span_ms}) must be >= "
+            f"vision.max_staleness_ms ({max_staleness_ms}) when history_len > 1"
+        )
+    fps_budget_ms: int | None = None
+    if vision_spec.get("fps_staleness_budget_ms") is not None:
+        fps_budget_ms = _require_pos_int(vision_spec["fps_staleness_budget_ms"], "vision.fps_staleness_budget_ms")
+
+    encoder_sha = _require_sha256_hex(
+        vision_spec.get("encoder_artifact_sha256"), "vision.encoder_artifact_sha256"
+    )
+    preprocess_sha = _require_sha256_hex(
+        vision_spec.get("preprocess_config_sha256"), "vision.preprocess_config_sha256"
+    )
+
+    if state_dim is not None:
+        total_width = int(state_dim) + embedding_dim * history_len
+        if total_width > MAX_POLICY_INPUT_DIM:
+            raise ValueError(
+                f"Policy input width budget exceeded: state_dim ({state_dim}) + "
+                f"embedding_dim ({embedding_dim}) * history_len ({history_len}) = {total_width} "
+                f"> {MAX_POLICY_INPUT_DIM}"
+            )
+
+    normalized: dict[str, Any] = copy.deepcopy(vision_spec)
+    normalized["source"] = VIDEO_EMBEDDING_SOURCE
+    normalized["layout"] = EMBEDDING_V1_LAYOUT
+    normalized["embedding_dim"] = embedding_dim
+    normalized["history_len"] = history_len
+    normalized["max_staleness_ms"] = max_staleness_ms
+    normalized["max_window_span_ms"] = max_window_span_ms
+    if fps_budget_ms is not None:
+        normalized["fps_staleness_budget_ms"] = fps_budget_ms
+    normalized["encoder_artifact_sha256"] = encoder_sha
+    normalized["preprocess_config_sha256"] = preprocess_sha
+
+    if vision_spec.get("embedding_norm") is not None:
+        emb_norm = vision_spec["embedding_norm"]
+        if not isinstance(emb_norm, dict):
+            raise ValueError(f"vision.embedding_norm must be a dictionary, got {type(emb_norm).__name__}")
+        mean = emb_norm.get("mean")
+        std = emb_norm.get("std")
+        if mean is None or std is None:
+            raise ValueError("vision.embedding_norm must provide both 'mean' and 'std'")
+        if not isinstance(mean, (list, tuple, np.ndarray)) or not isinstance(std, (list, tuple, np.ndarray)):
+            raise ValueError("vision.embedding_norm mean and std must be sequences")
+        arr_mean = np.asarray(mean, dtype=np.float32).reshape(-1)
+        arr_std = np.asarray(std, dtype=np.float32).reshape(-1)
+        for name, arr in (("mean", arr_mean), ("std", arr_std)):
+            if arr.shape[0] != embedding_dim:
+                raise ValueError(
+                    f"vision.embedding_norm {name} length ({arr.shape[0]}) does not match "
+                    f"embedding_dim ({embedding_dim})"
+                )
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"All vision.embedding_norm {name} values must be finite")
+        if np.any(arr_std <= 0.0):
+            raise ValueError("All vision.embedding_norm std values must be strictly positive (> 0)")
+        normalized["embedding_norm"] = {
+            "mean": [float(v) for v in arr_mean.tolist()],
+            "std": [float(v) for v in arr_std.tolist()],
+        }
+
+    return normalized
 
 
 @dataclass

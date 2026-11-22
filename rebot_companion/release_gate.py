@@ -676,47 +676,32 @@ def record_video_embedding_digests(
         return gate_or_dict
 
     assert manifest.vision is not None
-    enc_sha = _require_sha256_hex(
-        manifest.vision.get("encoder_artifact_sha256"), "manifest.vision.encoder_artifact_sha256"
-    )
-    prep_sha = _require_sha256_hex(
-        manifest.vision.get("preprocess_config_sha256"), "manifest.vision.preprocess_config_sha256"
-    )
+    expected_digests = {
+        "encoder_artifact_sha256": _require_sha256_hex(
+            manifest.vision.get("encoder_artifact_sha256"), "manifest.vision.encoder_artifact_sha256"
+        ),
+        "preprocess_config_sha256": _require_sha256_hex(
+            manifest.vision.get("preprocess_config_sha256"), "manifest.vision.preprocess_config_sha256"
+        ),
+    }
 
     if isinstance(gate_or_dict, ReleaseGate):
-        if gate_or_dict.encoder_artifact_sha256 is not None and gate_or_dict.encoder_artifact_sha256 != enc_sha:
-            raise ReleaseGateError(
-                f"ReleaseGate encoder_artifact_sha256 ({gate_or_dict.encoder_artifact_sha256}) "
-                f"conflicts with manifest ({enc_sha})"
-            )
-        if gate_or_dict.preprocess_config_sha256 is not None and gate_or_dict.preprocess_config_sha256 != prep_sha:
-            raise ReleaseGateError(
-                f"ReleaseGate preprocess_config_sha256 ({gate_or_dict.preprocess_config_sha256}) "
-                f"conflicts with manifest ({prep_sha})"
-            )
-        d = gate_or_dict.to_dict()
-        d["encoder_artifact_sha256"] = enc_sha
-        d["preprocess_config_sha256"] = prep_sha
-        return ReleaseGate.from_dict(d, source_path=gate_or_dict.source_path)
-
-    if not isinstance(gate_or_dict, dict):
+        out = gate_or_dict.to_dict()
+        source_path = gate_or_dict.source_path
+    elif isinstance(gate_or_dict, dict):
+        out = dict(gate_or_dict)
+        source_path = None
+    else:
         raise ReleaseGateError(f"Expected ReleaseGate or dict, got {type(gate_or_dict).__name__}")
-    out = dict(gate_or_dict)
-    if out.get("encoder_artifact_sha256") is not None:
-        cur_enc = _require_sha256_hex(out["encoder_artifact_sha256"], "encoder_artifact_sha256")
-        if cur_enc != enc_sha:
-            raise ReleaseGateError(
-                f"ReleaseGate encoder_artifact_sha256 ({cur_enc}) conflicts with manifest ({enc_sha})"
-            )
-    if out.get("preprocess_config_sha256") is not None:
-        cur_prep = _require_sha256_hex(out["preprocess_config_sha256"], "preprocess_config_sha256")
-        if cur_prep != prep_sha:
-            raise ReleaseGateError(
-                f"ReleaseGate preprocess_config_sha256 ({cur_prep}) conflicts with manifest ({prep_sha})"
-            )
-    out["encoder_artifact_sha256"] = enc_sha
-    out["preprocess_config_sha256"] = prep_sha
-    return out
+
+    for field_name, manifest_sha in expected_digests.items():
+        if out.get(field_name) is not None:
+            cur_sha = _require_sha256_hex(out[field_name], field_name)
+            if cur_sha != manifest_sha:
+                raise ReleaseGateError(f"ReleaseGate {field_name} ({cur_sha}) conflicts with manifest ({manifest_sha})")
+        out[field_name] = manifest_sha
+
+    return ReleaseGate.from_dict(out, source_path=source_path) if isinstance(gate_or_dict, ReleaseGate) else out
 
 
 def verify_release_gate(
@@ -788,27 +773,20 @@ def verify_release_gate(
 
     if is_video_emb:
         assert resolved_manifest.vision is not None
-        expected_enc = _require_sha256_hex(
-            resolved_manifest.vision.get("encoder_artifact_sha256"), "manifest.vision.encoder_artifact_sha256"
-        )
-        expected_prep = _require_sha256_hex(
-            resolved_manifest.vision.get("preprocess_config_sha256"), "manifest.vision.preprocess_config_sha256"
-        )
         if validated.encoder_artifact_sha256 is None or validated.preprocess_config_sha256 is None:
             raise ReleaseGateError(
                 "Release gate for video_embedding policy must record encoder_artifact_sha256 "
                 "and preprocess_config_sha256"
             )
-        if validated.encoder_artifact_sha256 != expected_enc:
-            raise ReleaseGateError(
-                f"Release gate encoder_artifact_sha256 ({validated.encoder_artifact_sha256}) "
-                f"does not match manifest ({expected_enc})"
+        for field_name in ("encoder_artifact_sha256", "preprocess_config_sha256"):
+            expected_sha = _require_sha256_hex(
+                resolved_manifest.vision.get(field_name), f"manifest.vision.{field_name}"
             )
-        if validated.preprocess_config_sha256 != expected_prep:
-            raise ReleaseGateError(
-                f"Release gate preprocess_config_sha256 ({validated.preprocess_config_sha256}) "
-                f"does not match manifest ({expected_prep})"
-            )
+            actual_field = getattr(validated, field_name)
+            if actual_field != expected_sha:
+                raise ReleaseGateError(
+                    f"Release gate {field_name} ({actual_field}) does not match manifest ({expected_sha})"
+                )
     elif validated.encoder_artifact_sha256 is not None or validated.preprocess_config_sha256 is not None:
         raise ReleaseGateError(
             "Non-video_embedding policy cannot bind encoder_artifact_sha256 / preprocess_config_sha256"

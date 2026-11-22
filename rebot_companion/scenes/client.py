@@ -216,6 +216,68 @@ def _collect_pack_files(pack_dir: str | Path) -> dict[str, str]:
     return out
 
 
+def _parse_finite_floats(tokens: list[str]) -> list[float] | None:
+    try:
+        vals = [float(t) for t in tokens]
+    except ValueError:
+        return None
+    return vals if all(math.isfinite(v) for v in vals) else None
+
+
+def _validate_ascii_stl(rel_path: str, data: bytes) -> int:
+    """Validate an ASCII STL payload; return vertex count."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{rel_path}: invalid or truncated ASCII STL") from exc
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not (lines and lines[0].lower().startswith("solid") and lines[-1].lower().startswith("endsolid")):
+        raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+
+    # Strict state machine:
+    # 0=OUTSIDE_FACET, 1=EXPECT_OUTER_LOOP, 2=EXPECT_VERTEX_OR_ENDLOOP, 3=EXPECT_ENDFACET
+    state = 0
+    facets = 0
+    loop_vertices = 0
+    total_vertices = 0
+    for ln in lines[1:-1]:
+        parts = ln.split()
+        cmd = parts[0].lower()
+        if state == 0:
+            if (
+                cmd != "facet"
+                or len(parts) != 5
+                or parts[1].lower() != "normal"
+                or _parse_finite_floats(parts[2:]) is None
+            ):
+                raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+            state = 1
+        elif state == 1:
+            if len(parts) != 2 or cmd != "outer" or parts[1].lower() != "loop":
+                raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+            state = 2
+            loop_vertices = 0
+        elif state == 2:
+            if loop_vertices < 3:
+                if cmd != "vertex" or len(parts) != 4 or _parse_finite_floats(parts[1:]) is None:
+                    raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+                loop_vertices += 1
+                total_vertices += 1
+            elif len(parts) == 1 and cmd == "endloop":
+                state = 3
+            else:
+                raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+        elif state == 3:
+            if len(parts) != 1 or cmd != "endfacet":
+                raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+            facets += 1
+            state = 0
+
+    if state != 0 or facets < 1:
+        raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+    return total_vertices
+
+
 def validate_stl_bytes(rel_path: str, data: bytes) -> int:
     """Validate binary or ASCII STL mesh payload; return total vertex count (3 * triangles)."""
     if not data:
@@ -232,75 +294,7 @@ def validate_stl_bytes(rel_path: str, data: bytes) -> int:
             return 3 * tri_count
 
     if data.lstrip().startswith(b"solid") and b"\x00" not in data:
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = ""
-        if text:
-            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-            if lines and lines[0].lower().startswith("solid") and lines[-1].lower().startswith("endsolid"):
-                # Strict state machine:
-                # 0=OUTSIDE_FACET, 1=EXPECT_OUTER_LOOP, 2=EXPECT_VERTEX_OR_ENDLOOP, 3=EXPECT_ENDFACET
-                state = 0
-                facets = 0
-                loop_vertices = 0
-                total_vertices = 0
-                valid_ascii = True
-                for ln in lines[1:-1]:
-                    parts = ln.split()
-                    cmd = parts[0].lower()
-                    if state == 0:
-                        if cmd == "facet" and len(parts) == 5 and parts[1].lower() == "normal":
-                            try:
-                                normal = [float(parts[2]), float(parts[3]), float(parts[4])]
-                            except ValueError:
-                                valid_ascii = False
-                                break
-                            if not all(math.isfinite(v) for v in normal):
-                                valid_ascii = False
-                                break
-                            state = 1
-                        else:
-                            valid_ascii = False
-                            break
-                    elif state == 1:
-                        if len(parts) == 2 and cmd == "outer" and parts[1].lower() == "loop":
-                            state = 2
-                            loop_vertices = 0
-                        else:
-                            valid_ascii = False
-                            break
-                    elif state == 2:
-                        if loop_vertices < 3:
-                            if cmd == "vertex" and len(parts) == 4:
-                                try:
-                                    coords = [float(parts[1]), float(parts[2]), float(parts[3])]
-                                except ValueError:
-                                    valid_ascii = False
-                                    break
-                                if not all(math.isfinite(v) for v in coords):
-                                    valid_ascii = False
-                                    break
-                                loop_vertices += 1
-                                total_vertices += 1
-                            else:
-                                valid_ascii = False
-                                break
-                        elif len(parts) == 1 and cmd == "endloop":
-                            state = 3
-                        else:
-                            valid_ascii = False
-                            break
-                    elif state == 3:
-                        if len(parts) == 1 and cmd == "endfacet":
-                            facets += 1
-                            state = 0
-                        else:
-                            valid_ascii = False
-                            break
-                if valid_ascii and state == 0 and facets >= 1:
-                    return total_vertices
-            raise ValueError(f"{rel_path}: invalid or truncated ASCII STL")
+        return _validate_ascii_stl(rel_path, data)
 
     if len(data) >= 84:
         tri_count = struct.unpack_from("<I", data, 80)[0]
@@ -336,9 +330,12 @@ def validate_obj_bytes(rel_path: str, data: bytes) -> int:
     if acc:
         logical_lines.append(acc.strip())
 
-    v_count = 0
-    vt_count = 0
-    vn_count = 0
+    counts = {"v": 0, "vt": 0, "vn": 0}
+    vec_specs = {
+        "v": (4, "vertex", "vertex coordinate"),
+        "vt": (2, "texcoord", "texcoord"),
+        "vn": (4, "normal", "normal"),
+    }
     faces: list[list[str]] = []
 
     for ln in logical_lines:
@@ -349,40 +346,23 @@ def validate_obj_bytes(rel_path: str, data: bytes) -> int:
             continue
         parts = code.split()
         kw = parts[0]
-        if kw == "v":
-            if len(parts) < 4:
-                raise ValueError(f"{rel_path}: malformed OBJ vertex line {ln!r}")
+        if kw in vec_specs:
+            min_parts, line_label, coord_label = vec_specs[kw]
+            if len(parts) < min_parts:
+                raise ValueError(f"{rel_path}: malformed OBJ {line_label} line {ln!r}")
             try:
                 coords = [float(x) for x in parts[1:]]
             except ValueError as exc:
-                raise ValueError(f"{rel_path}: invalid OBJ vertex coordinate: {exc}") from exc
+                raise ValueError(f"{rel_path}: invalid OBJ {coord_label}: {exc}") from exc
             if not all(math.isfinite(c) for c in coords):
-                raise ValueError(f"{rel_path}: non-finite OBJ vertex coordinate")
-            v_count += 1
-        elif kw == "vt":
-            if len(parts) < 2:
-                raise ValueError(f"{rel_path}: malformed OBJ texcoord line {ln!r}")
-            try:
-                coords = [float(x) for x in parts[1:]]
-            except ValueError as exc:
-                raise ValueError(f"{rel_path}: invalid OBJ texcoord: {exc}") from exc
-            if not all(math.isfinite(c) for c in coords):
-                raise ValueError(f"{rel_path}: non-finite OBJ texcoord")
-            vt_count += 1
-        elif kw == "vn":
-            if len(parts) < 4:
-                raise ValueError(f"{rel_path}: malformed OBJ normal line {ln!r}")
-            try:
-                coords = [float(x) for x in parts[1:]]
-            except ValueError as exc:
-                raise ValueError(f"{rel_path}: invalid OBJ normal: {exc}") from exc
-            if not all(math.isfinite(c) for c in coords):
-                raise ValueError(f"{rel_path}: non-finite OBJ normal")
-            vn_count += 1
+                raise ValueError(f"{rel_path}: non-finite OBJ {coord_label}")
+            counts[kw] += 1
         elif kw == "f":
             if len(parts) < 4:
                 raise ValueError(f"{rel_path}: OBJ face must have at least 3 vertices")
             faces.append(parts[1:])
+
+    v_count, vt_count, vn_count = counts["v"], counts["vt"], counts["vn"]
 
     if v_count == 0:
         raise ValueError(f"{rel_path}: OBJ file contains no vertices")
@@ -411,19 +391,28 @@ def validate_obj_bytes(rel_path: str, data: bytes) -> int:
     return v_count
 
 
-def _decode_inline_pack_files_for_client(inline_files: dict[str, Any]) -> dict[str, bytes]:
-    """Decode client inline_files mapping (str/bytes/base64:) into bounded raw bytes."""
-    if not isinstance(inline_files, dict) or not (1 <= len(inline_files) <= SANDBOX_MAX_FILES):
-        raise ValueError(f"inline_files must be a non-empty map with at most {SANDBOX_MAX_FILES} entries")
-    remaining = SCENE_TOOL_MAX_TOTAL_BYTES
+def decode_inline_pack_files(
+    inline_files: dict[str, Any],
+    *,
+    max_total_bytes: int = SCENE_TOOL_MAX_TOTAL_BYTES,
+    max_files: int = SANDBOX_MAX_FILES,
+    field_name: str = "inline_files",
+    size_label: str = "pack",
+    non_str_msg: str | None = None,
+) -> dict[str, bytes]:
+    """Decode inline file mapping (str/bytes/base64:/data: URI) into bounded raw bytes."""
+    if not isinstance(inline_files, dict) or not (1 <= len(inline_files) <= max_files):
+        raise ValueError(f"{field_name} must be a non-empty map with at most {max_files} entries")
+    remaining = max_total_bytes
     decoded: dict[str, bytes] = {}
+    size_err = f"{size_label} exceeds {max_total_bytes} byte limit"
     for rel_raw, raw_val in inline_files.items():
         rel = validate_sandbox_rel_path(rel_raw)
         if rel in decoded:
             raise ValueError(f"duplicate file path {rel!r}")
         if isinstance(raw_val, (bytes, bytearray)):
             if len(raw_val) > remaining:
-                raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                raise ValueError(size_err)
             raw_bytes = bytes(raw_val)
         elif isinstance(raw_val, str):
             max_b64_compact = ((remaining + 2) // 3) * 4 if remaining > 0 else 0
@@ -437,39 +426,61 @@ def _decode_inline_pack_files_for_client(inline_files: dict[str, Any]) -> dict[s
                     b64_offset = marker_idx + len(";base64,")
                 elif ";base64," in raw_val[:4096]:
                     raise ValueError(
-                        f"inline_files[{rel!r}] data URI header exceeds {_SANDBOX_MAX_DATA_URI_HEADER} chars"
+                        f"{field_name}[{rel!r}] data URI header exceeds {_SANDBOX_MAX_DATA_URI_HEADER} chars"
                     )
             if b64_offset is not None:
                 if len(raw_val) - b64_offset > max_b64_raw:
-                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                    raise ValueError(size_err)
                 compact = raw_val[b64_offset:].strip()
                 if len(compact) > max_b64_compact:
-                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                    raise ValueError(size_err)
                 try:
                     raw_bytes = base64.b64decode(compact, validate=True)
                 except (binascii.Error, ValueError) as exc:
-                    raise ValueError(f"inline_files[{rel!r}] has invalid base64 payload: {exc}") from None
+                    raise ValueError(f"{field_name}[{rel!r}] has invalid base64 payload: {exc}") from None
                 if len(raw_bytes) > remaining:
-                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
+                    raise ValueError(size_err)
+            elif len(raw_val) > remaining:
+                raise ValueError(size_err)
+            elif raw_val.isascii():
+                raw_bytes = raw_val.encode("ascii")
             else:
-                if len(raw_val) > remaining:
-                    raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
-                if raw_val.isascii():
-                    raw_bytes = raw_val.encode("ascii")
-                else:
-                    buf = bytearray()
-                    chunk_chars = 65536
-                    for start in range(0, len(raw_val), chunk_chars):
-                        encoded_chunk = raw_val[start : start + chunk_chars].encode("utf-8")
-                        if len(buf) + len(encoded_chunk) > remaining:
-                            raise ValueError(f"pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte limit")
-                        buf.extend(encoded_chunk)
-                    raw_bytes = bytes(buf)
+                buf = bytearray()
+                chunk_chars = 65536
+                for start in range(0, len(raw_val), chunk_chars):
+                    encoded_chunk = raw_val[start : start + chunk_chars].encode("utf-8")
+                    if len(buf) + len(encoded_chunk) > remaining:
+                        raise ValueError(size_err)
+                    buf.extend(encoded_chunk)
+                raw_bytes = bytes(buf)
         else:
-            raise ValueError(f"inline_files[{rel!r}] must be str or bytes, got {type(raw_val).__name__}")
+            msg = non_str_msg.format(rel=rel, raw_val=raw_val) if non_str_msg else (
+                f"{field_name}[{rel!r}] must be str or bytes, got {type(raw_val).__name__}"
+            )
+            raise ValueError(msg)
         remaining -= len(raw_bytes)
         decoded[rel] = raw_bytes
     return decoded
+
+
+def encode_sandbox_wire_files(
+    files: dict[str, bytes],
+    *,
+    pack_id: str | None = None,
+    max_wire_bytes: int = SANDBOX_MAX_WIRE_BYTES,
+    size_msg: str | None = None,
+) -> dict[str, dict[str, str]]:
+    """Base64-encode normalized pack files and enforce the JSON wire size limit."""
+    wire_files: dict[str, dict[str, str]] = {
+        rel: {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
+        for rel, content in sorted(files.items())
+    }
+    wire_payload: dict[str, Any] = {"files": wire_files}
+    if pack_id:
+        wire_payload["id"] = pack_id
+    if len(json.dumps(wire_payload).encode("utf-8")) > max_wire_bytes:
+        raise ValueError(size_msg or f"Serialized pack exceeds {max_wire_bytes} byte limit")
+    return wire_files
 
 
 def _local_xml_tag(tag: str) -> str:
@@ -543,6 +554,113 @@ def _normalize_manifest_assets(manifest_name: str, meta: dict[str, Any]) -> dict
         else:
             raise ValueError(f"{manifest_name}: unsupported asset entry type {type(item).__name__}")
     return {**meta, "assets": staged_assets}
+
+
+_SIMPLE_XML_ASSET_TAGS: dict[str, tuple[str, str]] = {
+    "hfield": ("texture", "hfield"),
+    "skin": ("mesh", "skin"),
+    "model": ("asset", "model"),
+    "include": ("", "include"),
+}
+
+
+def _validate_inline_mesh_elem(rel: str, elem: ET.Element) -> int:
+    raw_verts = elem.attrib["vertex"].split()
+    if not raw_verts or len(raw_verts) % 3 != 0:
+        raise ValueError(f"{rel}: inline <mesh vertex> must contain 3*N coordinates")
+    try:
+        coords = [float(v) for v in raw_verts]
+    except ValueError as exc:
+        raise ValueError(f"{rel}: inline <mesh vertex> has non-numeric coordinate: {exc}") from exc
+    if not all(math.isfinite(c) for c in coords):
+        raise ValueError(f"{rel}: inline <mesh vertex> contains non-finite coordinate")
+    inline_vcount = len(coords) // 3
+    if "face" in elem.attrib:
+        raw_faces = elem.attrib["face"].split()
+        if len(raw_faces) % 3 != 0:
+            raise ValueError(f"{rel}: inline <mesh face> must contain 3*M vertex indices")
+        for tok in raw_faces:
+            try:
+                fidx = int(tok)
+            except ValueError as exc:
+                raise ValueError(f"{rel}: inline <mesh face> has non-integer index {tok!r}") from exc
+            if fidx < 0 or fidx >= inline_vcount:
+                raise ValueError(
+                    f"{rel}: inline <mesh face> index {fidx} out of bounds (vertices={inline_vcount})"
+                )
+    return inline_vcount
+
+
+def _validate_xml_pack_file(
+    kind: str,
+    rel: str,
+    data: bytes,
+    normalized_files: dict[str, bytes],
+    validate_xml_security: Any,
+    mesh_count: int,
+    total_vertices: int,
+) -> tuple[int, int]:
+    if len(data) > SCENE_TOOL_MAX_XML_BYTES:
+        raise ValueError(f"{rel}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit")
+    try:
+        xml_text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{rel}: XML file is not valid UTF-8: {exc}") from exc
+    validate_xml_security(xml_text, required_elem=None, source_name=rel)
+    root_elem = ET.fromstring(xml_text)
+
+    if _local_xml_tag(root_elem.tag) in ("robot", "urdf") or any(
+        _local_xml_tag(elem.tag) == "urdf" for elem in root_elem.iter()
+    ):
+        raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+
+    asset_dir = ""
+    mesh_dir: str | None = None
+    texture_dir: str | None = None
+    for comp in root_elem.iter():
+        if _local_xml_tag(comp.tag) != "compiler":
+            continue
+        if "assetdir" in comp.attrib:
+            asset_dir = _normalize_compiler_dir(comp.attrib.get("assetdir"), "assetdir", rel)
+        if "meshdir" in comp.attrib:
+            mesh_dir = _normalize_compiler_dir(comp.attrib.get("meshdir"), "meshdir", rel)
+        if "texturedir" in comp.attrib:
+            texture_dir = _normalize_compiler_dir(comp.attrib.get("texturedir"), "texturedir", rel)
+    dir_map = {
+        "": "",
+        "asset": asset_dir,
+        "mesh": mesh_dir if mesh_dir is not None else asset_dir,
+        "texture": texture_dir if texture_dir is not None else asset_dir,
+    }
+
+    for elem in root_elem.iter():
+        tag = _local_xml_tag(elem.tag)
+        if tag == "mesh":
+            mesh_file = elem.attrib.get("file")
+            if mesh_file is not None:
+                resolved = _resolve_xml_asset_ref(rel, dir_map["mesh"], mesh_file, "mesh")
+                if resolved not in normalized_files:
+                    raise ValueError(f"{rel}: referenced mesh file {resolved!r} not found in pack")
+            elif "vertex" in elem.attrib:
+                mesh_count += 1
+                if mesh_count > SCENE_TOOL_MAX_MESH_COUNT:
+                    raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_MESH_COUNT} mesh limit")
+                total_vertices += _validate_inline_mesh_elem(rel, elem)
+        elif tag == "texture":
+            for attr in ("file", "fileright", "fileleft", "fileup", "filedown", "filefront", "fileback"):
+                tex_file = elem.attrib.get(attr)
+                if tex_file is not None:
+                    resolved = _resolve_xml_asset_ref(rel, dir_map["texture"], tex_file, f"texture {attr}")
+                    if resolved not in normalized_files:
+                        raise ValueError(f"{rel}: referenced texture file {resolved!r} not found in pack")
+        elif tag in _SIMPLE_XML_ASSET_TAGS:
+            ref_file = elem.attrib.get("file")
+            if ref_file is not None:
+                dir_key, tag_label = _SIMPLE_XML_ASSET_TAGS[tag]
+                resolved = _resolve_xml_asset_ref(rel, dir_map[dir_key], ref_file, tag_label)
+                if resolved not in normalized_files:
+                    raise ValueError(f"{rel}: referenced {tag_label} file {resolved!r} not found in pack")
+    return mesh_count, total_vertices
 
 
 def validate_scene_tool_pack_files(
@@ -653,111 +771,15 @@ def validate_scene_tool_pack_files(
     # C8: Check every .xml file AND manifest-selected primary XML individually <= 512 KiB
     xml_rels = sorted({rel for rel in normalized_files if rel.lower().endswith(".xml")} | {xml_key})
     for rel in xml_rels:
-        data = normalized_files[rel]
-        if len(data) > SCENE_TOOL_MAX_XML_BYTES:
-            raise ValueError(
-                f"{rel}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit"
-            )
-        try:
-            xml_text = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"{rel}: XML file is not valid UTF-8: {exc}") from exc
-        validate_xml_security(xml_text, required_elem=None, source_name=rel)
-        root_elem = ET.fromstring(xml_text)
-
-        # C2: Reject <robot> / <urdf> root or nested <urdf> elements
-        if _local_xml_tag(root_elem.tag) in ("robot", "urdf"):
-            raise ValueError(URDF_UNSUPPORTED_MESSAGE)
-        for elem in root_elem.iter():
-            if _local_xml_tag(elem.tag) == "urdf":
-                raise ValueError(URDF_UNSUPPORTED_MESSAGE)
-
-        # C5: Compiler directory safety and asset reference closure
-        asset_dir = ""
-        mesh_dir: str | None = None
-        texture_dir: str | None = None
-        for comp in root_elem.iter():
-            if _local_xml_tag(comp.tag) != "compiler":
-                continue
-            if "assetdir" in comp.attrib:
-                asset_dir = _normalize_compiler_dir(comp.attrib.get("assetdir"), "assetdir", rel)
-            if "meshdir" in comp.attrib:
-                mesh_dir = _normalize_compiler_dir(comp.attrib.get("meshdir"), "meshdir", rel)
-            if "texturedir" in comp.attrib:
-                texture_dir = _normalize_compiler_dir(comp.attrib.get("texturedir"), "texturedir", rel)
-        eff_mesh_dir = mesh_dir if mesh_dir is not None else asset_dir
-        eff_texture_dir = texture_dir if texture_dir is not None else asset_dir
-
-        for elem in root_elem.iter():
-            tag = _local_xml_tag(elem.tag)
-            if tag == "mesh":
-                mesh_file = elem.attrib.get("file")
-                if mesh_file is not None:
-                    resolved = _resolve_xml_asset_ref(rel, eff_mesh_dir, mesh_file, "mesh")
-                    if resolved not in normalized_files:
-                        raise ValueError(f"{rel}: referenced mesh file {resolved!r} not found in pack")
-                elif "vertex" in elem.attrib:
-                    # C4: Inline <mesh vertex="..."> counts toward 16-mesh limit & 150_000 vertex budget
-                    mesh_count += 1
-                    if mesh_count > SCENE_TOOL_MAX_MESH_COUNT:
-                        raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_MESH_COUNT} mesh limit")
-                    raw_verts = elem.attrib["vertex"].split()
-                    if not raw_verts or len(raw_verts) % 3 != 0:
-                        raise ValueError(f"{rel}: inline <mesh vertex> must contain 3*N coordinates")
-                    try:
-                        coords = [float(v) for v in raw_verts]
-                    except ValueError as exc:
-                        raise ValueError(f"{rel}: inline <mesh vertex> has non-numeric coordinate: {exc}") from exc
-                    if not all(math.isfinite(c) for c in coords):
-                        raise ValueError(f"{rel}: inline <mesh vertex> contains non-finite coordinate")
-                    inline_vcount = len(coords) // 3
-                    total_vertices += inline_vcount
-                    if "face" in elem.attrib:
-                        raw_faces = elem.attrib["face"].split()
-                        if len(raw_faces) % 3 != 0:
-                            raise ValueError(f"{rel}: inline <mesh face> must contain 3*M vertex indices")
-                        for tok in raw_faces:
-                            try:
-                                fidx = int(tok)
-                            except ValueError as exc:
-                                raise ValueError(f"{rel}: inline <mesh face> has non-integer index {tok!r}") from exc
-                            if fidx < 0 or fidx >= inline_vcount:
-                                raise ValueError(
-                                    f"{rel}: inline <mesh face> index {fidx} out of bounds (vertices={inline_vcount})"
-                                )
-            elif tag == "texture":
-                for attr in ("file", "fileright", "fileleft", "fileup", "filedown", "filefront", "fileback"):
-                    tex_file = elem.attrib.get(attr)
-                    if tex_file is not None:
-                        resolved = _resolve_xml_asset_ref(rel, eff_texture_dir, tex_file, f"texture {attr}")
-                        if resolved not in normalized_files:
-                            raise ValueError(
-                                f"{rel}: referenced texture file {resolved!r} not found in pack"
-                            )
-            elif tag == "hfield":
-                hf_file = elem.attrib.get("file")
-                if hf_file is not None:
-                    resolved = _resolve_xml_asset_ref(rel, eff_texture_dir, hf_file, "hfield")
-                    if resolved not in normalized_files:
-                        raise ValueError(f"{rel}: referenced hfield file {resolved!r} not found in pack")
-            elif tag == "skin":
-                skin_file = elem.attrib.get("file")
-                if skin_file is not None:
-                    resolved = _resolve_xml_asset_ref(rel, eff_mesh_dir, skin_file, "skin")
-                    if resolved not in normalized_files:
-                        raise ValueError(f"{rel}: referenced skin file {resolved!r} not found in pack")
-            elif tag == "model":
-                model_file = elem.attrib.get("file")
-                if model_file is not None:
-                    resolved = _resolve_xml_asset_ref(rel, asset_dir, model_file, "model")
-                    if resolved not in normalized_files:
-                        raise ValueError(f"{rel}: referenced model file {resolved!r} not found in pack")
-            elif tag == "include":
-                inc_file = elem.attrib.get("file")
-                if inc_file is not None:
-                    resolved = _resolve_xml_asset_ref(rel, "", inc_file, "include")
-                    if resolved not in normalized_files:
-                        raise ValueError(f"{rel}: referenced include file {resolved!r} not found in pack")
+        mesh_count, total_vertices = _validate_xml_pack_file(
+            kind,
+            rel,
+            normalized_files[rel],
+            normalized_files,
+            validate_xml_security,
+            mesh_count,
+            total_vertices,
+        )
 
     if total_vertices > SCENE_TOOL_MAX_TOTAL_VERTICES:
         raise ValueError(
@@ -955,7 +977,7 @@ class ArmdSandboxClient:
             )
         else:
             assert inline_files is not None
-            raw_files = _decode_inline_pack_files_for_client(inline_files)
+            raw_files = decode_inline_pack_files(inline_files)
 
         normalized_files, effective_id = validate_scene_tool_pack_files(
             kind,
@@ -963,13 +985,9 @@ class ArmdSandboxClient:
             pack_id=pack_id,
             allow_id_override=True,
         )
-        encoded_files = {
-            rel: {"encoding": "base64", "data": base64.b64encode(content).decode("ascii")}
-            for rel, content in sorted(normalized_files.items())
-        }
-        payload: dict[str, Any] = {"files": encoded_files, "id": pack_id or effective_id}
-        if len(json.dumps(payload).encode("utf-8")) > SANDBOX_MAX_WIRE_BYTES:
-            raise ValueError(f"Serialized pack exceeds {SANDBOX_MAX_WIRE_BYTES} byte limit")
+        wire_id = pack_id or effective_id
+        encoded_files = encode_sandbox_wire_files(normalized_files, pack_id=wire_id)
+        payload: dict[str, Any] = {"files": encoded_files, "id": wire_id}
         endpoint = "/api/v1/sandbox/scenes" if kind == "scene" else "/api/v1/sandbox/tools"
         return self._request("POST", endpoint, payload)
 

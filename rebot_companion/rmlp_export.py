@@ -1213,6 +1213,43 @@ def _write_bytes_atomic(target: Path, payload: bytes) -> None:
         raise
 
 
+def _write_paired_bytes_atomic(
+    first_target: Path,
+    first_payload: bytes,
+    second_target: Path,
+    second_payload: bytes,
+) -> None:
+    """Atomically stage two files with fsync and replace ``first_target`` before ``second_target``."""
+    first_target.parent.mkdir(parents=True, exist_ok=True)
+    second_target.parent.mkdir(parents=True, exist_ok=True)
+    open_fds: list[int] = []
+    staged: list[Path | None] = []
+    try:
+        for target, payload in ((first_target, first_payload), (second_target, second_payload)):
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=str(target.parent))
+            open_fds.append(fd)
+            staged.append(Path(tmp_name))
+            with os.fdopen(fd, "wb") as fh:
+                open_fds.pop()
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        for idx, target in enumerate((first_target, second_target)):
+            tmp_path = staged[idx]
+            assert tmp_path is not None
+            os.replace(tmp_path, target)
+            staged[idx] = None
+    finally:
+        for fd in open_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for tmp_path in staged:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+
 def _resolve_manifest_state_dim(manifest_dict: dict[str, Any], action_dim: int) -> int:
     raw_inputs = manifest_dict.get("inputs")
     if isinstance(raw_inputs, dict) and isinstance(raw_inputs.get("state"), dict):
@@ -1301,23 +1338,20 @@ def export_rmlp_for_policy_dir(
             )
         enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
         prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
-        existing_enc = vision_cfg.get("encoder_artifact_sha256")
-        if existing_enc is not None and str(existing_enc).strip().lower() != enc_sha:
-            raise RmlpExportError(
-                f"Existing policy.json vision.encoder_artifact_sha256 ({existing_enc}) "
-                f"does not match supplied encoder_path ({enc_sha})"
-            )
-        existing_prep = vision_cfg.get("preprocess_config_sha256")
-        if existing_prep is not None and str(existing_prep).strip().lower() != prep_sha:
-            raise RmlpExportError(
-                f"Existing policy.json vision.preprocess_config_sha256 ({existing_prep}) "
-                f"does not match supplied preprocess_path ({prep_sha})"
-            )
-        if existing_enc is None or existing_prep is None:
-            vision_cfg["encoder_artifact_sha256"] = enc_sha
-            vision_cfg["preprocess_config_sha256"] = prep_sha
+        for key, actual_sha, arg_label in (
+            ("encoder_artifact_sha256", enc_sha, "encoder_path"),
+            ("preprocess_config_sha256", prep_sha, "preprocess_path"),
+        ):
+            existing = vision_cfg.get(key)
+            if existing is not None and str(existing).strip().lower() != actual_sha:
+                raise RmlpExportError(
+                    f"Existing policy.json vision.{key} ({existing}) does not match supplied {arg_label} ({actual_sha})"
+                )
+            if existing is None:
+                vision_cfg[key] = actual_sha
+                update_manifest_hashes = True
+        if update_manifest_hashes:
             manifest_dict["vision"] = vision_cfg
-            update_manifest_hashes = True
 
     if vision_cfg is not None:
         raw_action_dim = manifest_dict.get("action_dim")
@@ -1353,42 +1387,8 @@ def export_rmlp_for_policy_dir(
 
     if update_manifest_hashes:
         manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        resolved_pj = policy_json_path.resolve()
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        fd_m: int | None = None
-        fd_p: int | None = None
-        tmp_m: Path | None = None
-        tmp_p: Path | None = None
-        try:
-            fd_m, tmp_m_name = tempfile.mkstemp(prefix=f".{target_path.name}.tmp-", dir=str(target_path.parent))
-            tmp_m = Path(tmp_m_name)
-            with os.fdopen(fd_m, "wb") as fm:
-                fd_m = None
-                fm.write(rmlp_bytes)
-                fm.flush()
-                os.fsync(fm.fileno())
-            fd_p, tmp_p_name = tempfile.mkstemp(prefix=f".{resolved_pj.name}.tmp-", dir=str(resolved_pj.parent))
-            tmp_p = Path(tmp_p_name)
-            with os.fdopen(fd_p, "wb") as fp:
-                fd_p = None
-                fp.write(manifest_bytes)
-                fp.flush()
-                os.fsync(fp.fileno())
-            # Publish .rmlp before policy.json so the manifest never points to an unpublished binary.
-            os.replace(tmp_m, target_path)
-            tmp_m = None
-            os.replace(tmp_p, resolved_pj)
-            tmp_p = None
-        finally:
-            for fd in (fd_m, fd_p):
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            for tmp_path in (tmp_m, tmp_p):
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+        # Publish .rmlp before policy.json so the manifest never points to an unpublished binary.
+        _write_paired_bytes_atomic(target_path, rmlp_bytes, policy_json_path.resolve(), manifest_bytes)
     else:
         _write_bytes_atomic(target_path, rmlp_bytes)
 

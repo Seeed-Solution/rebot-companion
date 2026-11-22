@@ -16,7 +16,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +92,33 @@ def _require_pos_finite(val: Any, label: str) -> float:
     if not math.isfinite(fval) or fval <= 0.0:
         raise EmbeddingConfigError(f"{label} must be a finite number > 0, got {val!r}")
     return fval
+
+
+def _resolve_nonneg_finite_ms(val: float | None, default_ms: float, label: str) -> float:
+    resolved = default_ms if val is None else float(val)
+    if not math.isfinite(resolved) or resolved < 0.0:
+        raise EmbeddingConfigError(f"{label} must be finite >= 0, got {val!r}")
+    return resolved
+
+
+def _check_capture_freshness(
+    cap_ms: float,
+    now_ms: float,
+    max_staleness_ms: float,
+    max_future_skew_ms: float,
+    *,
+    subject: str = "Embedding",
+) -> None:
+    if cap_ms > now_ms + max_future_skew_ms:
+        raise EmbeddingStaleError(
+            f"{subject} captured_at_ms is {cap_ms - now_ms:.1f} ms in the future "
+            f"(> tolerance {max_future_skew_ms:g} ms)"
+        )
+    if now_ms - cap_ms > max_staleness_ms:
+        age_label = "capture age" if subject == "Embedding" else "age"
+        raise EmbeddingStaleError(
+            f"{subject} {age_label} {now_ms - cap_ms:.1f} ms exceeds max_staleness_ms {max_staleness_ms:g}"
+        )
 
 
 def _parse_hw(data: dict[str, Any]) -> tuple[int, int]:
@@ -197,46 +224,44 @@ def load_preprocess_config(path: str | Path) -> tuple[PreprocessConfig, str]:
     return parse_preprocess_config(parsed), sha256_hex
 
 
+def _nearest_axis_indices(in_len: int, out_len: int) -> np.ndarray:
+    if out_len == 1 or in_len == 1:
+        return np.zeros((out_len,), dtype=np.intp)
+    return np.clip(
+        np.floor((np.arange(out_len, dtype=np.float32) + 0.5) * (in_len / float(out_len))).astype(np.intp),
+        0,
+        in_len - 1,
+    )
+
+
+def _bilinear_axis(in_len: int, out_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if out_len == 1 or in_len == 1:
+        coord = np.zeros((out_len,), dtype=np.float32)
+    else:
+        coord = np.clip(
+            (np.arange(out_len, dtype=np.float32) + 0.5) * (in_len / float(out_len)) - 0.5,
+            0.0,
+            in_len - 1.0,
+        )
+    i0 = np.floor(coord).astype(np.intp)
+    i1 = np.minimum(i0 + 1, in_len - 1)
+    return i0, i1, (coord - i0).astype(np.float32)
+
+
 def _resize_hwc_float32(img: np.ndarray, target_h: int, target_w: int, method: str) -> np.ndarray:
     h_in, w_in, _ = img.shape
     if h_in == target_h and w_in == target_w:
         return img
 
     if method == "nearest":
-        if target_h == 1 or h_in == 1:
-            yi = np.zeros((target_h,), dtype=np.intp)
-        else:
-            yi = np.clip(
-                np.floor((np.arange(target_h, dtype=np.float32) + 0.5) * (h_in / float(target_h))).astype(np.intp),
-                0,
-                h_in - 1,
-            )
-        if target_w == 1 or w_in == 1:
-            xi = np.zeros((target_w,), dtype=np.intp)
-        else:
-            xi = np.clip(
-                np.floor((np.arange(target_w, dtype=np.float32) + 0.5) * (w_in / float(target_w))).astype(np.intp),
-                0,
-                w_in - 1,
-            )
+        yi = _nearest_axis_indices(h_in, target_h)
+        xi = _nearest_axis_indices(w_in, target_w)
         return np.ascontiguousarray(img[yi[:, None], xi[None, :], :], dtype=np.float32)
 
-    if target_h == 1 or h_in == 1:
-        y = np.zeros((target_h,), dtype=np.float32)
-    else:
-        y = np.clip((np.arange(target_h, dtype=np.float32) + 0.5) * (h_in / float(target_h)) - 0.5, 0.0, h_in - 1.0)
-    if target_w == 1 or w_in == 1:
-        x = np.zeros((target_w,), dtype=np.float32)
-    else:
-        x = np.clip((np.arange(target_w, dtype=np.float32) + 0.5) * (w_in / float(target_w)) - 0.5, 0.0, w_in - 1.0)
-
-    y0 = np.floor(y).astype(np.intp)
-    y1 = np.minimum(y0 + 1, h_in - 1)
-    wy = (y - y0).astype(np.float32)[:, None, None]
-
-    x0 = np.floor(x).astype(np.intp)
-    x1 = np.minimum(x0 + 1, w_in - 1)
-    wx = (x - x0).astype(np.float32)[None, :, None]
+    y0, y1, wy_1d = _bilinear_axis(h_in, target_h)
+    x0, x1, wx_1d = _bilinear_axis(w_in, target_w)
+    wy = wy_1d[:, None, None]
+    wx = wx_1d[None, :, None]
 
     top = (1.0 - wx) * img[y0[:, None], x0[None, :], :] + wx * img[y0[:, None], x1[None, :], :]
     bot = (1.0 - wx) * img[y1[:, None], x0[None, :], :] + wx * img[y1[:, None], x1[None, :], :]
@@ -382,23 +407,9 @@ class EmbeddingRingBuffer:
             raise EmbeddingConfigError("Embedding contains non-finite values")
         vec.setflags(write=False)
 
-        now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
-        if not math.isfinite(now) or now < 0.0:
-            raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
-
-        cap_ms = now if captured_at_ms is None else float(captured_at_ms)
-        if not math.isfinite(cap_ms) or cap_ms < 0.0:
-            raise EmbeddingConfigError(f"captured_at_ms must be finite >= 0, got {captured_at_ms!r}")
-
-        if cap_ms > now + self.max_future_skew_ms:
-            raise EmbeddingStaleError(
-                f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
-                f"(> tolerance {self.max_future_skew_ms:g} ms)"
-            )
-        if now - cap_ms > self.max_staleness_ms:
-            raise EmbeddingStaleError(
-                f"Embedding capture age {now - cap_ms:.1f} ms exceeds max_staleness_ms {self.max_staleness_ms:g}"
-            )
+        now = _resolve_nonneg_finite_ms(now_ms, time.monotonic() * 1000.0, "now_ms")
+        cap_ms = _resolve_nonneg_finite_ms(captured_at_ms, now, "captured_at_ms")
+        _check_capture_freshness(cap_ms, now, self.max_staleness_ms, self.max_future_skew_ms)
 
         if frame_id is None:
             fid = self._last_frame_id + 1
@@ -497,9 +508,7 @@ class EmbeddingRingBuffer:
         optional ``|state_captured_at_ms - newest_ms| <= eff_staleness``) and window-span /
         oldest-frame age checks (both ``newest_ms - oldest_ms`` and ``now_ms - oldest_ms <= eff_span``).
         """
-        now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
-        if not math.isfinite(now) or now < 0.0:
-            raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
+        now = _resolve_nonneg_finite_ms(now_ms, time.monotonic() * 1000.0, "now_ms")
 
         eff_staleness = self.max_staleness_ms
         if max_staleness_ms is not None:
@@ -627,21 +636,7 @@ class EmbeddingPublisher:
             self.preprocess_config, self.preprocess_config_sha256 = load_preprocess_config(preprocess_path)
         elif isinstance(preprocess_config, PreprocessConfig):
             self.preprocess_config = preprocess_config
-            canonical = json.dumps(
-                {
-                    "height": preprocess_config.height,
-                    "width": preprocess_config.width,
-                    "layout": preprocess_config.layout,
-                    "scale": preprocess_config.scale,
-                    "mean": list(preprocess_config.mean),
-                    "std": list(preprocess_config.std),
-                    "color_order": preprocess_config.color_order,
-                    "resize_method": preprocess_config.resize_method,
-                    "temporal_frames": preprocess_config.temporal_frames,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
+            canonical = json.dumps(asdict(preprocess_config), sort_keys=True, separators=(",", ":")).encode("utf-8")
             self.preprocess_config_sha256 = hashlib.sha256(canonical).hexdigest()
         elif isinstance(preprocess_config, dict):
             self.preprocess_config = parse_preprocess_config(preprocess_config)
@@ -708,18 +703,12 @@ class EmbeddingPublisher:
             if out_shape and isinstance(out_shape[-1], int) and not isinstance(out_shape[-1], bool):
                 inferred_dim = int(out_shape[-1])
 
-        if expected_encoder_sha256 is not None:
-            if self.encoder_artifact_sha256 != str(expected_encoder_sha256).strip().lower():
-                raise EmbeddingDigestMismatchError(
-                    f"Encoder SHA-256 mismatch: loaded {self.encoder_artifact_sha256}, "
-                    f"expected {expected_encoder_sha256}"
-                )
-        if expected_preprocess_sha256 is not None:
-            if self.preprocess_config_sha256 != str(expected_preprocess_sha256).strip().lower():
-                raise EmbeddingDigestMismatchError(
-                    f"Preprocess config SHA-256 mismatch: loaded {self.preprocess_config_sha256}, "
-                    f"expected {expected_preprocess_sha256}"
-                )
+        for actual, expected, label in (
+            (self.encoder_artifact_sha256, expected_encoder_sha256, "Encoder"),
+            (self.preprocess_config_sha256, expected_preprocess_sha256, "Preprocess config"),
+        ):
+            if expected is not None and actual != str(expected).strip().lower():
+                raise EmbeddingDigestMismatchError(f"{label} SHA-256 mismatch: loaded {actual}, expected {expected}")
 
         if embedding_dim is not None:
             self.embedding_dim = _require_pos_int(embedding_dim, "embedding_dim")
@@ -815,57 +804,50 @@ class EmbeddingPublisher:
         """Preprocess and encode ``frame``, validating temporal clip bounds atomically."""
         tensor = self.preprocess(frame)
         t_frames = self.preprocess_config.temporal_frames
-        if t_frames > 1:
-            pre_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        pre_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        if t_frames <= 1:
             cap_ms = pre_now if captured_at_ms is None else float(captured_at_ms)
-            if not math.isfinite(cap_ms) or cap_ms < 0.0:
-                raise EmbeddingConfigError(f"captured_at_ms must be finite >= 0, got {captured_at_ms!r}")
-            if cap_ms > pre_now + self.ring_buffer.max_future_skew_ms:
+            return self._run_model_input(tensor), cap_ms, cap_ms, None
+
+        cap_ms = _resolve_nonneg_finite_ms(captured_at_ms, pre_now, "captured_at_ms")
+        _check_capture_freshness(
+            cap_ms,
+            pre_now,
+            self.ring_buffer.max_staleness_ms,
+            self.ring_buffer.max_future_skew_ms,
+            subject="Clip frame",
+        )
+
+        with self._lock:
+            if cap_ms < self._last_clip_captured_at_ms:
                 raise EmbeddingStaleError(
-                    f"Clip frame captured_at_ms is {cap_ms - pre_now:.1f} ms in the future "
-                    f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
+                    f"Non-monotonic clip captured_at_ms {cap_ms:.2f} "
+                    f"< previous {self._last_clip_captured_at_ms:.2f}"
                 )
-            if pre_now - cap_ms > self.ring_buffer.max_staleness_ms:
-                raise EmbeddingStaleError(
-                    f"Clip frame age {pre_now - cap_ms:.1f} ms exceeds "
-                    f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
+            # Evict stale clip frames older than now_ms - max_window_span_ms so recovery after outages works.
+            cutoff_ms = pre_now - self.ring_buffer.max_window_span_ms
+            fresh_clip = [(t, ts) for (t, ts) in self._clip_frames if ts >= cutoff_ms]
+            cand = (fresh_clip + [(tensor[0], cap_ms)])[-t_frames:]
+            clip_oldest_ms = cand[0][1]
+            clip_newest_ms = cand[-1][1]
+            if (
+                clip_newest_ms - clip_oldest_ms > self.ring_buffer.max_window_span_ms
+                or pre_now - clip_oldest_ms > self.ring_buffer.max_window_span_ms
+            ):
+                raise EmbeddingWindowError(
+                    f"Temporal clip span ({clip_newest_ms - clip_oldest_ms:.1f} ms) or oldest age "
+                    f"({pre_now - clip_oldest_ms:.1f} ms) exceeds "
+                    f"max_window_span_ms {self.ring_buffer.max_window_span_ms:g}"
                 )
+            padded_tensors = [cand[0][0]] * (t_frames - len(cand)) + [t for t, _ in cand]
+            model_input = np.ascontiguousarray(np.stack(padded_tensors, axis=0)[np.newaxis, ...], dtype=np.float32)
 
-            with self._lock:
-                if cap_ms < self._last_clip_captured_at_ms:
-                    raise EmbeddingStaleError(
-                        f"Non-monotonic clip captured_at_ms {cap_ms:.2f} "
-                        f"< previous {self._last_clip_captured_at_ms:.2f}"
-                    )
-                # Evict stale clip frames older than now_ms - max_window_span_ms so recovery after outages works.
-                cutoff_ms = pre_now - self.ring_buffer.max_window_span_ms
-                fresh_clip = [(t, ts) for (t, ts) in self._clip_frames if ts >= cutoff_ms]
-                cand = (fresh_clip + [(tensor[0], cap_ms)])[-t_frames:]
-                clip_oldest_ms = cand[0][1]
-                clip_newest_ms = cand[-1][1]
-                if (
-                    clip_newest_ms - clip_oldest_ms > self.ring_buffer.max_window_span_ms
-                    or pre_now - clip_oldest_ms > self.ring_buffer.max_window_span_ms
-                ):
-                    raise EmbeddingWindowError(
-                        f"Temporal clip span ({clip_newest_ms - clip_oldest_ms:.1f} ms) or oldest age "
-                        f"({pre_now - clip_oldest_ms:.1f} ms) exceeds "
-                        f"max_window_span_ms {self.ring_buffer.max_window_span_ms:g}"
-                    )
-                padded_tensors = [cand[0][0]] * (t_frames - len(cand)) + [t for t, _ in cand]
-                model_input = np.ascontiguousarray(np.stack(padded_tensors, axis=0)[np.newaxis, ...], dtype=np.float32)
-
-                arr = self._run_model_input(model_input)
-                pending = (fresh_clip, tensor[0], cap_ms)
-                if commit_clip:
-                    self._commit_clip_state(pending)
-                    pending = None
-                return arr, clip_oldest_ms, clip_newest_ms, pending
-
-        fallback_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
-        cap_ms = fallback_now if captured_at_ms is None else float(captured_at_ms)
-        arr = self._run_model_input(tensor)
-        return arr, cap_ms, cap_ms, None
+            arr = self._run_model_input(model_input)
+            pending = (fresh_clip, tensor[0], cap_ms)
+            if commit_clip:
+                self._commit_clip_state(pending)
+                pending = None
+            return arr, clip_oldest_ms, clip_newest_ms, pending
 
     def _commit_clip_state(
         self,
@@ -988,23 +970,17 @@ class EmbeddingPublisher:
         if vec.shape[0] != self.embedding_dim or not np.all(np.isfinite(vec)):
             raise EmbeddingConfigError(f"Expected finite embedding of length {self.embedding_dim}, got {vec.shape}")
 
-        now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
-        if not math.isfinite(now) or now < 0.0:
-            raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
+        now = _resolve_nonneg_finite_ms(now_ms, time.monotonic() * 1000.0, "now_ms")
 
         cap_ms = int(round(now if captured_at_ms is None else float(captured_at_ms)))
         if cap_ms < 0:
             raise EmbeddingConfigError(f"captured_at_ms must be >= 0, got {captured_at_ms!r}")
-        if cap_ms > now + self.ring_buffer.max_future_skew_ms:
-            raise EmbeddingStaleError(
-                f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
-                f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
-            )
-        if now - cap_ms > self.ring_buffer.max_staleness_ms:
-            raise EmbeddingStaleError(
-                f"Embedding capture age {now - cap_ms:.1f} ms exceeds "
-                f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
-            )
+        _check_capture_freshness(
+            cap_ms,
+            now,
+            self.ring_buffer.max_staleness_ms,
+            self.ring_buffer.max_future_skew_ms,
+        )
         if cap_ms < self._last_http_captured_at_ms:
             raise EmbeddingStaleError(
                 f"Non-monotonic captured_at_ms {cap_ms} < previous {self._last_http_captured_at_ms}"

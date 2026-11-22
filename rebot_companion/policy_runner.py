@@ -429,6 +429,21 @@ class LeRobotPolicy(Policy):
         return action.squeeze(0).to("cpu").numpy().astype(np.float64)
 
 
+def _effective_embedding_staleness_ms(vision_cfg: dict[str, Any], fps: float | int | None) -> float:
+    """Compute effective embedding staleness budget clamped by fps_staleness_budget_ms or loop period."""
+    manifest_stale = float(vision_cfg["max_staleness_ms"])
+    fps_budget_raw = vision_cfg.get("fps_staleness_budget_ms")
+    if fps_budget_raw is not None:
+        fps_budget_ms = float(fps_budget_raw)
+        if not math.isfinite(fps_budget_ms) or fps_budget_ms <= 0.0:
+            raise RunnerError(f"policy vision.fps_staleness_budget_ms must be > 0, got {fps_budget_raw!r}")
+        return min(manifest_stale, fps_budget_ms)
+    if fps:
+        period_derived_ms = min(500.0, max(50.0, float(round(2000.0 / float(fps)))))
+        return min(manifest_stale, period_derived_ms)
+    return manifest_stale
+
+
 def _extract_embedding_from_obs(
     obs: dict[str, np.ndarray],
     embedding_key: str,
@@ -1520,19 +1535,8 @@ class PolicyRunner:
                 )
             manifest_vis = getattr(getattr(policy, "manifest", None), "vision", None)
             if isinstance(manifest_vis, dict):
-                manifest_stale = float(manifest_vis["max_staleness_ms"])
+                manifest_stale = _effective_embedding_staleness_ms(manifest_vis, self.fps)
                 manifest_span = float(manifest_vis["max_window_span_ms"])
-                fps_budget_raw = manifest_vis.get("fps_staleness_budget_ms")
-                if fps_budget_raw is not None:
-                    fps_budget_ms = float(fps_budget_raw)
-                    if not math.isfinite(fps_budget_ms) or fps_budget_ms <= 0.0:
-                        raise RunnerError(
-                            f"policy vision.fps_staleness_budget_ms must be > 0, got {fps_budget_raw!r}"
-                        )
-                    manifest_stale = min(manifest_stale, fps_budget_ms)
-                else:
-                    period_derived_ms = min(500.0, max(50.0, float(round(2000.0 / float(self.fps)))))
-                    manifest_stale = min(manifest_stale, period_derived_ms)
                 with embedding_publisher.ring_buffer._lock:
                     eff_stale = min(float(embedding_publisher.ring_buffer.max_staleness_ms), manifest_stale)
                     eff_span = min(float(embedding_publisher.ring_buffer.max_window_span_ms), manifest_span)
@@ -2827,25 +2831,31 @@ class PolicyRunner:
         assert self.write_shadow_evidence is not None
         _write_shadow_evidence_atomic(self.write_shadow_evidence, self._build_shadow_evidence())
 
+    def _warmup_policy(self, stream: Any, fallback_obs: Any) -> bool:
+        if not self.policy.warmup:
+            return True
+        timed = stream.latest_observation_timed()
+        obs_rx = timed[0] if timed is not None else time.monotonic()
+        obs = timed[1] if timed is not None else fallback_obs
+        o = self._observation(obs)
+        if not self._attach_vision_inputs(o, time.monotonic(), obs_rx):
+            return False
+        t = time.perf_counter()
+        ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
+        if not ok:
+            raise RunnerError(f"warm-up inference did not return within {WARMUP_TIMEOUT_S:g} s")
+        log.info("warm-up inference %.1f ms", (time.perf_counter() - t) * 1000)
+        self.policy.reset()
+        return True
+
     def _prepare_shadow(self, stream: _ObservationStream) -> None:
         obs = stream.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
         self.policy.reset()
         if not self._wait_for_embedding_window():
             return
-        if self.policy.warmup:
-            timed = stream.latest_observation_timed()
-            obs_rx = timed[0] if timed is not None else time.monotonic()
-            obs = timed[1] if timed is not None else obs
-            o = self._observation(obs)
-            if not self._attach_vision_inputs(o, time.monotonic(), obs_rx):
-                return
-            t = time.perf_counter()
-            ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
-            if not ok:
-                raise RunnerError(f"warm-up inference did not return within {WARMUP_TIMEOUT_S:g} s")
-            log.info("warm-up inference %.1f ms", (time.perf_counter() - t) * 1000)
-            self.policy.reset()
+        if not self._warmup_policy(stream, obs):
+            return
         self._deadline = time.monotonic() + self.max_seconds
 
     def _shadow_loop(self, stream: _ObservationStream) -> None:
@@ -2970,19 +2980,8 @@ class PolicyRunner:
         self.policy.reset()
         if not self._wait_for_embedding_window():
             return
-        if self.policy.warmup:
-            timed_w = s.latest_observation_timed()
-            obs_rx_w = timed_w[0] if timed_w is not None else time.monotonic()
-            obs_w = timed_w[1] if timed_w is not None else obs
-            o = self._observation(obs_w)
-            if not self._attach_vision_inputs(o, time.monotonic(), obs_rx_w):
-                return
-            t = time.perf_counter()
-            ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
-            if not ok:
-                raise RunnerError(f"warm-up inference did not return within {WARMUP_TIMEOUT_S:g} s")
-            log.info("warm-up inference %.1f ms", (time.perf_counter() - t) * 1000)
-            self.policy.reset()
+        if not self._warmup_policy(s, obs):
+            return
 
         # First-frame inference & unclipped start-alignment gate before starting the servo stream.
         now = time.monotonic()
@@ -3486,13 +3485,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
                     f"video_embedding policy requires preprocess config ({prep_path} not found; pass --preprocess)"
                 )
             vis = getattr(getattr(policy, "manifest", None), "vision", None) or {}
-            max_stale_ms = int(vis["max_staleness_ms"])
-            if vis.get("fps_staleness_budget_ms") is not None:
-                max_stale_ms = min(max_stale_ms, int(vis["fps_staleness_budget_ms"]))
-            else:
-                eff_fps = args.fps if args.fps is not None else policy.fps
-                if eff_fps:
-                    max_stale_ms = min(max_stale_ms, min(500, max(50, int(round(2000.0 / float(eff_fps))))))
+            max_stale_ms = int(_effective_embedding_staleness_ms(vis, args.fps if args.fps is not None else policy.fps))
             embedding_publisher = EmbeddingPublisher(
                 encoder_path=enc_path,
                 preprocess_path=prep_path,
@@ -3503,17 +3496,12 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
                 expected_encoder_sha256=getattr(policy, "encoder_artifact_sha256", None),
                 expected_preprocess_sha256=getattr(policy, "preprocess_config_sha256", None),
             )
-            if args.camera:
-                from .lerobot_recorder import CameraStream
+        if policy.image_key and not args.camera:
+            raise RunnerError(f"policy reads {policy.image_key}: pass --camera")
+        if args.camera and (policy.image_key or getattr(policy, "is_video_embedding", False)):
+            from .lerobot_recorder import CameraStream
 
-                camera = CameraStream(args.camera)
-        if policy.image_key:
-            if not args.camera:
-                raise RunnerError(f"policy reads {policy.image_key}: pass --camera")
-            if camera is None:
-                from .lerobot_recorder import CameraStream
-
-                camera = CameraStream(args.camera)
+            camera = CameraStream(args.camera)
         runner = PolicyRunner(
             ArmdClient(armd_url(args.armd)),
             policy,

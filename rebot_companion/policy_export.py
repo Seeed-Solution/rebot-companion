@@ -766,6 +766,17 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
         raise ValueError("ONNX smoke inference output contains non-finite values")
 
 
+def _coerce_sample_tensor(raw: Any, expected_shape: tuple[int, ...], label: str) -> np.ndarray:
+    arr = np.asarray(raw, dtype=np.float32)
+    if arr.ndim == len(expected_shape) - 1:
+        arr = arr.reshape(1, *arr.shape)
+    if arr.shape != expected_shape:
+        raise ValueError(f"{label} must have shape {expected_shape}, got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{label} must contain only finite values")
+    return arr
+
+
 def _verify_onnx_against_reference(
     model_path: Path,
     manifest: OnnxPolicyManifest,
@@ -809,15 +820,7 @@ def _verify_onnx_against_reference(
         if states_arr.shape[1] == combined_dim and sample_embeddings is None:
             pass
         elif states_arr.shape[1] == state_dim and sample_embeddings is not None:
-            embs_arr = np.asarray(sample_embeddings, dtype=np.float32)
-            if embs_arr.ndim == 1:
-                embs_arr = embs_arr.reshape(1, -1)
-            if embs_arr.shape != (n_samples, manifest.vision_dim):
-                raise ValueError(
-                    f"sample_embeddings must have shape {(n_samples, manifest.vision_dim)}, got {embs_arr.shape}"
-                )
-            if not np.all(np.isfinite(embs_arr)):
-                raise ValueError("sample_embeddings must contain only finite values")
+            embs_arr = _coerce_sample_tensor(sample_embeddings, (n_samples, manifest.vision_dim), "sample_embeddings")
             states_arr = np.concatenate([states_arr, embs_arr], axis=1)
             embs_arr = None
         else:
@@ -836,15 +839,7 @@ def _verify_onnx_against_reference(
             emb_spec = manifest.inputs["embedding"]
             emb_name = str(emb_spec["name"])
             emb_tail = tuple(int(v) for v in emb_spec["shape"][1:])
-            embs_arr = np.asarray(sample_embeddings, dtype=np.float32)
-            if embs_arr.ndim == len(emb_tail):
-                embs_arr = embs_arr.reshape(1, *embs_arr.shape)
-            if embs_arr.shape != (n_samples, *emb_tail):
-                raise ValueError(
-                    f"sample_embeddings must have shape {(n_samples, *emb_tail)}, got {embs_arr.shape}"
-                )
-            if not np.all(np.isfinite(embs_arr)):
-                raise ValueError("sample_embeddings must contain only finite values")
+            embs_arr = _coerce_sample_tensor(sample_embeddings, (n_samples, *emb_tail), "sample_embeddings")
 
     has_image = "image" in manifest.inputs
     images_arr: np.ndarray | None = None
@@ -855,15 +850,7 @@ def _verify_onnx_against_reference(
         img_spec = manifest.inputs["image"]
         img_name = str(img_spec["name"])
         d1, d2, d3 = (int(v) for v in img_spec["shape"][1:])
-        images_arr = np.asarray(sample_images, dtype=np.float32)
-        if images_arr.ndim == 3:
-            images_arr = images_arr.reshape(1, *images_arr.shape)
-        if images_arr.shape != (n_samples, d1, d2, d3):
-            raise ValueError(
-                f"sample_images must have shape {(n_samples, d1, d2, d3)}, got {images_arr.shape}"
-            )
-        if not np.all(np.isfinite(images_arr)):
-            raise ValueError("sample_images must contain only finite values")
+        images_arr = _coerce_sample_tensor(sample_images, (n_samples, d1, d2, d3), "sample_images")
 
     session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
     worst_err = 0.0
@@ -1005,24 +992,15 @@ def export_onnx_policy_package(
                 )
             enc_sha = _compute_export_file_sha256(encoder_path, "encoder_artifact")
             prep_sha = _compute_export_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
-            if (
-                vision_cfg.get("encoder_artifact_sha256") is not None
-                and str(vision_cfg["encoder_artifact_sha256"]).strip().lower() != enc_sha
+            for key, actual_sha, src_path in (
+                ("encoder_artifact_sha256", enc_sha, encoder_path),
+                ("preprocess_config_sha256", prep_sha, preprocess_path),
             ):
-                raise ValueError(
-                    f"Provided vision.encoder_artifact_sha256 ({vision_cfg['encoder_artifact_sha256']}) "
-                    f"does not match {encoder_path} ({enc_sha})"
-                )
-            if (
-                vision_cfg.get("preprocess_config_sha256") is not None
-                and str(vision_cfg["preprocess_config_sha256"]).strip().lower() != prep_sha
-            ):
-                raise ValueError(
-                    f"Provided vision.preprocess_config_sha256 ({vision_cfg['preprocess_config_sha256']}) "
-                    f"does not match {preprocess_path} ({prep_sha})"
-                )
-            vision_cfg["encoder_artifact_sha256"] = enc_sha
-            vision_cfg["preprocess_config_sha256"] = prep_sha
+                if vision_cfg.get(key) is not None and str(vision_cfg[key]).strip().lower() != actual_sha:
+                    raise ValueError(
+                        f"Provided vision.{key} ({vision_cfg[key]}) does not match {src_path} ({actual_sha})"
+                    )
+                vision_cfg[key] = actual_sha
         validated_vision = validate_vision_spec(vision_cfg, state_dim=meta.state_dim)
         if validated_vision.get("source") == VIDEO_EMBEDDING_SOURCE and image_role is not None:
             raise ValueError("image_role cannot be combined with vision.source='video_embedding'")
