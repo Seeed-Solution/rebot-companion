@@ -96,6 +96,7 @@ dev = [
     "websockets>=12.0",
     "av>=12",
     "pyarrow>=14",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.ruff]
