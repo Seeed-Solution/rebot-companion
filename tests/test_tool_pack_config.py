@@ -2685,3 +2685,151 @@ def test_r5_mcp_guards():
     c_rs.get_schema.return_value = valid_sch
     ctrl_rs = mcp_mod.Controller(c_rs, MagicMock(), MagicMock(), auto_lease=False)
     assert ctrl_rs._host_fk_tcp(home_joints, probe=True) is None
+
+
+def test_r6_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import xml.etree.ElementTree as ET
+
+    from rebot_companion import calibration
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
+    from rebot_companion.scenes.spec import ToolManifest, scaffold_pack
+    from rebot_companion.tool_digest import _find_armd_bin
+
+    # M2: calibration.gripper_pose rejects explicit dof=None or missing dof on schema
+    id_map = [{"sign": 1.0, "offset_rad": 0.0} for _ in range(6)]
+    for bad_schema in (
+        {"profile_id": "b601dm", "dof": None, "arm_dof": 6, "model_joint_map": id_map, "limits": []},
+        {"profile_id": "b601dm", "arm_dof": 6, "model_joint_map": id_map, "limits": []},
+        {"profile_id": "b601rs", "dof": None, "arm_dof": 6, "model_joint_map": id_map, "limits": []},
+    ):
+        with pytest.raises(ValueError, match="dof"):
+            calibration.gripper_pose([0.0] * 6, schema=bad_schema)
+
+    # M3: base <site name="tcp" fromto="..."> rejected fail-closed
+    base_fromto = (
+        '<mujoco model="ft"><worldbody>'
+        '<body name="end_link"><site name="tcp" fromto="0 0 0 0.05 0 0" size="0.004"/></body>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="fromto"):
+        compose_mjcf_fallback(
+            base_fromto,
+            tool_manifest={"id": "ft_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]},
+        )
+
+    # M4: <frame> wrapping <site name="tcp"> fails closed instead of silently losing 0.10 m offset
+    base_frame = (
+        '<mujoco model="frm"><worldbody>'
+        '<body name="end_link"><frame pos="0.10 0 0"><site name="tcp" pos="0 0 0"/></frame></body>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="frame"):
+        compose_mjcf_fallback(
+            base_frame,
+            tool_manifest={"id": "frm_tip", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]},
+        )
+
+    # m1: class="main" without explicit <default> succeeds as empty implicit root class
+    base_main_cls = (
+        '<mujoco model="maincls"><worldbody>'
+        '<body name="end_link"><site name="tcp" class="main" pos="0.01 0 0"/></body>'
+        "</worldbody></mujoco>"
+    )
+    comp_main = compose_mjcf_fallback(
+        base_main_cls,
+        tool_manifest={"id": "main_tip", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]},
+    )
+    main_site = next(s for s in ET.fromstring(comp_main).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in main_site.get("pos", "").split()], [0.03, 0.0, 0.0], atol=1e-9)
+
+    # M5: ToolManifest.to_dict() rejects non-sequence tcp_offset (dict / str)
+    for bad_off in ({0: 1, 0.1: 1, 0.2: 1}, "123"):
+        with pytest.raises(ValueError, match="tcp_offset"):
+            ToolManifest(id="bad_off", name="Bad", tcp_offset=bad_off).to_dict()  # type: ignore[arg-type]
+
+    # M6: scaffold_pack refuses symlinks (even dangling ones) on overwrite=False and overwrite=True
+    sym_dir = tmp_path / "sym_pack"
+    sym_dir.mkdir()
+    outside_file = tmp_path / "outside_target.xml"
+    (sym_dir / "tool.xml").symlink_to(outside_file)
+    with pytest.raises(FileExistsError):
+        scaffold_pack(sym_dir, kind="tool", pack_id="sym_ok", overwrite=False)
+    assert not outside_file.exists()
+    assert (sym_dir / "tool.xml").is_symlink()
+
+    with pytest.raises(ValueError, match="symlink"):
+        scaffold_pack(sym_dir, kind="tool", pack_id="sym_ok", overwrite=True)
+    assert not outside_file.exists()
+    assert (sym_dir / "tool.xml").is_symlink()
+
+    # M7: JawOpening::opening_m_at f32 parity on both boundary vectors with Rust armd --tool-info
+    rej_manifest = {
+        "id": "jaw_edge_rej",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {
+            "gripper_policy": {"open_rad": -4.3, "jaw_opening_nominal": [[-5.7, 0.08], [0.0, 0.0]]},
+            "grasp": {"max_grasp_width_m": 0.06035188044049237},
+        },
+    }
+    acc_manifest = {
+        "id": "jaw_edge_acc",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {
+            "gripper_policy": {"open_rad": -3.0, "jaw_opening_nominal": [[-5.7, 0.08], [0.0, 0.0]]},
+            "grasp": {"max_grasp_width_m": 0.04210626372570591},
+        },
+    }
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="max_grasp_width_m"):
+            compute_tool_config_digest(rej_manifest, "b601dm")
+        py_acc_dig = compute_tool_config_digest(acc_manifest, "b601dm")
+
+    if _find_armd_bin() is None:
+        pytest.skip("armd binary not available for Rust --tool-info JawOpening f32 parity")
+    with pytest.raises(ValueError):
+        resolve_tool_config_via_armd(rej_manifest, "b601dm")
+    assert py_acc_dig == resolve_tool_config_via_armd(acc_manifest, "b601dm")["config_digest"]
+
+
+def test_r6_mcp_slot7_guard():
+    from rebot.client import ObservationSchema
+
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    home_joints = [0.0, 0.2, 0.3, 0.0, 0.1, -0.2, 0.0]
+
+    # M1: 7th slot conflict between safety_describe and observation/schema must fail closed
+    jm_slot7_a = _b601dm_joint_map() + [{"sign": 1.0, "offset_rad": 0.0}]
+    jm_slot7_b = _b601dm_joint_map() + [{"sign": -1.0, "offset_rad": 0.2}]
+
+    c = MagicMock()
+    c.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "model_joint_map": jm_slot7_a},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+    }
+    c.get_schema.return_value = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "orientation_dof": 3,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": jm_slot7_b,
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "0" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+    ctrl = mcp_mod.Controller(c, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl._host_fk_tcp(home_joints, probe=True) is None

@@ -112,17 +112,28 @@ B601_COMPATIBLE_PROFILES = frozenset(
 )
 
 
-def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = False) -> None:
+def check_b601_compatibility(
+    schema_or_profile: Any,
+    *,
+    require_profile: bool = False,
+    require_dof: bool = False,
+) -> None:
     """Refuse B601 kinematics/IK when profile_id indicates non-B601 or arm_dof != 6.
 
     When ``require_profile=True``, ``profile_id`` must be present and resolve to a supported
     B601 profile so unlabeled 6-axis schemas cannot pass host-FK checks.
+    When ``require_dof=True`` (or ``dof`` is explicitly present with value ``None``),
+    ``dof`` must be present and match the profile.
     """
     profile_id = getattr(schema_or_profile, "profile_id", None)
     arm_dof = getattr(schema_or_profile, "arm_dof", None)
+    has_dof_field = hasattr(schema_or_profile, "dof")
+    dof = getattr(schema_or_profile, "dof", None)
     if isinstance(schema_or_profile, dict):
         profile_id = schema_or_profile.get("profile_id")
         arm_dof = schema_or_profile.get("arm_dof")
+        has_dof_field = "dof" in schema_or_profile
+        dof = schema_or_profile.get("dof")
     if profile_id is not None:
         norm = str(profile_id).strip().lower().replace("_", "-")
         if norm not in B601_COMPATIBLE_PROFILES:
@@ -131,7 +142,6 @@ def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = 
         raise ValueError("Local B601 kinematics requires an identified B601 profile_id")
     if arm_dof is not None and arm_dof != 6:
         raise ValueError(f"Local B601 kinematics requires arm_dof=6, got {arm_dof}")
-    dof = schema_or_profile.get("dof") if isinstance(schema_or_profile, dict) else getattr(schema_or_profile, "dof", None)
     if dof is not None:
         if isinstance(dof, bool) or not isinstance(dof, int) or dof not in (6, 7):
             raise ValueError(f"Local B601 kinematics requires dof in (6, 7), got {dof!r}")
@@ -140,6 +150,8 @@ def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = 
                 raise ValueError(f"B601-RS profile '{profile_id}' requires dof=6, got {dof}")
             if norm in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and dof != 7:
                 raise ValueError(f"B601-DM profile '{profile_id}' requires dof=7, got {dof}")
+    elif require_dof or has_dof_field:
+        raise ValueError("Local B601 kinematics requires non-null dof")
     if profile_id is None and arm_dof is None and dof is not None and dof != 7:
         raise ValueError("Local B601 kinematics cannot be used for unlabeled non-7-DOF arm")
 
@@ -150,7 +162,7 @@ def _require_joint_map(
 ) -> kinematics.JointMap:
     """Resolve an explicit/schema JointMap or raise CalibrationError instead of AttributeError."""
     if schema is not None:
-        check_b601_compatibility(schema)
+        check_b601_compatibility(schema, require_dof=True)
     if joint_map is _JOINT_MAP_UNSET or joint_map is None:
         if schema is not None:
             resolved = kinematics.JointMap.from_schema(schema)
@@ -183,7 +195,7 @@ def gripper_pose(
     armd publishes its map as ``model_joint_map``, :meth:`kinematics.JointMap.from_schema`).
     """
     if schema is not None:
-        check_b601_compatibility(schema)
+        check_b601_compatibility(schema, require_dof=True)
     jm = _require_joint_map(joint_map, schema)
     return kinematics.tcp_pose_from_joints(joints, sign, offset, jm)
 

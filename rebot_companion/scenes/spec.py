@@ -346,6 +346,10 @@ class ToolManifest:
         if self._tcp_site_declared or (self.tcp_site and self.tcp_site != "tcp"):
             data["tcp_site"] = self.tcp_site
         if self.tcp_offset is not None:
+            if not isinstance(self.tcp_offset, (list, tuple)):
+                raise ValueError(
+                    f"ToolManifest.tcp_offset must be a list/tuple, got {type(self.tcp_offset).__name__}"
+                )
             data["tcp_offset"] = list(self.tcp_offset)
         if self.suction_range_m is not None:
             data["suction_range_m"] = self.suction_range_m
@@ -578,11 +582,13 @@ def _write_scaffold_files_atomically(
 ) -> Path:
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(f"Target path {dest} exists and is not a directory")
+    if not overwrite and any(p.exists() or p.is_symlink() for p in files):
+        raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
     for p in files:
+        if p.is_symlink():
+            raise ValueError(f"Refusing to scaffold over symlink target {p}")
         if p.exists() and p.is_dir():
             raise IsADirectoryError(f"Target file path {p} is a directory")
-    if not overwrite and any(p.exists() for p in files):
-        raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
     backups: dict[Path, bytes | None] = {p: p.read_bytes() if p.is_file() else None for p in files}
     dest_created = not dest.exists()
     dest.mkdir(parents=True, exist_ok=True)
@@ -618,7 +624,10 @@ def scaffold_pack(
     """Create a starter custom scene or custom tool directory."""
     if kind not in {"scene", "tool"}:
         raise ValueError(f"kind must be 'scene' or 'tool', got {kind!r}")
-    dest = Path(target_dir).expanduser().resolve()
+    raw_dest = Path(target_dir).expanduser()
+    if raw_dest.is_symlink():
+        raise ValueError(f"Refusing to scaffold into symlink directory {raw_dest}")
+    dest = raw_dest.resolve()
     if pack_id is None:
         resolved_id = dest.name or f"custom_{kind}"
     else:

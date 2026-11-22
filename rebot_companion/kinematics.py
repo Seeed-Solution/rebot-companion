@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import numbers
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -102,6 +102,7 @@ class JointMap:
 
     sign: tuple[float, ...] = (1.0,) * 6
     offset_rad: tuple[float, ...] = B601DM_MODEL_OFFSETS_RAD
+    _all_slots: tuple[tuple[float, float], ...] = field(default=(), repr=False, compare=False)
 
     def to_model(self, positions: Sequence[float]) -> list[float]:
         """Motor positions (J1..J6; all 6 joints required) -> URDF angles J1..J6."""
@@ -147,7 +148,11 @@ class JointMap:
                         return None
                     parsed_sign.append(s)
                     parsed_off.append(o)
-                return cls(tuple(parsed_sign[:6]), tuple(parsed_off[:6]))
+                return cls(
+                    tuple(parsed_sign[:6]),
+                    tuple(parsed_off[:6]),
+                    _all_slots=tuple(zip(parsed_sign, parsed_off)),
+                )
         except (KeyError, TypeError, ValueError, OverflowError):
             pass
         return None

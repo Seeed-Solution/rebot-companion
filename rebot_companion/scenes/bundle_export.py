@@ -193,6 +193,8 @@ def _resolve_site_effective_attribs(
     merged: dict[str, str] = {}
     if cls_name is not None:
         if cls_name not in chains:
+            if cls_name == "main":
+                return dict(site_elem.attrib)
             raise ValueError(
                 f"base MJCF <site name=\"tcp\"> references unknown <default class={cls_name!r}>"
             )
@@ -406,6 +408,18 @@ def compose_mjcf_fallback(
     # Ensure single <site name="tcp"> directly under attach_body and accumulate p_base + R_site * eff_tcp
     if tool_id != "default":
         assert attach_node is not None
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        for site_elem in root.iter("site"):
+            if site_elem.get("name") != "tcp":
+                continue
+            anc = parent_map.get(site_elem)
+            while anc is not None:
+                if anc.tag == "frame":
+                    raise ValueError(
+                        "base MJCF <site name=\"tcp\"> inside <frame> is unsupported; place it directly under attach_body"
+                    )
+                anc = parent_map.get(anc)
+
         for parent in list(root.iter()):
             if parent is attach_node:
                 continue
@@ -420,8 +434,9 @@ def compose_mjcf_fallback(
         if eff_tcp is not None:
             if direct_tcp:
                 site_elem = direct_tcp[0]
-                parent_map = {child: parent for parent in root.iter() for child in parent}
                 site_attrs = _resolve_site_effective_attribs(site_elem, root=root, parent_map=parent_map)
+                if "fromto" in site_attrs:
+                    raise ValueError("base MJCF <site name=\"tcp\"> uses unsupported 'fromto' attribute")
                 raw_base_pos = site_attrs.get("pos")
                 base_pos = _parse_mjcf_vec3(raw_base_pos, "pos") if raw_base_pos is not None else [0.0, 0.0, 0.0]
                 if any(c != 0.0 for c in eff_tcp):

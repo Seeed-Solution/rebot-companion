@@ -207,18 +207,34 @@ def _check_vec3(val: Any, name: str, *, max_norm: float | None = None) -> list[f
 
 
 def _interp_jaw_opening(points: Sequence[Sequence[float]], rad: float) -> float:
-    ordered = sorted(points, key=lambda p: p[0])
-    if rad <= ordered[0][0]:
-        return float(ordered[0][1])
-    if rad >= ordered[-1][0]:
-        return float(ordered[-1][1])
-    for idx in range(len(ordered) - 1):
-        r0, w0 = ordered[idx][0], ordered[idx][1]
-        r1, w1 = ordered[idx + 1][0], ordered[idx + 1][1]
-        if r0 <= rad <= r1:
-            t = (rad - r0) / (r1 - r0)
-            return float(w0 + t * (w1 - w0))
-    return float(ordered[-1][1])
+    """Evaluate piecewise-linear jaw opening matching Rust ``JawOpening::opening_m`` f32 math."""
+    if not points:
+        return 0.0
+    pts = [[_to_f32(p[0]), _to_f32(p[1])] for p in points]
+    j7 = _to_f32(rad)
+    if len(pts) == 1:
+        return pts[0][1]
+    p_first = pts[0]
+    p_last = pts[-1]
+    dir_r = _to_f32(p_last[0] - p_first[0])
+    if dir_r > 0.0:
+        if j7 <= p_first[0]:
+            return p_first[1]
+        if j7 >= p_last[0]:
+            return p_last[1]
+    else:
+        if j7 >= p_first[0]:
+            return p_first[1]
+        if j7 <= p_last[0]:
+            return p_last[1]
+    for idx in range(len(pts) - 1):
+        p0, p1 = pts[idx], pts[idx + 1]
+        span = _to_f32(p1[0] - p0[0])
+        if abs(span) > _to_f32(1e-6):
+            t = _to_f32(_to_f32(j7 - p0[0]) / span)
+            if 0.0 <= t <= 1.0:
+                return _to_f32(p0[1] + _to_f32(t * _to_f32(p1[1] - p0[1])))
+    return p_last[1]
 
 
 def validate_jaw_opening_points(
@@ -267,7 +283,8 @@ def validate_jaw_opening_points(
         if abs(_to_f32(o_rad - c_rad)) < _to_f32(1e-6):
             raise ValueError("closed_rad and open_rad must be distinct")
         # Opening must increase in the closed_rad -> open_rad direction.
-        if (dw0 / dj0) * _to_f32(o_rad - c_rad) <= 0.0:
+        slope_dir = _to_f32(_to_f32(f32_pts[-1][1] - f32_pts[0][1]) / _to_f32(f32_pts[-1][0] - f32_pts[0][0]))
+        if _to_f32(slope_dir * _to_f32(o_rad - c_rad)) <= 0.0:
             raise ValueError(
                 f"{name} is inverted relative to closed_rad={c_rad} -> open_rad={o_rad} (must widen toward open_rad)"
             )
@@ -285,7 +302,7 @@ def validate_jaw_opening_points(
             max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
             if max_w > 0.0:
                 w_open = _interp_jaw_opening(f32_pts, o_rad)
-                if w_open + 1e-6 < max_w:
+                if float(w_open) + 1e-6 < max_w:
                     raise ValueError(
                         f"{name} reachable open width {w_open:.4f} m at open_rad={o_rad:.4f} "
                         f"is below max_grasp_width_m={max_w:.4f} m"

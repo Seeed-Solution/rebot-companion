@@ -909,7 +909,7 @@ class ObservationSchema:
     capabilities: dict = field(default_factory=dict)  # empty on armd without capabilities
     speed_cap: dict | None = None
     # armd joint -> URDF angle per arm joint, [{sign, offset_rad}] (model = sign * motor + offset_rad);
-    # empty on armd before 2026-11-12 (rebot_companion.kinematics.JointMap.from_schema falls back)
+    # empty when omitted on armd before 2026-11-12 or malformed (JointMap.from_schema returns None)
     model_joint_map: list[dict] = field(default_factory=list)
     profile_id: str | None = None
     arm_dof: int | None = None

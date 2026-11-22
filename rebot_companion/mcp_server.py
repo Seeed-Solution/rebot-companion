@@ -567,11 +567,11 @@ class Controller:
     @staticmethod
     def _joint_map_signature(schema_or_map: Any) -> tuple[tuple[float, float], ...] | None:
         if isinstance(schema_or_map, kinematics.JointMap):
-            return tuple(zip(schema_or_map.sign, schema_or_map.offset_rad))
+            return schema_or_map._all_slots or tuple(zip(schema_or_map.sign, schema_or_map.offset_rad))
         jm = kinematics.JointMap.from_schema(schema_or_map)
         if jm is None:
             return None
-        return tuple(zip(jm.sign, jm.offset_rad))
+        return jm._all_slots or tuple(zip(jm.sign, jm.offset_rad))
 
     def _record_device_signature(
         self,
