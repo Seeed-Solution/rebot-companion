@@ -257,18 +257,18 @@ def tcp_pose_from_joints(
 ) -> Transform:
     """Raw motor positions (as returned by armd observation) -> ``T_base_tcp``.
 
-    J1..J4 go through ``joint_map`` and then the Web ``sign`` / ``offset`` overrides
-    (:func:`to_model`; defaults leave them unchanged); J5 / J6 (indices 4, 5) through ``joint_map``
-    (B601-DM: URDF joint6 = motor - pi/2), 0 motor when absent; the gripper (index 6) is ignored.
-    ``tcp_offset`` translates the TCP in the ``end_link`` frame.
+    Requires at least 6 joint positions (J1..J6): J1..J4 go through ``joint_map`` and then the Web
+    ``sign`` / ``offset`` overrides (:func:`to_model`; defaults leave them unchanged); J5 / J6
+    (indices 4, 5) go through ``joint_map`` (B601-DM: URDF joint6 = motor - pi/2); the gripper
+    (index 6) is ignored. ``tcp_offset`` translates the TCP in the ``end_link`` frame.
     """
     if joint_map is None:
         raise ValueError(
             "joint_map is required (observation schema has no valid model_joint_map; "
             "pass B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
         )
-    if len(positions) < 4:
-        raise ValueError(f"need at least 4 joint positions, got {len(positions)}")
+    if len(positions) < 6:
+        raise ValueError(f"need at least 6 joint positions, got {len(positions)}")
     q = joint_map.to_model(positions)
     return tcp_pose(to_model(q[:4], sign, offset) + q[4:6], tcp_offset=tcp_offset)
 

@@ -308,6 +308,18 @@ class ToolManifest:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        for seq_name, seq_val in (
+            ("robots", self.robots),
+            ("replace_bodies", self.replace_bodies),
+            ("replace_geoms", self.replace_geoms),
+            ("replace_equalities", self.replace_equalities),
+            ("replace_actuators", self.replace_actuators),
+            ("finger_geoms", self.finger_geoms),
+            ("io", self.io),
+            ("assets", self.assets),
+        ):
+            if not isinstance(seq_val, (list, tuple)):
+                raise ValueError(f"ToolManifest.{seq_name} must be a list/tuple, got {type(seq_val).__name__}")
         data: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
@@ -325,7 +337,7 @@ class ToolManifest:
             "motor_to_joint_scale": self.motor_to_joint_scale,
             "finger_geoms": list(self.finger_geoms),
             "io": list(self.io),
-            "assets": [a.to_dict() for a in self.assets],
+            "assets": [a.to_dict() if hasattr(a, "to_dict") else a for a in self.assets],
         }
         if self._robots_declared or self.robots:
             data["robots"] = list(self.robots)
@@ -556,6 +568,46 @@ _STARTER_TOOL_XML = """<mujoco model="{pack_id}_tool">
 """
 
 
+def _write_scaffold_files_atomically(
+    dest: Path,
+    files: dict[Path, str],
+    *,
+    overwrite: bool,
+    kind_label: str,
+    validate_fn: Any,
+) -> Path:
+    if dest.exists() and not dest.is_dir():
+        raise NotADirectoryError(f"Target path {dest} exists and is not a directory")
+    for p in files:
+        if p.exists() and p.is_dir():
+            raise IsADirectoryError(f"Target file path {p} is a directory")
+    if not overwrite and any(p.exists() for p in files):
+        raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
+    backups: dict[Path, bytes | None] = {p: p.read_bytes() if p.is_file() else None for p in files}
+    dest_created = not dest.exists()
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        for p, content in files.items():
+            p.write_text(content, encoding="utf-8")
+        return validate_fn(dest).source_dir or dest
+    except Exception:
+        for p, orig in backups.items():
+            try:
+                if orig is None:
+                    if p.is_file():
+                        p.unlink()
+                else:
+                    p.write_bytes(orig)
+            except OSError:
+                pass
+        if dest_created:
+            try:
+                dest.rmdir()
+            except OSError:
+                pass
+        raise
+
+
 def scaffold_pack(
     target_dir: str | Path,
     *,
@@ -567,7 +619,12 @@ def scaffold_pack(
     if kind not in {"scene", "tool"}:
         raise ValueError(f"kind must be 'scene' or 'tool', got {kind!r}")
     dest = Path(target_dir).expanduser().resolve()
-    resolved_id = (pack_id or dest.name or f"custom_{kind}").strip()
+    if pack_id is None:
+        resolved_id = dest.name or f"custom_{kind}"
+    else:
+        if not isinstance(pack_id, str):
+            raise ValueError(f"Invalid pack id {pack_id!r}")
+        resolved_id = pack_id
     if kind == "scene":
         if not VALID_ID_RE.fullmatch(resolved_id):
             raise ValueError(f"Invalid pack id {resolved_id!r}")
@@ -580,8 +637,6 @@ def scaffold_pack(
     if kind == "scene":
         manifest_path = dest / "scene.json"
         xml_path = dest / "world.xml"
-        if not overwrite and (manifest_path.exists() or xml_path.exists()):
-            raise FileExistsError(f"Scene files already exist in {dest}; pass overwrite=True/--force")
         manifest = {
             "id": resolved_id,
             "name": resolved_id.replace("_", " ").title(),
@@ -623,15 +678,16 @@ def scaffold_pack(
         xml_text = _STARTER_WORLD_XML.format(pack_id=resolved_id)
         SceneManifest.from_dict(manifest, source_dir=dest)
         validate_xml_security(xml_text, required_elem="worldbody", source_name="world.xml")
-        dest.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        xml_path.write_text(xml_text, encoding="utf-8")
-        return validate_scene_dir(dest).source_dir or dest
+        return _write_scaffold_files_atomically(
+            dest,
+            {manifest_path: json.dumps(manifest, indent=2) + "\n", xml_path: xml_text},
+            overwrite=overwrite,
+            kind_label="Scene",
+            validate_fn=validate_scene_dir,
+        )
 
     manifest_path = dest / "tool.json"
     xml_path = dest / "tool.xml"
-    if not overwrite and (manifest_path.exists() or xml_path.exists()):
-        raise FileExistsError(f"Tool files already exist in {dest}; pass overwrite=True/--force")
     manifest = {
         "id": resolved_id,
         "name": resolved_id.replace("_", " ").title(),
@@ -658,7 +714,10 @@ def scaffold_pack(
     xml_text = _STARTER_TOOL_XML.format(pack_id=resolved_id)
     ToolManifest.from_dict(manifest, source_dir=dest)
     validate_xml_security(xml_text, required_elem=None, source_name="tool.xml")
-    dest.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    xml_path.write_text(xml_text, encoding="utf-8")
-    return validate_tool_dir(dest).source_dir or dest
+    return _write_scaffold_files_atomically(
+        dest,
+        {manifest_path: json.dumps(manifest, indent=2) + "\n", xml_path: xml_text},
+        overwrite=overwrite,
+        kind_label="Tool",
+        validate_fn=validate_tool_dir,
+    )

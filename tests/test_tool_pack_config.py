@@ -1347,11 +1347,7 @@ def test_r3_regressions_roundtrip_and_joint_map_conflict(tmp_path: Path):
     assert ctrl_conf.joint_map() is not None
 
 
-def test_b1_m2_null_and_overflow_model_joint_map_fail_closed():
-    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
-    Controller = mcp_mod.Controller
-    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
-
+def test_b1_m2_sdk_joint_map_fail_closed():
     # 7-slot model_joint_map with 2nd slot (index 1) = null MUST NOT shift slots 2..6 forward!
     null_slot_2 = [
         {"sign": 1.0, "offset_rad": 0.0},
@@ -1388,6 +1384,23 @@ def test_b1_m2_null_and_overflow_model_joint_map_fail_closed():
         )
         assert sch.model_joint_map == []
         assert kinematics.JointMap.from_schema(sch) is None
+
+
+def test_b1_m2_null_and_overflow_model_joint_map_fail_closed():
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    Controller = mcp_mod.Controller
+    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
+
+    null_slot_2 = [
+        {"sign": 1.0, "offset_rad": 0.0},
+        None,
+        {"sign": 1.0, "offset_rad": 0.0},
+        {"sign": 1.0, "offset_rad": 0.0},
+        {"sign": 1.0, "offset_rad": 0.0},
+        {"sign": 1.0, "offset_rad": -float(np.pi / 2)},
+        {"sign": 1.0, "offset_rad": 0.0},
+    ]
+    overflow_slot = _b601dm_joint_map()[:5] + [{"sign": 1.0, "offset_rad": 10**400}]
 
     # End-to-end MCP get_state + move_to omitted orientation with 2nd slot = null: no motion sent!
     obs = MagicMock()
@@ -2434,7 +2447,12 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             with pytest.raises(ValueError, match="default"):
                 compute_tool_config_digest({"id": "default", "kind": "gripper", bad_key: ""}, "b601dm")
 
-    # M11: Rust f32 narrowing parity for squeeze_rad=0.500000001 (accepted) and contact_torque_nm=0.999999999 < 1.0 (rejected)
+    # M11 + R5 m5: Rust f32 narrowing parity explicitly tested via resolve_tool_config_via_armd vs Python fallback
+    from rebot_companion.tool_digest import _find_armd_bin
+
+    if _find_armd_bin() is None:
+        pytest.skip("armd binary not available for Rust --tool-info parity verification")
+
     sq_ok_manifest = {
         "id": "f32_sq_ok",
         "kind": "gripper",
@@ -2442,7 +2460,7 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "tcp_offset": [0.01, 0.0, 0.0],
         "armd": {"gripper_policy": {"squeeze_rad": 0.500000001}},
     }
-    armd_sq = compute_tool_config_digest(sq_ok_manifest, "b601dm")
+    armd_sq = resolve_tool_config_via_armd(sq_ok_manifest, "b601dm")["config_digest"]
     with monkeypatch.context() as mp:
         mp.setenv("ARMD_BIN", "")
         py_sq = compute_tool_config_digest(sq_ok_manifest, "b601dm")
@@ -2456,8 +2474,214 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "armd": {"gripper_policy": {"contact_torque_nm": 0.999999999, "max_close_torque_nm": 1.0}},
     }
     with pytest.raises(ValueError):
-        compute_tool_config_digest(ct_bad_manifest, "b601dm")
+        resolve_tool_config_via_armd(ct_bad_manifest, "b601dm")
     with monkeypatch.context() as mp:
         mp.setenv("ARMD_BIN", "")
         with pytest.raises(ValueError, match="contact_torque_nm"):
             compute_tool_config_digest(ct_bad_manifest, "b601dm")
+
+
+def test_r5_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import xml.etree.ElementTree as ET
+
+    from rebot_companion import calibration
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
+    from rebot_companion.scenes.spec import ToolManifest, scaffold_pack
+    from rebot_companion.tool_digest import _find_armd_bin
+
+    # M4: calibration.gripper_pose enforces B601-DM dof=7 and B601-RS dof=6
+    id_map = [{"sign": 1.0, "offset_rad": 0.0} for _ in range(6)]
+    for bad_prof, bad_dof in (("b601dm", 6), ("b601rs", 7)):
+        with pytest.raises(ValueError, match="dof"):
+            calibration.gripper_pose(
+                [0.0] * 6,
+                schema={
+                    "dof": bad_dof,
+                    "arm_dof": 6,
+                    "profile_id": bad_prof,
+                    "model_joint_map": id_map,
+                    "limits": [],
+                },
+            )
+
+    # M5 + m1: MJCF <default class="..."> site inheritance & mixed-case eulerseq
+    base_cls = (
+        '<mujoco model="cls"><compiler angle="degree"/>'
+        '<default><default class="tcp_cls"><site pos="0.1 0 0" euler="0 0 90"/></default></default>'
+        '<worldbody><body name="end_link"><site name="tcp" class="tcp_cls"/></body></worldbody>'
+        "</mujoco>"
+    )
+    comp_cls = compose_mjcf_fallback(base_cls, tool_manifest={"id": "cls_tip", "kind": "suction", "tcp_offset": [0.05, 0.0, 0.0]})
+    cls_site = next(s for s in ET.fromstring(comp_cls).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in cls_site.get("pos", "").split()], [0.1, 0.05, 0.0], atol=1e-9)
+
+    base_unknown_cls = (
+        '<mujoco model="ucls"><worldbody>'
+        '<body name="end_link"><site name="tcp" class="missing_cls"/></body>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="missing_cls"):
+        compose_mjcf_fallback(base_unknown_cls, tool_manifest={"id": "ucls_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]})
+
+    # Mixed-case eulerseq="xYz" (extrinsic Y by 90 deg rotates [0.1, 0, 0] -> [0, 0, -0.1])
+    base_mixed_seq = (
+        '<mujoco model="mixed"><compiler angle="degree" eulerseq="xYz"/><worldbody>'
+        '<body name="end_link"><site name="tcp" pos="0 0 0" euler="0 90 0"/></body>'
+        "</worldbody></mujoco>"
+    )
+    comp_mixed = compose_mjcf_fallback(base_mixed_seq, tool_manifest={"id": "mix_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]})
+    mixed_site = next(s for s in ET.fromstring(comp_mixed).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in mixed_site.get("pos", "").split()], [0.0, 0.0, -0.1], atol=1e-9)
+
+    # M6: replace_bodies containing attach_body or an ancestor body fails closed
+    base_anc = (
+        '<mujoco model="anc"><worldbody>'
+        '<body name="link5"><body name="end_link"><site name="tcp" pos="0 0 0"/></body></body>'
+        "</worldbody></mujoco>"
+    )
+    for bad_rep in (["link5"], ["end_link"]):
+        with pytest.raises(ValueError, match="replace_bodies"):
+            compose_mjcf_fallback(
+                base_anc,
+                tool_manifest={
+                    "id": "bad_rep_tool",
+                    "kind": "suction",
+                    "tcp_offset": [0.01, 0.0, 0.0],
+                    "replace_bodies": bad_rep,
+                },
+                tool_xml='<mujoco><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
+            )
+
+    # M7: All builtin tool.xml files use angle-unit-independent quats (no bare euler), preserving expected rotations
+    for tool_name in ("soft_finray_gripper", "wide_cup_gripper", "screwdriver", "suction"):
+        tdir = resolve_builtin_path("tool", tool_name)
+        assert tdir is not None
+        xml_root = ET.fromstring((tdir / "tool.xml").read_text(encoding="utf-8"))
+        for elem in xml_root.iter():
+            assert elem.get("euler") is None, (tool_name, elem.tag, elem.get("name"), elem.get("euler"))
+
+    drv_xml = ET.fromstring((resolve_builtin_path("tool", "screwdriver") / "tool.xml").read_text(encoding="utf-8"))
+    drv_bit = next(g for g in drv_xml.iter("geom") if g.get("name") == "driver_bit")
+    w, x, y, z = (float(v) for v in drv_bit.get("quat", "").split())
+    # Ry(90 deg) maps Z axis [0, 0, 1] -> X axis [1, 0, 0]
+    r_z_col = [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)]
+    assert np.allclose(r_z_col, [1.0, 0.0, 0.0], atol=1e-9)
+
+    cup_xml = ET.fromstring((resolve_builtin_path("tool", "wide_cup_gripper") / "tool.xml").read_text(encoding="utf-8"))
+    chord_lr = next(g for g in cup_xml.iter("geom") if g.get("name") == "cup_chord_lr")
+    cw, cx, cy, cz = (float(v) for v in chord_lr.get("quat", "").split())
+    # Rz(+45 deg) maps X axis [1, 0, 0] -> [cos45, sin45, 0]
+    r_x_col = [1.0 - 2.0 * (cy * cy + cz * cz), 2.0 * (cx * cy + cz * cw), 2.0 * (cx * cz - cy * cw)]
+    assert np.allclose(r_x_col, [np.sqrt(0.5), np.sqrt(0.5), 0.0], atol=1e-9)
+
+    # M8 + m3: scaffold_pack pre-checks directory collisions, rolls back on write failure, and avoids stripping explicit pack_id
+    dir_col = tmp_path / "dir_collision"
+    dir_col.mkdir()
+    (dir_col / "tool.json").write_text('{"preserved": true}', encoding="utf-8")
+    (dir_col / "tool.xml").mkdir()
+    with pytest.raises(IsADirectoryError):
+        scaffold_pack(dir_col, kind="tool", pack_id="good_id", overwrite=True)
+    assert (dir_col / "tool.json").read_text(encoding="utf-8") == '{"preserved": true}'
+
+    for bad_explicit_id in ("", " pad.v2 "):
+        with pytest.raises(ValueError, match="Invalid pack id"):
+            scaffold_pack(tmp_path / "bad_id_dir", kind="tool", pack_id=bad_explicit_id)
+
+    # m2: directly constructed ToolManifest rejects string replace_bodies in to_dict()
+    with pytest.raises(ValueError, match="replace_bodies"):
+        ToolManifest(id="bad_seq", name="Bad", replace_bodies="arm", tcp_offset=[0.01, 0.0, 0.0]).to_dict()  # type: ignore[arg-type]
+
+    # M9: f32 jaw_opening_nominal monotonicity & f32 open-closed span parity with Rust armd --tool-info
+    non_mono_f32_manifest = {
+        "id": "jaw_f32_non_mono",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {
+            "gripper_policy": {
+                "jaw_opening_nominal": [[-5.7, 0.08], [-5.6999989, 0.07], [0.0, 0.0]],
+            }
+        },
+    }
+    span_edge_manifest = {
+        "id": "span_f32_edge",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {
+            "gripper_policy": {"closed_rad": 1e-9, "open_rad": 0.1},
+            "grasp": {"max_grasp_width_m": 0.0},
+        },
+    }
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="monotonic"):
+            compute_tool_config_digest(non_mono_f32_manifest, "b601dm")
+        py_span_dig = compute_tool_config_digest(span_edge_manifest, "b601dm")
+
+    if _find_armd_bin() is None:
+        pytest.skip("armd binary not available for Rust --tool-info f32 jaw/span parity")
+    with pytest.raises(ValueError):
+        resolve_tool_config_via_armd(non_mono_f32_manifest, "b601dm")
+    assert py_span_dig == resolve_tool_config_via_armd(span_edge_manifest, "b601dm")["config_digest"]
+
+
+def test_r5_mcp_guards():
+    from rebot.client import ObservationSchema
+
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    home_joints = [0.0, 0.2, 0.3, 0.0, 0.1, -0.2, 0.0]
+
+    valid_sch = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "orientation_dof": 3,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "0" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+
+    # M1: active_tool without id/digest, padded id, and M2: conflicting device vs top-level model_joint_map
+    flipped_map = [{"sign": -1.0, "offset_rad": 0.0}] + _b601dm_joint_map()[1:]
+    for bad_describe in (
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+            "active_tool": {"kind": "suction"},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+            "active_tool": {"id": " default ", "config_digest": "v1:" + "0" * 64},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "model_joint_map": _b601dm_joint_map()},
+            "model_joint_map": flipped_map,
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+    ):
+        c = MagicMock()
+        c.get_safety_describe.return_value = bad_describe
+        c.get_schema.return_value = valid_sch
+        ctrl = mcp_mod.Controller(c, MagicMock(), MagicMock(), auto_lease=False)
+        assert ctrl._host_fk_tcp(home_joints, probe=True) is None, bad_describe
+
+    # M3: model-specific follower (rebot-rs omitting profile_id/dof) rejects b601dm 7-DOF schema
+    c_rs = MagicMock()
+    c_rs.get_safety_describe.return_value = {
+        "device": {"follower": "rebot-rs"},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+    }
+    c_rs.get_schema.return_value = valid_sch
+    ctrl_rs = mcp_mod.Controller(c_rs, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_rs._host_fk_tcp(home_joints, probe=True) is None

@@ -234,43 +234,49 @@ def validate_jaw_opening_points(
         raise ValueError(f"{name} must contain at least 2 [rad, opening_m] pairs")
 
     parsed: list[list[float]] = []
+    f32_pts: list[list[float]] = []
     for idx, pair in enumerate(points):
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ValueError(f"{name}[{idx}] must be a 2-element [rad, opening_m] pair, got {pair!r}")
         rad = _finite_float(pair[0], f"{name}[{idx}][0]")
         opening = _finite_float(pair[1], f"{name}[{idx}][1]")
-        if opening < 0.0 or opening > MAX_JAW_OPENING_M:
+        _to_micro(rad, f"{name}[{idx}][0]")
+        _to_micro(opening, f"{name}[{idx}][1]")
+        rad_f32 = _to_f32(rad)
+        op_f32 = _to_f32(opening)
+        if op_f32 < 0.0 or op_f32 > _to_f32(MAX_JAW_OPENING_M):
             raise ValueError(f"{name}[{idx}] opening {opening} m must be in [0.0, {MAX_JAW_OPENING_M}]")
         parsed.append([rad, opening])
+        f32_pts.append([rad_f32, op_f32])
 
-    dj0 = parsed[1][0] - parsed[0][0]
-    dw0 = parsed[1][1] - parsed[0][1]
-    if abs(dj0) < 1e-6 or abs(dw0) < 1e-6:
+    dj0 = _to_f32(f32_pts[1][0] - f32_pts[0][0])
+    dw0 = _to_f32(f32_pts[1][1] - f32_pts[0][1])
+    if abs(dj0) < _to_f32(1e-6) or abs(dw0) < _to_f32(1e-6):
         raise ValueError(f"{name} points must be strictly monotonic")
-    for idx in range(1, len(parsed)):
-        dj = parsed[idx][0] - parsed[idx - 1][0]
-        dw = parsed[idx][1] - parsed[idx - 1][1]
-        if abs(dj) < 1e-6 or abs(dw) < 1e-6:
+    for idx in range(1, len(f32_pts)):
+        dj = _to_f32(f32_pts[idx][0] - f32_pts[idx - 1][0])
+        dw = _to_f32(f32_pts[idx][1] - f32_pts[idx - 1][1])
+        if abs(dj) < _to_f32(1e-6) or abs(dw) < _to_f32(1e-6):
             raise ValueError(f"{name} points must be strictly monotonic")
         if (dj > 0.0) != (dj0 > 0.0) or (dw > 0.0) != (dw0 > 0.0):
             raise ValueError(f"{name} points must be strictly monotonic")
 
     if closed_rad is not None and open_rad is not None:
-        c_rad = _finite_float(closed_rad, "closed_rad")
-        o_rad = _finite_float(open_rad, "open_rad")
-        if abs(o_rad - c_rad) < 1e-6:
+        c_rad = _to_f32(_finite_float(closed_rad, "closed_rad"))
+        o_rad = _to_f32(_finite_float(open_rad, "open_rad"))
+        if abs(_to_f32(o_rad - c_rad)) < _to_f32(1e-6):
             raise ValueError("closed_rad and open_rad must be distinct")
         # Opening must increase in the closed_rad -> open_rad direction.
-        if (dw0 / dj0) * (o_rad - c_rad) <= 0.0:
+        if (dw0 / dj0) * _to_f32(o_rad - c_rad) <= 0.0:
             raise ValueError(
                 f"{name} is inverted relative to closed_rad={c_rad} -> open_rad={o_rad} (must widen toward open_rad)"
             )
-        rads = [p[0] for p in parsed]
+        rads = [p[0] for p in f32_pts]
         jo_min = min(rads)
         jo_max = max(rads)
         pol_min = min(c_rad, o_rad)
         pol_max = max(c_rad, o_rad)
-        if jo_min > pol_min + 1e-3 or jo_max < pol_max - 1e-3:
+        if jo_min > _to_f32(pol_min + _to_f32(1e-3)) or jo_max < _to_f32(pol_max - _to_f32(1e-3)):
             raise ValueError(
                 f"{name} angular span [{jo_min:.4f}, {jo_max:.4f}] does not cover "
                 f"policy span [{pol_min:.4f}, {pol_max:.4f}]"
@@ -278,7 +284,7 @@ def validate_jaw_opening_points(
         if max_grasp_width_m is not None:
             max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
             if max_w > 0.0:
-                w_open = _interp_jaw_opening(parsed, o_rad)
+                w_open = _interp_jaw_opening(f32_pts, o_rad)
                 if w_open + 1e-6 < max_w:
                     raise ValueError(
                         f"{name} reachable open width {w_open:.4f} m at open_rad={o_rad:.4f} "
@@ -287,7 +293,7 @@ def validate_jaw_opening_points(
     elif max_grasp_width_m is not None:
         max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
         if max_w > 0.0:
-            max_opening = max(p[1] for p in parsed)
+            max_opening = max(p[1] for p in f32_pts)
             if max_opening + 1e-6 < max_w:
                 raise ValueError(
                     f"{name} maximum reachable width {max_opening:.4f} m is below max_grasp_width_m={max_w:.4f} m"
@@ -530,7 +536,7 @@ def _validate_merged_gripper_policy(
             raise ValueError(
                 f"Invalid gripper policy: closed_rad={closed_rad} / open_rad={open_rad} outside {robot} limits {lim}"
             )
-    if abs(closed_rad - open_rad) < _to_f32(0.1):
+    if abs(_to_f32(closed_rad - open_rad)) < _to_f32(0.1):
         raise ValueError("Invalid gripper policy: |closed_rad - open_rad| must be >= 0.1 rad")
     if holding_gap_rad < 0.0:
         raise ValueError("Invalid gripper policy: holding_gap_rad must be >= 0")
@@ -595,7 +601,8 @@ def _validate_merged_gripper_policy(
         )
         if lim is not None:
             for idx, pt in enumerate(parsed_jaw):
-                if not (lim[0] <= pt[0] <= lim[1]):
+                pt_f32 = _to_f32(pt[0])
+                if not (lim_lo <= pt_f32 <= lim_hi):
                     raise ValueError(
                         f"Invalid gripper policy: jaw_opening_nominal[{idx}][0]={pt[0]} outside {robot} limits {lim}"
                     )

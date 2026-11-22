@@ -135,7 +135,7 @@ def _parse_mjcf_compiler(root: ET.Element) -> tuple[str, str]:
             eulerseq = comp.attrib["eulerseq"].strip()
     if angle not in ("degree", "radian"):
         raise ValueError(f"Unsupported MuJoCo <compiler angle={angle!r}>")
-    if len(eulerseq) != 3 or not (all(c in "xyz" for c in eulerseq) or all(c in "XYZ" for c in eulerseq)):
+    if len(eulerseq) != 3 or not all(c in "xyzXYZ" for c in eulerseq):
         raise ValueError(f"Unsupported MuJoCo <compiler eulerseq={eulerseq!r}>")
     return angle, eulerseq
 
@@ -154,8 +154,72 @@ def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
     return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
 
 
-def _parse_mjcf_site_rotation(site_elem: ET.Element, *, root: ET.Element | None = None) -> list[list[float]]:
-    q_raw = site_elem.get("quat")
+def _collect_default_site_chains(root: ET.Element) -> dict[str, list[ET.Element]]:
+    chains: dict[str, list[ET.Element]] = {}
+
+    def _walk(elem: ET.Element, inherited: list[ET.Element]) -> None:
+        cls_name = elem.get("class")
+        site_defaults = elem.findall("site")
+        cur_chain = inherited + site_defaults
+        if cls_name:
+            chains[cls_name] = cur_chain
+        elif "main" not in chains:
+            chains["main"] = cur_chain
+        for sub in elem.findall("default"):
+            _walk(sub, cur_chain)
+
+    for top in root.findall("default"):
+        _walk(top, [])
+    return chains
+
+
+def _resolve_site_effective_attribs(
+    site_elem: ET.Element,
+    *,
+    root: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+) -> dict[str, str]:
+    chains = _collect_default_site_chains(root)
+    cls_name = site_elem.get("class")
+    if cls_name is None:
+        cur: ET.Element | None = parent_map.get(site_elem)
+        while cur is not None:
+            childcls = cur.get("childclass")
+            if childcls:
+                cls_name = childcls
+                break
+            cur = parent_map.get(cur)
+
+    merged: dict[str, str] = {}
+    if cls_name is not None:
+        if cls_name not in chains:
+            raise ValueError(
+                f"base MJCF <site name=\"tcp\"> references unknown <default class={cls_name!r}>"
+            )
+        for def_site in chains[cls_name]:
+            for k, v in def_site.attrib.items():
+                if k in ("quat", "euler", "axisangle", "xyaxes", "zaxis"):
+                    for orient_k in ("quat", "euler", "axisangle", "xyaxes", "zaxis"):
+                        merged.pop(orient_k, None)
+                merged[k] = v
+    elif "main" in chains:
+        for def_site in chains["main"]:
+            for k, v in def_site.attrib.items():
+                if k in ("quat", "euler", "axisangle", "xyaxes", "zaxis"):
+                    for orient_k in ("quat", "euler", "axisangle", "xyaxes", "zaxis"):
+                        merged.pop(orient_k, None)
+                merged[k] = v
+
+    for k, v in site_elem.attrib.items():
+        if k in ("quat", "euler", "axisangle", "xyaxes", "zaxis"):
+            for orient_k in ("quat", "euler", "axisangle", "xyaxes", "zaxis"):
+                merged.pop(orient_k, None)
+        merged[k] = v
+    return merged
+
+
+def _parse_mjcf_site_rotation_attrs(attrs: dict[str, str], *, root: ET.Element | None = None) -> list[list[float]]:
+    q_raw = attrs.get("quat")
     if q_raw is not None:
         parts = q_raw.split()
         if len(parts) != 4:
@@ -172,18 +236,22 @@ def _parse_mjcf_site_rotation(site_elem: ET.Element, *, root: ET.Element | None 
             [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
             [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
         ]
-    e_raw = site_elem.get("euler")
+    e_raw = attrs.get("euler")
     if e_raw is not None:
         angles = _parse_mjcf_vec3(e_raw, "euler")
         angle_unit, eulerseq = _parse_mjcf_compiler(root) if root is not None else ("degree", "xyz")
         if angle_unit == "degree":
             angles = [math.radians(a) for a in angles]
-        mats = [_axis_mat3(ax, ang) for ax, ang in zip(eulerseq, angles)]
-        if eulerseq.islower():
-            return _mat3_mul(_mat3_mul(mats[0], mats[1]), mats[2])
-        return _mat3_mul(_mat3_mul(mats[2], mats[1]), mats[0])
+        r_mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        for ax, ang in zip(eulerseq, angles):
+            rot = _axis_mat3(ax, ang)
+            if ax.islower():
+                r_mat = _mat3_mul(r_mat, rot)
+            else:
+                r_mat = _mat3_mul(rot, r_mat)
+        return r_mat
     for unsupported in ("axisangle", "xyaxes", "zaxis"):
-        if site_elem.get(unsupported) is not None:
+        if attrs.get(unsupported) is not None:
             raise ValueError(
                 f"base MJCF <site name=\"tcp\"> uses unsupported orientation attribute {unsupported!r}"
             )
@@ -272,10 +340,24 @@ def compose_mjcf_fallback(
         replace_equalities = set((tm or {}).get("replace_equalities", ["jaw_coupling"]))
         replace_actuators = set((tm or {}).get("replace_actuators", ["m7"]))
 
-        # Remove replaced elements from base (never remove attach_body itself)
+        # Reject replace_bodies containing attach_body itself or any of its ancestor bodies
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        attach_lineage_names: set[str] = set()
+        cur: ET.Element | None = attach_node
+        while cur is not None:
+            if cur.tag == "body" and cur.get("name"):
+                attach_lineage_names.add(cur.get("name") or "")
+            cur = parent_map.get(cur)
+        conflicting_bodies = sorted(replace_bodies & attach_lineage_names)
+        if conflicting_bodies:
+            raise ValueError(
+                f"replace_bodies {conflicting_bodies!r} cannot delete attach_body {attach_body_name!r} or its ancestors"
+            )
+
+        # Remove replaced elements from base
         for elem in list(root.iter()):
             for child in list(elem):
-                if child.tag == "body" and child.get("name") in replace_bodies and child.get("name") != attach_body_name:
+                if child.tag == "body" and child.get("name") in replace_bodies:
                     elem.remove(child)
                 elif child.tag == "geom" and child.get("name") in replace_geoms:
                     elem.remove(child)
@@ -338,10 +420,12 @@ def compose_mjcf_fallback(
         if eff_tcp is not None:
             if direct_tcp:
                 site_elem = direct_tcp[0]
-                raw_base_pos = site_elem.get("pos")
+                parent_map = {child: parent for parent in root.iter() for child in parent}
+                site_attrs = _resolve_site_effective_attribs(site_elem, root=root, parent_map=parent_map)
+                raw_base_pos = site_attrs.get("pos")
                 base_pos = _parse_mjcf_vec3(raw_base_pos, "pos") if raw_base_pos is not None else [0.0, 0.0, 0.0]
                 if any(c != 0.0 for c in eff_tcp):
-                    r_site = _parse_mjcf_site_rotation(site_elem, root=root)
+                    r_site = _parse_mjcf_site_rotation_attrs(site_attrs, root=root)
                     composed = [
                         base_pos[i] + r_site[i][0] * eff_tcp[0] + r_site[i][1] * eff_tcp[1] + r_site[i][2] * eff_tcp[2]
                         for i in range(3)

@@ -131,12 +131,17 @@ def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = 
         raise ValueError("Local B601 kinematics requires an identified B601 profile_id")
     if arm_dof is not None and arm_dof != 6:
         raise ValueError(f"Local B601 kinematics requires arm_dof=6, got {arm_dof}")
-    if profile_id is None and arm_dof is None:
-        dof = getattr(schema_or_profile, "dof", None)
-        if isinstance(schema_or_profile, dict):
-            dof = schema_or_profile.get("dof")
-        if dof is not None and dof != 7:
-            raise ValueError("Local B601 kinematics cannot be used for unlabeled non-7-DOF arm")
+    dof = schema_or_profile.get("dof") if isinstance(schema_or_profile, dict) else getattr(schema_or_profile, "dof", None)
+    if dof is not None:
+        if isinstance(dof, bool) or not isinstance(dof, int) or dof not in (6, 7):
+            raise ValueError(f"Local B601 kinematics requires dof in (6, 7), got {dof!r}")
+        if profile_id is not None:
+            if norm in {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"} and dof != 6:
+                raise ValueError(f"B601-RS profile '{profile_id}' requires dof=6, got {dof}")
+            if norm in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and dof != 7:
+                raise ValueError(f"B601-DM profile '{profile_id}' requires dof=7, got {dof}")
+    if profile_id is None and arm_dof is None and dof is not None and dof != 7:
+        raise ValueError("Local B601 kinematics cannot be used for unlabeled non-7-DOF arm")
 
 
 def _require_joint_map(
@@ -144,6 +149,8 @@ def _require_joint_map(
     schema: Any = None,
 ) -> kinematics.JointMap:
     """Resolve an explicit/schema JointMap or raise CalibrationError instead of AttributeError."""
+    if schema is not None:
+        check_b601_compatibility(schema)
     if joint_map is _JOINT_MAP_UNSET or joint_map is None:
         if schema is not None:
             resolved = kinematics.JointMap.from_schema(schema)

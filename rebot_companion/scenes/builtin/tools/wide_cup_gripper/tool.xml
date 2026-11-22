@@ -13,9 +13,9 @@
             rgba="0.30 0.32 0.36 1"/>
       <geom name="cup_pad_left" type="box" pos="0.022 0.0245 0" size="0.010 0.0025 0.008"
             rgba="0.16 0.45 0.58 1" priority="2" friction="2.6 0.05 0.005" condim="4" contype="3" conaffinity="3"/>
-      <geom name="cup_chord_lf" type="box" pos="0.040 0.017 0" euler="0 0 -45" size="0.010 0.0025 0.008"
+      <geom name="cup_chord_lf" type="box" pos="0.040 0.017 0" quat="0.9238795325112867 0 0 -0.3826834323650898" size="0.010 0.0025 0.008"
             rgba="0.16 0.45 0.58 1" priority="2" friction="2.6 0.05 0.005" condim="4" contype="3" conaffinity="3"/>
-      <geom name="cup_chord_lr" type="box" pos="0.004 0.017 0" euler="0 0 45" size="0.010 0.0025 0.008"
+      <geom name="cup_chord_lr" type="box" pos="0.004 0.017 0" quat="0.9238795325112867 0 0 0.3826834323650898" size="0.010 0.0025 0.008"
             rgba="0.16 0.45 0.58 1" priority="2" friction="2.6 0.05 0.005" condim="4" contype="3" conaffinity="3"/>
       <geom name="cup_nose_left" type="box" pos="0.0485 0.0025 0" size="0.003 0.0025 0.0075"
             rgba="0.30 0.32 0.36 1" contype="3" conaffinity="3"/>
@@ -28,9 +28,9 @@
             rgba="0.30 0.32 0.36 1"/>
       <geom name="cup_pad_right" type="box" pos="0.022 -0.0245 0" size="0.010 0.0025 0.008"
             rgba="0.16 0.45 0.58 1" priority="2" friction="2.6 0.05 0.005" condim="4" contype="3" conaffinity="3"/>
-      <geom name="cup_chord_rf" type="box" pos="0.040 -0.017 0" euler="0 0 45" size="0.010 0.0025 0.008"
+      <geom name="cup_chord_rf" type="box" pos="0.040 -0.017 0" quat="0.9238795325112867 0 0 0.3826834323650898" size="0.010 0.0025 0.008"
             rgba="0.16 0.45 0.58 1" priority="2" friction="2.6 0.05 0.005" condim="4" contype="3" conaffinity="3"/>
-      <geom name="cup_chord_rr" type="box" pos="0.004 -0.017 0" euler="0 0 -45" size="0.010 0.0025 0.008"
+      <geom name="cup_chord_rr" type="box" pos="0.004 -0.017 0" quat="0.9238795325112867 0 0 -0.3826834323650898" size="0.010 0.0025 0.008"
             rgba="0.16 0.45 0.58 1" priority="2" friction="2.6 0.05 0.005" condim="4" contype="3" conaffinity="3"/>
       <geom name="cup_nose_right" type="box" pos="0.0485 -0.0025 0" size="0.003 0.0025 0.0075"
             rgba="0.30 0.32 0.36 1" contype="3" conaffinity="3"/>

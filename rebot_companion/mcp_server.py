@@ -517,6 +517,12 @@ class Controller:
         self._joint_map = None
 
     @staticmethod
+    def _exact_nonempty_str(raw: Any) -> Any:
+        if not isinstance(raw, str) or not raw or raw != raw.strip():
+            return ("invalid",)
+        return raw
+
+    @staticmethod
     def _extract_describe_tool_signature(describe: dict, dev: dict) -> tuple[Any, Any]:
         ids: list[Any] = []
         digests: list[Any] = []
@@ -525,18 +531,18 @@ class Controller:
             if "active_tool" not in container:
                 continue
             active = container["active_tool"]
-            if not isinstance(active, dict) or not active:
+            if not isinstance(active, dict) or not active or ("id" not in active and "config_digest" not in active):
                 return ("invalid",), ("invalid",)
             if "id" in active:
-                ids.append(_normalize_follower(active["id"]) or ("invalid",))
+                ids.append(Controller._exact_nonempty_str(active["id"]))
             if "config_digest" in active:
-                digests.append(_normalize_follower(active["config_digest"]) or ("invalid",))
+                digests.append(Controller._exact_nonempty_str(active["config_digest"]))
 
         for container in (dev, describe):
             if "tool_id" in container:
-                ids.append(_normalize_follower(container["tool_id"]) or ("invalid",))
+                ids.append(Controller._exact_nonempty_str(container["tool_id"]))
             if "tool_config_digest" in container:
-                digests.append(_normalize_follower(container["tool_config_digest"]) or ("invalid",))
+                digests.append(Controller._exact_nonempty_str(container["tool_config_digest"]))
 
         if any(val == ("invalid",) for val in ids):
             final_id: Any = ("invalid",)
@@ -632,16 +638,23 @@ class Controller:
         else:
             dof = None
         tool_id, tool_config_digest = self._extract_describe_tool_signature(describe, dev)
-        has_describe_jm = "model_joint_map" in dev or "model_joint_map" in describe
-        raw_describe_jm = dev["model_joint_map"] if "model_joint_map" in dev else describe.get("model_joint_map")
-        if has_describe_jm:
-            describe_jm_sig: Any = (
-                self._joint_map_signature({"model_joint_map": raw_describe_jm})
-                if raw_describe_jm is not None
+        jm_sigs: list[Any] = []
+        for container in (dev, describe):
+            if "model_joint_map" not in container:
+                continue
+            raw_jm = container["model_joint_map"]
+            sig_item: Any = (
+                self._joint_map_signature({"model_joint_map": raw_jm})
+                if raw_jm is not None
                 else None
             ) or ("invalid",)
+            jm_sigs.append(sig_item)
+        if not jm_sigs:
+            describe_jm_sig: Any = None
+        elif any(s == ("invalid",) for s in jm_sigs) or len(set(jm_sigs)) > 1:
+            describe_jm_sig = ("invalid",)
         else:
-            describe_jm_sig = None
+            describe_jm_sig = jm_sigs[0]
         self._describe_joint_map_sig = describe_jm_sig
         self._record_device_signature(
             follower,
@@ -867,10 +880,18 @@ class Controller:
         if isinstance(sch_dof, bool) or not isinstance(sch_dof, int) or sch_dof not in (6, 7):
             return None
         sch_profile_norm = str(sch.profile_id).strip().lower().replace("_", "-")
-        if sch_profile_norm in {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"} and sch_dof != 6:
+        rs_profiles = {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"}
+        dm_profiles = {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"}
+        if sch_profile_norm in rs_profiles and sch_dof != 6:
             return None
-        if sch_profile_norm in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and sch_dof != 7:
+        if sch_profile_norm in dm_profiles and sch_dof != 7:
             return None
+        if desc_follower is not None:
+            follower_norm = desc_follower.lower().replace("_", "-")
+            if follower_norm in rs_profiles and (sch_profile_norm not in rs_profiles or sch_dof != 6):
+                return None
+            if follower_norm in dm_profiles and (sch_profile_norm not in dm_profiles or sch_dof != 7):
+                return None
         active_tool = getattr(sch, "active_tool", None)
         if active_tool is None:
             return None
