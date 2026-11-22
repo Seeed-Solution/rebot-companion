@@ -617,3 +617,107 @@ def test_lerobot_recorder_rejects_np_bool_overflow_and_cross_episode_dof(tmp_pat
     assert len(rec._ep.state) == 0
     rec.stop_episode()
     rec.discard()
+
+
+def _bframe_h264_aus(n: int = 6, w: int = W, h: int = H) -> list[tuple[bytes, int]]:
+    """Annex-B H.264 AUs with B-frames (decode buffers & reorders frames across AUs)."""
+    import io
+
+    buf = io.BytesIO()
+    pres_pts: list[int] = []
+    with av.open(buf, mode="w", format="h264") as out_c:
+        s = out_c.add_stream("libx264", rate=10)
+        s.width, s.height = w, h
+        s.pix_fmt = "yuv420p"
+        s.max_b_frames = 2
+        s.options = {"x264-params": "aud=1:repeat-headers=1:bframes=2:b-adapt=0"}
+        for i in range(n):
+            vf = av.VideoFrame.from_ndarray(np.full((h, w, 3), level(i), dtype=np.uint8), format="rgb24")
+            vf.pts = i
+            for p in s.encode(vf):
+                pres_pts.append(int(p.pts))
+                out_c.mux(p)
+        for p in s.encode(None):
+            pres_pts.append(int(p.pts))
+            out_c.mux(p)
+    parts = buf.getvalue().split(b"\x00\x00\x00\x01\x09")
+    aus = [b"\x00\x00\x00\x01\x09" + p for p in parts[1:]]
+    assert len(aus) == len(pres_pts) == n
+    return list(zip(aus, pres_pts))
+
+
+def test_camera_stream_carries_source_timestamps_across_delayed_decode():
+    # 1. Real PyAV H.264 stream (1 s AU spacing: 0 ms, 1000 ms, 2000 ms)
+    aus = h264_aus(3)
+    cam = CameraStream("127.0.0.1")
+    for idx, au in enumerate(aus):
+        cam.handle(au + (idx * 1000).to_bytes(8, "little"), 100.0 + idx)
+
+    history = list(cam._history)
+    assert len(history) == 3
+    for idx, (rx, cf) in enumerate(history):
+        assert cf.device_ts_ms == idx * 1000
+        assert rx == pytest.approx(100.0 + idx)
+        assert round(float(cf.frame.to_ndarray(format="rgb24").mean())) == pytest.approx(level(idx), abs=3)
+
+    # 2. Real PyAV B-frame H.264 stream with 1 s spacing: delayed & reordered output keeps source ts & rx
+    b_aus = _bframe_h264_aus(6)
+    cam_b = CameraStream("127.0.0.1")
+    for idx, (au, _) in enumerate(b_aus):
+        cam_b.handle(au + (idx * 1000).to_bytes(8, "little"), 100.0 + idx)
+    # Flush remaining buffered B-frames through the underlying decoder to verify all 6 mappings
+    flushed = cam_b._decoder.feed_frames(None)
+    emitted = [
+        (rx, cf.device_ts_ms, round(float(cf.frame.to_ndarray(format="rgb24").mean())))
+        for rx, cf in cam_b._history
+    ]
+    for frame, meta in flushed:
+        orig_ts, orig_rx = meta
+        emitted.append((orig_rx, orig_ts, round(float(frame.to_ndarray(format="rgb24").mean()))))
+    assert len(emitted) == 6
+    # First decoded frame (captured at device_ts_ms=0, rx=100.0) MUST be stamped 0 / 100.0, NEVER 1000 / 101.0
+    assert emitted[0][0] == pytest.approx(100.0)
+    assert emitted[0][1] == 0
+    # Verify every emitted frame (in presentation order 0..5) matches the originating AU's ts, rx, and pixel level
+    for pres_idx, (rx, dev_ts, mean_val) in enumerate(emitted):
+        orig_idx = dev_ts // 1000
+        assert b_aus[orig_idx][1] == pres_idx
+        assert rx == pytest.approx(100.0 + orig_idx)
+        assert mean_val == pytest.approx(level(pres_idx), abs=3)
+
+    # 3. Deterministic delayed-output decoder test (buffers AU 0 @ ts=0,rx=10.0 until AU 1 @ ts=1000,rx=11.0)
+    class _FakeFrame:
+        def __init__(self, pts: int | None) -> None:
+            self.pts = pts
+
+    class _DelayedCtx:
+        def __init__(self) -> None:
+            self._buf: list[int | None] = []
+
+        def decode(self, pkt):
+            if pkt is None:
+                out = [_FakeFrame(p) for p in self._buf]
+                self._buf.clear()
+                return out
+            self._buf.append(pkt.pts)
+            if len(self._buf) < 2:
+                return []
+            return [_FakeFrame(self._buf.pop(0))]
+
+    cam_d = CameraStream("127.0.0.1")
+    cam_d._decoder._ctx = _DelayedCtx()
+
+    cam_d.handle(aus[0] + (0).to_bytes(8, "little"), 10.0)
+    assert cam_d.latest() is None  # delayed: nothing emitted yet
+
+    now = 11.0
+    cam_d.handle(aus[1] + (1000).to_bytes(8, "little"), now)
+    latest = cam_d.latest()
+    assert latest is not None
+    got_rx, got_cf = latest
+    assert got_rx == pytest.approx(10.0)
+    assert got_cf.device_ts_ms == 0
+    assert got_cf.seq == 1
+    # Age at `now = 11.0` is 1.0 s -> exceeds a 100 ms (0.1 s) freshness budget
+    assert (now - got_rx) == pytest.approx(1.0)
+    assert (now - got_rx) > 0.1
