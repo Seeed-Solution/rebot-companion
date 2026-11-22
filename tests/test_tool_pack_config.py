@@ -43,6 +43,7 @@ def _b601dm_baseline_gripper_policy() -> dict:
         "squeeze_rad": 0.15,
         "max_close_torque_nm": 1.0,
         "max_lead_rad": 0.35,
+        "stream_contact_speed_rad_s": 0.3,
     }
 
 
@@ -71,7 +72,8 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
         '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,'
         '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,'
         '"jaw_opening_nominal":[[-5700000,88600],[0,3600]],'
-        '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000},'
+        '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000,'
+        '"stream_contact_speed_urad_s":300000},'
         '"kind":"gripper",'
         '"max_grasp_width_um":75000,'
         '"physical_contact_um":[28800,0,0],'
@@ -83,7 +85,7 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
     assert finray_json == expected_finray_json
 
     finray_digest = compute_tool_config_digest(finray_raw, "b601dm")
-    expected_finray_digest = "v1:f9c8d5027b44c3a8083d8975e3e2bedd7e17cf06fb31f6dd887fc31931797289"
+    expected_finray_digest = "v1:bc4e643de8bf65ec9537c2b22ddbb1ae230e14a091a169cd4d199b955af49776"
     assert finray_digest == expected_finray_digest
     assert finray_digest == f"v1:{hashlib.sha256(expected_finray_json.encode('utf-8')).hexdigest()}"
     # Robot aliases normalize identically and explicit baseline matches omitted baseline
@@ -111,7 +113,8 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
         '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,'
         '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,'
         '"jaw_opening_nominal":null,'
-        '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000},'
+        '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000,'
+        '"stream_contact_speed_urad_s":300000},'
         '"kind":"gripper",'
         '"max_grasp_width_um":75000,'
         '"physical_contact_um":[0,0,0],'
@@ -122,7 +125,7 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
     )
     assert default_json == expected_default_json
     default_digest = compute_tool_config_digest(stock_manifest, "b601dm")
-    expected_default_digest = "v1:97ff8001c17e21a10f0c931edc1eebfdb436e80287cb4e87694cb31469febe73"
+    expected_default_digest = "v1:ac4d69ae16085196687d381a4dbfa89a1940a08522dd088f2459645fd91d1064"
     assert default_digest == expected_default_digest
     assert default_digest == f"v1:{hashlib.sha256(expected_default_json.encode('utf-8')).hexdigest()}"
     assert (
@@ -145,7 +148,8 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
         '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,'
         '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,'
         '"jaw_opening_nominal":[[0,0],[1500000,65000]],'
-        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},'
+        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,'
+        '"stream_contact_speed_urad_s":null},'
         '"kind":"gripper",'
         '"max_grasp_width_um":65000,'
         '"physical_contact_um":[0,0,0],'
@@ -156,7 +160,7 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
     )
     assert so101_json == expected_so101_json
     so101_digest = compute_tool_config_digest(stock_manifest, "so101")
-    expected_so101_digest = "v1:84a3e85c85c3fcd06a3a279eaf37607054832fec3be46bc1bdf010dbe5fe4abd"
+    expected_so101_digest = "v1:71cfcf4dafaa5a52c2366c3ace757f714628321b761f195f4456a7ae2ba26a42"
     assert so101_digest == expected_so101_digest
     assert so101_digest == f"v1:{hashlib.sha256(expected_so101_json.encode('utf-8')).hexdigest()}"
     assert compute_tool_config_digest(stock_manifest, "so_arm101") == so101_digest
@@ -173,7 +177,8 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
         '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,'
         '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,'
         '"jaw_opening_nominal":[[0,0],[1500000,65000]],'
-        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},'
+        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,'
+        '"stream_contact_speed_urad_s":null},'
         '"kind":"gripper",'
         '"max_grasp_width_um":65000,'
         '"physical_contact_um":[0,0,0],'
@@ -184,7 +189,7 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
     )
     assert so100_json == expected_so100_json
     so100_digest = compute_tool_config_digest(stock_manifest, "so100")
-    expected_so100_digest = "v1:1089ccb85e2418e52abf935a55a953542364deacf44d2cba2fbc57d2f226373b"
+    expected_so100_digest = "v1:efbb9e76729b3b748959c032a789412e0ef0224d197079d16f688a32f82463d4"
     assert so100_digest == expected_so100_digest
     assert so100_digest == f"v1:{hashlib.sha256(expected_so100_json.encode('utf-8')).hexdigest()}"
     assert compute_tool_config_digest(stock_manifest, "so_arm100") == so100_digest
@@ -212,7 +217,8 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
         '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,'
         '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,'
         '"jaw_opening_nominal":[[0,0],[1500000,70000]],'
-        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},'
+        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,'
+        '"stream_contact_speed_urad_s":null},'
         '"kind":"gripper",'
         '"max_grasp_width_um":65000,'
         '"physical_contact_um":null,'
@@ -223,7 +229,7 @@ def test_canonical_tool_config_digest_exact_bytes_and_sha256(monkeypatch: pytest
     )
     assert so101_inh_json == expected_so101_inh_json
     so101_inh_digest = compute_tool_config_digest(so101_inherited_manifest, "so101")
-    expected_so101_inh_digest = "v1:8ad2e63f9b81f691dcf2be4ba98594264c42ece4ec44046be4cb24bc3ff2f1a8"
+    expected_so101_inh_digest = "v1:6f50d92eb5709a880819d6ddcce4e2c78dad34986929319cb444db6265087d39"
     assert so101_inh_digest == expected_so101_inh_digest
     assert so101_inh_digest == f"v1:{hashlib.sha256(expected_so101_inh_json.encode('utf-8')).hexdigest()}"
     assert compute_tool_config_digest(ToolManifest.from_dict(so101_inherited_manifest), "so-arm101") == so101_inh_digest
@@ -1704,3 +1710,33 @@ def test_m8_m9_compose_mjcf_fallback_tcp_offset_and_single_tcp_site():
     assert len(tcp_sites) == 1
     assert tcp_sites[0].get("pos") == "0.03 0.0 0.0"
     assert any(b.get("name") == "custom_jaw" for b in root.iter("body"))
+
+
+def test_sync_stream_contact_speed_and_unknown_top_key_rejection(monkeypatch: pytest.MonkeyPatch):
+    expected_vectors = {
+        ("screwdriver", "b601dm"): "v1:aefb51d8f5467427998f38b8f1ce85eb7fd0afdd1c0c5e7ca3535cd08f519359",
+        ("wide_cup_gripper", "b601dm"): "v1:7f06cdff9c3d81deaac54a29845fd41be5d153b9cc2b6c4dde0c075363a12113",
+        ("suction", "b601dm"): "v1:dccc56b1decbec1ac6b9615c1fad7f0c88420478e8de158aefa80a0074c1cb8b",
+    }
+    for (tool_name, robot), expected_dig in expected_vectors.items():
+        tool_dir = resolve_builtin_path("tool", tool_name)
+        assert tool_dir is not None
+        raw = json.loads((tool_dir / "tool.json").read_text(encoding="utf-8"))
+        assert compute_tool_config_digest(raw, robot) == expected_dig
+        with monkeypatch.context() as mp:
+            mp.setenv("ARMD_BIN", "")
+            assert compute_tool_config_digest(raw, robot) == expected_dig
+
+    # Unknown top-level keys (deny_unknown_fields parity) rejected in fallback
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="Unknown key"):
+            compute_tool_config_digest(
+                {
+                    "id": "typo_manifest",
+                    "kind": "gripper",
+                    "tcp_offset": [0.01, 0.0, 0.0],
+                    "armd_": {},
+                },
+                "b601dm",
+            )

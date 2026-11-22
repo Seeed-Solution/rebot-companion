@@ -1706,7 +1706,7 @@ class FakeArmd:
                                     "is_stock": True,
                                     "kind": "gripper",
                                     "tcp_offset_m": [0.0, 0.0, 0.0],
-                                    "config_digest": "v1:97ff8001c17e21a10f0c931edc1eebfdb436e80287cb4e87694cb31469febe73",
+                                    "config_digest": "v1:ac4d69ae16085196687d381a4dbfa89a1940a08522dd088f2459645fd91d1064",
                                     "pack_digest": None,
                                     "commissioning_required": False,
                                 },

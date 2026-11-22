@@ -67,6 +67,7 @@ _B601DM_BASELINE_GRIPPER_POLICY: dict[str, Any] = {
     "squeeze_rad": 0.15,
     "max_close_torque_nm": 1.0,
     "max_lead_rad": 0.35,
+    "stream_contact_speed_rad_s": 0.3,
 }
 _B601DM_BASELINE_MAX_GRASP_WIDTH_M = 0.075
 _B601DM_BASELINE_GRASP_HEIGHT_M = 0.015
@@ -84,9 +85,38 @@ _SO101_BASELINE_GRIPPER_POLICY: dict[str, Any] = {
     "squeeze_rad": 0.05,
     "max_close_torque_nm": None,
     "max_lead_rad": None,
+    "stream_contact_speed_rad_s": None,
 }
 _SO101_BASELINE_MAX_GRASP_WIDTH_M = 0.065
 _SO101_BASELINE_GRASP_HEIGHT_M = 0.015
+
+_TOOL_TOP_KEYS = frozenset(
+    {
+        "id",
+        "name",
+        "kind",
+        "version",
+        "description",
+        "tool_xml",
+        "robots",
+        "attach_body",
+        "replace_bodies",
+        "replace_geoms",
+        "replace_equalities",
+        "replace_actuators",
+        "driven_joint",
+        "coupled_joint",
+        "actuator",
+        "motor_to_joint_scale",
+        "finger_geoms",
+        "tcp_site",
+        "tcp_offset",
+        "suction_range_m",
+        "io",
+        "assets",
+        "armd",
+    }
+)
 
 _ARMD_TOP_KEYS = frozenset(
     {
@@ -486,10 +516,14 @@ def _validate_merged_gripper_policy(
     max_close_torque = _opt_finite_float(merged.get("max_close_torque_nm"), "gripper_policy.max_close_torque_nm")
     contact_torque = _opt_finite_float(merged.get("contact_torque_nm"), "gripper_policy.contact_torque_nm")
     max_lead_rad = _opt_finite_float(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad")
+    stream_contact_speed = _opt_finite_float(
+        merged.get("stream_contact_speed_rad_s"), "gripper_policy.stream_contact_speed_rad_s"
+    )
     for label, val in (
         ("max_close_torque_nm", max_close_torque),
         ("contact_torque_nm", contact_torque),
         ("max_lead_rad", max_lead_rad),
+        ("stream_contact_speed_rad_s", stream_contact_speed),
     ):
         if val is not None and val <= 0.0:
             raise ValueError(f"Invalid gripper policy: {label} must be > 0")
@@ -580,6 +614,9 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
         "max_lead_urad": _to_micro_opt(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad"),
         "open_urad": _to_micro_opt(merged.get("open_rad"), "gripper_policy.open_rad"),
         "squeeze_urad": _to_micro_opt(merged.get("squeeze_rad"), "gripper_policy.squeeze_rad"),
+        "stream_contact_speed_urad_s": _to_micro_opt(
+            merged.get("stream_contact_speed_rad_s"), "gripper_policy.stream_contact_speed_rad_s"
+        ),
     }
 
 
@@ -641,6 +678,10 @@ def canonical_tool_config_payload(
         raw = manifest
     else:
         raise ValueError(f"manifest must be a mapping or ToolManifest, got {type(manifest).__name__}")
+
+    unknown_top = sorted(set(raw.keys()) - _TOOL_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(f"Unknown key(s) in tool manifest: {', '.join(unknown_top)}")
 
     if not isinstance(robot_id, str) or not robot_id.strip():
         raise ValueError("robot_id must be a non-empty string")
