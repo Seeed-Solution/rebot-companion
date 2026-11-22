@@ -25,6 +25,7 @@ MULTIVIEW_AXES = ("x", "xy")
 MULTIVIEW_POSE_REFINE = ("auto", "aruco", "off")
 MULTIVIEW_BASELINE_M = (0.03, 0.12)
 MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
+MULTIVIEW_SETTLE_MIN_S = (0.5, 3.0)  # armd default 2.0
 
 
 def _num(v: Any) -> Optional[float]:
@@ -219,6 +220,14 @@ class MultiViewResult:
     ``median_abs_mm``, ``p90_abs_mm``), a self-check of the camera and arm calibration. ``views``: the
     view poses (``tcp{xyz_m, quat_wxyz}``, ``frame_id``). ``why``: armd's reason when it could not
     measure (None otherwise). ``action`` is the :class:`rebot.ActionResult` of the run.
+
+    Fields of a newer armd (None when armd did not send them): ``timing``, the wall-clock phases of the
+    run in ms (``negotiate_ms``, ``detect_ms``, ``views_ms``, ``motion_ms``, ``settle_ms``, ``trigger_ms``,
+    ``fetch_ms``, ``capture_ms``, ``return_ms``, ``compute_ms``, ``compute_return_overlap_ms``, ``total_ms``);
+    ``settle_min_s``, the wait at the view poses that armd used; ``camera_hold`` (``"held"``, ``"unsupported"``,
+    ``"failed"``, ``"off"``); ``frame_source`` (``"gray"`` or ``"snapshot"``); ``pose_refine`` (``mode``,
+    ``applied``, ...). Per view, :attr:`view_timings` and :attr:`view_settle_s` read ``views[k]["timing"]``
+    and ``views[k]["settle_s"]``.
     """
 
     objects: List[MultiViewObject]
@@ -226,6 +235,11 @@ class MultiViewResult:
     views: List[dict]
     method: Optional[str] = None
     why: Optional[str] = None
+    timing: Optional[dict] = None
+    settle_min_s: Optional[float] = None
+    camera_hold: Optional[str] = None
+    frame_source: Optional[str] = None
+    pose_refine: Optional[dict] = None
     raw: dict = field(default_factory=dict, repr=False)
     action: Any = field(default=None, repr=False)
 
@@ -233,6 +247,16 @@ class MultiViewResult:
     def table_check_mm(self) -> Optional[float]:
         """Median absolute distance of the triangulated table points from the table plane (mm)."""
         return _num(self.table_check.get("median_abs_mm"))
+
+    @property
+    def view_timings(self) -> List[Optional[dict]]:
+        """Per view ``timing`` (``motion_ms``, ``settle_ms``, ``trigger_ms``, ``fetch_ms``, ``capture_ms``) or None."""
+        return [dict(v["timing"]) if isinstance(v.get("timing"), dict) else None for v in self.views]
+
+    @property
+    def view_settle_s(self) -> List[Optional[float]]:
+        """Per view settle time (s) armd waited before the capture, or None."""
+        return [_num(v.get("settle_s")) for v in self.views]
 
     @classmethod
     def from_dict(cls, d: Any, action: Any = None) -> MultiViewResult:
@@ -248,6 +272,11 @@ class MultiViewResult:
             views=views,
             method=_str(d.get("method")),
             why=why,
+            timing=_dict(d["timing"]) if isinstance(d.get("timing"), dict) else None,
+            settle_min_s=_num(d.get("settle_min_s")),
+            camera_hold=_str(d.get("camera_hold")),
+            frame_source=_str(d.get("frame_source")),
+            pose_refine=_dict(d["pose_refine"]) if isinstance(d.get("pose_refine"), dict) else None,
             raw=d,
             action=action,
         )
@@ -259,6 +288,11 @@ class MultiViewResult:
             "table_check": dict(self.table_check),
             "views": [dict(v) for v in self.views],
             "why": self.why,
+            "timing": dict(self.timing) if self.timing is not None else None,
+            "settle_min_s": self.settle_min_s,
+            "camera_hold": self.camera_hold,
+            "frame_source": self.frame_source,
+            "pose_refine": dict(self.pose_refine) if self.pose_refine is not None else None,
         }
 
 
@@ -281,6 +315,7 @@ def multiview_body(
     axes: Optional[str] = None,
     debug: bool = False,
     pose_refine: Optional[str] = None,
+    settle_min_s: Optional[float] = None,
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
@@ -293,7 +328,10 @@ def multiview_body(
     write the views and points to its debug directory (newer armd). ``pose_refine``: ``"auto"`` (armd default:
     correct each view's camera rotation from the table texture, plus ArUco marker corners when the camera sees
     markers), ``"aruco"`` (from marker corners only; fails ``MARKERS_UNAVAILABLE`` without enough markers) or
-    ``"off"`` (the kinematic poses); None leaves it to armd (newer armd).
+    ``"off"`` (the kinematic poses); None leaves it to armd (newer armd). ``settle_min_s``: the wait (s) at
+    each view pose after the motion, before armd checks that the joints are still (0.5..3.0; armd default 2.0;
+    a shorter wait can make more captures retry or end ``MOVED``); None leaves it out of the body, so an armd
+    without the field keeps working.
     """
     body: dict = {}
     if target is not None:
@@ -345,6 +383,12 @@ def multiview_body(
         if pose_refine not in MULTIVIEW_POSE_REFINE:
             raise ValueError(f"pose_refine must be one of {MULTIVIEW_POSE_REFINE}, got {pose_refine!r}")
         body["pose_refine"] = pose_refine
+    if settle_min_s is not None:
+        lo, hi = MULTIVIEW_SETTLE_MIN_S
+        f = _num(settle_min_s)
+        if f is None or not lo <= f <= hi:
+            raise ValueError(f"settle_min_s must be a finite number within {lo}..{hi}, got {settle_min_s!r}")
+        body["settle_min_s"] = f
     return body
 
 

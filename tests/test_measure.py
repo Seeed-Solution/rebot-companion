@@ -193,6 +193,55 @@ def test_measure_multiview_validates_before_sending(armd, kw):
         assert len(armd.action_bodies) == n
 
 
+def test_measure_multiview_settle_min_s_is_sent_only_when_given(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.measure_multiview("banana")
+        assert "settle_min_s" not in armd.action_bodies[-1][1], "older armd refuses unknown fields"
+        arm.measure_multiview("banana", settle_min_s=1.0)
+        assert armd.action_bodies[-1][1]["settle_min_s"] == 1.0
+        arm.measure_multiview("banana", settle_min_s=3)
+        assert armd.action_bodies[-1][1]["settle_min_s"] == 3.0
+
+
+@pytest.mark.parametrize("bad", [0.4, 3.01, -1.0, float("nan"), float("inf"), "1", True])
+def test_measure_multiview_settle_min_s_out_of_range_is_refused_before_sending(armd, bad):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        n = len(armd.action_bodies)
+        with pytest.raises(ValueError, match="settle_min_s"):
+            arm.measure_multiview("banana", settle_min_s=bad)
+        assert len(armd.action_bodies) == n
+    assert multiview_body(settle_min_s=0.5)["settle_min_s"] == 0.5
+
+
+def test_measure_multiview_surfaces_timing_and_settle_fields(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        res = arm.measure_multiview("banana")
+        # the fake's default measurement has none of the newer fields: None, not an error
+        assert (res.timing, res.settle_min_s, res.camera_hold, res.frame_source, res.pose_refine) == (None,) * 5
+        assert res.view_timings == [None] * 3 and res.view_settle_s == [None] * 3
+        m = dict(armd.multiview_measurement)
+        m["views"] = [dict(v, settle_s=2.31, timing={"motion_ms": 0.0, "settle_ms": 2310.0}) for v in m["views"]]
+        m.update(
+            timing={"total_ms": 31234.5, "settle_ms": 6900.0},
+            settle_min_s=2.0,
+            camera_hold="held",
+            frame_source="gray",
+            pose_refine={"mode": "auto", "applied": True},
+        )
+        armd.multiview_measurement = m
+        res = arm.measure_multiview("banana")
+    assert res.timing == {"total_ms": 31234.5, "settle_ms": 6900.0} and res.settle_min_s == 2.0
+    assert (res.camera_hold, res.frame_source) == ("held", "gray") and res.pose_refine["applied"] is True
+    assert res.view_settle_s == [2.31] * 3 and res.view_timings[0]["settle_ms"] == 2310.0
+    d = res.to_dict()
+    assert d["timing"]["total_ms"] == 31234.5 and d["camera_hold"] == "held" and d["settle_min_s"] == 2.0
+
+
 def test_measure_multiview_needs_the_capability(armd):
     with open_arm(armd) as arm:
         arm.home()

@@ -1144,6 +1144,7 @@ class Arm:
         axes: Optional[str] = None,
         debug: bool = False,
         pose_refine: Optional[str] = None,
+        settle_min_s: Optional[float] = None,
     ) -> MultiViewResult:
         """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
 
@@ -1167,12 +1168,17 @@ class Arm:
         texture, plus ArUco marker corners when the camera sees markers), ``"aruco"`` (from marker corners only;
         ``MARKERS_UNAVAILABLE`` without enough markers) or ``"off"`` (the arm's kinematic poses).
 
+        ``settle_min_s``: the wait (s) at each view pose after the motion before armd checks that the joints are
+        still (0.5..3.0; armd default 2.0). A shorter wait saves time per view and can make more captures retry or
+        fail with ``MOVED``. None leaves it to armd (an armd without the field keeps working).
+
         Returns :class:`rebot.measure.MultiViewResult`: ``objects`` (``centroid_m``, ``top_z_m``,
         ``height_m``, ``width_m``, ``length_m``, ``yaw_deg``, ``n_points``, ``reproj_rms_px``,
         ``views_used``; base frame, metres), ``table_check`` (table points vs the calibrated table plane,
-        a self-check of the calibration), ``views`` and ``why``. A failed run raises :class:`ActionFailed`
-        (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``, ``WORKSPACE_VIOLATION``, motion and fault
-        codes); without the capability :class:`UnsupportedError`.
+        a self-check of the calibration), ``views`` and ``why``; from a newer armd also ``timing``,
+        ``settle_min_s``, ``camera_hold``, ``frame_source``, ``pose_refine`` (None otherwise). A failed run raises
+        :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``NOT_SETTLED``, ``MOVED``, ``IK_UNREACHABLE``,
+        ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability :class:`UnsupportedError`.
         """
         what = f"multi-view measurement of '{label}'" if label else "multi-view measurement"
 
@@ -1191,6 +1197,7 @@ class Arm:
                 axes=axes,
                 debug=debug,
                 pose_refine=pose_refine,
+                settle_min_s=settle_min_s,
             )
 
         return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]

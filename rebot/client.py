@@ -2959,6 +2959,7 @@ class ArmSession:
         axes: str | None = None,
         debug: bool = False,
         pose_refine: str | None = None,
+        settle_min_s: float | None = None,
     ) -> MultiViewResult:
         """``/api/v1/action/measure_multiview`` (lease, operator session, capability ``measure_multiview``).
 
@@ -2966,16 +2967,17 @@ class ArmSession:
         poses displaced up to ``baseline_m`` (0.03..0.12) sideways around the object, keeping it in view,
         and triangulates it from the camera intrinsics, the hand-eye mount and the kinematics (no depth
         model, no depth calibration). ``target``: see :func:`rebot.measure.multiview_body`.
-        ``motion`` / ``axes`` / ``pose_refine``: see :func:`rebot.measure.multiview_body` (an armd without them
-        refuses the body).
+        ``motion`` / ``axes`` / ``pose_refine`` / ``settle_min_s``: see :func:`rebot.measure.multiview_body` (an
+        armd without them refuses the body; None leaves them out).
         ``return_to_start`` moves back to the start pose. The default timeout is
         ``2 * expected_duration_s + 5`` without the 60 s cap of single actions.
 
-        A failed run raises :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``,
-        ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability :class:`UnsupportedError`.
+        A failed run raises :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``NOT_SETTLED``, ``MOVED``,
+        ``IK_UNREACHABLE``, ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability
+        :class:`UnsupportedError`.
         """
         body = multiview_body(label, target, views, baseline_m, speed_scale, return_to_start, min_score, motion, axes, debug,
-                              pose_refine)
+                              pose_refine, settle_min_s)
         self._require_measure_multiview()
         res = self._action(MULTIVIEW_PATH, body, timeout, legacy_wait=None, timeout_cap=None, on_ack=on_ack)
         return MultiViewResult.from_dict(res.action.measurement if res.action is not None else None, action=res)

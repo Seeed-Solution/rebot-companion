@@ -788,7 +788,7 @@ class FakeArmd:
         """Contract §2 body: known keys and ranges."""
         known = {"label", "min_score", "target", "motion", "axes", "views"}
         known |= {"baseline_m", "speed_scale", "return_to_start", "debug"}
-        known |= {"pose_refine"}
+        known |= {"pose_refine", "settle_min_s"}
         if body.get("pose_refine", "auto") not in ("auto", "aruco", "off"):
             return False
         if set(body) - known:
@@ -799,6 +799,7 @@ class FakeArmd:
         if tgt is not None and (not isinstance(tgt, dict) or len(tgt.get("box_norm") or []) != 4):
             return False
         ranges = {"min_score": (0.0, 1.0), "views": (2, 5), "baseline_m": (0.03, 0.12), "speed_scale": (0.1, 0.5)}
+        ranges["settle_min_s"] = (0.5, 3.0)
         return all(lo <= body[k] <= hi for k, (lo, hi) in ranges.items() if k in body)
 
     def stop_motion(self) -> None:
