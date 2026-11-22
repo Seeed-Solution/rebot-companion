@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import struct
 import tempfile
 import threading
@@ -1440,6 +1441,8 @@ def export_rmlp_for_policy_dir(
             try:
                 had_existing_rmlp = target_path.exists()
                 if had_existing_rmlp:
+                    orig_stat = target_path.stat()
+                    orig_mode = stat.S_IMODE(orig_stat.st_mode)
                     orig_rmlp_bytes = target_path.read_bytes()
                     fd_bak, backup_m_name = tempfile.mkstemp(
                         prefix=f".{target_path.name}.bak-",
@@ -1450,7 +1453,22 @@ def export_rmlp_for_policy_dir(
                         fd_bak = None
                         fb.write(orig_rmlp_bytes)
                         fb.flush()
-                        os.fsync(fb.fileno())
+                        bak_fd = fb.fileno()
+                        if hasattr(os, "fchown"):
+                            try:
+                                os.fchown(bak_fd, orig_stat.st_uid, orig_stat.st_gid)
+                            except OSError:
+                                pass
+                        elif hasattr(os, "chown"):
+                            try:
+                                os.chown(backup_m, orig_stat.st_uid, orig_stat.st_gid)
+                            except OSError:
+                                pass
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(bak_fd, orig_mode)
+                        else:
+                            os.chmod(backup_m, orig_mode)
+                        os.fsync(bak_fd)
 
                 fd_m, tmp_m_name = tempfile.mkstemp(prefix=f".{target_path.name}.tmp-", dir=str(target_path.parent))
                 tmp_m = Path(tmp_m_name)

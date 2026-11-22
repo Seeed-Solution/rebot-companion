@@ -1149,3 +1149,50 @@ def test_r2_m7_concurrent_exports_with_different_encoders_serialize_and_reject_s
     assert win_prov["encoder_artifact_sha256"] == expected_enc_sha
     assert hashlib.sha256((pol_dir / "model.rmlp").read_bytes()).hexdigest() == win_prov["rmlp_sha256"]
     assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
+
+
+def test_export_rmlp_rollback_preserves_original_mode_and_best_effort_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+    import stat
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "mode_owner_restore")
+    rmlp_path = pol_dir / "model.rmlp"
+    orig_rmlp = b"original-rmlp-bytes-mode-test"
+    rmlp_path.write_bytes(orig_rmlp)
+    _os.chmod(rmlp_path, 0o644)
+    orig_stat = rmlp_path.stat()
+    assert stat.S_IMODE(orig_stat.st_mode) == 0o644
+
+    real_replace = _os.replace
+    chown_calls: list[tuple[int, int]] = []
+
+    def _fail_pj_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated policy.json replace failure")
+        real_replace(src, dst)
+
+    def _mock_chown_eperm(*args: Any) -> None:
+        # Both fchown(fd, uid, gid) and chown(path, uid, gid) pass (uid, gid) as args[1:3]
+        chown_calls.append((int(args[1]), int(args[2])))
+        raise PermissionError("simulated non-root EPERM on chown")
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_replace)
+    if hasattr(_os, "fchown"):
+        monkeypatch.setattr(_os, "fchown", _mock_chown_eperm)
+    if hasattr(_os, "chown"):
+        monkeypatch.setattr(_os, "chown", _mock_chown_eperm)
+
+    with pytest.raises(OSError, match="simulated policy.json replace failure"):
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+    assert rmlp_path.read_bytes() == orig_rmlp
+    assert stat.S_IMODE(rmlp_path.stat().st_mode) == 0o644
+    assert chown_calls == [(orig_stat.st_uid, orig_stat.st_gid)]
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
