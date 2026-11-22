@@ -242,6 +242,8 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `grasp(detection, task=None)` or `grasp("cup", box=(x0, y0, x1, y1))` | armd's grasp action; `.holding` in the result; `task` names a stored grasp task (capability `grasp_tasks`) |
 | `grasp_dry_run(detection, task=None)` | check reachability of a detection without moving or lease; unsupported task gives `(False, "TASK_UNSUPPORTED", reason)` |
 | `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable target; `TASK_UNSUPPORTED` raises `ActionFailed` once |
+| `measure(label=None, min_score=0.3)` | single-view size estimate from armd's depth model at the current pose; no motion, no lease |
+| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, timeout=None, motion=None, axes=None, debug=False, pose_refine=None, settle_min_s=None)` | **moves the arm** to 2..5 view poses around the object and triangulates its size and position (capability `measure_multiview`); see [AGENTS.md](AGENTS.md#measuring-objects) |
 | `state()` | latest observation (`positions`, `safety_state`, `is_torqued`, `fault`, ...) |
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale=1.0)` | named poses stored in armd |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | put the held object down: lift, approach, descend, open, retreat (capability `place`) |
@@ -268,8 +270,9 @@ Behaviour:
   fault codes raise `ArmFaultError`; clear those in the web cockpit after checking the arm. Leaving
   the `with` block does not clear them either.
 - `guard(timeout_s)`: a background thread releases the lease when `feed()` has not been called
-  for `timeout_s` seconds (time inside an `Arm` method counts as fed, up to that call's own timeout
-  plus 15 s: motions `timeout` or 60 s, other calls 30 s); armd's lease watchdog then handles the
+  for `timeout_s` seconds. Time inside an `Arm` method does not count, up to that call's own timeout
+  plus 15 s (motions `timeout` or 60 s, other calls 30 s); a call is not a feed, so a loop that only
+  polls `state()` or `detect()` still has to call `feed()`. armd's lease watchdog then handles the
   arm, and every later call raises `GuardTimeout`.
 - Named poses, `move_to_pose`, `obs_hz` and fault codes need an armd that reports capabilities
   version 6 (`poses`, `obs_rate`, `fault_codes`). Against older armd the pose methods raise
@@ -279,7 +282,7 @@ Behaviour:
 ### Operator PIN
 
 rebot-armd 1.4.1 (rc10 and later) can enforce an operator PIN. Operator-only calls then fail with
-`OperatorRequired` (code `OPERATOR_REQUIRED`) until the program unlocks: `detect()`, `save_pose` /
+`OperatorRequired` (code `OPERATOR_REQUIRED`) until the program unlocks: `detect()`, `measure()` / `measure_multiview()`, `save_pose` /
 `delete_pose`, sequence saves, keep-out, collision guard and gripper calibration writes, recording,
 episode import, and clearing a latched E-stop.
 
@@ -700,7 +703,9 @@ Pose the arm by hand (torque off) or with teleop, hold it still and press Enter.
 checks that the arm is not moving (|v| <= 0.02 rad/s, `--vel-threshold`, re-checked after
 detection), triggers one detection, picks the marker id, computes the TCP pose with FK, rejects
 samples closer than 10 mm to an existing one and appends to `calib_samples.json` (`--resume`
-continues a session). `s` solves and prints the residual table, `d` solves and writes
+continues a session). The TCP is that of the active tool: `active_tool.tcp_offset_m` from armd's
+observation schema (zero for the stock gripper); a capture whose offset differs from the existing
+samples' is rejected. `s` solves and prints the residual table, `d` solves and writes
 `calibration.json`.
 
 ### Calibration file format

@@ -233,9 +233,11 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | 机械零位检查；结果带 `stop_rad`、`offset_rad`、`pass_`（`.passed`） |
 | `gripper_calibration()`、`set_gripper_calibration(points, offset_rad=None)` | 读取标定（GET）；写入开度表与零位偏差（WS） |
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | 经 armd 运行一次检测，返回检测列表（支持 OBB 字段 `angle_deg`、`angle_conf`、`grasp_width_px`、`obb_corners_norm`、`mask_focus`） |
-| `grasp(detection)` 或 `grasp("cup", box=(x0, y0, x1, y1))` | armd 的抓取动作；结果中的 `.holding` |
-| `grasp_dry_run(detection)` | 检查目标抓取可达性，不产生运动且无需租约 |
-| `grasp_any(label=None, min_score=0.3, max_candidates=5)` | 检测物体、按得分顺序 dry-run，抓取首个可达目标 |
+| `grasp(detection, task=None)` 或 `grasp("cup", box=(x0, y0, x1, y1))` | armd 的抓取动作；结果中的 `.holding`；`task` 指定 armd 中保存的抓取任务（能力 `grasp_tasks`） |
+| `grasp_dry_run(detection, task=None)` | 检查目标抓取可达性，不产生运动且无需租约；不支持的任务返回 `(False, "TASK_UNSUPPORTED", reason)` |
+| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | 检测物体、按得分顺序 dry-run，抓取首个可达目标；`TASK_UNSUPPORTED` 只抛出一次 `ActionFailed` |
+| `measure(label=None, min_score=0.3)` | 在当前位姿用 armd 的深度模型做单视角尺寸估计；不运动，不需要租约 |
+| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, timeout=None, motion=None, axes=None, debug=False, pose_refine=None, settle_min_s=None)` | **会移动机械臂**，到物体周围 2..5 个视点位姿，三角测量物体尺寸和位置（能力 `measure_multiview`）；见 [AGENTS.md](AGENTS.md#measuring-objects) |
 | `state()` | 最新 observation（`positions`、`safety_state`、`is_torqued`、`fault` 等） |
 | `poses()`、`save_pose(name)`、`delete_pose(name)`、`move_to_pose(name, speed_scale=1.0)` | 保存在 armd 中的命名位姿 |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | 放下手中物体：抬升、接近、下降、张开、撤离（能力 `place`） |
@@ -260,9 +262,10 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 - `recover()` 只清除 observation 中 `fault.recoverable` 为 true 的故障（看门狗超时、控制周期超时、
   交接未稳定）。急停、其他故障，以及不报告故障码的 armd 上的所有故障，都抛出 `ArmFaultError`；
   这些故障需要检查机械臂后在 Web 驾驶舱中清除。离开 `with` 块时也不会清除它们。
-- `guard(timeout_s)`：后台线程在 `timeout_s` 秒内没有调用 `feed()` 时释放租约（在 `Arm` 方法内部的
-  时间算作已调用，上限为该调用自身的超时加 15 秒：运动用 `timeout` 或 60 秒，其他调用 30 秒），
-  之后由 armd 的租约看门狗处理机械臂，后续调用都抛出 `GuardTimeout`。
+- `guard(timeout_s)`：后台线程在 `timeout_s` 秒内没有调用 `feed()` 时释放租约。在 `Arm` 方法内部的
+  时间不计入，上限为该调用自身的超时加 15 秒（运动用 `timeout` 或 60 秒，其他调用 30 秒）；调用方法不等于
+  `feed()`，只轮询 `state()` 或 `detect()` 的循环仍须调用 `feed()`。之后由 armd 的租约看门狗处理机械臂，
+  后续调用都抛出 `GuardTimeout`。
 - 命名位姿、`move_to_pose`、`obs_hz` 和故障码需要报告 capabilities 版本 6（`poses`、`obs_rate`、
   `fault_codes`）的 armd。旧版 armd 上位姿相关方法抛出 `UnsupportedError`（`code == "UNSUPPORTED"`），
   不发送 `obs_hz`（armd 按每个控制周期推送），`recover()` 不清除故障。
@@ -270,7 +273,7 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 ### 操作员 PIN
 
 rebot-armd 1.4.1（rc10 及以后）可以强制操作员 PIN。启用后，仅限操作员的调用在程序解锁前抛出
-`OperatorRequired`（错误码 `OPERATOR_REQUIRED`）：`detect()`、`save_pose` / `delete_pose`、序列保存、
+`OperatorRequired`（错误码 `OPERATOR_REQUIRED`）：`detect()`、`measure()` / `measure_multiview()`、`save_pose` / `delete_pose`、序列保存、
 禁入区、碰撞保护与夹爪标定的写入、录制、轨迹导入，以及清除锁存的急停。
 
 - PIN 在 reCamera 控制台设置：rebot-teleop 设置，分组 **Operator Access**。
@@ -643,6 +646,8 @@ uv run python examples/02_hand_eye_calib.py --from-web-export rebot_hand_eye_202
 用手摆放机械臂（力矩关闭）或用遥操作，保持静止后按 Enter。每次采集会检查机械臂没有运动
 （|v| <= 0.02 rad/s，`--vel-threshold`，检测后再检查一次），触发一次检测，选取标记 id，用 FK 计算
 TCP 位姿，拒绝与已有样本距离小于 10 mm 的样本，并追加到 `calib_samples.json`（`--resume` 继续上次会话）。
+TCP 为当前末端的 TCP：取 armd observation schema 中的 `active_tool.tcp_offset_m`（原装夹爪为零）；偏移与已有样本
+不同的采集会被拒绝。
 `s` 求解并打印残差表，`d` 求解并写入 `calibration.json`。
 
 ### 标定文件格式
