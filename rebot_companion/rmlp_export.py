@@ -7,6 +7,7 @@ Converts pure-MLP ONNX models (``MatMul`` + optional ``Add``, or ``Gemm``, with 
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -15,6 +16,11 @@ import os
 import struct
 import tempfile
 import threading
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -1253,17 +1259,48 @@ def _compute_file_sha256(path: str | Path, label: str, *, require_json_dict: boo
 
 
 _EXPORT_DIR_LOCKS_GUARD = threading.Lock()
-_EXPORT_DIR_LOCKS: dict[Path, threading.Lock] = {}
+_EXPORT_DIR_LOCKS: dict[Path, list[Any]] = {}
 
 
-def _get_export_dir_lock(directory: Path) -> threading.Lock:
+@contextlib.contextmanager
+def _export_dir_lock(directory: Path) -> Iterator[None]:
     resolved = directory.resolve()
     with _EXPORT_DIR_LOCKS_GUARD:
-        lock = _EXPORT_DIR_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.Lock()
-            _EXPORT_DIR_LOCKS[resolved] = lock
-        return lock
+        entry = _EXPORT_DIR_LOCKS.get(resolved)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _EXPORT_DIR_LOCKS[resolved] = entry
+        entry[1] += 1
+        thread_lock: threading.Lock = entry[0]
+
+    try:
+        with thread_lock:
+            lock_fd: int | None = None
+            if fcntl is not None:
+                digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+                lock_path = Path(tempfile.gettempdir()) / f"rebot-rmlp-export-{digest}.lock"
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(lock_fd)
+                    raise
+            try:
+                yield
+            finally:
+                if lock_fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(lock_fd)
+    finally:
+        with _EXPORT_DIR_LOCKS_GUARD:
+            cur = _EXPORT_DIR_LOCKS.get(resolved)
+            if cur is entry:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    _EXPORT_DIR_LOCKS.pop(resolved, None)
 
 
 def _fsync_dir_best_effort(directory: Path) -> None:
@@ -1387,7 +1424,7 @@ def export_rmlp_for_policy_dir(
         manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         resolved_pj = policy_json_path.resolve()
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        with _get_export_dir_lock(target_path.parent):
+        with _export_dir_lock(dir_path):
             fd_m: int | None = None
             fd_p: int | None = None
             fd_bak: int | None = None
@@ -1445,8 +1482,12 @@ def export_rmlp_for_policy_dir(
                     else:
                         try:
                             target_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        except OSError as unlink_exc:
+                            raise RmlpExportError(
+                                f"policy.json replace failed ({replace_exc}); "
+                                f"failed to remove newly written {target_path} ({unlink_exc}); "
+                                f"inconsistent model retained at {target_path}"
+                            ) from replace_exc
                     raise
 
                 _fsync_dir_best_effort(target_path.parent)
@@ -1463,7 +1504,8 @@ def export_rmlp_for_policy_dir(
                     if leftover is not None:
                         leftover.unlink(missing_ok=True)
     else:
-        _write_bytes_atomic(target_path, rmlp_bytes)
+        with _export_dir_lock(dir_path):
+            _write_bytes_atomic(target_path, rmlp_bytes)
 
     prov: dict[str, Any] = {
         "rmlp_file": out_rel_posix,

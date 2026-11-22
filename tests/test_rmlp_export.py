@@ -1002,3 +1002,95 @@ def test_export_rmlp_retains_backup_when_restore_also_fails(
     assert str(bak_files[0]) in str(exc_info.value)
     assert bak_files[0].read_bytes() == orig_rmlp
     assert list(pol_dir.glob("*.tmp-*")) == []
+
+
+def test_r1_m10_cross_process_export_lock_serializes_concurrent_writers(tmp_path: Path) -> None:
+    import subprocess
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "concurrent_pair")
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from rebot_companion.rmlp_export import export_rmlp_for_policy_dir\n"
+        "prov = export_rmlp_for_policy_dir("
+        "Path(sys.argv[1]), encoder_path=Path(sys.argv[2]), preprocess_path=Path(sys.argv[3]), verify_ort=False)\n"
+        "print(json.dumps(prov))\n"
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", script, str(pol_dir), str(enc_path), str(prep_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", script, str(pol_dir), str(enc_path), str(prep_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out1, err1 = p1.communicate(timeout=15)
+    out2, err2 = p2.communicate(timeout=15)
+    assert p1.returncode == 0, err1
+    assert p2.returncode == 0, err2
+
+    prov1 = json.loads(out1)
+    prov2 = json.loads(out2)
+    actual_rmlp = (pol_dir / "model.rmlp").read_bytes()
+    actual_sha = hashlib.sha256(actual_rmlp).hexdigest()
+    assert prov1["rmlp_sha256"] == actual_sha
+    assert prov2["rmlp_sha256"] == actual_sha
+    pj = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
+    assert pj["vision"]["encoder_artifact_sha256"] == hashlib.sha256(enc_path.read_bytes()).hexdigest()
+    assert pj["vision"]["preprocess_config_sha256"] == hashlib.sha256(prep_path.read_bytes()).hexdigest()
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
+
+
+def test_r1_m11_unlink_failure_during_fresh_rollback_raises_rmlp_export_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "unlink_fail")
+    real_replace = _os.replace
+    real_unlink = Path.unlink
+
+    def _fail_pj_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated policy.json replace failure")
+        real_replace(src, dst)
+
+    def _fail_rmlp_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "model.rmlp":
+            raise OSError("simulated model.rmlp unlink failure")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_replace)
+    monkeypatch.setattr(Path, "unlink", _fail_rmlp_unlink)
+    with pytest.raises(
+        RmlpExportError,
+        match=(
+            r"simulated policy\.json replace failure.*"
+            r"simulated model\.rmlp unlink failure.*"
+            r"inconsistent model retained"
+        ),
+    ):
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+
+def test_r1_m01_export_dir_lock_registry_is_bounded_after_completion(tmp_path: Path) -> None:
+    import rebot_companion.rmlp_export as rmlp_mod
+
+    for i in range(4):
+        pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / f"dir_{i}")
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+    assert len(rmlp_mod._EXPORT_DIR_LOCKS) == 0
