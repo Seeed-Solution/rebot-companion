@@ -109,8 +109,12 @@ B601_COMPATIBLE_PROFILES = frozenset(
 )
 
 
-def check_b601_compatibility(schema_or_profile: Any) -> None:
-    """Refuse B601 kinematics/IK when profile_id indicates non-B601 or arm_dof != 6."""
+def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = False) -> None:
+    """Refuse B601 kinematics/IK when profile_id indicates non-B601 or arm_dof != 6.
+
+    When ``require_profile=True``, ``profile_id`` must be present and resolve to a supported
+    B601 profile so unlabeled 6-axis schemas cannot pass host-FK checks.
+    """
     profile_id = getattr(schema_or_profile, "profile_id", None)
     arm_dof = getattr(schema_or_profile, "arm_dof", None)
     if isinstance(schema_or_profile, dict):
@@ -120,6 +124,8 @@ def check_b601_compatibility(schema_or_profile: Any) -> None:
         norm = str(profile_id).strip().lower().replace("_", "-")
         if norm not in B601_COMPATIBLE_PROFILES:
             raise ValueError(f"Local B601 kinematics cannot be used for arm with profile_id '{profile_id}'")
+    elif require_profile:
+        raise ValueError("Local B601 kinematics requires an identified B601 profile_id")
     if arm_dof is not None and arm_dof != 6:
         raise ValueError(f"Local B601 kinematics requires arm_dof=6, got {arm_dof}")
     if profile_id is None and arm_dof is None:

@@ -49,7 +49,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -386,11 +386,16 @@ def _r(v: float, nd: int = 4) -> float:
     return round(float(v), nd)
 
 
-def tcp_dict(positions: list[float], joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP) -> dict | None:
-    """Host FK of ``end_link`` (``kinematics.tcp_pose_from_joints``): xyz m, rpy deg, quat [w, x, y, z]."""
+def tcp_dict(
+    positions: list[float],
+    joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+    *,
+    tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
+) -> dict | None:
+    """Host FK of TCP (``kinematics.tcp_pose_from_joints``): xyz m, rpy deg, quat [w, x, y, z]."""
     if len(positions) < 6:
         return None
-    T = kinematics.tcp_pose_from_joints(positions, joint_map=joint_map)
+    T = kinematics.tcp_pose_from_joints(positions, joint_map=joint_map, tcp_offset=tcp_offset)
     x, y, z, w = Rotation.from_matrix(T.rotation).as_quat()
     return {
         "xyz_m": [_r(v) for v in T.translation],
@@ -485,7 +490,9 @@ class Controller:
         self._schema_is_fallback: bool = False
         self._last_schema_attempt: float | None = None
         self._cached_fallback_schema: ObservationSchema | None = None
-        self._last_device_key: tuple[str | None, str | None, Any] | None = None
+        self._last_device_key: tuple[Any, ...] | None = None
+        self._describe_joint_map_sig: Any = None
+        self._identity_verified: bool = False
         self._last_policy_handle: Any = None  # PolicyHandle of the last run_onboard_policy (warm-up telemetry)
 
     @property
@@ -509,43 +516,107 @@ class Controller:
         self._cached_fallback_schema = None
         self._joint_map = None
 
+    @staticmethod
+    def _extract_describe_tool_signature(describe: dict, dev: dict) -> tuple[str | None, str | None]:
+        active = describe.get("active_tool")
+        if not isinstance(active, dict):
+            active = dev.get("active_tool")
+        if isinstance(active, dict):
+            return _normalize_follower(active.get("id")), _normalize_follower(active.get("config_digest"))
+        tool_id = _normalize_follower(dev.get("tool_id")) or _normalize_follower(describe.get("tool_id"))
+        tool_digest = _normalize_follower(dev.get("tool_config_digest")) or _normalize_follower(
+            describe.get("tool_config_digest")
+        )
+        return tool_id, tool_digest
+
+    @staticmethod
+    def _joint_map_signature(schema_or_map: Any) -> tuple[tuple[float, float], ...] | None:
+        if isinstance(schema_or_map, kinematics.JointMap):
+            return tuple(zip(schema_or_map.sign, schema_or_map.offset_rad))
+        jm = kinematics.JointMap.from_schema(schema_or_map)
+        if jm is None:
+            return None
+        return tuple(zip(jm.sign, jm.offset_rad))
+
     def _record_device_signature(
-        self, follower: str | None, describe_profile_id: str | None, dof: Any
+        self,
+        follower: str | None,
+        describe_profile_id: str | None,
+        dof: Any,
+        tool_id: str | None = None,
+        tool_config_digest: str | None = None,
+        joint_map_sig: Any = None,
     ) -> None:
-        sig = (follower, describe_profile_id, dof)
+        sig = (follower, describe_profile_id, dof, tool_id, tool_config_digest, joint_map_sig)
         if self._last_device_key is not None and self._last_device_key != sig:
             self._invalidate_device_caches()
-        elif (
-            describe_profile_id is not None
-            and self._schema is not None
-            and not self._schema_is_fallback
-            and self._schema.profile_id is not None
-            and self._schema.profile_id != describe_profile_id
-        ):
-            self._invalidate_device_caches()
+        elif self._schema is not None and not self._schema_is_fallback:
+            if (
+                describe_profile_id is not None
+                and self._schema.profile_id is not None
+                and self._schema.profile_id != describe_profile_id
+            ):
+                self._invalidate_device_caches()
+            elif tool_id is not None or tool_config_digest is not None:
+                sch_tool = getattr(self._schema, "active_tool", None)
+                sch_tool_id = getattr(sch_tool, "id", None) if sch_tool is not None else None
+                sch_tool_digest = getattr(sch_tool, "config_digest", None) if sch_tool is not None else None
+                if (tool_id is not None and sch_tool_id != tool_id) or (
+                    tool_config_digest is not None and sch_tool_digest != tool_config_digest
+                ):
+                    self._invalidate_device_caches()
+            elif joint_map_sig is not None and self._joint_map_signature(self._schema) != joint_map_sig:
+                self._invalidate_device_caches()
         self._last_device_key = sig
 
     def _probe_follower(self) -> tuple[str | None, str | None, dict | None]:
         """Fetch safety_describe fresh and return (follower, reason_if_unknown, raw_describe)."""
         try:
             describe = self.client.get_safety_describe()
-        except (RebotError, OSError, ValueError) as exc:
-            self._record_device_signature(None, None, None)
+        except (RebotError, OSError, ValueError, RuntimeError) as exc:
+            self._identity_verified = False
+            self._last_device_key = None
+            self._describe_joint_map_sig = None
+            self._invalidate_device_caches()
             return None, str(exc), None
         if not isinstance(describe, dict):
-            self._record_device_signature(None, None, None)
+            self._identity_verified = False
+            self._last_device_key = None
+            self._describe_joint_map_sig = None
+            self._invalidate_device_caches()
             return None, "safety_describe returned non-object payload", None
         dev = describe.get("device")
         if not isinstance(dev, dict):
-            self._record_device_signature(None, None, None)
+            self._identity_verified = False
+            self._last_device_key = None
+            self._describe_joint_map_sig = None
+            self._invalidate_device_caches()
             return None, "safety_describe.device is missing", describe
         follower = _normalize_follower(dev.get("follower"))
         describe_profile_id = _normalize_follower(dev.get("profile_id"))
         raw_dof = dev.get("dof")
         dof = raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else None
-        self._record_device_signature(follower, describe_profile_id, dof)
+        tool_id, tool_config_digest = self._extract_describe_tool_signature(describe, dev)
+        raw_describe_jm = dev.get("model_joint_map") if "model_joint_map" in dev else describe.get("model_joint_map")
+        if raw_describe_jm is not None:
+            describe_jm_sig: Any = self._joint_map_signature({"model_joint_map": raw_describe_jm}) or ("invalid",)
+        else:
+            describe_jm_sig = None
+        self._describe_joint_map_sig = describe_jm_sig
+        self._record_device_signature(
+            follower,
+            describe_profile_id,
+            dof,
+            tool_id,
+            tool_config_digest,
+            describe_jm_sig,
+        )
         if follower is None:
+            self._identity_verified = False
+            self._describe_joint_map_sig = None
+            self._invalidate_device_caches()
             return None, "safety_describe.device.follower is missing", describe
+        self._identity_verified = True
         return follower, None, describe
 
     def _control_still_allowed(self) -> bool:
@@ -603,7 +674,7 @@ class Controller:
             dev = describe.get("device")
             if isinstance(dev, dict):
                 profile_id = _normalize_follower(dev.get("profile_id"))
-        if profile_id is None:
+        if profile_id is None and self._identity_verified:
             try:
                 sch = self.schema()
                 profile_id = _normalize_follower(getattr(sch, "profile_id", None))
@@ -677,7 +748,92 @@ class Controller:
             )
         return GRIP_CLOSED_RAD, GRIP_OPEN_RAD
 
-    def format_tcp(self, obs_tcp: Any, positions: list[float]) -> dict | None:
+    def _refresh_schema_for_fk(self) -> ObservationSchema | None:
+        """Fetch a fresh observation schema for host FK, respecting failure cooldown."""
+        if self._schema is None and self._last_schema_attempt is not None:
+            if time.monotonic() - self._last_schema_attempt < _SCHEMA_RETRY_COOLDOWN_S:
+                return None
+        try:
+            sch = self.client.get_schema()
+        except Exception as exc:
+            self._invalidate_device_caches()
+            self._last_schema_attempt = time.monotonic()
+            self._schema_is_fallback = True
+            log.warning("observation schema unavailable for host FK: %s", exc)
+            return None
+        if not isinstance(sch, ObservationSchema):
+            self._invalidate_device_caches()
+            self._last_schema_attempt = time.monotonic()
+            self._schema_is_fallback = True
+            return None
+        jm_sig = self._joint_map_signature(sch)
+        if self._describe_joint_map_sig is not None and jm_sig != self._describe_joint_map_sig:
+            log.warning("model_joint_map conflict between safety_describe and observation/schema; refusing host FK")
+            self._invalidate_device_caches()
+            return None
+        if self._schema is not None and not self._schema_is_fallback:
+            if self._joint_map_signature(self._schema) != jm_sig:
+                self._invalidate_device_caches()
+        self._schema = sch
+        self._schema_is_fallback = False
+        self._last_schema_attempt = None
+        self._cached_fallback_schema = None
+        self._joint_map = kinematics.JointMap.from_schema(sch)
+        return sch
+
+    def _host_fk_tcp(self, positions: Sequence[float], *, probe: bool = True) -> dict | None:
+        """Synthesize active-tool TCP pose via host FK only when robot, tool, and joint map are verified."""
+        if probe:
+            self._probe_follower()
+        if not self._identity_verified or self._last_device_key is None:
+            return None
+        sch = self._refresh_schema_for_fk()
+        if sch is None or self._schema_is_fallback:
+            return None
+        if getattr(sch, "arm_dof", None) != 6:
+            return None
+        desc_profile = self._last_device_key[1]
+        desc_tool_id = self._last_device_key[3]
+        desc_tool_digest = self._last_device_key[4]
+        if desc_profile is not None and sch.profile_id != desc_profile:
+            return None
+        try:
+            calibration.check_b601_compatibility(sch, require_profile=True)
+            if desc_profile is not None:
+                calibration.check_b601_compatibility(
+                    {"profile_id": desc_profile},
+                    require_profile=True,
+                )
+        except ValueError:
+            return None
+        active_tool = getattr(sch, "active_tool", None)
+        if active_tool is None:
+            return None
+        if desc_tool_id is not None and active_tool.id != desc_tool_id:
+            return None
+        if desc_tool_digest is not None and active_tool.config_digest != desc_tool_digest:
+            return None
+        tcp_offset = getattr(active_tool, "tcp_offset_m", None)
+        if (
+            not isinstance(tcp_offset, (tuple, list))
+            or len(tcp_offset) != 3
+            or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in tcp_offset
+            )
+        ):
+            return None
+        norm = math.sqrt(sum(float(v) * float(v) for v in tcp_offset))
+        if norm > 0.30 + 1e-12:
+            return None
+        if len(positions) < 6:
+            return None
+        jm = self.joint_map()
+        if jm is None:
+            return None
+        return tcp_dict(list(positions), jm, tcp_offset=tcp_offset)
+
+    def format_tcp(self, obs_tcp: Any, positions: list[float], *, probe: bool = True) -> dict | None:
         if obs_tcp is not None:
             raw_xyz = obs_tcp.get("xyz_m") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "xyz_m", [])
             xyz = [_r(v) for v in raw_xyz or []]
@@ -693,30 +849,23 @@ class Controller:
                 "rpy_deg": rpy_deg,
                 "quat": [_r(v, 5) for v in quat] if quat is not None else None,
             }
-        can_b601 = False
-        if self._schema is not None and not self._schema_is_fallback and self._schema.arm_dof == 6:
-            try:
-                calibration.check_b601_compatibility(self._schema)
-                can_b601 = True
-            except ValueError:
-                can_b601 = False
-        elif self._schema is None and len(positions) == 7:
-            can_b601 = True
+        return self._host_fk_tcp(positions, probe=probe)
 
-        if can_b601 and len(positions) >= 6:
-            return tcp_dict(positions, self.joint_map())
-        return None
-
-    def joint_map(self) -> kinematics.JointMap:
-        """armd's motor -> URDF map (schema ``model_joint_map``), read once; the B601-DM map when
-        armd is unreachable or does not publish one."""
+    def joint_map(self) -> kinematics.JointMap | None:
+        """armd's motor -> URDF map (schema ``model_joint_map``), or ``None`` when unverified."""
         if self._joint_map is None:
-            try:
-                schema = self.client.get_schema()
-            except Exception as exc:  # noqa: BLE001 - FK still works with the B601-DM default
-                log.warning("observation schema unavailable, using the B601-DM joint map: %s", exc)
-                return kinematics.B601DM_JOINT_MAP
-            self._joint_map = kinematics.JointMap.from_schema(schema)
+            if self._schema is not None and not self._schema_is_fallback:
+                candidate = self._schema
+            else:
+                try:
+                    candidate = self.client.get_schema()
+                except Exception as exc:
+                    log.warning("observation schema unavailable, host joint_map unknown: %s", exc)
+                    return None
+            if self._describe_joint_map_sig is not None:
+                if self._joint_map_signature(candidate) != self._describe_joint_map_sig:
+                    return None
+            self._joint_map = kinematics.JointMap.from_schema(candidate)
         return self._joint_map
 
     # ---- lease ---------------------------------------------------------------
@@ -860,6 +1009,8 @@ class Controller:
 
     def get_state(self) -> dict:
         obs = self.observation()
+        # Probe current device/tool identity before synthesizing TCP or reading cached bounds.
+        environment = self._environment_info()
         if obs.gripper is not None:
             gripper = {
                 "joint": obs.gripper.joint,
@@ -889,13 +1040,13 @@ class Controller:
                 "temperatures": [_r(v, 1) for v in obs.temperatures],
             },
             "fault": obs.fault,
-            "tcp": self.format_tcp(obs.tcp, obs.positions),
+            "tcp": self.format_tcp(obs.tcp, obs.positions, probe=False),  # active-tool TCP pose
             "gripper": gripper,
             "action": obs.action.to_dict() if obs.action else None,
             "feedback_valid": obs.feedback_valid,
             "epoch_id": obs.epoch_id,
             "collision": obs.collision,
-            "environment": self._environment_info(),
+            "environment": environment,
         }
 
     def _action_dict(self, res: ActionResult) -> dict:
@@ -978,20 +1129,9 @@ class Controller:
             if obs is not None and getattr(obs, "tcp", None) is not None:
                 cur_rpy = _tcp_rpy_rad(obs.tcp)
             if cur_rpy is None and obs is not None:
-                can_b601_fk = (
-                    self._schema is not None
-                    and not self._schema_is_fallback
-                    and (sch.dof == 7 or sch.arm_dof == 6)
-                )
-                if can_b601_fk:
-                    try:
-                        calibration.check_b601_compatibility(sch)
-                    except ValueError:
-                        can_b601_fk = False
-                if can_b601_fk and len(obs.positions) >= 6:
-                    fk = tcp_dict(obs.commanded_positions or obs.positions, self.joint_map())
-                    if fk and fk.get("rpy_deg"):
-                        cur_rpy = [math.radians(v) for v in fk["rpy_deg"]]
+                fk = self._host_fk_tcp(obs.commanded_positions or obs.positions, probe=True)
+                if fk and fk.get("rpy_deg"):
+                    cur_rpy = [math.radians(v) for v in fk["rpy_deg"]]
 
             if orient_dof == 2:
                 # 2-DOF orientation arm: pitch/roll controllable, yaw is coupled
@@ -2479,8 +2619,9 @@ def build_server(
         return deco
 
     @tool(
-        "Arm state: safety_state, fault, torque, lease, joints, end_link pose (host FK), gripper, "
-        "latest action, environment. No lease needed."
+        "Arm state: safety_state, fault, torque, lease, joints, active tool TCP pose "
+        "(daemon obs.tcp or host FK with active_tool.tcp_offset_m, null when unknown), "
+        "gripper, latest action, environment. No lease needed."
     )
     async def get_state() -> dict:
         return await run(ctrl.get_state)

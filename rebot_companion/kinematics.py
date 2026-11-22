@@ -113,24 +113,34 @@ class JointMap:
         return [(float(q[i]) - self.offset_rad[i]) / self.sign[i] for i in range(6)]
 
     @classmethod
-    def from_schema(cls, schema) -> JointMap:
+    def from_schema(cls, schema) -> JointMap | None:
         """From an observation schema (dict or :class:`rebot.client.ObservationSchema`).
 
-        Falls back to :data:`B601DM_JOINT_MAP` when the schema has no ``model_joint_map``
-        (armd before 2026-11-12) or a malformed one.
+        Returns ``None`` when the schema has no ``model_joint_map`` or a malformed one so
+        callers never silently assume B601-DM defaults on an unverified or different profile.
         """
         entries = (
             schema.get("model_joint_map") if isinstance(schema, dict) else getattr(schema, "model_joint_map", None)
         )
         try:
-            if entries and len(entries) >= 6:
-                sign = tuple(float(e["sign"]) for e in entries[:6])
-                off = tuple(float(e["offset_rad"]) for e in entries[:6])
-                if all(s in (1.0, -1.0) for s in sign) and all(math.isfinite(o) for o in off):
-                    return cls(sign, off)
+            if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)) and len(entries) >= 6:
+                parsed_sign: list[float] = []
+                parsed_off: list[float] = []
+                for e in entries[:6]:
+                    raw_s = e["sign"]
+                    raw_o = e["offset_rad"]
+                    if isinstance(raw_s, bool) or isinstance(raw_o, bool):
+                        return None
+                    s = float(raw_s)
+                    o = float(raw_o)
+                    if s not in (1.0, -1.0) or not math.isfinite(o):
+                        return None
+                    parsed_sign.append(s)
+                    parsed_off.append(o)
+                return cls(tuple(parsed_sign), tuple(parsed_off))
         except (KeyError, TypeError, ValueError):
             pass
-        return B601DM_JOINT_MAP
+        return None
 
 
 B601DM_JOINT_MAP = JointMap()
@@ -197,14 +207,22 @@ def fk(q: Sequence[float]) -> TcpPoint:
     return TcpPoint(x=r * math.cos(q[0]), y=r * math.sin(q[0]), z=z, pitch=p4 - DW)
 
 
-def tcp_pose(q: Sequence[float]) -> Transform:
-    """Full URDF FK ``T_base_tcp`` (``end_link`` in base) from model angles [q1..q4] or [q1..q6].
+def tcp_pose(
+    q: Sequence[float],
+    *,
+    tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
+) -> Transform:
+    """Full URDF FK ``T_base_tcp`` from model angles [q1..q4] or [q1..q6].
 
     Missing q5 / q6 are taken as 0. With q5 = q6 = 0 the rotation equals the planar model's
-    ``Rz(q1) @ Ry(-q2 + q3 + q4)`` to < 1e-4.
+    ``Rz(q1) @ Ry(-q2 + q3 + q4)`` to < 1e-4. ``tcp_offset`` translates the TCP in the
+    ``end_link`` frame (``p = p_end + R_end @ tcp_offset``).
     """
     if len(q) < 4:
         raise ValueError(f"need at least 4 joint angles, got {len(q)}")
+    offset_arr = np.asarray(tcp_offset, dtype=np.float64)
+    if offset_arr.shape != (3,) or not np.all(np.isfinite(offset_arr)):
+        raise ValueError(f"tcp_offset must be a finite 3-element sequence, got {tcp_offset!r}")
     qs = [float(v) for v in q[:6]] + [0.0] * (6 - min(len(q), 6))
     M = np.eye(4)
     i = 0
@@ -213,7 +231,10 @@ def tcp_pose(q: Sequence[float]) -> Transform:
         if axis is not None:
             M[:3, :3] = M[:3, :3] @ _axis_rot(axis, qs[i])
             i += 1
-    return Transform.from_matrix(M)
+    T = Transform.from_matrix(M)
+    if np.any(offset_arr != 0.0):
+        return Transform.from_rot_trans(T.rotation, T.translation + T.rotation @ offset_arr)
+    return T
 
 
 def tcp_pose_from_joints(
@@ -221,17 +242,20 @@ def tcp_pose_from_joints(
     sign: Sequence[float] = DEFAULT_SIGN,
     offset: Sequence[float] = DEFAULT_OFFSET,
     joint_map: JointMap = B601DM_JOINT_MAP,
+    *,
+    tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
 ) -> Transform:
     """Raw motor positions (as returned by armd observation) -> ``T_base_tcp``.
 
     J1..J4 go through ``joint_map`` and then the Web ``sign`` / ``offset`` overrides
     (:func:`to_model`; defaults leave them unchanged); J5 / J6 (indices 4, 5) through ``joint_map``
     (B601-DM: URDF joint6 = motor - pi/2), 0 motor when absent; the gripper (index 6) is ignored.
+    ``tcp_offset`` translates the TCP in the ``end_link`` frame.
     """
     if len(positions) < 4:
         raise ValueError(f"need at least 4 joint positions, got {len(positions)}")
     q = joint_map.to_model(positions)
-    return tcp_pose(to_model(q[:4], sign, offset) + q[4:6])
+    return tcp_pose(to_model(q[:4], sign, offset) + q[4:6], tcp_offset=tcp_offset)
 
 
 def reach(p: TcpPoint) -> float:
