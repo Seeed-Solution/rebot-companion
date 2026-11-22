@@ -100,7 +100,12 @@ def velocities_of(obs) -> list[float]:
 
 def _validate_capture_schema(
     schema,
-) -> tuple[kinematics.JointMap, tuple[str, str, str | None, tuple[float, float, float]], tuple[float, float, float]]:
+) -> tuple[
+    kinematics.JointMap,
+    tuple[str, int, str, str, str | None, tuple[float, float, float]],
+    tuple[float, float, float],
+    int,
+]:
     """Validate observation schema, joint map, and active_tool identity for capture()."""
     raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
     if not isinstance(raw_profile, str) or not raw_profile.strip():
@@ -136,7 +141,7 @@ def _validate_capture_schema(
 
     if isinstance(schema, dict):
         if "active_tool" not in schema:
-            return joint_map, ("legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0)
+            return joint_map, (profile_id, dof, "legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0), dof
         raw_active_tool = schema["active_tool"]
         if isinstance(raw_active_tool, ActiveTool):
             validated = ActiveTool.from_dict(raw_active_tool.to_dict())
@@ -149,14 +154,19 @@ def _validate_capture_schema(
             raise ValueError("observation schema has invalid active_tool")
         raw_active_tool = getattr(schema, "active_tool", None)
         if raw_active_tool is None:
-            return joint_map, ("legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0)
+            return joint_map, (profile_id, dof, "legacy", "", None, (0.0, 0.0, 0.0)), (0.0, 0.0, 0.0), dof
         if isinstance(raw_active_tool, ActiveTool):
             validated = ActiveTool.from_dict(raw_active_tool.to_dict())
         else:
             raise ValueError(f"invalid observation schema active_tool={raw_active_tool!r}")
 
     tcp_offset = kinematics.validate_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
-    return joint_map, (validated.id, validated.config_digest, validated.pack_digest, tcp_offset), tcp_offset
+    return (
+        joint_map,
+        (profile_id, dof, validated.id, validated.config_digest, validated.pack_digest, tcp_offset),
+        tcp_offset,
+        dof,
+    )
 
 
 def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibration, sign, offset) -> str:
@@ -164,7 +174,7 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
     # Pre-check schema, profile/DOF compatibility, and motor -> URDF joint map before reading/triggering camera.
     schema = arm.get_schema()
     try:
-        joint_map, tool_identity, tcp_offset = _validate_capture_schema(schema)
+        joint_map, schema_identity, tcp_offset, expected_dof = _validate_capture_schema(schema)
     except ValueError as exc:
         return f"rejected: {exc}"
 
@@ -178,6 +188,8 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
     pos = list(obs.joint_positions)
     if len(pos) < 6:
         return f"rejected: observation has {len(pos)} joints (< 6); all 6 arm joints are required"
+    if len(pos) != expected_dof:
+        return f"rejected: observation has {len(pos)} joints (expected {expected_dof} for schema dof={expected_dof})"
     if any(abs(v) > args.vel_threshold for v in velocities_of(obs)):
         return "rejected: arm is moving; hold it still and retry"
 
@@ -195,6 +207,8 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
     pos2 = list(obs2.joint_positions)
     if len(pos2) < 6:
         return f"rejected: observation has {len(pos2)} joints (< 6); all 6 arm joints are required"
+    if len(pos2) != expected_dof:
+        return f"rejected: observation has {len(pos2)} joints (expected {expected_dof} for schema dof={expected_dof})"
     if max(abs(a - b) for a, b in zip(pos[:6], pos2[:6])) > 0.002:
         return "rejected: arm moved during detection; retry"
     if any(abs(v) > args.vel_threshold for v in velocities_of(obs2)):
@@ -202,16 +216,23 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
 
     schema2 = arm.get_schema()
     try:
-        joint_map2, tool_identity2, _ = _validate_capture_schema(schema2)
+        joint_map2, schema_identity2, _, _ = _validate_capture_schema(schema2)
     except ValueError as exc:
         return f"rejected: observation schema became invalid during capture: {exc}"
-    if joint_map2 != joint_map or joint_map2._all_slots != joint_map._all_slots or tool_identity2 != tool_identity:
+    if (
+        joint_map2 != joint_map
+        or joint_map2._all_slots != joint_map._all_slots
+        or schema_identity2 != schema_identity
+    ):
         return "rejected: observation schema or active_tool changed during capture; retry"
 
     G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map, tcp_offset=tcp_offset)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:
             return f"rejected: TCP within 10 mm of sample #{i + 1}; move further"
+    prev_tcp_offset = calib.tcp_offset_m
+    prev_marker_id = calib.marker_id
+    prev_result = calib.result
     if not calib.samples:
         calib.tcp_offset_m = tcp_offset
     if calib.marker_id is None:
@@ -226,7 +247,14 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         corners=m.corners,
         ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     )
-    calib.save_to_file(args.samples, allow_unsolved=True)
+    try:
+        calib.save_to_file(args.samples, allow_unsolved=True)
+    except BaseException:
+        calib.samples.pop()
+        calib.tcp_offset_m = prev_tcp_offset
+        calib.marker_id = prev_marker_id
+        calib.result = prev_result
+        raise
     s = calib.samples[-1]
     return (
         f"captured #{len(calib.samples)}: marker {m.id} at Zc {s.p_cam[2]:.3f} m, "

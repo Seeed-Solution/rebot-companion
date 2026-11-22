@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import fcntl
 import json
@@ -591,11 +592,15 @@ def _stage_temp_bytes(target: Path, data: bytes, mode: int | None = None) -> Pat
         if mode is not None:
             os.chmod(tmp_path, mode)
         return tmp_path
-    except BaseException:
+    except BaseException as exc:
         try:
             tmp_path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as cu_exc:
+            raise RuntimeError(
+                f"Staging {tmp_path} failed ({exc!r}) and temp cleanup failed: {cu_exc}"
+            ) from exc
         raise
 
 
@@ -604,12 +609,33 @@ def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> N
     tmp_path = _stage_temp_bytes(target, data, mode)
     try:
         os.replace(tmp_path, target)
-    except BaseException:
+    except BaseException as exc:
         try:
             tmp_path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as cu_exc:
+            raise RuntimeError(
+                f"Replacing {target} failed ({exc!r}) and temp cleanup failed: {cu_exc}"
+            ) from exc
         raise
+
+
+@contextlib.contextmanager
+def pack_lock(pack_dir: Path, *, exclusive: bool = False):
+    """Acquire shared (reader) or exclusive (writer) ``flock`` on ``pack_dir``'s sibling lock file."""
+    resolved = pack_dir.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved.parent / f".{resolved.name}.scaffold.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _write_scaffold_files_atomically(
@@ -619,14 +645,11 @@ def _write_scaffold_files_atomically(
     overwrite: bool,
     kind_label: str,
     validate_fn: Any,
+    validate_staged_fn: Any = None,
 ) -> Path:
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(f"Target path {dest} exists and is not a directory")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = dest.parent / f".{dest.name}.scaffold.lock"
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with pack_lock(dest, exclusive=True):
         if not overwrite:
             for p in files:
                 try:
@@ -651,46 +674,57 @@ def _write_scaffold_files_atomically(
         dest_created = not dest.exists()
         dest.mkdir(parents=True, exist_ok=True)
         staged: dict[Path, Path] = {}
-        backups: dict[Path, Path] = {}
-        created_new: list[Path] = []
+        plan: list[tuple[Path, Path, Path, bool]] = []
         try:
             # Phase 1: stage all new files into same-directory temp files before touching targets.
             for p, content in files.items():
                 staged[p] = _stage_temp_bytes(p, content.encode("utf-8"), orig_modes[p])
+            if validate_staged_fn is not None:
+                validate_staged_fn(staged)
+            # Build commit/rollback plan before Phase 2 so Ctrl+C right after any os.replace recovers cleanly.
+            for p, staged_path in staged.items():
+                bak_path = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.bak.tmp"
+                plan.append((p, bak_path, staged_path, orig_modes[p] is not None))
             # Phase 2: rename originals to backup paths so rollback uses zero-space os.replace.
-            for p, staged_path in list(staged.items()):
-                if orig_modes[p] is not None:
-                    backup_path = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.bak.tmp"
-                    os.replace(p, backup_path)
-                    backups[p] = backup_path
-                    os.replace(staged_path, p)
-                    staged.pop(p)
+            for orig_path, bak_path, staged_path, existed_before in plan:
+                if existed_before:
+                    os.replace(orig_path, bak_path)
+                    os.replace(staged_path, orig_path)
                 else:
-                    os.replace(staged_path, p)
-                    staged.pop(p)
-                    created_new.append(p)
+                    os.replace(staged_path, orig_path)
             out_dir = validate_fn(dest).source_dir or dest
         except BaseException as exc:
             cleanup_errors: list[str] = []
-            for tmp_path in staged.values():
-                try:
-                    tmp_path.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as cu_exc:
-                    cleanup_errors.append(f"unlink staged {tmp_path}: {cu_exc}")
-            for p in created_new:
-                try:
-                    p.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as rb_exc:
-                    cleanup_errors.append(f"unlink {p}: {rb_exc}")
-            for p, backup_path in backups.items():
-                try:
-                    os.replace(backup_path, p)
-                except OSError as rb_exc:
-                    cleanup_errors.append(f"restore {p}: {rb_exc}")
+            for orig_path, bak_path, staged_path, existed_before in plan:
+                if existed_before:
+                    if bak_path.exists():
+                        try:
+                            os.replace(bak_path, orig_path)
+                        except OSError as rb_exc:
+                            cleanup_errors.append(f"restore {orig_path}: {rb_exc}")
+                else:
+                    if orig_path.exists() and not staged_path.exists():
+                        try:
+                            orig_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as rb_exc:
+                            cleanup_errors.append(f"unlink {orig_path}: {rb_exc}")
+                if staged_path.exists():
+                    try:
+                        staged_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as cu_exc:
+                        cleanup_errors.append(f"unlink staged {staged_path}: {cu_exc}")
+            if not plan:
+                for tmp_path in staged.values():
+                    try:
+                        tmp_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as cu_exc:
+                        cleanup_errors.append(f"unlink staged {tmp_path}: {cu_exc}")
             if dest_created and not cleanup_errors:
                 try:
                     dest.rmdir()
@@ -704,21 +738,18 @@ def _write_scaffold_files_atomically(
                 ) from exc
             raise
         post_cleanup_errors: list[str] = []
-        for backup_path in backups.values():
+        for _, bak_path, _, existed_before in plan:
+            if not existed_before:
+                continue
             try:
-                backup_path.unlink()
+                bak_path.unlink()
             except FileNotFoundError:
                 pass
             except OSError as cu_exc:
-                post_cleanup_errors.append(f"unlink backup {backup_path}: {cu_exc}")
+                post_cleanup_errors.append(f"unlink backup {bak_path}: {cu_exc}")
         if post_cleanup_errors:
             raise RuntimeError(f"Scaffold post-commit cleanup failed: {'; '.join(post_cleanup_errors)}")
         return out_dir
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
 
 
 def scaffold_pack(
@@ -798,12 +829,22 @@ def scaffold_pack(
         xml_text = _STARTER_WORLD_XML.format(pack_id=resolved_id)
         SceneManifest.from_dict(manifest, source_dir=dest)
         validate_xml_security(xml_text, required_elem="worldbody", source_name="world.xml")
+        def _validate_staged_scene(staged_map: dict[Path, Path]) -> None:
+            raw_m = json.loads(staged_map[manifest_path].read_text(encoding="utf-8"))
+            SceneManifest.from_dict(raw_m, source_dir=dest)
+            validate_xml_security(
+                staged_map[xml_path].read_text(encoding="utf-8"),
+                required_elem="worldbody",
+                source_name="world.xml",
+            )
+
         return _write_scaffold_files_atomically(
             dest,
             {manifest_path: json.dumps(manifest, indent=2) + "\n", xml_path: xml_text},
             overwrite=overwrite,
             kind_label="Scene",
             validate_fn=validate_scene_dir,
+            validate_staged_fn=_validate_staged_scene,
         )
 
     manifest_path = dest / "tool.json"
@@ -834,10 +875,18 @@ def scaffold_pack(
     xml_text = _STARTER_TOOL_XML.format(pack_id=resolved_id)
     ToolManifest.from_dict(manifest, source_dir=dest)
     validate_xml_security(xml_text, required_elem=None, source_name="tool.xml")
+    def _validate_staged_tool(staged_map: dict[Path, Path]) -> None:
+        raw_m = json.loads(staged_map[manifest_path].read_text(encoding="utf-8"))
+        m_obj = ToolManifest.from_dict(raw_m, source_dir=dest)
+        tx = staged_map[xml_path].read_text(encoding="utf-8")
+        validate_xml_security(tx, required_elem=None, source_name="tool.xml")
+        resolve_effective_tcp_offset(m_obj, tool_xml=tx)
+
     return _write_scaffold_files_atomically(
         dest,
         {manifest_path: json.dumps(manifest, indent=2) + "\n", xml_path: xml_text},
         overwrite=overwrite,
         kind_label="Tool",
         validate_fn=validate_tool_dir,
+        validate_staged_fn=_validate_staged_tool,
     )

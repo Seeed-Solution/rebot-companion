@@ -21,6 +21,7 @@ from ..tool_digest import validate_reserved_default_tool
 from .spec import (
     SceneManifest,
     ToolManifest,
+    pack_lock,
     resolve_builtin_path,
     resolve_effective_tcp_offset,
     validate_scene_dir,
@@ -266,6 +267,62 @@ def _parse_mjcf_site_rotation_attrs(attrs: dict[str, str], *, root: ET.Element |
     ]
 
 
+def _mat3_to_quat_wxyz(r: list[list[float]]) -> list[float]:
+    s0 = r[0][0] + r[1][1] + r[2][2]
+    if s0 > 0.0:
+        s = math.sqrt(s0 + 1.0) * 2.0
+        q = [s / 4.0, (r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s]
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2.0
+        q = [(r[2][1] - r[1][2]) / s, s / 4.0, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s]
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2.0
+        q = [(r[0][2] - r[2][0]) / s, (r[0][1] + r[1][0]) / s, s / 4.0, (r[1][2] + r[2][1]) / s]
+    else:
+        s = math.sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2.0
+        q = [(r[1][0] - r[0][1]) / s, (r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, s / 4.0]
+    n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if q[0] < 0.0:
+        n = -n
+    return [c / n for c in q]
+
+
+def _resolve_attach_body_name(
+    root: ET.Element,
+    requested: str,
+    parent_map: dict[ET.Element, ET.Element],
+) -> str:
+    req = (requested or "").strip()
+    if not req or req == "end_link":
+        for site in root.iter("site"):
+            if site.get("name") != "tcp":
+                continue
+            anc = parent_map.get(site)
+            while anc is not None:
+                if anc.tag == "frame":
+                    raise ValueError(
+                        'base MJCF <site name="tcp"> inside <frame> is unsupported; place it directly under attach_body'
+                    )
+                anc = parent_map.get(anc)
+            cur = parent_map.get(site)
+            while cur is not None and cur.tag != "body":
+                cur = parent_map.get(cur)
+            if cur is not None:
+                bname = (cur.get("name") or "").strip()
+                if not bname:
+                    raise ValueError(
+                        'base MJCF <site name="tcp"> is directly inside an unnamed <body>; give its host <body> a non-empty name'
+                    )
+                return bname
+        if any(elem.get("name") == "end_link" for elem in root.iter("body")):
+            return "end_link"
+    else:
+        if any(elem.get("name") == req for elem in root.iter("body")):
+            return req
+    label = req or "end_link"
+    raise ValueError(f"Base MJCF is missing <body name={label!r}>")
+
+
 def compose_mjcf_fallback(
     base_xml: str,
     scene_world_xml: str | None = None,
@@ -302,21 +359,26 @@ def compose_mjcf_fallback(
             raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
 
     has_tool_xml = bool(tool_xml and tool_xml.strip())
-    attach_body_name = parsed_tm.attach_body if parsed_tm is not None else "end_link"
+    raw_attach_body = parsed_tm.attach_body if parsed_tm is not None else "end_link"
+    base_parent_map = {child: parent for parent in root.iter() for child in parent}
 
     # Locate attach_body on the original base robot tree BEFORE merging scene bodies
-    attach_node = next(
-        (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
-        None,
-    )
-    if tool_id != "default" and attach_node is None:
-        raise ValueError(
-            f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
+    if tool_id != "default":
+        attach_body_name = _resolve_attach_body_name(root, raw_attach_body, base_parent_map)
+        attach_node = next(
+            (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
+            None,
         )
+        if attach_node is None:
+            raise ValueError(
+                f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
+            )
+    else:
+        attach_body_name = raw_attach_body
+        attach_node = None
 
     # Validate base <site name="tcp"> placement/attributes BEFORE any replace_bodies deletions
     if tool_id != "default":
-        base_parent_map = {child: parent for parent in root.iter() for child in parent}
         for site_elem in root.iter("site"):
             if site_elem.get("name") != "tcp":
                 continue
@@ -397,8 +459,36 @@ def compose_mjcf_fallback(
                 for site_elem in list(parent.findall("site")):
                     if site_elem.get("name") in strip_site_names:
                         parent.remove(site_elem)
-            for child in list(tool_wb):
-                attach_node.append(child)
+            tool_children = list(tool_wb)
+            if tool_children:
+                mount_parent: ET.Element = attach_node
+                base_tcp_site = next((s for s in attach_node.findall("site") if s.get("name") == "tcp"), None)
+                if base_tcp_site is not None:
+                    cur_pmap = {child: parent for parent in root.iter() for child in parent}
+                    site_attrs = _resolve_site_effective_attribs(base_tcp_site, root=root, parent_map=cur_pmap)
+                    if "fromto" in site_attrs:
+                        raise ValueError('base MJCF <site name="tcp"> uses unsupported \'fromto\' attribute')
+                    raw_base_pos = site_attrs.get("pos")
+                    base_pos = _parse_mjcf_vec3(raw_base_pos, "pos") if raw_base_pos is not None else [0.0, 0.0, 0.0]
+                    r_site = _parse_mjcf_site_rotation_attrs(site_attrs, root=root)
+                    has_pos = any(abs(v) > 1e-12 for v in base_pos)
+                    has_rot = any(
+                        abs(r_site[r][c] - (1.0 if r == c else 0.0)) > 1e-9 for r in range(3) for c in range(3)
+                    )
+                    if has_pos or has_rot:
+                        q = _mat3_to_quat_wxyz(r_site)
+                        fmt = lambda v: 0.0 if v == 0.0 else v
+                        mount_parent = ET.SubElement(
+                            attach_node,
+                            "body",
+                            {
+                                "name": "__tool_mount_frame",
+                                "pos": f"{fmt(base_pos[0])} {fmt(base_pos[1])} {fmt(base_pos[2])}",
+                                "quat": f"{fmt(q[0])} {fmt(q[1])} {fmt(q[2])} {fmt(q[3])}",
+                            },
+                        )
+                for child in tool_children:
+                    mount_parent.append(child)
 
         tool_act = tool_root.find("actuator")
         if tool_act is not None:
@@ -588,16 +678,18 @@ def export_static_bundle(
     if eff_scene_id not in ("default", "none"):
         p = Path(eff_scene_id).expanduser()
         if p.is_dir() and (p / "scene.json").is_file():
-            scene_manifest = validate_scene_dir(p)
+            scene_dir = p
         else:
             builtin_p = resolve_builtin_path("scene", eff_scene_id)
             if builtin_p is not None:
-                scene_manifest = validate_scene_dir(builtin_p)
+                scene_dir = builtin_p
             else:
                 raise FileNotFoundError(f"Scene pack not found: {eff_scene_id!r}")
-        eff_scene_id = scene_manifest.id
-        if scene_manifest.source_dir:
-            scene_world_xml = (scene_manifest.source_dir / scene_manifest.world_xml).read_text(encoding="utf-8")
+        with pack_lock(scene_dir, exclusive=False):
+            scene_manifest = validate_scene_dir(scene_dir)
+            eff_scene_id = scene_manifest.id
+            if scene_manifest.source_dir:
+                scene_world_xml = (scene_manifest.source_dir / scene_manifest.world_xml).read_text(encoding="utf-8")
 
     # 2. Resolve tool manifest & tool XML
     eff_tool_id = tool_id or (scene_manifest.default_tool if scene_manifest else "default")
@@ -607,19 +699,22 @@ def export_static_bundle(
 
     if eff_tool_id not in ("default", "none"):
         tp = Path(eff_tool_id).expanduser()
+        tool_dir: Path | None = None
         if tp.is_dir() and (tp / "tool.json").is_file():
-            tool_manifest = validate_tool_dir(tp)
-            eff_tool_id = tool_manifest.id
+            tool_dir = tp
         else:
             builtin_tp = resolve_builtin_path("tool", eff_tool_id)
             if builtin_tp is not None:
-                tool_manifest = validate_tool_dir(builtin_tp)
-                eff_tool_id = tool_manifest.id
+                tool_dir = builtin_tp
             else:
                 tool_preset = eff_tool_id
 
-        if tool_manifest and tool_manifest.source_dir and tool_manifest.tool_xml:
-            tool_xml = (tool_manifest.source_dir / tool_manifest.tool_xml).read_text(encoding="utf-8")
+        if tool_dir is not None:
+            with pack_lock(tool_dir, exclusive=False):
+                tool_manifest = validate_tool_dir(tool_dir)
+                eff_tool_id = tool_manifest.id
+                if tool_manifest.source_dir and tool_manifest.tool_xml:
+                    tool_xml = (tool_manifest.source_dir / tool_manifest.tool_xml).read_text(encoding="utf-8")
     else:
         tool_preset = "default"
 
