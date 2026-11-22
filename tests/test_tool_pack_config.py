@@ -4407,3 +4407,97 @@ def test_r13_review_fixes(tmp_path: Path, monkeypatch) -> None:
     assert len(body_names) == len(set(body_names)), f"duplicate body names: {body_names}"
     assert "__tool_mount_frame" in body_names
     assert "__tool_mount_frame_1" in body_names
+
+
+def test_r14_review_fixes(tmp_path: Path, monkeypatch) -> None:
+    """Regression coverage: export_static_bundle acquires pack_lock before checking manifest existence."""
+    import os
+    import threading
+    import time
+    import xml.etree.ElementTree as ET
+    from unittest.mock import MagicMock
+
+    from rebot_companion.scenes import spec as scene_spec
+    from rebot_companion.scenes.bundle_export import export_static_bundle
+
+    cand_dir = tmp_path / "swap_tool"
+    cand_dir.mkdir()
+    c_json = cand_dir / "tool.json"
+    c_xml = cand_dir / "tool.xml"
+    v1_j = json.dumps(
+        {
+            "id": "swap_v1",
+            "name": "swap_v1",
+            "kind": "gripper",
+            "version": "1.0.0",
+            "tool_xml": "tool.xml",
+            "robots": ["b601dm"],
+            "tcp_offset": [0.01, 0.0, 0.0],
+        }
+    )
+    v1_x = '<mujoco model="swap_v1"><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>'
+    v2_j = v1_j.replace("swap_v1", "swap_v2")
+    v2_x = v1_x.replace("swap_v1", "swap_v2")
+    c_json.write_text(v1_j, encoding="utf-8")
+    c_xml.write_text(v1_x, encoding="utf-8")
+
+    sc_dir = tmp_path / "swap_scene"
+    sc_dir.mkdir()
+    (sc_dir / "scene.json").write_text(
+        json.dumps(
+            {
+                "id": "swap_scene",
+                "name": "Swap Scene",
+                "version": "1.0.0",
+                "world_xml": "world.xml",
+                "robots": ["b601dm"],
+                "default_tool": "default",
+                "recommended_tools": [str(cand_dir)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sc_dir / "world.xml").write_text(
+        '<mujoco model="w"><worldbody><geom name="floor" type="plane" size="1 1 0.1"/></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+
+    between_renames = threading.Event()
+    real_replace = os.replace
+
+    def _pause_between_backup_and_install(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        real_replace(src, dst)
+        if Path(src) == c_json and Path(dst).name.endswith(".bak.tmp"):
+            # c_json is momentarily absent from disk here while LOCK_EX is held.
+            between_renames.set()
+            time.sleep(0.15)
+
+    def _run_writer() -> None:
+        scene_spec._write_scaffold_files_atomically(
+            cand_dir,
+            {c_json: v2_j, c_xml: v2_x},
+            overwrite=True,
+            kind_label="tool",
+            validate_fn=lambda d: MagicMock(source_dir=d),
+        )
+
+    out_bundle_dir = tmp_path / "bundle_out"
+    with monkeypatch.context() as mp:
+        mp.setattr(scene_spec.os, "replace", _pause_between_backup_and_install)
+        wt = threading.Thread(target=_run_writer)
+        wt.start()
+        assert between_renames.wait(timeout=2.0)
+        export_static_bundle(
+            out_bundle_dir,
+            scene_id=str(sc_dir),
+            tool_id=str(cand_dir),
+            robot="b601dm",
+            allow_fallback=True,
+        )
+        wt.join(timeout=5.0)
+
+    bundle_obj = json.loads((out_bundle_dir / "bundle.json").read_text(encoding="utf-8"))
+    assert bundle_obj["tool_id"] == "swap_v2"
+    tp_entry = bundle_obj["tool_packs"][str(cand_dir)]
+    assert tp_entry["tool_manifest"]["id"] == "swap_v2"
+    assert ET.fromstring(tp_entry["tool_xml"]).get("model") == "swap_v2"

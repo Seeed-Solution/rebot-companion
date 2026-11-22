@@ -666,6 +666,58 @@ def compose_mjcf_via_wasm(
     return str(reply["xml"])
 
 
+def _read_pack_snapshot(
+    pack_ref: str,
+    *,
+    kind: str,
+) -> tuple[SceneManifest, str] | tuple[ToolManifest, str | None] | None:
+    """Resolve and read a local or built-in pack under ``pack_lock`` before checking manifest existence."""
+    manifest_name = "scene.json" if kind == "scene" else "tool.json"
+    validate_fn = validate_scene_dir if kind == "scene" else validate_tool_dir
+    p = Path(pack_ref).expanduser()
+    if p.is_dir():
+        with pack_lock(p, exclusive=False):
+            if (p / manifest_name).is_file():
+                manifest = validate_fn(p)
+                if kind == "scene":
+                    assert isinstance(manifest, SceneManifest)
+                    world_xml = (
+                        (manifest.source_dir / manifest.world_xml).read_text(encoding="utf-8")
+                        if manifest.source_dir
+                        else ""
+                    )
+                    return manifest, world_xml
+                assert isinstance(manifest, ToolManifest)
+                tool_xml = (
+                    (manifest.source_dir / manifest.tool_xml).read_text(encoding="utf-8")
+                    if manifest.source_dir and manifest.tool_xml
+                    else None
+                )
+                return manifest, tool_xml
+    builtin_dir = resolve_builtin_path(kind, pack_ref)
+    if builtin_dir is None:
+        return None
+    with pack_lock(builtin_dir, exclusive=False):
+        if not (builtin_dir / manifest_name).is_file():
+            return None
+        manifest = validate_fn(builtin_dir)
+        if kind == "scene":
+            assert isinstance(manifest, SceneManifest)
+            world_xml = (
+                (manifest.source_dir / manifest.world_xml).read_text(encoding="utf-8")
+                if manifest.source_dir
+                else ""
+            )
+            return manifest, world_xml
+        assert isinstance(manifest, ToolManifest)
+        tool_xml = (
+            (manifest.source_dir / manifest.tool_xml).read_text(encoding="utf-8")
+            if manifest.source_dir and manifest.tool_xml
+            else None
+        )
+        return manifest, tool_xml
+
+
 def export_static_bundle(
     out_dir: str | Path,
     *,
@@ -690,20 +742,12 @@ def export_static_bundle(
     eff_scene_id = scene_id or "default"
 
     if eff_scene_id not in ("default", "none"):
-        p = Path(eff_scene_id).expanduser()
-        if p.is_dir() and (p / "scene.json").is_file():
-            scene_dir = p
-        else:
-            builtin_p = resolve_builtin_path("scene", eff_scene_id)
-            if builtin_p is not None:
-                scene_dir = builtin_p
-            else:
-                raise FileNotFoundError(f"Scene pack not found: {eff_scene_id!r}")
-        with pack_lock(scene_dir, exclusive=False):
-            scene_manifest = validate_scene_dir(scene_dir)
-            eff_scene_id = scene_manifest.id
-            if scene_manifest.source_dir:
-                scene_world_xml = (scene_manifest.source_dir / scene_manifest.world_xml).read_text(encoding="utf-8")
+        scene_snap = _read_pack_snapshot(eff_scene_id, kind="scene")
+        if scene_snap is None:
+            raise FileNotFoundError(f"Scene pack not found: {eff_scene_id!r}")
+        scene_manifest, scene_world_xml = scene_snap  # type: ignore[assignment]
+        assert scene_manifest is not None
+        eff_scene_id = scene_manifest.id
 
     # 2. Resolve tool manifest & tool XML
     eff_tool_id = tool_id or (scene_manifest.default_tool if scene_manifest else "default")
@@ -712,23 +756,13 @@ def export_static_bundle(
     tool_preset: str | None = None
 
     if eff_tool_id not in ("default", "none"):
-        tp = Path(eff_tool_id).expanduser()
-        tool_dir: Path | None = None
-        if tp.is_dir() and (tp / "tool.json").is_file():
-            tool_dir = tp
+        tool_snap = _read_pack_snapshot(eff_tool_id, kind="tool")
+        if tool_snap is not None:
+            tool_manifest, tool_xml = tool_snap  # type: ignore[assignment]
+            assert tool_manifest is not None
+            eff_tool_id = tool_manifest.id
         else:
-            builtin_tp = resolve_builtin_path("tool", eff_tool_id)
-            if builtin_tp is not None:
-                tool_dir = builtin_tp
-            else:
-                tool_preset = eff_tool_id
-
-        if tool_dir is not None:
-            with pack_lock(tool_dir, exclusive=False):
-                tool_manifest = validate_tool_dir(tool_dir)
-                eff_tool_id = tool_manifest.id
-                if tool_manifest.source_dir and tool_manifest.tool_xml:
-                    tool_xml = (tool_manifest.source_dir / tool_manifest.tool_xml).read_text(encoding="utf-8")
+            tool_preset = eff_tool_id
     else:
         tool_preset = "default"
 
@@ -787,22 +821,15 @@ def export_static_bundle(
                 "tool_xml": tool_xml,
             }
             continue
-        p = Path(t_name).expanduser()
-        cand_dir: Path | None = None
-        if p.is_dir() and (p / "tool.json").is_file():
-            cand_dir = p
-        else:
-            cand_dir = resolve_builtin_path("tool", t_name)
-        if cand_dir is None:
+        cand_snap = _read_pack_snapshot(t_name, kind="tool")
+        if cand_snap is None:
             continue
-        with pack_lock(cand_dir, exclusive=False):
-            t_manifest = validate_tool_dir(cand_dir)
-            if t_manifest.source_dir and t_manifest.tool_xml:
-                t_xml_text = (t_manifest.source_dir / t_manifest.tool_xml).read_text(encoding="utf-8")
-                tool_packs[t_name] = {
-                    "tool_manifest": t_manifest.to_dict(),
-                    "tool_xml": t_xml_text,
-                }
+        t_manifest, t_xml_text = cand_snap  # type: ignore[assignment]
+        if t_xml_text is not None:
+            tool_packs[t_name] = {
+                "tool_manifest": t_manifest.to_dict(),
+                "tool_xml": t_xml_text,
+            }
 
     # 6. Handle optional policy
     policy_manifest_dict: dict[str, Any] | None = None
