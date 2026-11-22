@@ -312,6 +312,23 @@ def compose_mjcf_fallback(
             f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
         )
 
+    # Validate base <site name="tcp"> placement/attributes BEFORE any replace_bodies deletions
+    if tool_id != "default":
+        base_parent_map = {child: parent for parent in root.iter() for child in parent}
+        for site_elem in root.iter("site"):
+            if site_elem.get("name") != "tcp":
+                continue
+            anc = base_parent_map.get(site_elem)
+            while anc is not None:
+                if anc.tag == "frame":
+                    raise ValueError(
+                        "base MJCF <site name=\"tcp\"> inside <frame> is unsupported; place it directly under attach_body"
+                    )
+                anc = base_parent_map.get(anc)
+            site_attrs = _resolve_site_effective_attribs(site_elem, root=root, parent_map=base_parent_map)
+            if "fromto" in site_attrs:
+                raise ValueError("base MJCF <site name=\"tcp\"> uses unsupported 'fromto' attribute")
+
     # 1. Remove cube if scene is active and merge scene worldbody/asset
     if scene_world_xml and scene_world_xml.strip():
         for body in list(worldbody.findall("body")):
@@ -451,7 +468,13 @@ def compose_mjcf_fallback(
                 site_elem.set("pos", f"{composed[0]} {composed[1]} {composed[2]}")
             elif has_tool_xml:
                 pos_vals = [0.0 if v == 0.0 else v for v in eff_tcp]
-                ET.SubElement(attach_node, "site", {"name": "tcp", "pos": f"{pos_vals[0]} {pos_vals[1]} {pos_vals[2]}"})
+                new_site = ET.SubElement(
+                    attach_node, "site", {"name": "tcp", "pos": f"{pos_vals[0]} {pos_vals[1]} {pos_vals[2]}"}
+                )
+                parent_map[new_site] = attach_node
+                new_site_attrs = _resolve_site_effective_attribs(new_site, root=root, parent_map=parent_map)
+                if "fromto" in new_site_attrs:
+                    raise ValueError("base MJCF <site name=\"tcp\"> inherits unsupported 'fromto' attribute")
             else:
                 raise ValueError(
                     f"Base MJCF is missing <site name=\"tcp\"> under <body name={attach_body_name!r}> "

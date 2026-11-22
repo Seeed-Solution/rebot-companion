@@ -23,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
+from rebot.client import ActiveTool
 from rebot_companion import ArmdClient, CalibrationError, HandEyeCalibration, ReCameraClient, kinematics
 from rebot_companion.calibration import check_b601_compatibility, rotation_spread_deg
 from rebot_companion.ik import pitch_from_rotation
@@ -136,6 +137,19 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         else:
             return f"rejected: observation schema (profile={raw_profile!r}) has no valid model_joint_map"
 
+    raw_active_tool = schema.get("active_tool") if isinstance(schema, dict) else getattr(schema, "active_tool", None)
+    if raw_active_tool is None:
+        tcp_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    elif isinstance(raw_active_tool, ActiveTool):
+        tcp_offset = raw_active_tool.tcp_offset_m
+    elif isinstance(raw_active_tool, dict):
+        try:
+            tcp_offset = ActiveTool.from_dict(raw_active_tool).tcp_offset_m
+        except ValueError as exc:
+            return f"rejected: invalid observation schema active_tool: {exc}"
+    else:
+        return f"rejected: invalid observation schema active_tool={raw_active_tool!r}"
+
     obs = arm.get_observation()
     pos = list(obs.joint_positions)
     if len(pos) < 6:
@@ -162,7 +176,7 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
     if any(abs(v) > args.vel_threshold for v in velocities_of(obs2)):
         return "rejected: arm is moving; hold it still and retry"
 
-    G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map)
+    G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map, tcp_offset=tcp_offset)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:
             return f"rejected: TCP within 10 mm of sample #{i + 1}; move further"

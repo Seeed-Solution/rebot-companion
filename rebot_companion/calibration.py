@@ -122,8 +122,11 @@ def check_b601_compatibility(
 
     When ``require_profile=True``, ``profile_id`` must be present and resolve to a supported
     B601 profile so unlabeled 6-axis schemas cannot pass host-FK checks.
-    When ``require_dof=True`` (or ``dof`` is explicitly present with value ``None``),
-    ``dof`` must be present and match the profile.
+
+    ``require_dof=False`` is for profile-only prechecks (e.g. ``{"profile_id": ...}`` dicts);
+    omitted ``dof`` is allowed unless a ``dof`` key/attribute is explicitly present with ``None``.
+    ``require_dof=True`` (enforced by :func:`_require_joint_map` and :func:`gripper_pose`)
+    requires full schema validation including non-null ``dof`` matching the profile.
     """
     profile_id = getattr(schema_or_profile, "profile_id", None)
     arm_dof = getattr(schema_or_profile, "arm_dof", None)

@@ -625,8 +625,12 @@ def scaffold_pack(
     if kind not in {"scene", "tool"}:
         raise ValueError(f"kind must be 'scene' or 'tool', got {kind!r}")
     raw_dest = Path(target_dir).expanduser()
-    if raw_dest.is_symlink():
-        raise ValueError(f"Refusing to scaffold into symlink directory {raw_dest}")
+    cur = Path(raw_dest.anchor) if raw_dest.is_absolute() else Path(".")
+    parts = raw_dest.parts[1:] if raw_dest.is_absolute() else raw_dest.parts
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to scaffold through symlink path {cur}")
     dest = raw_dest.resolve()
     if pack_id is None:
         resolved_id = dest.name or f"custom_{kind}"

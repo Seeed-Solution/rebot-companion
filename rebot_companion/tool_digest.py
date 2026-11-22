@@ -293,15 +293,20 @@ def validate_jaw_opening_points(
         jo_max = max(rads)
         pol_min = min(c_rad, o_rad)
         pol_max = max(c_rad, o_rad)
-        if jo_min > _to_f32(pol_min + _to_f32(1e-3)) or jo_max < _to_f32(pol_max - _to_f32(1e-3)):
+        if jo_min > _to_f32(pol_min + _to_f32(1e-4)) or jo_max < _to_f32(pol_max - _to_f32(1e-4)):
             raise ValueError(
                 f"{name} angular span [{jo_min:.4f}, {jo_max:.4f}] does not cover "
                 f"policy span [{pol_min:.4f}, {pol_max:.4f}]"
             )
+        w_closed = _interp_jaw_opening(f32_pts, c_rad)
+        w_open = _interp_jaw_opening(f32_pts, o_rad)
+        if w_open <= _to_f32(w_closed + _to_f32(1e-6)):
+            raise ValueError(
+                f"{name} at open_rad ({w_open:.4f} m) must be wider than at closed_rad ({w_closed:.4f} m)"
+            )
         if max_grasp_width_m is not None:
             max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
             if max_w > 0.0:
-                w_open = _interp_jaw_opening(f32_pts, o_rad)
                 if float(w_open) + 1e-6 < max_w:
                     raise ValueError(
                         f"{name} reachable open width {w_open:.4f} m at open_rad={o_rad:.4f} "
@@ -619,7 +624,7 @@ def _validate_merged_gripper_policy(
         if lim is not None:
             for idx, pt in enumerate(parsed_jaw):
                 pt_f32 = _to_f32(pt[0])
-                if not (lim_lo <= pt_f32 <= lim_hi):
+                if pt_f32 < _to_f32(lim_lo - _to_f32(1e-4)) or pt_f32 > _to_f32(lim_hi + _to_f32(1e-4)):
                     raise ValueError(
                         f"Invalid gripper policy: jaw_opening_nominal[{idx}][0]={pt[0]} outside {robot} limits {lim}"
                     )

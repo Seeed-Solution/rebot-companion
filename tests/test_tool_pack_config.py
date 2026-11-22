@@ -411,9 +411,16 @@ def test_tool_manifest_armd_roundtrip_and_rejections(tmp_path: Path):
             closed_rad=0.0,
             open_rad=-5.7,
         )
-    # Within 1e-3 rad tolerance is accepted
+    # Within 1e-4 rad tolerance is accepted; 5e-4 rad underspan is rejected (matching Rust)
+    with pytest.raises(ValueError, match="cover"):
+        validate_jaw_opening_points(
+            [[-5.6995, 0.0886], [-0.0005, 0.0036]],
+            closed_rad=0.0,
+            open_rad=-5.7,
+            max_grasp_width_m=0.075,
+        )
     validate_jaw_opening_points(
-        [[-5.6995, 0.0886], [-0.0005, 0.0036]],
+        [[-5.69995, 0.0886], [-0.00005, 0.0036]],
         closed_rad=0.0,
         open_rad=-5.7,
         max_grasp_width_m=0.075,
@@ -2833,3 +2840,153 @@ def test_r6_mcp_slot7_guard():
     )
     ctrl = mcp_mod.Controller(c, MagicMock(), MagicMock(), auto_lease=False)
     assert ctrl._host_fk_tcp(home_joints, probe=True) is None
+
+
+def test_r7_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+
+    from rebot_companion import kinematics
+    from rebot_companion.calibration import HandEyeCalibration, Transform
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
+    from rebot_companion.scenes.spec import scaffold_pack
+    from rebot_companion.tool_digest import _find_armd_bin
+
+    # M1: base <site name="tcp"> inside replace_bodies with <frame> or fromto still rejected before deletion
+    base_del_frame = (
+        '<mujoco model="df"><worldbody>'
+        '<body name="end_link">'
+        '<body name="finger_left"><frame pos="0.1 0 0"><site name="tcp" pos="0 0 0"/></frame></body>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="frame"):
+        compose_mjcf_fallback(
+            base_del_frame,
+            tool_manifest={"id": "df_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0], "replace_bodies": ["finger_left"]},
+            tool_xml='<mujoco><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
+        )
+
+    base_del_fromto = (
+        '<mujoco model="dft"><worldbody>'
+        '<body name="end_link">'
+        '<body name="finger_left"><site name="tcp" fromto="0 0 0 0.05 0 0" size="0.004"/></body>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="fromto"):
+        compose_mjcf_fallback(
+            base_del_fromto,
+            tool_manifest={"id": "dft_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0], "replace_bodies": ["finger_left"]},
+            tool_xml='<mujoco><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
+        )
+
+    # M2: newly generated <site name="tcp"> under attach_node inheriting fromto from <default>/childclass fails closed
+    base_inherited_fromto = (
+        '<mujoco model="ift">'
+        '<default><default class="tcp_ft"><site fromto="0 0 0 0.05 0 0" size="0.004"/></default></default>'
+        '<worldbody><body name="end_link" childclass="tcp_ft"/></worldbody></mujoco>'
+    )
+    with pytest.raises(ValueError, match="fromto"):
+        compose_mjcf_fallback(
+            base_inherited_fromto,
+            tool_manifest={"id": "ift_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]},
+            tool_xml='<mujoco><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
+        )
+
+    # M3: scaffold_pack rejects symlinked ancestor components (even dangling alias -> missing)
+    missing_outside = tmp_path / "missing_outside"
+    alias = tmp_path / "alias"
+    alias.symlink_to(missing_outside)
+    with pytest.raises(ValueError, match="symlink"):
+        scaffold_pack(alias / "sub_pack", kind="tool", pack_id="sym_anc")
+    assert not missing_outside.exists()
+
+    # M4: examples/02_hand_eye_calib.py capture() applies schema.active_tool.tcp_offset_m to FK
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("ex_hand_eye_calib_r7", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    home_joints = [0.0, 0.2, 0.3, 0.0, 0.1, float(np.pi / 2), 0.0]
+    obs = MagicMock(joint_positions=list(home_joints), velocities=[0.0] * 7)
+    marker = MagicMock(
+        id=0,
+        pose=Transform.from_rot_trans(np.eye(3), np.array([0.0, 0.0, 0.4])),
+        reprojection_error=0.1,
+        corners=[],
+    )
+    cam = MagicMock()
+    cam.trigger.return_value = [marker]
+    args = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "calib_samples.json")
+
+    arm = MagicMock()
+    arm.get_observation.return_value = obs
+    arm.get_schema.return_value = {
+        "dof": 7,
+        "arm_dof": 6,
+        "profile_id": "b601dm",
+        "model_joint_map": _b601dm_joint_map(),
+        "limits": [],
+        "active_tool": {
+            "schema_version": 1,
+            "id": "ext_50mm",
+            "is_stock": False,
+            "kind": "gripper",
+            "tcp_offset_m": [0.05, 0.0, 0.0],
+            "config_digest": "v1:" + "a" * 64,
+            "pack_digest": None,
+            "commissioning_required": True,
+        },
+    }
+    calib_tool = HandEyeCalibration()
+    msg_ok = ex_mod.capture(args, arm, cam, calib_tool, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_ok.startswith("captured #1")
+    expected_pose = kinematics.tcp_pose_from_joints(
+        home_joints,
+        kinematics.DEFAULT_SIGN,
+        kinematics.DEFAULT_OFFSET,
+        kinematics.B601DM_JOINT_MAP,
+        tcp_offset=(0.05, 0.0, 0.0),
+    )
+    assert np.allclose(calib_tool.samples[0].gripper_pose.matrix, expected_pose.matrix, atol=1e-12)
+
+    # M5, M6, M7: jaw_opening_nominal tolerance & travel parity with Rust armd --tool-info
+    m5_underspan = {
+        "id": "m5_underspan",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {"gripper_policy": {"jaw_opening_nominal": [[-5.6995, 0.08], [0.0, 0.0]]}},
+    }
+    m6_min_travel = {
+        "id": "m6_min_travel",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {
+            "gripper_policy": {"jaw_opening_nominal": [[-5.7, 1e-6], [0.0, 0.0]]},
+            "grasp": {"max_grasp_width_m": 1e-6},
+        },
+    }
+    m7_limit_tol = {
+        "id": "m7_limit_tol",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {"gripper_policy": {"jaw_opening_nominal": [[-5.75005, 0.09], [0.0, 0.0]]}},
+    }
+
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="cover"):
+            compute_tool_config_digest(m5_underspan, "b601dm")
+        with pytest.raises(ValueError, match="wider"):
+            compute_tool_config_digest(m6_min_travel, "b601dm")
+        py_m7_dig = compute_tool_config_digest(m7_limit_tol, "b601dm")
+
+    if _find_armd_bin() is None:
+        pytest.skip("armd binary not available for Rust --tool-info M5/M6/M7 parity")
+    with pytest.raises(ValueError):
+        resolve_tool_config_via_armd(m5_underspan, "b601dm")
+    with pytest.raises(ValueError):
+        resolve_tool_config_via_armd(m6_min_travel, "b601dm")
+    assert py_m7_dig == resolve_tool_config_via_armd(m7_limit_tol, "b601dm")["config_digest"]
