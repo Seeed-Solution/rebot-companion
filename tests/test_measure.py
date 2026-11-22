@@ -11,6 +11,7 @@ from rebot import (
     ActionFailed,
     ArmCommandRejected,
     MeasureResult,
+    MultiViewObject,
     MultiViewResult,
     OperatorRequired,
     UnsupportedError,
@@ -148,6 +149,55 @@ def test_measure_multiview_sends_the_contract_body_and_parses_the_result(armd):
     assert (obj.yaw_deg, obj.n_points, obj.reproj_rms_px, obj.views_used) == (12.5, 143, 0.8, 3)
     assert res.action is not None and res.action.ok and res.action.action.kind == "measure_multiview"
     assert res.to_dict()["objects"][0]["centroid_m"] == [0.25, 0.02, 0.018]
+    # an armd without the footprint fields: None
+    assert (obj.footprint_source, obj.footprint_views, obj.length_confidence, obj.width_confidence) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert res.to_dict()["objects"][0]["footprint_source"] is None
+
+
+def test_measure_multiview_footprint_fields():
+    new = {
+        "label": "banana",
+        "score": 0.85,
+        "centroid_m": [0.366, 0.101, 0.028],
+        "top_z_m": 0.045,
+        "height_m": 0.0346,
+        "width_m": 0.0686,
+        "length_m": 0.1927,
+        "yaw_deg": 31.2,
+        "n_points": 29,
+        "reproj_rms_px": 0.35,
+        "views_used": 3,
+        "footprint_source": "classical_mask",
+        "footprint_views": 3,
+        "length_confidence": "medium",
+        "width_confidence": "low",
+    }
+    obj = MultiViewObject.from_dict(new)
+    assert (obj.footprint_source, obj.footprint_views, obj.length_confidence, obj.width_confidence) == (
+        "classical_mask",
+        3,
+        "medium",
+        "low",
+    )
+    assert obj.raw == new and obj.length_m == 0.1927 and obj.height_m == 0.0346
+    d = obj.to_dict()
+    assert {k: d[k] for k in ("footprint_source", "footprint_views", "length_confidence", "width_confidence")} == {
+        "footprint_source": "classical_mask",
+        "footprint_views": 3,
+        "length_confidence": "medium",
+        "width_confidence": "low",
+    }
+    assert "raw" not in d
+    # wrong types are dropped, not raised
+    bad = MultiViewObject.from_dict({**new, "footprint_source": 3, "footprint_views": "x", "length_confidence": None})
+    assert (bad.footprint_source, bad.footprint_views, bad.length_confidence) == (None, None, None)
+    # positional construction of the old fields is unchanged
+    assert MultiViewObject("cup", 0.5).footprint_source is None
 
 
 def test_measure_multiview_targets(armd):

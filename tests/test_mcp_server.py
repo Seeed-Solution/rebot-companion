@@ -2448,6 +2448,12 @@ async def test_measure_objects_multiview_tool(armd, make_ctrl):
         assert m["method"] == "motion_stereo" and m["why"] is None
         assert m["objects"][0]["height_m"] == 0.037 and m["objects"][0]["centroid_m"] == [0.25, 0.02, 0.018]
         assert m["table_check"]["median_abs_mm"] == 1.4 and len(m["views"]) == 3
+        assert m["objects"][0]["footprint_source"] is None, "an older armd: the footprint fields are None"
+        fields = {"footprint_source": "seg_mask", "footprint_views": 3, "length_confidence": "medium"}
+        armd.multiview_measurement["objects"][0].update({**fields, "width_confidence": "low"})
+        o2 = body(await c.call_tool("measure_objects_multiview", {"label": "banana"}))["measurement"]["objects"][0]
+        assert {k: o2[k] for k in fields} == fields and o2["width_confidence"] == "low"
+        assert o2["height_m"] == 0.037
         bad = await c.call_tool("measure_objects_multiview", {"speed_scale": 0.8})
         assert bad.is_error
         await c.call_tool("measure_objects_multiview", {"label": "banana", "pose_refine": "aruco"})

@@ -174,7 +174,18 @@ class MeasureResult:
 
 @dataclass
 class MultiViewObject:
-    """One object triangulated from several views (base frame, metres)."""
+    """One object triangulated from several views (base frame, metres).
+
+    ``height_m`` is the stereo height. Footprint fields of a newer armd (None when armd did not send
+    them): ``footprint_source`` says where ``length_m``, ``width_m``, ``yaw_deg`` and ``centroid_m`` come
+    from: ``"seg_mask"`` (segmentation contours of the views), ``"classical_mask"`` (colour masks),
+    ``"mixed_mask"`` or ``"stereo_points"`` (the triangulated points; the silhouettes were missing or did
+    not agree). ``length_m`` / ``width_m`` are straight spans (minimum-area rectangle): a curved object's
+    length along its curve is longer. ``footprint_views``: views whose silhouettes were fused (0 for
+    ``stereo_points``). ``length_confidence`` / ``width_confidence``: ``"medium"`` or ``"low"``, quality
+    grades from the agreement of the views and the height sensitivity, not calibrated probabilities;
+    check a new object against a measured one before relying on its size.
+    """
 
     label: str
     score: Optional[float] = None
@@ -188,6 +199,10 @@ class MultiViewObject:
     reproj_rms_px: Optional[float] = None
     views_used: Optional[int] = None
     raw: dict = field(default_factory=dict, repr=False)
+    footprint_source: Optional[str] = None
+    footprint_views: Optional[int] = None
+    length_confidence: Optional[str] = None
+    width_confidence: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: dict) -> MultiViewObject:
@@ -204,6 +219,10 @@ class MultiViewObject:
             reproj_rms_px=_num(d.get("reproj_rms_px")),
             views_used=_int(d.get("views_used")),
             raw=dict(d),
+            footprint_source=_str(d.get("footprint_source")),
+            footprint_views=_int(d.get("footprint_views")),
+            length_confidence=_str(d.get("length_confidence")),
+            width_confidence=_str(d.get("width_confidence")),
         )
 
     def to_dict(self) -> dict:
