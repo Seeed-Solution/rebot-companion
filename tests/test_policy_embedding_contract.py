@@ -1302,3 +1302,281 @@ def test_m5_startup_ramp_enforces_embedding_freshness(
     res_delayed = runner_lock_delay.run()
     assert res_delayed.reason == "embedding_stale"
     assert armd.servo_log == []
+
+
+def test_r1_m12_combines_capture_and_mapping_uncertainty(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "mock"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.zeros((7,), dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "m12_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m12_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 100,
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": 100,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    dev_offset_ms = 25_000.0
+
+    @dataclass
+    class _UncFrame:
+        frame: np.ndarray
+        seq: int
+        device_ts_ms: float
+        capture_uncertainty_ms: float
+
+    class _UncCamera:
+        def __init__(self, age_ms: float, cap_unc_ms: float) -> None:
+            self.seq = 0
+            self.age_ms = age_ms
+            self.cap_unc_ms = cap_unc_ms
+
+        def latest(self) -> tuple[float, _UncFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            dev_ts = (now_s * 1000.0 - self.age_ms) - dev_offset_ms
+            return (
+                now_s,
+                _UncFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, dev_ts, self.cap_unc_ms),
+            )
+
+    # age=60 + capture_unc=50 + mapping_unc=2 = 112 > 100 -> rejected as embedding_stale
+    res_fail = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _UncCamera(age_ms=60.0, cap_unc_ms=50.0),
+        dry_run=True,
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=100,
+            max_window_span_ms=500,
+        ),
+        camera_clock_mapping=policy_runner.CameraClockMapping(offset_ms=dev_offset_ms, uncertainty_ms=2.0),
+        max_steps=1,
+        max_seconds=2.0,
+    ).run()
+    assert res_fail.reason == "embedding_stale"
+
+    # age=60 + capture_unc=10 + mapping_unc=2 = 72 <= 100 -> passes and reports clock_uncertainty_ms == 12.0
+    ev_path = tmp_path / "m12_ev.json"
+    res_ok = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _UncCamera(age_ms=60.0, cap_unc_ms=10.0),
+        dry_run=True,
+        write_shadow_evidence=ev_path,
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=100,
+            max_window_span_ms=500,
+        ),
+        camera_clock_mapping=policy_runner.CameraClockMapping(offset_ms=dev_offset_ms, uncertainty_ms=2.0),
+        max_steps=1,
+        max_seconds=2.0,
+    ).run()
+    assert res_ok.reason == "max_steps" and res_ok.ok
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert ev["capture_age_known"] is True
+    assert ev["capture_age_source"] == "measured_clock_mapping"
+    assert ev["clock_uncertainty_ms"] == pytest.approx(12.0)
+
+
+def test_r1_m13_shadow_cli_camera_clock_mapping_flags_and_probe(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "mock"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_bytes = _build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4))
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(enc_bytes)
+    prep_path = tmp_path / "preprocess.json"
+    prep_bytes = json.dumps({"height": 4, "width": 4, "layout": "NCHW"}).encode("utf-8")
+    prep_path.write_bytes(prep_bytes)
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.zeros((7,), dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "m13_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m13_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 250,
+            "max_window_span_ms": 600,
+            "fps_staleness_budget_ms": 250,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+    (pkg_dir / "encoder.onnx").write_bytes(enc_bytes)
+    (pkg_dir / "preprocess.json").write_bytes(prep_bytes)
+
+    dev_offset_ms = 33_000.0
+
+    @dataclass
+    class _DevFrame:
+        frame: np.ndarray
+        seq: int
+        device_ts_ms: float
+
+    class _DevCamera:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.seq = 0
+
+        def start(self) -> None:
+            return None
+
+        def wait_first(self, _timeout: float) -> None:
+            return None
+
+        def latest(self) -> tuple[float, _DevFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            dev_ts = (now_s * 1000.0 - 20.0) - dev_offset_ms
+            return (now_s, _DevFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, dev_ts))
+
+        def close(self) -> None:
+            return None
+
+    import rebot_companion.lerobot_recorder as lr_mod
+
+    monkeypatch.setattr(lr_mod, "CameraStream", _DevCamera)
+
+    # 1) Explicit CLI flags --camera-clock-offset-ms and --camera-clock-uncertainty-ms
+    ev_cli = tmp_path / "m13_cli_ev.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(policy_runner, "ArmdClient", lambda _url: armd.client)
+        rc_cli = policy_runner.main(
+            [
+                "--armd",
+                armd.url,
+                "--policy",
+                str(pkg_dir),
+                "--camera",
+                "ws://fake",
+                "--dry-run",
+                "--max-steps",
+                "1",
+                "--write-shadow-evidence",
+                str(ev_cli),
+                "--camera-clock-offset-ms",
+                str(dev_offset_ms),
+                "--camera-clock-uncertainty-ms",
+                "3.5",
+            ]
+        )
+    assert rc_cli == 0
+    ev1 = json.loads(ev_cli.read_text(encoding="utf-8"))
+    assert ev1["capture_age_known"] is True
+    assert ev1["capture_age_source"] == "measured_clock_mapping"
+    assert ev1["clock_uncertainty_ms"] == pytest.approx(3.5)
+
+    # 2) Automatic timed probe via client endpoint when CLI flags are omitted
+    ev_probe = tmp_path / "m13_probe_ev.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            armd.client,
+            "device_time_ms",
+            lambda: time.monotonic() * 1000.0 - dev_offset_ms,
+            raising=False,
+        )
+        mp.setattr(policy_runner, "ArmdClient", lambda _url: armd.client)
+        rc_probe = policy_runner.main(
+            [
+                "--armd",
+                armd.url,
+                "--policy",
+                str(pkg_dir),
+                "--camera",
+                "ws://fake",
+                "--dry-run",
+                "--max-steps",
+                "1",
+                "--write-shadow-evidence",
+                str(ev_probe),
+            ]
+        )
+    assert rc_probe == 0
+    ev2 = json.loads(ev_probe.read_text(encoding="utf-8"))
+    assert ev2["capture_age_known"] is True
+    assert ev2["capture_age_source"] == "measured_clock_mapping"
+
+    # 3) Unavailable probe passes camera_clock_mapping=None cleanly and reports unknown capture age
+    ev_none = tmp_path / "m13_none_ev.json"
+    seen_mappings: list[Any] = []
+    orig_runner_cls = policy_runner.PolicyRunner
+
+    class _SpyRunner(orig_runner_cls):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            seen_mappings.append(kwargs.get("camera_clock_mapping"))
+            super().__init__(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(policy_runner, "ArmdClient", lambda _url: armd.client)
+        mp.setattr(policy_runner, "PolicyRunner", _SpyRunner)
+        rc_none = policy_runner.main(
+            [
+                "--armd",
+                armd.url,
+                "--policy",
+                str(pkg_dir),
+                "--camera",
+                "ws://fake",
+                "--dry-run",
+                "--max-steps",
+                "1",
+                "--write-shadow-evidence",
+                str(ev_none),
+            ]
+        )
+    assert rc_none == 1
+    assert seen_mappings == [None]
+    ev3 = json.loads(ev_none.read_text(encoding="utf-8"))
+    assert ev3["capture_age_known"] is False
+    assert ev3["capture_age_source"] == "unknown"

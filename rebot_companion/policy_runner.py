@@ -1235,6 +1235,78 @@ def measure_camera_clock_mapping(
     )
 
 
+def _extract_device_ts_from_payload(payload: Any) -> float | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("device_ts_ms", "device_time_ms", "camera_device_ts_ms"):
+        val = payload.get(key)
+        if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
+            fval = float(val)
+            if math.isfinite(fval):
+                return fval
+    return None
+
+
+def _probe_camera_clock_mapping(
+    client: Any,
+    *,
+    camera: Any = None,
+    ttl_ms: float | None = 30_000.0,
+    clock_fn: Callable[[], float] | None = None,
+) -> CameraClockMapping | None:
+    """Best-effort timed probe for a camera device clock mapping; returns None when unavailable."""
+    for target in (camera, client):
+        dev_fn = getattr(target, "device_time_ms", None) if target is not None else None
+        if callable(dev_fn):
+            try:
+                return measure_camera_clock_mapping(
+                    lambda fn=dev_fn: float(fn()), ttl_ms=ttl_ms, clock_fn=clock_fn
+                )
+            except Exception:
+                pass
+
+    get_state_fn = getattr(client, "get_state", None) if client is not None else None
+    if callable(get_state_fn):
+        def _sample_state() -> float:
+            val = _extract_device_ts_from_payload(get_state_fn())
+            if val is None:
+                raise ValueError("device timestamp unavailable in get_state")
+            return val
+
+        try:
+            return measure_camera_clock_mapping(_sample_state, ttl_ms=ttl_ms, clock_fn=clock_fn)
+        except Exception:
+            pass
+
+    req_fn = getattr(client, "request", None) if client is not None else None
+    if callable(req_fn):
+        for method, path in (("GET", "/api/v1/camera/clock"), ("GET", "/api/v1/state")):
+            try:
+                probe_res = req_fn(method, path)
+                status = getattr(probe_res, "status_code", 200)
+                if isinstance(status, int) and status >= 400:
+                    continue
+                probe_json = probe_res.json() if callable(getattr(probe_res, "json", None)) else probe_res
+                if _extract_device_ts_from_payload(probe_json) is None:
+                    continue
+
+                def _sample_req(m: str = method, p: str = path) -> float:
+                    res = req_fn(m, p)
+                    st = getattr(res, "status_code", 200)
+                    if isinstance(st, int) and st >= 400:
+                        raise ValueError(f"HTTP {st}")
+                    data = res.json() if callable(getattr(res, "json", None)) else res
+                    val = _extract_device_ts_from_payload(data)
+                    if val is None:
+                        raise ValueError("device timestamp unavailable")
+                    return val
+
+                return measure_camera_clock_mapping(_sample_req, ttl_ms=ttl_ms, clock_fn=clock_fn)
+            except Exception:
+                continue
+    return None
+
+
 @dataclass
 class RunResult:
     reason: str  # max_seconds | max_steps | policy_done | interrupted | estop | fault | collision_hold | blocked | ...
@@ -2341,7 +2413,8 @@ class PolicyRunner:
                 mapped_ms, unc_ms = mapped
                 self._last_mapped_device_ts_ms = fdev
                 self._last_camera_reconnect_count = cur_reconnect
-                return (mapped_ms, unc_ms, "measured_clock_mapping")
+                total_unc = unc_ms + unc
+                return (mapped_ms, total_unc, "measured_clock_mapping")
 
         return (None, 0.0, "unknown")
 
@@ -3645,6 +3718,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="path to preprocess.json for video_embedding policies (default: <policy_dir>/preprocess.json)",
     )
     p.add_argument(
+        "--camera-clock-offset-ms",
+        type=float,
+        default=None,
+        help="measured affine offset (ms) from camera device_ts_ms to host monotonic ms",
+    )
+    p.add_argument(
+        "--camera-clock-uncertainty-ms",
+        type=float,
+        default=None,
+        help="clock mapping uncertainty (ms, >= 0); required when --camera-clock-offset-ms is given",
+    )
+    p.add_argument(
         "--i-am-at-the-arm",
         action="store_true",
         help="required when armd drives a real arm (follower not mock/sim): you watch it and can cut power",
@@ -3781,8 +3866,26 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
                 from .lerobot_recorder import CameraStream
 
                 camera = CameraStream(args.camera)
+        client = ArmdClient(armd_url(args.armd))
+        camera_clock_mapping: CameraClockMapping | None = None
+        if args.camera_clock_offset_ms is not None:
+            if args.camera_clock_uncertainty_ms is None:
+                raise RunnerError(
+                    "--camera-clock-uncertainty-ms is required when --camera-clock-offset-ms is provided"
+                )
+            camera_clock_mapping = CameraClockMapping(
+                offset_ms=args.camera_clock_offset_ms,
+                uncertainty_ms=args.camera_clock_uncertainty_ms,
+                source="cli",
+            )
+        elif args.camera_clock_uncertainty_ms is not None:
+            raise RunnerError(
+                "--camera-clock-offset-ms is required when --camera-clock-uncertainty-ms is provided"
+            )
+        elif args.dry_run and _is_video_embedding_policy(policy):
+            camera_clock_mapping = _probe_camera_clock_mapping(client, camera=camera)
         runner = PolicyRunner(
-            ArmdClient(armd_url(args.armd)),
+            client,
             policy,
             camera,
             fps=args.fps,
@@ -3811,6 +3914,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             tool_id=args.tool_id,
             calibration_digest=args.calibration_digest,
             embedding_publisher=embedding_publisher,
+            camera_clock_mapping=camera_clock_mapping,
         )
         print(
             f"policy {policy.name}"
