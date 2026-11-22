@@ -79,7 +79,7 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `recover()` | clears only faults armd marks recoverable, then torque on |
 | `wait_until_clear(timeout_s=10)` | after `COLLISION`: blocks until the arm has resumed; raises `ArmFaultError` (code `COLLISION`) after repeated collisions; capability `collision_guard` |
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the guard / set `"low"`, `"medium"`, `"high"`; read the configuration; capability `collision_guard` |
-| `guard(timeout_s)`, `feed()` | release control if `feed()` is not called for `timeout_s`; call `feed()` once per loop cycle |
+| `guard(timeout_s)`, `feed()` | release control if `feed()` is not called for `timeout_s`; call `feed()` once per loop cycle. Time inside `Arm` calls does not count, but a call is not a feed: a loop that only polls `state()` / `detect()` still needs `feed()` |
 | `capabilities` | dict of armd capabilities; version 6 has `poses`, `place`, `fault_codes`, `keepout` |
 | `sequences()`, `sequence(name_or_id)` | stored sequences `{id, name, description, steps, rev}`; capability `teach` (version 1, `sequences`) |
 | `save_sequence(name, steps, description=None, overwrite=False)` | steps from `rebot.teach`: `pose_step(pose, speed_scale=0.3, gripper="keep")`, `gripper_step("open"\|"close"\|"move", fraction)`, `wait_step(s)`, `replay_step(episode_id, speed=1.0, gripper=True)`; pose names are sent as `pose_id`; at most 200 steps |
