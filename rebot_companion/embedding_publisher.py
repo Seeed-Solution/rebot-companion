@@ -611,8 +611,9 @@ class EmbeddingPublisher:
         armd_url: str | None = None,
         transport: Any = None,
         producer_epoch: int | None = None,
-        producer_uncertainty_ms: int = 0,
+        producer_uncertainty_ms: int = 1,
         handshake_ttl_margin_ms: float = 500.0,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         if (encoder_path is not None or encoder_bytes is not None) and encoder_fn is not None:
             raise EmbeddingConfigError(
@@ -763,12 +764,21 @@ class EmbeddingPublisher:
                 f"handshake_ttl_margin_ms must be finite >= 0, got {handshake_ttl_margin_ms!r}"
             )
 
+        self._has_custom_clock = clock_fn is not None
+        if clock_fn is not None:
+            if not callable(clock_fn):
+                raise EmbeddingConfigError("clock_fn must be callable")
+            self._clock_fn: Callable[[], float] = clock_fn
+        else:
+            self._clock_fn = lambda: time.monotonic() * 1000.0
+
         self._lock = threading.RLock()
         self._frame_id = 0
         self._last_http_captured_at_ms = -math.inf
         self._handshake_generation: int | None = None
         self._handshake_expires_at_ms: float | None = None
         self._handshake_ttl_ms: float | None = None
+        self._handshake_effective_uncertainty_ms: float | None = None
         self._clip_frames: collections.deque[tuple[np.ndarray, float]] = collections.deque(
             maxlen=self.preprocess_config.temporal_frames
         )
@@ -800,6 +810,12 @@ class EmbeddingPublisher:
         if self.client is None:
             raise EmbeddingConfigError("HTTP delivery requires client or armd_url")
 
+    def _clock_ms(self) -> float:
+        val = float(self._clock_fn())
+        if not math.isfinite(val) or val < 0.0:
+            raise EmbeddingConfigError(f"clock_fn must return a finite number >= 0, got {val!r}")
+        return val
+
     def preprocess(self, frame: Any) -> np.ndarray:
         """Deterministically preprocess an RGB frame using ``self.preprocess_config``."""
         return preprocess_rgb_frame(frame, self.preprocess_config)
@@ -816,7 +832,7 @@ class EmbeddingPublisher:
         tensor = self.preprocess(frame)
         t_frames = self.preprocess_config.temporal_frames
         if t_frames > 1:
-            pre_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+            pre_now = self._clock_ms() if now_ms is None else float(now_ms)
             cap_ms = pre_now if captured_at_ms is None else float(captured_at_ms)
             if not math.isfinite(cap_ms) or cap_ms < 0.0:
                 raise EmbeddingConfigError(f"captured_at_ms must be finite >= 0, got {captured_at_ms!r}")
@@ -862,7 +878,7 @@ class EmbeddingPublisher:
                     pending = None
                 return arr, clip_oldest_ms, clip_newest_ms, pending
 
-        fallback_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        fallback_now = self._clock_ms() if now_ms is None else float(now_ms)
         cap_ms = fallback_now if captured_at_ms is None else float(captured_at_ms)
         arr = self._run_model_input(tensor)
         return arr, cap_ms, cap_ms, None
@@ -932,19 +948,50 @@ class EmbeddingPublisher:
             raise EmbeddingError(f"POST {path} failed: {exc}") from exc
 
     def clock_handshake(self, *, now_ms: float | None = None) -> int:
-        """Perform ``POST /api/v1/vision/clock-handshake`` and update generation + TTL."""
+        """Perform 2-step timed ``POST /api/v1/vision/clock-handshake`` and update generation + TTL."""
         self._require_http_allowed()
         with self._lock:
-            now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
-            payload = {
+            t0 = self._clock_ms() if now_ms is None else float(now_ms)
+            if not math.isfinite(t0) or t0 < 0.0:
+                raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
+
+            init_payload = {
+                "phase": "init",
                 "producer_epoch": self.producer_epoch,
-                "producer_monotonic_ms": int(round(now)),
+                "producer_monotonic_ms": int(round(t0)),
                 "producer_uncertainty_ms": self.producer_uncertainty_ms,
                 "encoder_artifact_sha256": self.encoder_artifact_sha256,
                 "preprocess_config_sha256": self.preprocess_config_sha256,
                 "embedding_dim": self.embedding_dim,
             }
-            reply = self._post_json("/api/v1/vision/clock-handshake", payload)
+            reply = self._post_json("/api/v1/vision/clock-handshake", init_payload)
+
+            if reply.get("phase") == "challenge" or "challenge_id" in reply:
+                challenge_id = reply.get("challenge_id")
+                if not isinstance(challenge_id, str) or not challenge_id.strip():
+                    raise EmbeddingError(f"Invalid challenge_id in clock-handshake reply: {reply!r}")
+                if now_ms is None:
+                    t1 = self._clock_ms()
+                elif self._has_custom_clock:
+                    t1 = max(t0, self._clock_ms())
+                else:
+                    t1 = t0
+                rtt_ms = max(0, int(math.ceil(t1 - t0)))
+                confirm_payload = {
+                    "phase": "confirm",
+                    "challenge_id": challenge_id,
+                    "producer_epoch": self.producer_epoch,
+                    "producer_monotonic_ms": int(round(t1)),
+                    "producer_uncertainty_ms": self.producer_uncertainty_ms,
+                    "rtt_ms": rtt_ms,
+                    "encoder_artifact_sha256": self.encoder_artifact_sha256,
+                    "preprocess_config_sha256": self.preprocess_config_sha256,
+                    "embedding_dim": self.embedding_dim,
+                }
+                reply = self._post_json("/api/v1/vision/clock-handshake", confirm_payload)
+            else:
+                rtt_ms = 0
+
             gen = reply.get("handshake_generation")
             if isinstance(gen, bool) or not isinstance(gen, int) or gen < 1:
                 raise EmbeddingError(f"Invalid handshake_generation in clock-handshake reply: {reply!r}")
@@ -954,16 +1001,28 @@ class EmbeddingPublisher:
             if ttl_ms is None and reply.get("ttl_s") is not None:
                 ttl_ms = float(reply["ttl_s"]) * 1000.0
             ttl_val = 5000.0 if ttl_ms is None else _require_pos_finite(ttl_ms, "handshake ttl_ms")
+
+            raw_eff_unc = reply.get("effective_uncertainty_ms")
+            if raw_eff_unc is None:
+                eff_unc = float(max(1, math.ceil(rtt_ms / 2)) + self.producer_uncertainty_ms)
+            else:
+                if isinstance(raw_eff_unc, bool) or not isinstance(raw_eff_unc, (int, float)):
+                    raise EmbeddingError(f"Invalid effective_uncertainty_ms in clock-handshake reply: {reply!r}")
+                eff_unc = float(raw_eff_unc)
+                if not math.isfinite(eff_unc) or eff_unc < 0.0:
+                    raise EmbeddingError(f"Invalid effective_uncertainty_ms in clock-handshake reply: {reply!r}")
+
             self._handshake_generation = int(gen)
             self._handshake_ttl_ms = ttl_val
-            self._handshake_expires_at_ms = now + ttl_val
+            self._handshake_expires_at_ms = t0 + ttl_val
+            self._handshake_effective_uncertainty_ms = eff_unc
             return int(gen)
 
     def ensure_handshake(self, *, force: bool = False, now_ms: float | None = None) -> int:
         """Ensure an active clock handshake exists and refresh proactively before TTL expiry."""
         self._require_http_allowed()
         with self._lock:
-            now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+            now = self._clock_ms() if now_ms is None else float(now_ms)
             if (
                 force
                 or self._handshake_generation is None
@@ -975,6 +1034,12 @@ class EmbeddingPublisher:
             if now >= self._handshake_expires_at_ms - margin:
                 return self.clock_handshake(now_ms=now)
             return self._handshake_generation
+
+    def _effective_uncertainty_ms(self) -> float:
+        unc = float(self.producer_uncertainty_ms)
+        if self._handshake_effective_uncertainty_ms is not None:
+            unc = max(unc, float(self._handshake_effective_uncertainty_ms))
+        return unc
 
     def _validate_http_candidate(
         self,
@@ -988,7 +1053,7 @@ class EmbeddingPublisher:
         if vec.shape[0] != self.embedding_dim or not np.all(np.isfinite(vec)):
             raise EmbeddingConfigError(f"Expected finite embedding of length {self.embedding_dim}, got {vec.shape}")
 
-        now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        now = self._clock_ms() if now_ms is None else float(now_ms)
         if not math.isfinite(now) or now < 0.0:
             raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
 
@@ -1000,9 +1065,12 @@ class EmbeddingPublisher:
                 f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
                 f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
             )
-        if now - cap_ms > self.ring_buffer.max_staleness_ms:
+        unc = self._effective_uncertainty_ms()
+        age_ms = now - cap_ms
+        if age_ms + unc > self.ring_buffer.max_staleness_ms:
             raise EmbeddingStaleError(
-                f"Embedding capture age {now - cap_ms:.1f} ms exceeds "
+                f"Embedding oldest plausible age {age_ms + unc:.1f} ms "
+                f"(age {age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
                 f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
             )
         if cap_ms < self._last_http_captured_at_ms:
@@ -1019,6 +1087,14 @@ class EmbeddingPublisher:
         now: float,
     ) -> dict[str, Any]:
         gen = self.ensure_handshake(now_ms=now)
+        unc = self._effective_uncertainty_ms()
+        age_ms = now - cap_ms
+        if age_ms + unc > self.ring_buffer.max_staleness_ms:
+            raise EmbeddingStaleError(
+                f"Embedding oldest plausible age {age_ms + unc:.1f} ms "
+                f"(age {age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
+                f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
+            )
         payload = {
             "frame_id": fid,
             "captured_at_ms": cap_ms,
@@ -1091,12 +1167,12 @@ class EmbeddingPublisher:
         if mode in ("http", "both"):
             self._require_http_allowed()
 
-        pre_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        pre_now = self._clock_ms() if now_ms is None else float(now_ms)
         cap_ms = pre_now if captured_at_ms is None else float(captured_at_ms)
         vec, clip_start_ms, clip_end_ms, pending_clip = self._encode_frame_with_bounds(
             frame, captured_at_ms=cap_ms, now_ms=pre_now, commit_clip=False
         )
-        post_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        post_now = self._clock_ms() if now_ms is None else float(now_ms)
 
         if mode == "inprocess":
             te = self.push_inprocess(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -81,6 +82,10 @@ class _StrictMockArmdVisionClient:
         max_staleness_ms: float = 500.0,
         max_future_skew_ms: float = 25.0,
         server_clock_offset_ms: float = 9000.0,
+        same_host: bool = True,
+        handshake_rtt_ms: float = 0.0,
+        max_handshake_rtt_ms: float | None = None,
+        max_effective_uncertainty_ms: float | None = None,
     ) -> None:
         self.ttl_ms = float(ttl_ms)
         self.expected_encoder_sha256 = expected_encoder_sha256
@@ -89,6 +94,18 @@ class _StrictMockArmdVisionClient:
         self.max_staleness_ms = float(max_staleness_ms)
         self.max_future_skew_ms = float(max_future_skew_ms)
         self.server_clock_offset_ms = float(server_clock_offset_ms)
+        self.same_host = bool(same_host)
+        self.handshake_rtt_ms = float(handshake_rtt_ms)
+        self.max_handshake_rtt_ms = (
+            float(max_handshake_rtt_ms)
+            if max_handshake_rtt_ms is not None
+            else (50.0 if self.same_host else 200.0)
+        )
+        self.max_effective_uncertainty_ms = (
+            float(max_effective_uncertainty_ms)
+            if max_effective_uncertainty_ms is not None
+            else (50.0 if self.same_host else 150.0)
+        )
 
         self.sim_producer_now_ms = 1000.0
         self.generation = 0
@@ -98,11 +115,15 @@ class _StrictMockArmdVisionClient:
         self.active_dim: int | None = None
         self.handshake_expires_server_ms = -1.0
         self.clock_offset_ms = 0.0
+        self.effective_uncertainty_ms = 0
         self.last_frame_id = 0
         self.last_captured_at_ms = -1
 
+        self._challenge_seq = 0
+        self._pending_challenges: dict[str, dict[str, Any]] = {}
         self.fail_next_embedding_status: int | None = None
         self.handshakes: list[dict[str, Any]] = []
+        self.handshake_requests: list[dict[str, Any]] = []
         self.embeddings: list[dict[str, Any]] = []
 
     @staticmethod
@@ -132,6 +153,7 @@ class _StrictMockArmdVisionClient:
 
         if path == "/api/v1/vision/clock-handshake":
             required = (
+                "phase",
                 "producer_monotonic_ms",
                 "producer_uncertainty_ms",
                 "producer_epoch",
@@ -143,6 +165,7 @@ class _StrictMockArmdVisionClient:
             if missing:
                 return self._make_resp(400, {"error": f"missing clock-handshake fields: {missing}"})
 
+            phase = json["phase"]
             prod_mono = json["producer_monotonic_ms"]
             prod_unc = json["producer_uncertainty_ms"]
             epoch = json["producer_epoch"]
@@ -161,28 +184,110 @@ class _StrictMockArmdVisionClient:
             if isinstance(dim, bool) or not isinstance(dim, int) or dim < 1:
                 return self._make_resp(400, {"error": "invalid embedding_dim"})
             if self.expected_encoder_sha256 and enc_sha != self.expected_encoder_sha256:
-                return self._make_resp(409, {"error": "encoder_artifact_sha256 mismatch"})
+                return self._make_resp(409, {"error": "encoder_artifact_sha256 mismatch", "code": "ARTIFACT_MISMATCH"})
             if self.expected_preprocess_sha256 and prep_sha != self.expected_preprocess_sha256:
-                return self._make_resp(409, {"error": "preprocess_config_sha256 mismatch"})
+                return self._make_resp(
+                    409, {"error": "preprocess_config_sha256 mismatch", "code": "ARTIFACT_MISMATCH"}
+                )
             if self.expected_embedding_dim is not None and dim != self.expected_embedding_dim:
                 return self._make_resp(400, {"error": "embedding_dim mismatch"})
 
-            self.generation += 1
-            self.clock_offset_ms = server_now_ms - float(prod_mono)
-            self.active_epoch = epoch
-            self.active_enc_sha = enc_sha
-            self.active_prep_sha = prep_sha
-            self.active_dim = dim
-            self.handshake_expires_server_ms = server_now_ms + self.ttl_ms
-            self.handshakes.append(dict(json))
-            return self._make_resp(
-                200,
-                {
-                    "handshake_generation": self.generation,
-                    "ttl_ms": self.ttl_ms,
-                    "server_monotonic_ms": int(round(server_now_ms)),
-                },
-            )
+            self.handshake_requests.append(dict(json))
+
+            if phase == "init":
+                self._challenge_seq += 1
+                challenge_id = f"ch-{self._challenge_seq}"
+                server_t0_ms = server_now_ms
+                self._pending_challenges[challenge_id] = {
+                    "server_t0_ms": server_t0_ms,
+                    "prod_t0_ms": prod_mono,
+                    "prod_unc": prod_unc,
+                    "epoch": epoch,
+                    "enc_sha": enc_sha,
+                    "prep_sha": prep_sha,
+                    "dim": dim,
+                }
+                if self.handshake_rtt_ms > 0.0:
+                    self.sim_producer_now_ms += self.handshake_rtt_ms
+                return self._make_resp(
+                    200,
+                    {
+                        "phase": "challenge",
+                        "challenge_id": challenge_id,
+                        "server_monotonic_ms": int(round(server_t0_ms)),
+                    },
+                )
+
+            if phase == "confirm":
+                challenge_id = json.get("challenge_id")
+                rtt_ms = json.get("rtt_ms")
+                if not isinstance(challenge_id, str) or not challenge_id:
+                    return self._make_resp(400, {"error": "missing challenge_id"})
+                if isinstance(rtt_ms, bool) or not isinstance(rtt_ms, int) or rtt_ms < 0:
+                    return self._make_resp(400, {"error": "invalid rtt_ms"})
+                ch = self._pending_challenges.pop(challenge_id, None)
+                if ch is None:
+                    return self._make_resp(409, {"error": "unknown or expired challenge_id"})
+                if (epoch, enc_sha, prep_sha, dim, prod_unc) != (
+                    ch["epoch"],
+                    ch["enc_sha"],
+                    ch["prep_sha"],
+                    ch["dim"],
+                    ch["prod_unc"],
+                ):
+                    return self._make_resp(409, {"error": "confirm payload mismatch with init challenge"})
+
+                server_rtt_ms = max(0.0, server_now_ms - float(ch["server_t0_ms"]))
+                measured_rtt_ms = max(server_rtt_ms, float(rtt_ms))
+                server_uncertainty_ms = max(1, math.ceil(measured_rtt_ms / 2.0))
+                effective_uncertainty_ms = int(server_uncertainty_ms + prod_unc)
+
+                if measured_rtt_ms > self.max_handshake_rtt_ms:
+                    return self._make_resp(
+                        422,
+                        {
+                            "error": (
+                                f"handshake RTT {measured_rtt_ms:.1f} ms exceeds limit "
+                                f"{self.max_handshake_rtt_ms:g} ms"
+                            ),
+                            "code": "HANDSHAKE_RTT_EXCEEDED",
+                        },
+                    )
+                if effective_uncertainty_ms > self.max_effective_uncertainty_ms or (
+                    effective_uncertainty_ms >= self.max_staleness_ms
+                ):
+                    return self._make_resp(
+                        422,
+                        {
+                            "error": f"effective uncertainty {effective_uncertainty_ms} ms exceeds limit",
+                            "code": "HANDSHAKE_UNCERTAINTY_EXCEEDED",
+                        },
+                    )
+
+                server_mid_ms = 0.5 * (float(ch["server_t0_ms"]) + server_now_ms)
+                prod_mid_ms = 0.5 * (float(ch["prod_t0_ms"]) + float(prod_mono))
+                self.generation += 1
+                self.clock_offset_ms = server_mid_ms - prod_mid_ms
+                self.active_epoch = epoch
+                self.active_enc_sha = enc_sha
+                self.active_prep_sha = prep_sha
+                self.active_dim = dim
+                self.effective_uncertainty_ms = effective_uncertainty_ms
+                self.handshake_expires_server_ms = float(ch["server_t0_ms"]) + self.ttl_ms
+                self.handshakes.append(dict(json))
+                return self._make_resp(
+                    200,
+                    {
+                        "phase": "confirmed",
+                        "handshake_generation": self.generation,
+                        "ttl_ms": self.ttl_ms,
+                        "server_monotonic_ms": int(round(server_now_ms)),
+                        "server_uncertainty_ms": server_uncertainty_ms,
+                        "effective_uncertainty_ms": effective_uncertainty_ms,
+                    },
+                )
+
+            return self._make_resp(400, {"error": f"unsupported clock-handshake phase {phase!r}"})
 
         if path == "/api/v1/vision/embedding":
             if self.fail_next_embedding_status is not None:
@@ -224,8 +329,8 @@ class _StrictMockArmdVisionClient:
             est_server_cap_ms = float(cap_ms) + self.clock_offset_ms
             if est_server_cap_ms > server_now_ms + self.max_future_skew_ms:
                 return self._make_resp(422, {"error": "captured_at_ms in future"})
-            if server_now_ms - est_server_cap_ms > self.max_staleness_ms:
-                return self._make_resp(422, {"error": "captured_at_ms stale"})
+            if (server_now_ms - est_server_cap_ms) + float(self.effective_uncertainty_ms) > self.max_staleness_ms:
+                return self._make_resp(422, {"error": "captured_at_ms stale (age + uncertainty)"})
 
             if not isinstance(emb, list) or len(emb) != self.active_dim or not all(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in emb
@@ -808,3 +913,124 @@ def test_embedding_publisher_t1_video_model_and_thread_safety(tmp_path: Path) ->
     tp.join(timeout=5.0)
     tc.join(timeout=5.0)
     assert errors == []
+
+
+def test_b1_default_producer_uncertainty_is_nonzero_and_2step_timed_handshake(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    # Default producer_uncertainty_ms is 1 (never 0)
+    default_pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+        embedding_dim=4,
+    )
+    assert default_pub.producer_uncertainty_ms == 1
+    with pytest.raises(EmbeddingConfigError):
+        EmbeddingPublisher(
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+            producer_uncertainty_ms=-1,
+        )
+    with pytest.raises(EmbeddingConfigError):
+        EmbeddingPublisher(
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.zeros((4,), dtype=np.float32),
+            embedding_dim=4,
+            producer_uncertainty_ms=True,  # type: ignore[arg-type]
+        )
+
+    # Timed 2-step handshake measures RTT across separate t0/t1 reads and computes midpoint offset
+    client = _StrictMockArmdVisionClient(
+        ttl_ms=1000.0,
+        max_staleness_ms=200.0,
+        handshake_rtt_ms=14.0,
+        same_host=True,
+    )
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        client=client,
+        allow_test_encoder_http=True,
+        clock_fn=lambda: client.sim_producer_now_ms,
+    )
+    client.sim_producer_now_ms = 2000.0
+    gen = pub.clock_handshake()
+    assert gen == 1
+    assert len(client.handshake_requests) == 2
+    init_req, confirm_req = client.handshake_requests
+    assert init_req["phase"] == "init"
+    assert init_req["producer_monotonic_ms"] == 2000
+    assert init_req["producer_uncertainty_ms"] == 1
+    assert confirm_req["phase"] == "confirm"
+    assert confirm_req["producer_monotonic_ms"] == 2014
+    assert confirm_req["rtt_ms"] == 14
+    # server_uncertainty_ms = ceil(14 / 2) = 7, effective = 7 + 1 = 8
+    assert pub._handshake_effective_uncertainty_ms == pytest.approx(8.0)
+    assert client.effective_uncertainty_ms == 8
+
+    # Excessive RTT uncertainty is rejected without overwriting existing handshake state
+    bad_client = _StrictMockArmdVisionClient(
+        ttl_ms=1000.0,
+        max_staleness_ms=200.0,
+        handshake_rtt_ms=120.0,
+        same_host=True,
+    )
+    bad_pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        client=bad_client,
+        allow_test_encoder_http=True,
+        clock_fn=lambda: bad_client.sim_producer_now_ms,
+    )
+    with pytest.raises(EmbeddingError, match="handshake RTT|exceeds limit"):
+        bad_pub.clock_handshake()
+    assert bad_pub.handshake_generation is None
+
+
+def test_b1_http_push_enforces_oldest_plausible_age_plus_uncertainty(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    client = _StrictMockArmdVisionClient(
+        ttl_ms=5000.0,
+        max_staleness_ms=100.0,
+        handshake_rtt_ms=20.0,
+        same_host=True,
+    )
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=100.0,
+        client=client,
+        allow_test_encoder_http=True,
+        producer_uncertainty_ms=4,
+        clock_fn=lambda: client.sim_producer_now_ms,
+    )
+    client.sim_producer_now_ms = 1000.0
+    pub.clock_handshake()
+    # server_unc = ceil(20/2) = 10, eff_unc = 10 + 4 = 14
+    assert pub._handshake_effective_uncertainty_ms == pytest.approx(14.0)
+
+    # At now=1200, cap=1114 -> age=86, age + unc = 100 <= 100 -> accepted
+    client.sim_producer_now_ms = 1200.0
+    pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1114.0, now_ms=1200.0)
+    assert len(client.embeddings) == 1
+
+    # At now=1300, cap=1213 -> age=87 (< 100 alone!), BUT age + unc = 87 + 14 = 101 > 100 -> rejected locally
+    client.sim_producer_now_ms = 1300.0
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1213.0, now_ms=1300.0)
+    assert len(client.embeddings) == 1
+    assert pub._frame_id == 1
+
+    # Also verify server rejects if client had lower local uncertainty than server's effective_uncertainty_ms
+    pub._handshake_effective_uncertainty_ms = 0.0
+    pub.producer_uncertainty_ms = 0
+    with pytest.raises(EmbeddingError, match="422"):
+        pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1213.0, now_ms=1300.0)
+    assert len(client.embeddings) == 1
