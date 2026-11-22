@@ -127,12 +127,19 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
     schema = arm.get_schema()
     joint_map = kinematics.JointMap.from_schema(schema)
     if joint_map is None:
-        profile_id = (getattr(schema, "profile_id", None) or "").strip().lower().replace("_", "-")
-        b601_profiles = {"", "b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
-        if profile_id in b601_profiles and getattr(schema, "dof", 7) == 7:
+        has_map_key = (
+            "model_joint_map" in schema
+            if isinstance(schema, dict)
+            else getattr(schema, "_has_model_joint_map", bool(getattr(schema, "model_joint_map", None)))
+        )
+        raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
+        dof = schema.get("dof") if isinstance(schema, dict) else getattr(schema, "dof", None)
+        profile_id = raw_profile.strip().lower().replace("_", "-") if isinstance(raw_profile, str) else ""
+        b601_profiles = {"b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
+        if not has_map_key and profile_id in b601_profiles and dof == 7:
             joint_map = kinematics.B601DM_JOINT_MAP
         else:
-            return f"rejected: observation schema (profile={getattr(schema, 'profile_id', None)!r}) has no valid model_joint_map"
+            return f"rejected: observation schema (profile={raw_profile!r}) has no valid model_joint_map"
     G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:

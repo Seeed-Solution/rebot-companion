@@ -838,7 +838,7 @@ class Controller:
         ):
             return None
         norm = math.sqrt(sum(float(v) * float(v) for v in tcp_offset))
-        if norm > 0.30 + 1e-12:
+        if norm > 0.30:
             return None
         if len(positions) < 6:
             return None

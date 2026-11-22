@@ -324,9 +324,9 @@ def validate_armd_overlay(
         if armd.get("gripper_policy") is not None or armd.get("grasp") is not None:
             raise ValueError(f"Tool with kind {norm_kind!r} cannot specify armd.gripper_policy or armd.grasp")
 
-    if "extra_check_points_end_m" in armd and armd["extra_check_points_end_m"] is not None:
+    if "extra_check_points_end_m" in armd:
         pts = armd["extra_check_points_end_m"]
-        if not isinstance(pts, (list, tuple)):
+        if not isinstance(pts, list):
             raise ValueError("armd.extra_check_points_end_m must be a list of [x, y, z] points")
         if len(pts) > MAX_EXTRA_CHECK_POINTS:
             raise ValueError(
@@ -663,6 +663,43 @@ def validate_reserved_default_tool(raw: Mapping[str, Any], *, tool_xml: str | No
         raise ValueError("Reserved tool id 'default' cannot carry an 'armd' overlay block")
 
 
+def validate_tool_top_fields(raw: Mapping[str, Any], tool_id: str) -> None:
+    """Validate wire types for all top-level ``ToolPackConfig`` fields, matching Rust serde."""
+    for str_key in ("name", "version", "description", "tool_xml", "attach_body"):
+        if str_key in raw and not isinstance(raw[str_key], str):
+            raise ValueError(f"tool '{tool_id}': {str_key} must be a string, got {raw[str_key]!r}")
+
+    for opt_str_key in ("driven_joint", "coupled_joint", "actuator", "tcp_site"):
+        if opt_str_key in raw and raw[opt_str_key] is not None and not isinstance(raw[opt_str_key], str):
+            raise ValueError(f"tool '{tool_id}': {opt_str_key} must be a string or null, got {raw[opt_str_key]!r}")
+
+    for str_list_key in (
+        "robots",
+        "replace_bodies",
+        "replace_geoms",
+        "replace_equalities",
+        "replace_actuators",
+        "finger_geoms",
+    ):
+        if str_list_key in raw:
+            val = raw[str_list_key]
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise ValueError(f"tool '{tool_id}': {str_list_key} must be a list of strings, got {val!r}")
+
+    for opt_float_key in ("motor_to_joint_scale", "suction_range_m"):
+        if opt_float_key in raw and raw[opt_float_key] is not None:
+            _finite_float(raw[opt_float_key], f"tool '{tool_id}'.{opt_float_key}")
+
+    for obj_list_key in ("io", "assets"):
+        if obj_list_key in raw:
+            val = raw[obj_list_key]
+            if not isinstance(val, list) or not all(isinstance(x, Mapping) for x in val):
+                raise ValueError(f"tool '{tool_id}': {obj_list_key} must be a list of objects, got {val!r}")
+
+    if "armd" in raw and raw["armd"] is not None and not isinstance(raw["armd"], Mapping):
+        raise ValueError(f"tool '{tool_id}': armd overlay must be a JSON object")
+
+
 def canonical_tool_config_payload(
     manifest: Mapping[str, Any] | Any,
     robot_id: str,
@@ -695,6 +732,8 @@ def canonical_tool_config_payload(
     if tool_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(tool_id):
         raise ValueError(f"Invalid tool id {tool_id!r}; expected 1..64 of A-Z, a-z, 0-9, _, -, .")
 
+    validate_tool_top_fields(raw, tool_id)
+
     if "kind" not in raw:
         kind = "gripper"
     else:
@@ -707,30 +746,21 @@ def canonical_tool_config_payload(
         attach_body: str | None = None
     else:
         raw_attach = raw["attach_body"]
-        if not isinstance(raw_attach, str):
-            raise ValueError(f"attach_body must be a string, got {raw_attach!r}")
         if raw_attach.strip() and raw_attach != "end_link":
             raise ValueError(f"Unsupported attach_body {raw_attach!r}; only 'end_link' is supported")
         attach_body = raw_attach if raw_attach.strip() else None
 
-    if "tool_xml" in raw and not isinstance(raw["tool_xml"], str):
-        raise ValueError(f"tool_xml must be a string, got {raw['tool_xml']!r}")
-
-    if "robots" in raw:
-        raw_robots = raw["robots"]
-        if not isinstance(raw_robots, list) or not all(isinstance(r, str) for r in raw_robots):
-            raise ValueError(f"tool '{tool_id}': robots must be a list of strings, got {raw_robots!r}")
-        if raw_robots:
-            allowed_robots: list[str] = []
-            for r in raw_robots:
-                norm_r = normalize_robot_id(r)
-                if norm_r not in KNOWN_ROBOT_PROFILES:
-                    raise ValueError(f"tool '{tool_id}': unknown robot target {r!r}")
-                allowed_robots.append(norm_r)
-            if robot not in allowed_robots:
-                raise ValueError(
-                    f"tool '{tool_id}': robot '{robot}' is not in supported robots {allowed_robots}"
-                )
+    if "robots" in raw and raw["robots"]:
+        allowed_robots: list[str] = []
+        for r in raw["robots"]:
+            norm_r = normalize_robot_id(r)
+            if norm_r not in KNOWN_ROBOT_PROFILES:
+                raise ValueError(f"tool '{tool_id}': unknown robot target {r!r}")
+            allowed_robots.append(norm_r)
+        if robot not in allowed_robots:
+            raise ValueError(
+                f"tool '{tool_id}': robot '{robot}' is not in supported robots {allowed_robots}"
+            )
 
     is_stock = tool_id == "default"
     is_gripper = kind == "gripper"

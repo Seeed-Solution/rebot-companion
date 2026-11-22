@@ -45,6 +45,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import numbers
 import os
 import re
 import threading
@@ -762,8 +763,13 @@ def _parse_model_joint_map(raw: Any) -> list[dict]:
             return []
         raw_s = item.get("sign")
         raw_o = item.get("offset_rad")
-        if _is_bool(raw_s) or _is_bool(raw_o):
-            log.warning("ignoring invalid model_joint_map in observation schema: slot %d has bool field", idx)
+        if (
+            _is_bool(raw_s)
+            or _is_bool(raw_o)
+            or not isinstance(raw_s, numbers.Real)
+            or not isinstance(raw_o, numbers.Real)
+        ):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d has non-numeric field", idx)
             return []
         try:
             s = float(raw_s)
@@ -840,7 +846,7 @@ class ActiveTool:
             + tcp_offset_m[1] * tcp_offset_m[1]
             + tcp_offset_m[2] * tcp_offset_m[2]
         )
-        if norm > _MAX_TCP_OFFSET_NORM_M + 1e-12:
+        if norm > _MAX_TCP_OFFSET_NORM_M:
             raise ValueError(
                 f"|active_tool.tcp_offset_m|={norm:.4f} m exceeds maximum {_MAX_TCP_OFFSET_NORM_M:.2f} m"
             )
@@ -903,6 +909,11 @@ class ObservationSchema:
     feetech_joints: list[dict] | None = None
     servo_max_lead_rad: float | None = None
     active_tool: ActiveTool | None = None
+    _has_model_joint_map: bool = field(default=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.model_joint_map:
+            self._has_model_joint_map = True
 
     @property
     def capabilities_version(self) -> int:
@@ -1001,6 +1012,7 @@ class ObservationSchema:
             feetech_joints=feetech_joints,
             servo_max_lead_rad=servo_max_lead_rad,
             active_tool=active_tool,
+            _has_model_joint_map="model_joint_map" in d,
         )
 
 

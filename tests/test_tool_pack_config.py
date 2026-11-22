@@ -1740,3 +1740,195 @@ def test_sync_stream_contact_speed_and_unknown_top_key_rejection(monkeypatch: py
                 },
                 "b601dm",
             )
+
+
+def test_r2_final_6_majors_and_1_minor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import types
+    import xml.etree.ElementTree as ET
+    from rebot_companion.calibration import HandEyeCalibration
+    from rebot_companion.transforms import Transform
+
+    # Major 1: string values in model_joint_map rejected without float() coercion
+    str_map = [{"sign": "1", "offset_rad": "0"}] * 6
+    str_offset_map = [{"sign": 1, "offset_rad": "0.0"}] * 6
+    for bad_str_map in (str_map, str_offset_map):
+        assert kinematics.JointMap.from_schema({"model_joint_map": bad_str_map}) is None
+        sch = ObservationSchema.from_dict({"dof": 7, "profile_id": "b601dm", "limits": [], "model_joint_map": bad_str_map})
+        assert sch.model_joint_map == []
+        assert sch._has_model_joint_map is True
+        assert kinematics.JointMap.from_schema(sch) is None
+
+    # Major 2: examples/02_hand_eye_calib.py distinguishes omitted key vs malformed key and rejects empty profile_id
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("hand_eye_calib_ex", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
+    obs = MagicMock()
+    obs.joint_positions = list(home_joints)
+    obs.velocities = [0.0] * 7
+    marker = MagicMock()
+    marker.id = 0
+    marker.pose = Transform.from_translation_euler([0.0, 0.0, 0.3], 0.0, 0.0, 0.0)
+    marker.reprojection_error = 0.0
+    marker.corners = []
+    cam = MagicMock()
+    cam.trigger.return_value = [marker]
+    args = types.SimpleNamespace(
+        vel_threshold=0.05,
+        trigger_wait_ms=100,
+        marker_id=None,
+        samples=tmp_path / "samples.json",
+    )
+
+    # Legacy B601-DM without model_joint_map key -> succeeds with fallback
+    arm_legacy = MagicMock()
+    arm_legacy.get_observation.return_value = obs
+    arm_legacy.get_schema.return_value = ObservationSchema.from_dict(
+        {"dof": 7, "profile_id": "b601dm", "limits": []}
+    )
+    calib_ok = HandEyeCalibration()
+    msg_ok = ex_mod.capture(args, arm_legacy, cam, calib_ok, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_ok.startswith("captured #1")
+
+    # Malformed model_joint_map (even on b601dm) or empty/None profile_id -> fail-closed rejected
+    for bad_schema_dict in (
+        {"dof": 7, "profile_id": "b601dm", "limits": [], "model_joint_map": str_map},
+        {"dof": 7, "profile_id": "b601dm", "limits": [], "model_joint_map": []},
+        {"dof": 7, "profile_id": "", "limits": []},
+        {"dof": 7, "profile_id": None, "limits": []},
+    ):
+        arm_bad = MagicMock()
+        arm_bad.get_observation.return_value = obs
+        arm_bad.get_schema.return_value = ObservationSchema.from_dict(bad_schema_dict)
+        calib_bad = HandEyeCalibration()
+        msg_bad = ex_mod.capture(args, arm_bad, cam, calib_bad, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+        assert msg_bad.startswith("rejected:"), (bad_schema_dict, msg_bad)
+        assert len(calib_bad.samples) == 0
+
+    # Major 3: fallback validates all remaining top-level wire types matching Rust serde
+    base_valid = {"id": "wire_check", "kind": "gripper", "tcp_offset": [0.01, 0.0, 0.0]}
+    bad_top_fields = [
+        {"motor_to_joint_scale": "1.0"},
+        {"motor_to_joint_scale": True},
+        {"replace_bodies": 123},
+        {"replace_bodies": ["finger_left", 123]},
+        {"replace_geoms": "palm"},
+        {"replace_equalities": 42},
+        {"replace_actuators": [None]},
+        {"finger_geoms": False},
+        {"io": False},
+        {"io": ["not_a_dict"]},
+        {"assets": "bad"},
+        {"assets": [1]},
+        {"tcp_site": 123},
+        {"name": 123},
+        {"version": None},
+        {"description": False},
+        {"driven_joint": 123},
+        {"coupled_joint": 123},
+        {"actuator": 123},
+        {"suction_range_m": "0.02"},
+    ]
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        for extra in bad_top_fields:
+            with pytest.raises(ValueError):
+                compute_tool_config_digest({**base_valid, **extra}, "b601dm")
+
+    # Major 4: ToolManifest.from_dict rejects unknown top-level keys and non-exact kind immediately
+    with pytest.raises(ValueError, match="Unknown key"):
+        ToolManifest.from_dict({**base_valid, "armd_": {}})
+    for bad_kind in (" GRIPPER ", "GRIPPER", None):
+        with pytest.raises(ValueError, match="kind"):
+            ToolManifest.from_dict({**base_valid, "kind": bad_kind})
+
+    # Major 5: compose_mjcf_fallback without tool_xml applies tcp_offset or fails if base lacks tcp site
+    base_with_tcp = (
+        '<mujoco model="b601dm"><worldbody>'
+        '<body name="end_link" pos="0 0 0.2"><site name="tcp" pos="0 0 0" size="0.004"/></body>'
+        "</worldbody></mujoco>"
+    )
+    base_without_tcp = '<mujoco model="b601dm"><worldbody><body name="end_link" pos="0 0 0.2"/></worldbody></mujoco>'
+    composed_no_xml = compose_mjcf_fallback(
+        base_with_tcp,
+        tool_manifest={"id": "offset_only_tool", "kind": "gripper", "tcp_offset": [0.03, 0.0, 0.0]},
+    )
+    root_no_xml = ET.fromstring(composed_no_xml)
+    sites_no_xml = [s for s in root_no_xml.iter("site") if s.get("name") == "tcp"]
+    assert len(sites_no_xml) == 1
+    assert sites_no_xml[0].get("pos") == "0.03 0.0 0.0"
+
+    with pytest.raises(ValueError, match='missing <site name="tcp">'):
+        compose_mjcf_fallback(
+            base_without_tcp,
+            tool_manifest={"id": "offset_only_tool", "kind": "gripper", "tcp_offset": [0.03, 0.0, 0.0]},
+        )
+
+    # Major 6: tool_xml with <site name="tcp"> inside child body when base has no tcp site -> moved directly under end_link
+    tool_nested_tcp = (
+        '<mujoco model="nested_tcp_tool"><worldbody>'
+        '<body name="sub_body" pos="0.10 0 0"><site name="tcp" pos="0.99 0 0"/></body>'
+        "</worldbody></mujoco>"
+    )
+    composed_nested = compose_mjcf_fallback(
+        base_without_tcp,
+        tool_manifest={"id": "nested_tcp_tool", "kind": "gripper", "tcp_offset": [0.03, 0.0, 0.0]},
+        tool_xml=tool_nested_tcp,
+    )
+    root_nested = ET.fromstring(composed_nested)
+    all_tcp = [s for s in root_nested.iter("site") if s.get("name") == "tcp"]
+    assert len(all_tcp) == 1
+    end_link_el = next(b for b in root_nested.iter("body") if b.get("name") == "end_link")
+    sub_body_el = next(b for b in root_nested.iter("body") if b.get("name") == "sub_body")
+    assert [s for s in sub_body_el.findall("site") if s.get("name") == "tcp"] == []
+    end_tcp = [s for s in end_link_el.findall("site") if s.get("name") == "tcp"]
+    assert len(end_tcp) == 1
+    assert end_tcp[0].get("pos") == "0.03 0.0 0.0"
+
+    # Minor 1: strict 0.30 m TCP norm limit (no 1e-12 slack) in ActiveTool and MCP _host_fk_tcp
+    with pytest.raises(ValueError, match="0.30"):
+        ActiveTool.from_dict(
+            {
+                "schema_version": 1,
+                "id": "edge_tool",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.3000000000009, 0.0, 0.0],
+                "config_digest": "v1:" + "a" * 64,
+                "pack_digest": None,
+                "commissioning_required": True,
+            }
+        )
+
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    c_m1 = MagicMock()
+    c_m1.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "edge_tool", "config_digest": "v1:" + "a" * 64},
+    }
+    edge_sch = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+        }
+    )
+    edge_sch.active_tool = ActiveTool(
+        schema_version=1,
+        id="edge_tool",
+        is_stock=False,
+        kind="gripper",
+        tcp_offset_m=(0.3000000000009, 0.0, 0.0),
+        config_digest="v1:" + "a" * 64,
+        pack_digest=None,
+        commissioning_required=True,
+    )
+    c_m1.get_schema.return_value = edge_sch
+    ctrl_m1 = mcp_mod.Controller(c_m1, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_m1._host_fk_tcp(home_joints, probe=True) is None

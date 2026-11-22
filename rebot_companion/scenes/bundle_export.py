@@ -164,7 +164,15 @@ def compose_mjcf_fallback(
         else:
             raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
 
-    if tool_id != "default" and tool_xml and tool_xml.strip():
+    has_tool_xml = bool(tool_xml and tool_xml.strip())
+    attach_body_name = (tm or {}).get("attach_body") or "end_link"
+    attach_node = next(
+        (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
+        None,
+    )
+
+    if tool_id != "default" and has_tool_xml:
+        assert tool_xml is not None
         tool_root = ET.fromstring(tool_xml)
 
         # Elements to replace
@@ -174,7 +182,6 @@ def compose_mjcf_fallback(
         replace_actuators = set((tm or {}).get("replace_actuators", ["m7"]))
 
         # Remove replaced elements from base
-        attach_body_name = (tm or {}).get("attach_body", "end_link")
         attach_node = None
         for elem in root.iter():
             if elem.tag == "body" and elem.get("name") == attach_body_name:
@@ -189,15 +196,13 @@ def compose_mjcf_fallback(
                 elif elem.tag == "actuator" and child.get("name") in replace_actuators:
                     elem.remove(child)
 
-        # Inject tool elements (avoid duplicate <site name="tcp"> if base already defines one)
-        base_has_tcp_site = any(elem.get("name") == "tcp" for elem in root.iter("site"))
+        # Inject tool elements (always strip tool <site name="tcp"> so tcp sits directly under attach_body)
         tool_wb = tool_root.find("worldbody") if tool_root.tag != "worldbody" else tool_root
         if tool_wb is not None and attach_node is not None:
-            if base_has_tcp_site:
-                for parent in list(tool_wb.iter()):
-                    for site_elem in list(parent.findall("site")):
-                        if site_elem.get("name") == "tcp":
-                            parent.remove(site_elem)
+            for parent in list(tool_wb.iter()):
+                for site_elem in list(parent.findall("site")):
+                    if site_elem.get("name") == "tcp":
+                        parent.remove(site_elem)
             for child in list(tool_wb):
                 attach_node.append(child)
 
@@ -225,12 +230,23 @@ def compose_mjcf_fallback(
             for child in list(tool_asset):
                 base_asset.append(child)
 
-        # Keep base <site name="tcp"> pos aligned with resolved effective TCP offset
-        if eff_tcp is not None:
-            pos_str = f"{eff_tcp[0]} {eff_tcp[1]} {eff_tcp[2]}"
-            for elem in root.iter("site"):
-                if elem.get("name") == "tcp":
-                    elem.set("pos", pos_str)
+    # Apply resolved effective TCP offset directly under attach_body (both with and without tool_xml)
+    if tool_id != "default" and eff_tcp is not None:
+        pos_str = f"{eff_tcp[0]} {eff_tcp[1]} {eff_tcp[2]}"
+        tcp_sites = [elem for elem in root.iter("site") if elem.get("name") == "tcp"]
+        if tcp_sites:
+            for elem in tcp_sites:
+                elem.set("pos", pos_str)
+        elif has_tool_xml:
+            if attach_node is None:
+                raise ValueError(
+                    f"Base MJCF is missing <body name={attach_body_name!r}> required to attach <site name=\"tcp\">"
+                )
+            ET.SubElement(attach_node, "site", {"name": "tcp", "pos": pos_str})
+        else:
+            raise ValueError(
+                f"Base MJCF is missing <site name=\"tcp\"> required to apply tcp_offset for tool '{tool_id}'"
+            )
 
     return ET.tostring(root, encoding="utf-8").decode("utf-8")
 

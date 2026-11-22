@@ -26,6 +26,7 @@ defaults 1 / 0). Index 6 is the gripper and is not part of the FK.
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -131,10 +132,13 @@ class JointMap:
                         return None
                     raw_s = e["sign"]
                     raw_o = e["offset_rad"]
-                    if isinstance(raw_s, bool) or isinstance(raw_o, bool) or (
-                        type(raw_s).__name__ in ("bool", "bool_") and type(raw_s).__module__.split(".")[0] == "numpy"
-                    ) or (
-                        type(raw_o).__name__ in ("bool", "bool_") and type(raw_o).__module__.split(".")[0] == "numpy"
+                    if (
+                        isinstance(raw_s, bool)
+                        or isinstance(raw_o, bool)
+                        or (type(raw_s).__name__ in ("bool", "bool_") and type(raw_s).__module__.split(".")[0] == "numpy")
+                        or (type(raw_o).__name__ in ("bool", "bool_") and type(raw_o).__module__.split(".")[0] == "numpy")
+                        or not isinstance(raw_s, numbers.Real)
+                        or not isinstance(raw_o, numbers.Real)
                     ):
                         return None
                     s = float(raw_s)
