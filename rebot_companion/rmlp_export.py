@@ -1339,92 +1339,97 @@ def export_rmlp_for_policy_dir(
         raise RmlpExportError("Both encoder_path and preprocess_path must be provided together")
 
     try:
-        dir_path, policy_json_path, _pj_bytes, _model_rel, model_path, onnx_bytes = _resolve_policy_dir_files(
-            policy_dir
-        )
-    except ReleaseGateError as exc:
-        raise RmlpExportError(str(exc)) from exc
+        lock_dir = Path(policy_dir).expanduser().resolve()
+    except OSError as exc:
+        raise RmlpExportError(f"Cannot resolve policy directory {policy_dir!r}: {exc}") from exc
 
-    target_path = (dir_path / rel_out).resolve()
-    try:
-        out_rel_posix = target_path.relative_to(dir_path).as_posix()
-    except ValueError:
-        raise RmlpExportError(f"out_name {out_name!r} escapes {dir_path}") from None
-    forbidden_targets = {model_path.resolve(), policy_json_path.resolve()}
-    if encoder_path is not None:
-        forbidden_targets.add(Path(encoder_path).expanduser().resolve())
-    if preprocess_path is not None:
-        forbidden_targets.add(Path(preprocess_path).expanduser().resolve())
-    if target_path in forbidden_targets:
-        raise RmlpExportError(f"out_name {out_name!r} must not overwrite {target_path.name}")
-
-    manifest_dict = copy.deepcopy(_manifest_dict(_pj_bytes))
-    vision_cfg = manifest_dict.get("vision")
-    update_manifest_hashes = False
-    if encoder_path is not None and preprocess_path is not None:
-        if not isinstance(vision_cfg, dict) or (
-            vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != EMBEDDING_V1_LAYOUT
-        ):
-            raise RmlpExportError(
-                "encoder_path and preprocess_path require vision.source='video_embedding' in policy.json"
-            )
-        enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
-        prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
-        existing_enc = vision_cfg.get("encoder_artifact_sha256")
-        if existing_enc is not None and str(existing_enc).strip().lower() != enc_sha:
-            raise RmlpExportError(
-                f"Existing policy.json vision.encoder_artifact_sha256 ({existing_enc}) "
-                f"does not match supplied encoder_path ({enc_sha})"
-            )
-        existing_prep = vision_cfg.get("preprocess_config_sha256")
-        if existing_prep is not None and str(existing_prep).strip().lower() != prep_sha:
-            raise RmlpExportError(
-                f"Existing policy.json vision.preprocess_config_sha256 ({existing_prep}) "
-                f"does not match supplied preprocess_path ({prep_sha})"
-            )
-        if existing_enc is None or existing_prep is None:
-            vision_cfg["encoder_artifact_sha256"] = enc_sha
-            vision_cfg["preprocess_config_sha256"] = prep_sha
-            manifest_dict["vision"] = vision_cfg
-            update_manifest_hashes = True
-
-    if vision_cfg is not None:
-        raw_action_dim = manifest_dict.get("action_dim")
-        if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
-            raise RmlpExportError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
-        state_dim = _resolve_manifest_state_dim(manifest_dict, int(raw_action_dim))
+    with _export_dir_lock(lock_dir):
         try:
-            manifest_dict["vision"] = validate_vision_spec(vision_cfg, state_dim=state_dim)
-        except ValueError as exc:
+            dir_path, policy_json_path, _pj_bytes, _model_rel, model_path, onnx_bytes = _resolve_policy_dir_files(
+                policy_dir
+            )
+        except ReleaseGateError as exc:
             raise RmlpExportError(str(exc)) from exc
 
-    if verify_ort:
-        require_ort_for_verification()
-
-    artifact = extract_mlp_from_onnx_bytes(onnx_bytes)
-    rmlp_bytes = artifact.to_rmlp_bytes()
-    decode_rmlp_bytes(rmlp_bytes)
-
-    if vision_cfg is not None:
+        target_path = (dir_path / rel_out).resolve()
         try:
-            validate_rmlp_against_manifest(rmlp_bytes, manifest_dict)
-        except ValueError as exc:
-            raise RmlpExportError(str(exc)) from exc
+            out_rel_posix = target_path.relative_to(dir_path).as_posix()
+        except ValueError:
+            raise RmlpExportError(f"out_name {out_name!r} escapes {dir_path}") from None
+        forbidden_targets = {model_path.resolve(), policy_json_path.resolve()}
+        if encoder_path is not None:
+            forbidden_targets.add(Path(encoder_path).expanduser().resolve())
+        if preprocess_path is not None:
+            forbidden_targets.add(Path(preprocess_path).expanduser().resolve())
+        if target_path in forbidden_targets:
+            raise RmlpExportError(f"out_name {out_name!r} must not overwrite {target_path.name}")
 
-    max_abs_diff: float | None = None
-    if verify_ort:
-        # every check runs before the output file is replaced
-        max_abs_diff = verify_onnx_rmlp_equivalence(
-            onnx_bytes,
-            rmlp_bytes,
-            extra_samples=boundary_probe_inputs(manifest_dict, artifact.input_dim),
-        )
+        manifest_dict = copy.deepcopy(_manifest_dict(_pj_bytes))
+        vision_cfg = manifest_dict.get("vision")
+        update_manifest_hashes = False
+        if encoder_path is not None and preprocess_path is not None:
+            if not isinstance(vision_cfg, dict) or (
+                vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != EMBEDDING_V1_LAYOUT
+            ):
+                raise RmlpExportError(
+                    "encoder_path and preprocess_path require vision.source='video_embedding' in policy.json"
+                )
+            enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
+            prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
+            existing_enc = vision_cfg.get("encoder_artifact_sha256")
+            if existing_enc is not None and str(existing_enc).strip().lower() != enc_sha:
+                raise RmlpExportError(
+                    f"Existing policy.json vision.encoder_artifact_sha256 ({existing_enc}) "
+                    f"does not match supplied encoder_path ({enc_sha})"
+                )
+            existing_prep = vision_cfg.get("preprocess_config_sha256")
+            if existing_prep is not None and str(existing_prep).strip().lower() != prep_sha:
+                raise RmlpExportError(
+                    f"Existing policy.json vision.preprocess_config_sha256 ({existing_prep}) "
+                    f"does not match supplied preprocess_path ({prep_sha})"
+                )
+            if existing_enc is None or existing_prep is None:
+                vision_cfg["encoder_artifact_sha256"] = enc_sha
+                vision_cfg["preprocess_config_sha256"] = prep_sha
+                manifest_dict["vision"] = vision_cfg
+                update_manifest_hashes = True
 
-    if update_manifest_hashes:
-        manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        resolved_pj = policy_json_path.resolve()
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        with _export_dir_lock(dir_path):
+        if vision_cfg is not None:
+            raw_action_dim = manifest_dict.get("action_dim")
+            if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
+                raise RmlpExportError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
+            state_dim = _resolve_manifest_state_dim(manifest_dict, int(raw_action_dim))
+            try:
+                manifest_dict["vision"] = validate_vision_spec(vision_cfg, state_dim=state_dim)
+            except ValueError as exc:
+                raise RmlpExportError(str(exc)) from exc
+
+        if verify_ort:
+            require_ort_for_verification()
+
+        artifact = extract_mlp_from_onnx_bytes(onnx_bytes)
+        rmlp_bytes = artifact.to_rmlp_bytes()
+        decode_rmlp_bytes(rmlp_bytes)
+
+        if vision_cfg is not None:
+            try:
+                validate_rmlp_against_manifest(rmlp_bytes, manifest_dict)
+            except ValueError as exc:
+                raise RmlpExportError(str(exc)) from exc
+
+        max_abs_diff: float | None = None
+        if verify_ort:
+            # every check runs before the output file is replaced
+            max_abs_diff = verify_onnx_rmlp_equivalence(
+                onnx_bytes,
+                rmlp_bytes,
+                extra_samples=boundary_probe_inputs(manifest_dict, artifact.input_dim),
+            )
+
+        if update_manifest_hashes:
+            manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            resolved_pj = policy_json_path.resolve()
+            target_path.parent.mkdir(parents=True, exist_ok=True)
             fd_m: int | None = None
             fd_p: int | None = None
             fd_bak: int | None = None
@@ -1503,8 +1508,7 @@ def export_rmlp_for_policy_dir(
                 for leftover in (tmp_m, tmp_p, None if retain_backup else backup_m):
                     if leftover is not None:
                         leftover.unlink(missing_ok=True)
-    else:
-        with _export_dir_lock(dir_path):
+        else:
             _write_bytes_atomic(target_path, rmlp_bytes)
 
     prov: dict[str, Any] = {

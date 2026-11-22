@@ -1094,3 +1094,58 @@ def test_r1_m01_export_dir_lock_registry_is_bounded_after_completion(tmp_path: P
             verify_ort=False,
         )
     assert len(rmlp_mod._EXPORT_DIR_LOCKS) == 0
+
+
+def test_r2_m7_concurrent_exports_with_different_encoders_serialize_and_reject_second(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    pol_dir, enc1_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "concurrent_diff")
+    enc2_path = tmp_path / "encoder_alt.onnx"
+    enc2_path.write_bytes(b"alternative-encoder-onnx-bytes")
+
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, dict[str, Any] | None, BaseException | None]] = []
+    results_lock = threading.Lock()
+
+    def _run(tag: str, enc: Path) -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            prov = export_rmlp_for_policy_dir(
+                pol_dir,
+                encoder_path=enc,
+                preprocess_path=prep_path,
+                verify_ort=False,
+            )
+            with results_lock:
+                results.append((tag, prov, None))
+        except BaseException as exc:
+            with results_lock:
+                results.append((tag, None, exc))
+
+    t1 = threading.Thread(target=_run, args=("enc1", enc1_path))
+    t2 = threading.Thread(target=_run, args=("enc2", enc2_path))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert len(results) == 2
+    successes = [(tag, prov) for tag, prov, exc in results if exc is None]
+    failures = [(tag, exc) for tag, prov, exc in results if exc is not None]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    win_tag, win_prov = successes[0]
+    assert win_prov is not None
+    _, fail_exc = failures[0]
+    assert isinstance(fail_exc, RmlpExportError)
+    assert "does not match supplied encoder_path" in str(fail_exc)
+
+    expected_enc_path = enc1_path if win_tag == "enc1" else enc2_path
+    expected_enc_sha = hashlib.sha256(expected_enc_path.read_bytes()).hexdigest()
+    pj = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
+    assert pj["vision"]["encoder_artifact_sha256"] == expected_enc_sha
+    assert win_prov["encoder_artifact_sha256"] == expected_enc_sha
+    assert hashlib.sha256((pol_dir / "model.rmlp").read_bytes()).hexdigest() == win_prov["rmlp_sha256"]
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
