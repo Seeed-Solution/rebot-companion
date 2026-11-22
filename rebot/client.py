@@ -737,6 +737,117 @@ class JointLimit:
     max_acceleration: float
 
 
+_ACTIVE_TOOL_ID_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
+_ACTIVE_TOOL_KINDS = frozenset(("gripper", "suction", "screwdriver"))
+_ACTIVE_TOOL_DIGEST_RE = re.compile(r"\Av1:[0-9a-f]{64}\Z")
+_ACTIVE_TOOL_PACK_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_MAX_TCP_OFFSET_NORM_M = 0.30
+
+
+@dataclass
+class ActiveTool:
+    """Active end-effector identity and TCP metadata from ``GET /api/v1/observation/schema``."""
+
+    schema_version: int
+    id: str
+    is_stock: bool
+    kind: str
+    tcp_offset_m: tuple[float, float, float]
+    config_digest: str
+    pack_digest: str | None = None
+    commissioning_required: bool = False
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ActiveTool:
+        if not isinstance(d, dict):
+            raise ValueError(f"active_tool must be a dict, got {type(d).__name__}")
+        if "schema_version" not in d:
+            raise ValueError("active_tool.schema_version is required")
+        schema_version = _req_int(d.get("schema_version"), "active_tool.schema_version")
+        if schema_version != 1:
+            raise ValueError(f"unsupported active_tool.schema_version: {schema_version!r} (expected 1)")
+
+        raw_id = d.get("id")
+        if not isinstance(raw_id, str) or not _ACTIVE_TOOL_ID_RE.fullmatch(raw_id):
+            raise ValueError(
+                f"active_tool.id must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$, got {raw_id!r}"
+            )
+        tool_id = raw_id
+
+        raw_kind = d.get("kind")
+        if not isinstance(raw_kind, str) or raw_kind not in _ACTIVE_TOOL_KINDS:
+            raise ValueError(
+                f"active_tool.kind must be one of {sorted(_ACTIVE_TOOL_KINDS)}, got {raw_kind!r}"
+            )
+        kind = raw_kind
+
+        raw_is_stock = d.get("is_stock")
+        if not isinstance(raw_is_stock, bool):
+            raise ValueError(f"active_tool.is_stock must be a bool, got {raw_is_stock!r}")
+        is_stock = raw_is_stock
+
+        raw_commissioning = d.get("commissioning_required")
+        if not isinstance(raw_commissioning, bool):
+            raise ValueError(
+                f"active_tool.commissioning_required must be a bool, got {raw_commissioning!r}"
+            )
+        commissioning_required = raw_commissioning
+
+        raw_offset = d.get("tcp_offset_m")
+        if not isinstance(raw_offset, (list, tuple)) or len(raw_offset) != 3:
+            raise ValueError(f"active_tool.tcp_offset_m must have 3 floats, got {raw_offset!r}")
+        tcp_offset_m = (
+            _req_float(raw_offset[0], "active_tool.tcp_offset_m[0]"),
+            _req_float(raw_offset[1], "active_tool.tcp_offset_m[1]"),
+            _req_float(raw_offset[2], "active_tool.tcp_offset_m[2]"),
+        )
+        norm = math.sqrt(
+            tcp_offset_m[0] * tcp_offset_m[0]
+            + tcp_offset_m[1] * tcp_offset_m[1]
+            + tcp_offset_m[2] * tcp_offset_m[2]
+        )
+        if norm > _MAX_TCP_OFFSET_NORM_M + 1e-12:
+            raise ValueError(
+                f"|active_tool.tcp_offset_m|={norm:.4f} m exceeds maximum {_MAX_TCP_OFFSET_NORM_M:.2f} m"
+            )
+
+        raw_digest = d.get("config_digest")
+        if not isinstance(raw_digest, str) or not _ACTIVE_TOOL_DIGEST_RE.fullmatch(raw_digest):
+            raise ValueError(
+                f"active_tool.config_digest must match ^v1:[0-9a-f]{{64}}$, got {raw_digest!r}"
+            )
+        config_digest = raw_digest
+
+        raw_pack_digest = d.get("pack_digest")
+        if raw_pack_digest is None:
+            pack_digest = None
+        elif isinstance(raw_pack_digest, str) and _ACTIVE_TOOL_PACK_DIGEST_RE.fullmatch(raw_pack_digest):
+            pack_digest = raw_pack_digest
+        else:
+            raise ValueError(
+                f"active_tool.pack_digest must be null or match ^sha256:[0-9a-f]{{64}}$, got {raw_pack_digest!r}"
+            )
+
+        if is_stock and (tool_id != "default" or kind != "gripper" or any(c != 0.0 for c in tcp_offset_m)):
+            raise ValueError(
+                f"active_tool with is_stock=True must have id=='default', kind=='gripper', "
+                f"and tcp_offset_m==(0, 0, 0), got id={tool_id!r}, kind={kind!r}, tcp_offset_m={tcp_offset_m!r}"
+            )
+        if not is_stock and tool_id == "default":
+            raise ValueError("active_tool with is_stock=False cannot use reserved id 'default'")
+
+        return cls(
+            schema_version=schema_version,
+            id=tool_id,
+            is_stock=is_stock,
+            kind=kind,
+            tcp_offset_m=tcp_offset_m,
+            config_digest=config_digest,
+            pack_digest=pack_digest,
+            commissioning_required=commissioning_required,
+        )
+
+
 @dataclass
 class ObservationSchema:
     """``GET /api/v1/observation/schema``."""
@@ -757,6 +868,7 @@ class ObservationSchema:
     gripper_policy: dict | None = None
     feetech_joints: list[dict] | None = None
     servo_max_lead_rad: float | None = None
+    active_tool: ActiveTool | None = None
 
     @property
     def capabilities_version(self) -> int:
@@ -828,6 +940,14 @@ class ObservationSchema:
         feetech_joints = list(d["feetech_joints"]) if isinstance(d.get("feetech_joints"), list) else None
         raw_lead = d.get("servo_max_lead_rad")
         servo_max_lead_rad = float(raw_lead) if raw_lead is not None else None
+        raw_active_tool = d.get("active_tool")
+        active_tool = None
+        if raw_active_tool is not None:
+            try:
+                active_tool = ActiveTool.from_dict(raw_active_tool)
+            except ValueError as exc:
+                log.warning("ignoring invalid active_tool in observation schema: %s", exc)
+                active_tool = None
 
         return cls(
             dof=dof,
@@ -846,6 +966,7 @@ class ObservationSchema:
             gripper_policy=gripper_policy,
             feetech_joints=feetech_joints,
             servo_max_lead_rad=servo_max_lead_rad,
+            active_tool=active_tool,
         )
 
 
@@ -3682,6 +3803,7 @@ __all__ = [
     "PolicyHandle",
     "ActionFailed",
     "ObservationSchema",
+    "ActiveTool",
     "JointLimit",
     "ArmdError",
     "ArmConnectionError",

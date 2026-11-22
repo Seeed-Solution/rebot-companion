@@ -16,10 +16,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from ..tool_digest import validate_reserved_default_tool
 from .spec import (
     SceneManifest,
     ToolManifest,
     resolve_builtin_path,
+    resolve_effective_tcp_offset,
     validate_scene_dir,
     validate_tool_dir,
 )
@@ -147,6 +149,11 @@ def compose_mjcf_fallback(
     # 2. Tool composition
     tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
     tool_id = (tm or {}).get("id") or tool_preset or "default"
+    if tool_id == "default":
+        if tm is not None:
+            validate_reserved_default_tool(tm, tool_xml=tool_xml)
+        elif tool_xml and tool_xml.strip():
+            raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
     if tool_id != "default" and tool_xml and tool_xml.strip():
         tool_root = ET.fromstring(tool_xml)
 
@@ -202,6 +209,19 @@ def compose_mjcf_fallback(
             for child in list(tool_asset):
                 base_asset.append(child)
 
+        # Keep base <site name="tcp"> pos aligned with resolved effective TCP offset
+        if isinstance(tool_manifest, ToolManifest):
+            eff_tcp = resolve_effective_tcp_offset(tool_manifest, tool_xml=tool_xml)
+        elif tm is not None:
+            eff_tcp = resolve_effective_tcp_offset(ToolManifest.from_dict(tm), tool_xml=tool_xml)
+        else:
+            eff_tcp = None
+        if eff_tcp is not None:
+            pos_str = f"{eff_tcp[0]} {eff_tcp[1]} {eff_tcp[2]}"
+            for elem in root.iter("site"):
+                if elem.get("name") == "tcp":
+                    elem.set("pos", pos_str)
+
     return ET.tostring(root, encoding="utf-8").decode("utf-8")
 
 
@@ -242,6 +262,12 @@ def compose_mjcf_via_wasm(
         raise RuntimeError("Node.js ('node') executable not found in PATH")
 
     tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
+    eff_tool_id = (tm or {}).get("id") or tool_preset or "default"
+    if eff_tool_id == "default":
+        if tm is not None:
+            validate_reserved_default_tool(tm, tool_xml=tool_xml)
+        elif tool_xml and tool_xml.strip():
+            raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
     req: dict[str, Any] = {
         "op": "compose_mjcf",
         "base_xml": base_xml,
@@ -377,7 +403,7 @@ def export_static_bundle(
     if scene_manifest and scene_manifest.recommended_tools:
         candidate_tools.update(scene_manifest.recommended_tools)
     if robot == "b601dm":
-        candidate_tools.update(["wide_cup_gripper", "suction", "screwdriver"])
+        candidate_tools.update(["wide_cup_gripper", "suction", "screwdriver", "soft_finray_gripper"])
     if eff_tool_id not in ("default", "none"):
         candidate_tools.add(eff_tool_id)
 

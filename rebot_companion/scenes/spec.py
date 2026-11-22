@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -9,8 +10,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..tool_digest import (
+    MAX_TCP_OFFSET_NORM_M,
+    VALID_TOOL_KINDS as _DIGEST_VALID_TOOL_KINDS,
+    _check_vec3,
+    validate_armd_overlay,
+    validate_reserved_default_tool,
+)
+
 VALID_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
-VALID_TOOL_KINDS = {"gripper", "suction", "screwdriver", "custom"}
+VALID_TOOL_KINDS = set(_DIGEST_VALID_TOOL_KINDS)
 
 
 def builtin_root() -> Path:
@@ -171,10 +180,29 @@ class ToolManifest:
     motor_to_joint_scale: float = 1.0
     finger_geoms: list[str] = field(default_factory=list)
     tcp_site: str = "tcp"
-    tcp_offset: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    tcp_offset: list[float] | None = None
     io: list[dict[str, Any]] = field(default_factory=list)
     assets: list[AssetRef] = field(default_factory=list)
+    armd: dict[str, Any] | None = None
     source_dir: Path | None = None
+    _tcp_site_declared: bool = field(default=False, repr=False, compare=False)
+    _tool_xml_declared: bool = field(default=False, repr=False, compare=False)
+
+    @staticmethod
+    def _infer_gripper_polarity(robots: list[str]) -> tuple[float | None, float | None]:
+        norm = {str(r).strip().lower().replace("_", "-") for r in robots if str(r).strip()}
+        if norm and norm <= {"b601dm", "rebot-b601dm", "rebot-dm"}:
+            return 0.0, -5.7
+        if norm and norm <= {"so-arm101", "so101", "so-arm100"}:
+            return 0.0, 1.5
+        return None, None
+
+    @staticmethod
+    def _infer_max_grasp_width(robots: list[str]) -> float | None:
+        norm = {str(r).strip().lower().replace("_", "-") for r in robots if str(r).strip()}
+        if norm and norm <= {"b601dm", "rebot-b601dm", "rebot-dm"}:
+            return 0.075
+        return None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], source_dir: Path | None = None) -> ToolManifest:
@@ -183,46 +211,91 @@ class ToolManifest:
         pack_id = str(raw.get("id") or "").strip()
         if not VALID_ID_RE.fullmatch(pack_id):
             raise ValueError(f"Invalid tool id {pack_id!r}; expected match for {VALID_ID_RE.pattern}")
-        kind = str(raw.get("kind") or "gripper").strip().lower()
+        raw_kind = raw.get("kind")
+        kind = ("gripper" if raw_kind is None else str(raw_kind)).strip().lower()
         if kind not in VALID_TOOL_KINDS:
             raise ValueError(f"Invalid tool kind {kind!r}; expected one of {sorted(VALID_TOOL_KINDS)}")
-        tcp_offset = [float(v) for v in raw.get("tcp_offset", [0.0, 0.0, 0.0])]
-        if len(tcp_offset) != 3:
-            raise ValueError("tcp_offset must have exactly 3 numeric elements")
+        raw_attach = raw.get("attach_body")
+        attach_body = str(raw_attach).strip() if raw_attach is not None else "end_link"
+        if not attach_body:
+            attach_body = "end_link"
+        if attach_body != "end_link":
+            raise ValueError(f"Invalid attach_body {attach_body!r}; only 'end_link' is supported")
+
+        raw_tcp = raw.get("tcp_offset")
+        if "tcp_offset" in raw and raw_tcp is not None:
+            tcp_offset: list[float] | None = _check_vec3(raw_tcp, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M)
+        else:
+            tcp_offset = None
+
+        robots = [str(r) for r in raw.get("robots", ["b601dm"])]
+        raw_armd = raw.get("armd")
+        if pack_id == "default":
+            validate_reserved_default_tool(raw)
+        armd: dict[str, Any] | None = None
+        if raw_armd is not None:
+            if not isinstance(raw_armd, dict):
+                raise ValueError("Tool manifest 'armd' field must be a JSON object")
+            closed_rad, open_rad = cls._infer_gripper_polarity(robots)
+            max_grasp_width_m = cls._infer_max_grasp_width(robots)
+            armd = validate_armd_overlay(
+                raw_armd,
+                tcp_offset=tcp_offset,
+                closed_rad=closed_rad,
+                open_rad=open_rad,
+                max_grasp_width_m=max_grasp_width_m,
+                kind=kind,
+                attach_body=attach_body,
+            )
         assets = [AssetRef.from_dict(item) for item in raw.get("assets", [])]
+        raw_tcp_site_val = raw.get("tcp_site")
+        if raw_tcp_site_val is not None and not isinstance(raw_tcp_site_val, str):
+            raise ValueError(f"Tool manifest 'tcp_site' must be a string, got {raw_tcp_site_val!r}")
+        tcp_site_declared = isinstance(raw_tcp_site_val, str) and bool(raw_tcp_site_val.strip())
+        raw_tool_xml_val = raw.get("tool_xml")
+        if raw_tool_xml_val is not None and not isinstance(raw_tool_xml_val, str):
+            raise ValueError(f"Tool manifest 'tool_xml' must be a string, got {raw_tool_xml_val!r}")
+        tool_xml_declared = isinstance(raw_tool_xml_val, str) and bool(raw_tool_xml_val.strip())
+        default_replace_bodies = [] if pack_id == "default" else ["finger_left", "finger_right"]
+        default_replace_geoms = [] if pack_id == "default" else ["palm", "motor_housing"]
+        default_replace_equalities = [] if pack_id == "default" else ["jaw_coupling"]
+        default_replace_actuators = [] if pack_id == "default" else ["m7"]
+        default_tool_xml = "" if pack_id == "default" else "tool.xml"
         return cls(
             id=pack_id,
             name=str(raw.get("name") or pack_id).strip(),
             kind=kind,
             version=str(raw.get("version") or "1.0.0"),
             description=str(raw.get("description") or ""),
-            tool_xml=str(raw.get("tool_xml") or "tool.xml"),
-            robots=[str(r) for r in raw.get("robots", ["b601dm"])],
-            attach_body=str(raw.get("attach_body") or "end_link"),
-            replace_bodies=[str(b) for b in raw.get("replace_bodies", ["finger_left", "finger_right"])],
-            replace_geoms=[str(g) for g in raw.get("replace_geoms", ["palm", "motor_housing"])],
-            replace_equalities=[str(e) for e in raw.get("replace_equalities", ["jaw_coupling"])],
-            replace_actuators=[str(a) for a in raw.get("replace_actuators", ["m7"])],
+            tool_xml=str(raw_tool_xml_val.strip() if tool_xml_declared else default_tool_xml),
+            robots=robots,
+            attach_body=attach_body,
+            replace_bodies=[str(b) for b in raw.get("replace_bodies", default_replace_bodies)],
+            replace_geoms=[str(g) for g in raw.get("replace_geoms", default_replace_geoms)],
+            replace_equalities=[str(e) for e in raw.get("replace_equalities", default_replace_equalities)],
+            replace_actuators=[str(a) for a in raw.get("replace_actuators", default_replace_actuators)],
             driven_joint=raw.get("driven_joint"),
             coupled_joint=raw.get("coupled_joint"),
             actuator=raw.get("actuator"),
             motor_to_joint_scale=float(raw.get("motor_to_joint_scale", 1.0)),
             finger_geoms=[str(g) for g in raw.get("finger_geoms", [])],
-            tcp_site=str(raw.get("tcp_site") or "tcp"),
+            tcp_site=str(raw_tcp_site_val.strip() if tcp_site_declared else "tcp"),
             tcp_offset=tcp_offset,
             io=[dict(ch) for ch in raw.get("io", [])],
             assets=assets,
+            armd=armd,
             source_dir=source_dir,
+            _tcp_site_declared=tcp_site_declared,
+            _tool_xml_declared=tool_xml_declared,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "kind": self.kind,
             "version": self.version,
             "description": self.description,
-            "tool_xml": self.tool_xml,
             "robots": list(self.robots),
             "attach_body": self.attach_body,
             "replace_bodies": list(self.replace_bodies),
@@ -234,11 +307,28 @@ class ToolManifest:
             "actuator": self.actuator,
             "motor_to_joint_scale": self.motor_to_joint_scale,
             "finger_geoms": list(self.finger_geoms),
-            "tcp_site": self.tcp_site,
-            "tcp_offset": list(self.tcp_offset),
             "io": list(self.io),
             "assets": [a.to_dict() for a in self.assets],
         }
+        if self._tool_xml_declared or (self.tool_xml and self.tool_xml != "tool.xml"):
+            data["tool_xml"] = self.tool_xml
+        if self._tcp_site_declared or (self.tcp_site and self.tcp_site != "tcp"):
+            data["tcp_site"] = self.tcp_site
+        if self.tcp_offset is not None:
+            data["tcp_offset"] = list(self.tcp_offset)
+        if self.armd is not None:
+            data["armd"] = copy.deepcopy(self.armd)
+        return data
+
+
+def resolve_effective_tcp_offset(manifest: ToolManifest, tool_xml: str | None = None) -> list[float]:
+    """Resolve effective ``end_link -> tcp`` translation: stock is zero, non-stock requires explicit ``tcp_offset``."""
+    if manifest.id == "default":
+        validate_reserved_default_tool(manifest.to_dict(), tool_xml=tool_xml)
+        return [0.0, 0.0, 0.0]
+    if manifest.tcp_offset is None:
+        raise ValueError(f"non-stock tool '{manifest.id}' must declare explicit tcp_offset: [x, y, z]")
+    return _check_vec3(manifest.tcp_offset, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M)
 
 
 def validate_xml_security(xml_text: str, *, required_elem: str | None = None, source_name: str = "XML") -> None:
@@ -301,15 +391,23 @@ def validate_tool_dir(path: str | Path) -> ToolManifest:
     tool_dir = tool_json.parent
     raw = json.loads(tool_json.read_text(encoding="utf-8"))
     manifest = ToolManifest.from_dict(raw, source_dir=tool_dir)
+    if manifest.id == "default":
+        if (tool_dir / "tool.xml").exists():
+            raise ValueError("Reserved tool id 'default' cannot provide custom tool.xml")
+        validate_reserved_default_tool(manifest.to_dict())
+        return manifest
+    tool_xml_text: str | None = None
     if manifest.tool_xml:
         tool_path = _resolve_within(tool_dir, manifest.tool_xml)
         if not tool_path.is_file():
             raise FileNotFoundError(f"Tool XML not found: {tool_path}")
+        tool_xml_text = tool_path.read_text(encoding="utf-8")
         validate_xml_security(
-            tool_path.read_text(encoding="utf-8"),
+            tool_xml_text,
             required_elem=None,
             source_name=str(tool_path.name),
         )
+    resolve_effective_tcp_offset(manifest, tool_xml=tool_xml_text)
     return manifest
 
 
