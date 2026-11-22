@@ -3360,20 +3360,20 @@ def test_r9_review_fixes(tmp_path: Path, monkeypatch) -> None:
     assert stat.S_IMODE(p1.stat().st_mode) == 0o640
     assert stat.S_IMODE(p2.stat().st_mode) == 0o644
 
-    # Partial write failure: only already-written first file is rolled back; untouched second file keeps exact inode
+    # Partial staging failure: neither target file is replaced; both keep original content, mode & inode
     p1_orig_content = p1.read_bytes()
     p2_orig_inode = p2.stat().st_ino
-    orig_atomic = scene_spec._atomic_write_bytes
+    orig_stage = scene_spec._stage_temp_bytes
     calls = {"n": 0}
 
-    def _fail_on_second(target: Path, data: bytes, mode: int | None = None) -> None:
+    def _fail_on_second(target: Path, data: bytes, mode: int) -> Path:
         calls["n"] += 1
         if calls["n"] == 2:
             raise OSError("simulated disk full on second file")
-        orig_atomic(target, data, mode=mode)
+        return orig_stage(target, data, mode)
 
     with monkeypatch.context() as mp:
-        mp.setattr(scene_spec, "_atomic_write_bytes", _fail_on_second)
+        mp.setattr(scene_spec, "_stage_temp_bytes", _fail_on_second)
         with pytest.raises(OSError, match="simulated disk full"):
             scene_spec._write_scaffold_files_atomically(
                 perm_dir,
@@ -3385,3 +3385,254 @@ def test_r9_review_fixes(tmp_path: Path, monkeypatch) -> None:
     assert p1.read_bytes() == p1_orig_content
     assert stat.S_IMODE(p1.stat().st_mode) == 0o640
     assert p2.stat().st_ino == p2_orig_inode
+
+
+def test_r10_review_fixes(tmp_path: Path, monkeypatch) -> None:
+    """Regression coverage for R10 code review fixes (M1..M4, m1..m3)."""
+    import errno
+    import importlib.util
+    import math
+    import os
+    import stat
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from rebot.client import ActiveTool, ObservationSchema
+    from rebot_companion import calibration, kinematics
+    from rebot_companion.calibration import CalibrationError, HandEyeCalibration, HandEyeResult, Transform
+    from rebot_companion.scenes import spec as scene_spec
+    from rebot_companion.scenes.spec import scaffold_pack
+
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("test_r10_hand_eye_calib", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    valid_tool_a = {
+        "schema_version": 1,
+        "id": "ext_50mm",
+        "is_stock": False,
+        "kind": "gripper",
+        "tcp_offset_m": [0.05, 0.0, 0.0],
+        "config_digest": "v1:" + "a" * 64,
+        "commissioning_required": True,
+    }
+    valid_tool_b = {
+        "schema_version": 1,
+        "id": "ext_50mm_v2",
+        "is_stock": False,
+        "kind": "gripper",
+        "tcp_offset_m": [0.05, 0.0, 0.0],
+        "config_digest": "v1:" + "b" * 64,
+        "commissioning_required": True,
+    }
+    sch_a = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": valid_tool_a,
+        }
+    )
+    sch_b = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": valid_tool_b,
+        }
+    )
+    alt_jmap = list(_b601dm_joint_map())
+    alt_jmap[0] = {"sign": -1.0, "offset_rad": 0.0}
+    sch_jmap_changed = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": alt_jmap,
+            "limits": [],
+            "active_tool": valid_tool_a,
+        }
+    )
+
+    q = [0.1, 0.2, -0.3, 0.4, 0.15, float(np.pi / 2), 0.0]
+    obs_ok = MagicMock(joint_positions=q, velocities=[0.0] * 7)
+    marker = MagicMock(id=3, pose=Transform(), reprojection_error=0.0, corners=[])
+
+    # M1: capture() rejects if active_tool or JointMap changes while cam.trigger() runs
+    for changed_schema in (sch_b, sch_jmap_changed):
+        samples_path = tmp_path / "m1_samples.json"
+        calib_m1 = HandEyeCalibration(mode="eye_in_hand", method="axxb")
+        arm_m1 = MagicMock()
+        arm_m1.get_schema.side_effect = [sch_a, changed_schema]
+        arm_m1.get_observation.side_effect = [obs_ok, obs_ok]
+        cam_m1 = MagicMock()
+        cam_m1.trigger.return_value = [marker]
+        args_m1 = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=samples_path)
+        msg_m1 = ex_mod.capture(args_m1, arm_m1, cam_m1, calib_m1, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+        assert msg_m1.startswith("rejected:") and "changed" in msg_m1
+        assert len(calib_m1.samples) == 0
+        assert not samples_path.exists()
+
+    # M2: Directly constructed invalid ActiveTool objects are rejected by calibration & 02_hand_eye_calib
+    bad_tools = [
+        ActiveTool(99, "ext", False, "gripper", (0.05, 0.0, 0.0), "v1:" + "a" * 64),
+        ActiveTool(1, "..", False, "gripper", (0.05, 0.0, 0.0), "v1:" + "a" * 64),
+        ActiveTool(1, "ext", False, "laser", (0.05, 0.0, 0.0), "v1:" + "a" * 64),
+        ActiveTool(1, "ext", False, "gripper", (0.05, 0.0, 0.0), "bad_digest"),
+        ActiveTool(1, "default", True, "gripper", (0.05, 0.0, 0.0), "v1:" + "a" * 64),
+    ]
+    for bad_at in bad_tools:
+        sch_direct_obj = ObservationSchema.from_dict(
+            {
+                "dof": 7,
+                "arm_dof": 6,
+                "profile_id": "b601dm",
+                "model_joint_map": _b601dm_joint_map(),
+                "limits": [],
+            }
+        )
+        sch_direct_obj.active_tool = bad_at
+        sch_direct_dict = {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": bad_at,
+        }
+        for sch_variant in (sch_direct_obj, sch_direct_dict):
+            with pytest.raises(CalibrationError, match="active_tool"):
+                calibration.gripper_pose(q, schema=sch_variant)
+            arm_bad = MagicMock()
+            arm_bad.get_schema.return_value = sch_variant
+            cam_bad = MagicMock()
+            args_bad = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "bad.json")
+            msg_bad = ex_mod.capture(
+                args_bad, arm_bad, cam_bad, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET
+            )
+            assert msg_bad.startswith("rejected:")
+            cam_bad.trigger.assert_not_called()
+
+    # M3: strict tcp_offset validation across kinematics, gripper_pose, HandEyeResult, and load_result
+    for bad_off in (
+        [True, "0", "0"],
+        [np.bool_(True), 0.0, 0.0],
+        ["0.05", 0.0, 0.0],
+        [0.35, 0.0, 0.0],
+        [math.nan, 0.0, 0.0],
+        [0.0, 0.0],
+    ):
+        with pytest.raises(ValueError):
+            kinematics.tcp_pose(q[:6], tcp_offset=bad_off)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            kinematics.tcp_pose_from_joints(q, tcp_offset=bad_off)  # type: ignore[arg-type]
+        with pytest.raises(CalibrationError):
+            calibration.gripper_pose(q, tcp_offset=bad_off)  # type: ignore[arg-type]
+        with pytest.raises(CalibrationError):
+            HandEyeResult(setup="eye_in_hand", transform=Transform(), tcp_offset_m=bad_off)  # type: ignore[arg-type]
+        bad_file = tmp_path / "bad_tcp_offset.json"
+        bad_file.write_text(
+            json.dumps(
+                {
+                    "kind": "hand_eye_calibration",
+                    "setup": "eye_in_hand",
+                    "tcp_offset_m": [0.05, 0.0, 0.0] if isinstance(bad_off[0], np.bool_) else bad_off,
+                    "result": {"T_cam_to_gripper": np.eye(4).tolist(), "tcp_offset_m": [True, "0", "0"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(CalibrationError):
+            HandEyeCalibration.load_result(bad_file)
+
+    # Valid NumPy real scalars are accepted
+    np_off = [np.float64(0.05), np.int64(0), np.float32(0.0)]
+    T_np = calibration.gripper_pose(q, tcp_offset=np_off)
+    T_py = calibration.gripper_pose(q, tcp_offset=(0.05, 0.0, 0.0))
+    assert np.allclose(T_np.matrix, T_py.matrix, atol=1e-12)
+
+    # M4 & m3: two-phase _write_scaffold_files_atomically rollback under ENOSPC & umask mode on new files
+    new_dir = tmp_path / "new_umask_pack"
+    old_umask = os.umask(0o022)
+    try:
+        scaffold_pack(new_dir, kind="tool", pack_id="new_perm")
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE((new_dir / "tool.json").stat().st_mode) == 0o644
+    assert stat.S_IMODE((new_dir / "tool.xml").stat().st_mode) == 0o644
+
+    enospc_dir = tmp_path / "enospc_pack"
+    enospc_dir.mkdir()
+    ep1 = enospc_dir / "tool.json"
+    ep2 = enospc_dir / "tool.xml"
+    ep1.write_text('{"id": "orig_1"}', encoding="utf-8")
+    ep2.write_text('<mujoco model="orig_2"/>', encoding="utf-8")
+    os.chmod(ep1, 0o640)
+    os.chmod(ep2, 0o644)
+    ep1_inode = ep1.stat().st_ino
+    ep2_inode = ep2.stat().st_ino
+
+    real_replace = os.replace
+    staged_replace_calls = {"n": 0}
+
+    def _enospc_on_second_staged_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        src_p = Path(src)
+        if src_p.name.endswith(".staged.tmp") and Path(dst) in (ep1, ep2):
+            staged_replace_calls["n"] += 1
+            if staged_replace_calls["n"] == 2:
+                raise OSError(errno.ENOSPC, "No space left on device")
+        real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(scene_spec.os, "replace", _enospc_on_second_staged_replace)
+        with pytest.raises(OSError, match="No space left on device"):
+            scene_spec._write_scaffold_files_atomically(
+                enospc_dir,
+                {ep1: '{"id": "new_1"}', ep2: '<mujoco model="new_2"/>'},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=lambda d: MagicMock(source_dir=d),
+            )
+    assert ep1.read_text(encoding="utf-8") == '{"id": "orig_1"}'
+    assert ep2.read_text(encoding="utf-8") == '<mujoco model="orig_2"/>'
+    assert stat.S_IMODE(ep1.stat().st_mode) == 0o640
+    assert stat.S_IMODE(ep2.stat().st_mode) == 0o644
+    assert ep1.stat().st_ino == ep1_inode
+    assert ep2.stat().st_ino == ep2_inode
+    assert [p.name for p in enospc_dir.iterdir() if p.name.endswith(".tmp")] == []
+
+    # m1: jaw_opening mapping without "points" raises ValueError instead of dropping override
+    so101_tool = {"id": "so101_typo_jaw", "kind": "gripper", "robots": ["so101"], "tcp_offset": [0.01, 0.0, 0.0]}
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="points"):
+            compute_tool_config_digest(
+                so101_tool,
+                "so101",
+                resolved_gripper_policy={"jaw_opening": {"point": [[0.0, 0.0], [1.5, 0.05]]}},
+            )
+
+    # m2: load_result & load_samples reject mismatched top-level tcp_offset_m vs result.tcp_offset_m
+    mismatch_file = tmp_path / "mismatch_tcp_offset.json"
+    mismatch_file.write_text(
+        json.dumps(
+            {
+                "kind": "hand_eye_calibration",
+                "setup": "eye_in_hand",
+                "tcp_offset_m": [0.05, 0.0, 0.0],
+                "result": {"T_cam_to_gripper": np.eye(4).tolist(), "tcp_offset_m": [0.09, 0.0, 0.0]},
+                "samples": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CalibrationError, match="conflicting tcp_offset_m"):
+        HandEyeCalibration.load_result(mismatch_file)
+    with pytest.raises(CalibrationError, match="conflicting tcp_offset_m"):
+        HandEyeCalibration.load_samples(mismatch_file, method="axxb", mode="eye_in_hand")

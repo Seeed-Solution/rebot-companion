@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -575,15 +576,31 @@ _STARTER_TOOL_XML = """<mujoco model="{pack_id}_tool">
 """
 
 
-def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
-    """Write ``data`` to a same-directory temp regular file and atomically replace ``target``."""
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+def _stage_temp_bytes(target: Path, data: bytes, mode: int) -> Path:
+    """Write ``data`` to a same-directory temp regular file with ``mode`` and return its path."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".staged.tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        if mode is not None:
-            os.chmod(tmp_path, mode)
+        os.chmod(tmp_path, mode)
+        return tmp_path
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
+    """Write ``data`` to a same-directory temp regular file and atomically replace ``target``."""
+    if mode is None:
+        umask = os.umask(0o022)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    tmp_path = _stage_temp_bytes(target, data, mode)
+    try:
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -610,12 +627,12 @@ def _write_scaffold_files_atomically(
             except FileNotFoundError:
                 continue
             raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
-    backups: dict[Path, tuple[bytes | None, int | None]] = {}
+    orig_modes: dict[Path, int | None] = {}
     for p in files:
         try:
             st = os.lstat(p)
         except FileNotFoundError:
-            backups[p] = (None, None)
+            orig_modes[p] = None
             continue
         if stat.S_ISLNK(st.st_mode):
             raise ValueError(f"Refusing to scaffold over symlink target {p}")
@@ -623,33 +640,68 @@ def _write_scaffold_files_atomically(
             raise IsADirectoryError(f"Target file path {p} is a directory")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Target path {p} is not a regular file")
-        backups[p] = (p.read_bytes(), stat.S_IMODE(st.st_mode))
+        orig_modes[p] = stat.S_IMODE(st.st_mode)
+    umask = os.umask(0o022)
+    os.umask(umask)
+    default_new_mode = 0o666 & ~umask
     dest_created = not dest.exists()
     dest.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
+    staged: dict[Path, Path] = {}
+    backups: dict[Path, Path] = {}
+    created_new: list[Path] = []
     try:
+        # Phase 1: stage all new files into same-directory temp files before touching targets.
         for p, content in files.items():
-            _, orig_mode = backups[p]
-            _atomic_write_bytes(p, content.encode("utf-8"), mode=orig_mode)
-            written.append(p)
-        return validate_fn(dest).source_dir or dest
-    except Exception:
-        for p in written:
-            orig, orig_mode = backups[p]
+            mode = orig_modes[p] if orig_modes[p] is not None else default_new_mode
+            staged[p] = _stage_temp_bytes(p, content.encode("utf-8"), mode)
+        # Phase 2: rename originals to backup paths so rollback uses zero-space os.replace.
+        for p, staged_path in list(staged.items()):
+            if orig_modes[p] is not None:
+                backup_path = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.bak.tmp"
+                os.replace(p, backup_path)
+                backups[p] = backup_path
+                os.replace(staged_path, p)
+                staged.pop(p)
+            else:
+                os.replace(staged_path, p)
+                staged.pop(p)
+                created_new.append(p)
+        out_dir = validate_fn(dest).source_dir or dest
+    except Exception as exc:
+        for tmp_path in staged.values():
             try:
-                if orig is None:
-                    if p.is_file():
-                        p.unlink()
-                else:
-                    _atomic_write_bytes(p, orig, mode=orig_mode)
+                tmp_path.unlink()
             except OSError:
                 pass
-        if dest_created:
+        rollback_errors: list[str] = []
+        for p in created_new:
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"unlink {p}: {rb_exc}")
+        for p, backup_path in backups.items():
+            try:
+                os.replace(backup_path, p)
+            except OSError as rb_exc:
+                rollback_errors.append(f"restore {p}: {rb_exc}")
+        if dest_created and not rollback_errors:
             try:
                 dest.rmdir()
             except OSError:
                 pass
+        if rollback_errors:
+            raise RuntimeError(
+                f"Scaffold failed ({exc}) and rollback failed: {'; '.join(rollback_errors)}"
+            ) from exc
         raise
+    for backup_path in backups.values():
+        try:
+            backup_path.unlink()
+        except FileNotFoundError:
+            pass
+    return out_dir
 
 
 def scaffold_pack(

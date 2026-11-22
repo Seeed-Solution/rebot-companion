@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,10 +58,10 @@ _JOINT_MAP_UNSET: Any = object()
 
 
 def _normalize_tcp_offset(raw: Any, label: str = "tcp_offset_m") -> tuple[float, float, float]:
-    arr = np.asarray(raw, dtype=np.float64)
-    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
-        raise CalibrationError(f"{label} must be a finite 3-element sequence, got {raw!r}")
-    return (float(arr[0]), float(arr[1]), float(arr[2]))
+    try:
+        return kinematics.validate_tcp_offset(raw, label)
+    except ValueError as exc:
+        raise CalibrationError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -197,17 +197,21 @@ def _require_joint_map(
 
 
 def _extract_tool_tcp_offset(raw_tool: Any) -> tuple[float, float, float]:
-    if isinstance(raw_tool, dict):
-        from rebot.client import ActiveTool
+    from rebot.client import ActiveTool
 
+    if isinstance(raw_tool, ActiveTool):
         try:
-            return ActiveTool.from_dict(raw_tool).tcp_offset_m
+            validated = ActiveTool.from_dict(raw_tool.to_dict())
         except ValueError as exc:
             raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
-    tool_off = getattr(raw_tool, "tcp_offset_m", None)
-    if tool_off is None:
-        raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
-    return _normalize_tcp_offset(tool_off, "active_tool.tcp_offset_m")
+        return _normalize_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
+    if isinstance(raw_tool, dict):
+        try:
+            validated = ActiveTool.from_dict(raw_tool)
+        except ValueError as exc:
+            raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
+        return _normalize_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
+    raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
 
 
 def _resolve_tcp_offset(
@@ -613,6 +617,25 @@ class HandEyeCalibration:
     def _read(filepath: str | Path) -> dict[str, Any]:
         return json.loads(Path(filepath).read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _read_persisted_tcp_offset(data: Mapping[str, Any], filepath: str | Path) -> tuple[float, float, float]:
+        res = data.get("result")
+        raw_top = data.get("tcp_offset_m")
+        raw_res = res.get("tcp_offset_m") if isinstance(res, dict) else None
+        top_tcp = _normalize_tcp_offset(raw_top, "tcp_offset_m") if raw_top is not None else None
+        res_tcp = _normalize_tcp_offset(raw_res, "result.tcp_offset_m") if raw_res is not None else None
+        if top_tcp is not None and res_tcp is not None:
+            if not np.allclose(top_tcp, res_tcp, atol=1e-12):
+                raise CalibrationError(
+                    f"{filepath}: conflicting tcp_offset_m {top_tcp} vs result.tcp_offset_m {res_tcp}"
+                )
+            return res_tcp
+        if res_tcp is not None:
+            return res_tcp
+        if top_tcp is not None:
+            return top_tcp
+        return (0.0, 0.0, 0.0)
+
     @classmethod
     def load_result(cls, filepath: str | Path) -> HandEyeResult:
         """Load a solved calibration (SDK file or rebot-armd Web export) together with its setup.
@@ -625,8 +648,7 @@ class HandEyeCalibration:
         if declared is not None and declared not in MODES:
             raise ValueError(f"{filepath}: unknown setup {declared!r}, expected one of {MODES}")
         res = data.get("result")
-        raw_tcp = res.get("tcp_offset_m") if isinstance(res, dict) and "tcp_offset_m" in res else data.get("tcp_offset_m")
-        tcp_off = _normalize_tcp_offset(raw_tcp, "tcp_offset_m") if raw_tcp is not None else (0.0, 0.0, 0.0)
+        tcp_off = cls._read_persisted_tcp_offset(data, filepath)
         if isinstance(res, dict):
             for setup, key in TRANSFORM_KEYS.items():
                 if res.get(key) is None:
@@ -675,11 +697,7 @@ class HandEyeCalibration:
         """Create a calibration populated with the samples of an SDK file or Web export (not solved)."""
         data = cls._read(filepath)
         mode = mode or data.get("setup") or data.get("mode") or "eye_to_hand"
-        res = data.get("result")
-        raw_tcp = data.get("tcp_offset_m")
-        if raw_tcp is None and isinstance(res, dict):
-            raw_tcp = res.get("tcp_offset_m")
-        tcp_off = _normalize_tcp_offset(raw_tcp, "tcp_offset_m") if raw_tcp is not None else (0.0, 0.0, 0.0)
+        tcp_off = cls._read_persisted_tcp_offset(data, filepath)
         calib = cls(mode=mode, method=method, tcp_offset_m=tcp_off)
         calib.marker_id = data.get("marker_id")
         calib.samples = [CalibrationSample.from_dict(s, sign, offset, joint_map) for s in data.get("samples", [])]

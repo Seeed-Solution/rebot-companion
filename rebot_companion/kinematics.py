@@ -29,10 +29,44 @@ import math
 import numbers
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
 from .transforms import Transform
+
+MAX_TCP_OFFSET_NORM_M = 0.30
+
+
+def validate_tcp_offset(raw: Any, label: str = "tcp_offset") -> tuple[float, float, float]:
+    """Validate and normalize a finite 3-element real TCP offset (``||v|| <= 0.30`` m, no bool/str)."""
+    if isinstance(raw, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a 3-element real sequence, got {raw!r}")
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1 or raw.shape[0] != 3:
+            raise ValueError(f"{label} must have 3 elements, got shape {raw.shape!r}")
+        elems = list(raw)
+    elif isinstance(raw, Sequence):
+        if len(raw) != 3:
+            raise ValueError(f"{label} must have 3 elements, got {len(raw)}")
+        elems = list(raw)
+    else:
+        raise ValueError(f"{label} must be a 3-element real sequence, got {raw!r}")
+    coords: list[float] = []
+    for idx, comp in enumerate(elems):
+        if isinstance(comp, (bool, np.bool_)) or not isinstance(comp, (numbers.Real, np.floating, np.integer)):
+            raise ValueError(f"{label}[{idx}] must be a finite real number, got {comp!r}")
+        try:
+            val = float(comp)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label}[{idx}] is not a finite float: {comp!r}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"{label}[{idx}] must be finite, got {comp!r}")
+        coords.append(val)
+    norm = math.sqrt(coords[0] * coords[0] + coords[1] * coords[1] + coords[2] * coords[2])
+    if norm > MAX_TCP_OFFSET_NORM_M:
+        raise ValueError(f"|{label}|={norm:.4f} m exceeds maximum {MAX_TCP_OFFSET_NORM_M:.2f} m")
+    return (coords[0], coords[1], coords[2])
 
 # Geometry, (r, z) in the arm plane -- identical to the Web constants.
 S0 = (0.0200, 0.1402)  # J2 axis (r, z) at J1 = 0
@@ -235,9 +269,7 @@ def tcp_pose(
     """
     if len(q) < 4:
         raise ValueError(f"need at least 4 joint angles, got {len(q)}")
-    offset_arr = np.asarray(tcp_offset, dtype=np.float64)
-    if offset_arr.shape != (3,) or not np.all(np.isfinite(offset_arr)):
-        raise ValueError(f"tcp_offset must be a finite 3-element sequence, got {tcp_offset!r}")
+    offset_arr = np.asarray(validate_tcp_offset(tcp_offset, "tcp_offset"), dtype=np.float64)
     qs = [float(v) for v in q[:6]] + [0.0] * (6 - min(len(q), 6))
     M = np.eye(4)
     i = 0

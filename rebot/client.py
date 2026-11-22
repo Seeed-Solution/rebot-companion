@@ -803,6 +803,19 @@ class ActiveTool:
     pack_digest: str | None = None
     commissioning_required: bool = False
 
+    def to_dict(self) -> dict:
+        offset = list(self.tcp_offset_m) if isinstance(self.tcp_offset_m, tuple) else self.tcp_offset_m
+        return {
+            "schema_version": self.schema_version,
+            "id": self.id,
+            "is_stock": self.is_stock,
+            "kind": self.kind,
+            "tcp_offset_m": offset,
+            "config_digest": self.config_digest,
+            "pack_digest": self.pack_digest,
+            "commissioning_required": self.commissioning_required,
+        }
+
     @classmethod
     def from_dict(cls, d: dict) -> ActiveTool:
         if not isinstance(d, dict):
