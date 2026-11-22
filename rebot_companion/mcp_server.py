@@ -1475,6 +1475,7 @@ class Controller:
         timeout_s: float | None,
         motion: str | None = None,
         axes: str | None = None,
+        pose_refine: str | None = None,
     ) -> dict:
         self._require_control_allowed("measure_objects_multiview")
         if box_norm is None and frame_id is not None:
@@ -1497,6 +1498,7 @@ class Controller:
             timeout=timeout_s,
             motion=motion,
             axes=axes,
+            pose_refine=pose_refine,
         )
         out = self._action_dict(res.action)
         out["measurement"] = res.to_dict()
@@ -2799,7 +2801,8 @@ def build_server(
             "view poses up to baseline_m (0.03..0.12) sideways, then back to the start (return_to_start). motion "
             "'orbit' (default, turn about the object) or 'translate' (keep the orientation, shift the camera); axes "
             "'x' (default for orbit) or 'xy' (default for translate, 3..5 views, default 5; better for plain "
-            "objects). Uses "
+            "objects). pose_refine 'auto' (default: correct each view's camera rotation from the table texture "
+            "and visible ArUco markers), 'aruco' (markers only, MARKERS_UNAVAILABLE without them) or 'off'. Uses "
             "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
             "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "
             "the action plus measurement{method, objects[{label, score, centroid_m, top_z_m, height_m, width_m, "
@@ -2820,6 +2823,7 @@ def build_server(
             timeout_s: Annotated[float | None, Field(gt=0, le=600)] = None,
             motion: Literal["orbit", "translate"] | None = None,
             axes: Literal["x", "xy"] | None = None,
+            pose_refine: Literal["auto", "aruco", "off"] | None = None,
         ) -> dict:
             return await run_motion(
                 ctrl.measure_objects_multiview,
@@ -2834,6 +2838,7 @@ def build_server(
                 timeout_s,
                 motion,
                 axes,
+                pose_refine,
             )
 
         @tool(

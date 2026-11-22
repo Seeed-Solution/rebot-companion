@@ -1131,6 +1131,7 @@ class Arm:
         motion: Optional[str] = None,
         axes: Optional[str] = None,
         debug: bool = False,
+        pose_refine: Optional[str] = None,
     ) -> MultiViewResult:
         """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
 
@@ -1149,6 +1150,10 @@ class Arm:
         its orientation and shifts parallel to the image). ``axes``: ``"x"`` (default for orbit; offsets along the
         image x axis) or ``"xy"`` (default for translate; offsets on a circle, so edges of every direction are
         measured: better for plain objects). ``views`` default: 3 with ``"x"``, 5 with ``"xy"`` (3..5).
+
+        ``pose_refine``: ``"auto"`` (armd default: each view's camera rotation is corrected from the table
+        texture, plus ArUco marker corners when the camera sees markers), ``"aruco"`` (from marker corners only;
+        ``MARKERS_UNAVAILABLE`` without enough markers) or ``"off"`` (the arm's kinematic poses).
 
         Returns :class:`rebot.measure.MultiViewResult`: ``objects`` (``centroid_m``, ``top_z_m``,
         ``height_m``, ``width_m``, ``length_m``, ``yaw_deg``, ``n_points``, ``reproj_rms_px``,
@@ -1173,6 +1178,7 @@ class Arm:
                 motion=motion,
                 axes=axes,
                 debug=debug,
+                pose_refine=pose_refine,
             )
 
         return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]

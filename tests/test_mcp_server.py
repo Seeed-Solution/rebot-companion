@@ -2447,6 +2447,9 @@ async def test_measure_objects_multiview_tool(armd, make_ctrl):
         assert m["table_check"]["median_abs_mm"] == 1.4 and len(m["views"]) == 3
         bad = await c.call_tool("measure_objects_multiview", {"speed_scale": 0.8})
         assert bad.is_error
+        await c.call_tool("measure_objects_multiview", {"label": "banana", "pose_refine": "aruco"})
+        assert armd.action_bodies[-1][1]["pose_refine"] == "aruco"
+        assert (await c.call_tool("measure_objects_multiview", {"pose_refine": "markers"})).is_error
         assert body(await c.call_tool("measure_objects_multiview", {"frame_id": 3}))["code"] == "INVALID_ARGUMENT"
         armd.action_failure = ("TOO_FEW_POINTS", "12 points on the object (need 30)")
         err = body(await c.call_tool("measure_objects_multiview", {"label": "banana"}))

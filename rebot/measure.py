@@ -22,6 +22,7 @@ MULTIVIEW_CAPABILITY = "measure_multiview"
 MULTIVIEW_VIEWS = (2, 5)  # armd: 3..5 with axes "xy"
 MULTIVIEW_MOTIONS = ("orbit", "translate")
 MULTIVIEW_AXES = ("x", "xy")
+MULTIVIEW_POSE_REFINE = ("auto", "aruco", "off")
 MULTIVIEW_BASELINE_M = (0.03, 0.12)
 MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
 
@@ -279,6 +280,7 @@ def multiview_body(
     motion: Optional[str] = None,
     axes: Optional[str] = None,
     debug: bool = False,
+    pose_refine: Optional[str] = None,
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
@@ -288,7 +290,10 @@ def multiview_body(
     ``motion``: ``"orbit"`` (turn about the object) or ``"translate"`` (keep the orientation, shift the camera);
     ``axes``: ``"x"`` (offsets along the image x axis) or ``"xy"`` (on a circle, both image axes). None leaves
     them, and ``views``, to armd (orbit / x / 3 views; translate defaults to xy / 5 views). ``debug`` makes armd
-    write the views and points to its debug directory (newer armd).
+    write the views and points to its debug directory (newer armd). ``pose_refine``: ``"auto"`` (armd default:
+    correct each view's camera rotation from the table texture, plus ArUco marker corners when the camera sees
+    markers), ``"aruco"`` (from marker corners only; fails ``MARKERS_UNAVAILABLE`` without enough markers) or
+    ``"off"`` (the kinematic poses); None leaves it to armd (newer armd).
     """
     body: dict = {}
     if target is not None:
@@ -336,6 +341,10 @@ def multiview_body(
     body["return_to_start"] = bool(return_to_start)
     if debug:
         body["debug"] = True
+    if pose_refine is not None:
+        if pose_refine not in MULTIVIEW_POSE_REFINE:
+            raise ValueError(f"pose_refine must be one of {MULTIVIEW_POSE_REFINE}, got {pose_refine!r}")
+        body["pose_refine"] = pose_refine
     return body
 
 

@@ -293,3 +293,20 @@ def test_measure_multiview_sends_motion_and_axes(armd):
 def test_multiview_body_debug():
     assert "debug" not in multiview_body()
     assert multiview_body(debug=True)["debug"] is True
+
+
+def test_multiview_body_pose_refine():
+    assert "pose_refine" not in multiview_body()
+    for mode in ("auto", "aruco", "off"):
+        assert multiview_body(pose_refine=mode)["pose_refine"] == mode
+    with pytest.raises(ValueError):
+        multiview_body(pose_refine="markers")
+
+
+def test_measure_multiview_sends_pose_refine(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.measure_multiview("banana", pose_refine="aruco")
+        _, body = armd.action_bodies[-1]
+    assert body["pose_refine"] == "aruco"
