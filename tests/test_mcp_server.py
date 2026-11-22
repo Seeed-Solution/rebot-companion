@@ -61,6 +61,9 @@ TOOLS = {
     "policy_runtime_status",
     "run_onboard_policy",
     "stop_onboard_policy",
+    "real2sim_scan_asset",
+    "real2sim_build_scene",
+    "real2sim_verify_scene",
 }
 
 ELEVATED_TOOLS = TOOLS | {"clear_fault", "set_keepout", "set_collision_guard"}
@@ -142,8 +145,8 @@ async def test_tool_sets_across_modes(make_ctrl):
 
     assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 16
     assert "e_stop" in ro_names  # --read-only still exposes e_stop
-    assert default_names == TOOLS and len(default_names) == 37
-    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 40
+    assert default_names == TOOLS and len(default_names) == 40
+    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 43
     assert elevated_names - default_names == {"clear_fault", "set_keepout", "set_collision_guard"}
     assert default_names - ro_names == {
         "activate_sandbox",
@@ -156,6 +159,9 @@ async def test_tool_sets_across_modes(make_ctrl):
         "move_to_pose",
         "park",
         "place",
+        "real2sim_build_scene",
+        "real2sim_scan_asset",
+        "real2sim_verify_scene",
         "recover",
         "release_control",
         "run_onboard_policy",

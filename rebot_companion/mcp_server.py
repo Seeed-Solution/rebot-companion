@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import errno
 import functools
+import inspect
 import json
 import logging
 import math
@@ -1853,6 +1854,202 @@ class Controller:
             auto_start_policy=auto_start_policy,
         )
 
+    def _resolve_real2sim_path(
+        self,
+        raw_path: str,
+        *,
+        must_exist: bool,
+        allow_file: bool = False,
+    ) -> Path:
+        """Resolve a real2sim filesystem path strictly within configured ``_sandbox_pack_roots``."""
+        if not self._sandbox_pack_roots:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "real2sim path access requires configuring --sandbox-pack-root / REBOT_MCP_PACK_ROOTS",
+            )
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            raise ToolFail("INVALID_ARGUMENT", "path must be a non-empty string")
+        raw_p = Path(raw_path)
+        if ".." in raw_p.parts:
+            raise ToolFail("PERMISSION_DENIED", f"path traversal '..' is not allowed: {raw_path!r}")
+        try:
+            resolved = raw_p.expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", f"invalid path {raw_path!r}: {exc}") from None
+        if not any(resolved == allowed or allowed in resolved.parents for allowed in self._sandbox_pack_roots):
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                f"path {resolved} is outside configured sandbox pack roots",
+            )
+        if must_exist:
+            if not resolved.exists():
+                raise ToolFail("INVALID_ARGUMENT", f"path does not exist: {resolved}")
+            if allow_file:
+                if not resolved.is_file():
+                    raise ToolFail("INVALID_ARGUMENT", f"expected file path, got: {resolved}")
+            elif not resolved.is_dir():
+                raise ToolFail("INVALID_ARGUMENT", f"expected directory path, got: {resolved}")
+        elif resolved.exists() and not allow_file and not resolved.is_dir():
+            raise ToolFail("INVALID_ARGUMENT", f"expected directory path, got: {resolved}")
+        return resolved
+
+    def real2sim_scan_asset(
+        self,
+        input_mesh: str,
+        output_root: str,
+        asset_id: str | None = None,
+        unit: Literal["auto", "mm", "cm", "m"] = "auto",
+        up_axis: Literal["z", "y", "x", "-z", "-y", "-x"] = "z",
+        mass_kg: float | None = None,
+        material: str = "default",
+        semantic_label: str = "",
+        max_faces: int = 10000,
+        max_hulls: int = 8,
+        collision: Literal["auto", "coacd", "convex_hull"] = "auto",
+        preserve_texture: bool = True,
+    ) -> dict[str, Any]:
+        """Convert a mesh/point-cloud under ``_sandbox_pack_roots`` into a MuJoCo-ready asset."""
+        if self.read_only:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "real2sim_scan_asset is disabled in --read-only mode",
+                hint="restart rebot-mcp without --read-only to enable control or write tools",
+            )
+        mesh_path = self._resolve_real2sim_path(input_mesh, must_exist=True, allow_file=True)
+        out_root = self._resolve_real2sim_path(output_root, must_exist=False, allow_file=False)
+        if up_axis not in ("z", "y", "x", "-z", "-y", "-x"):
+            raise ToolFail("INVALID_ARGUMENT", f"unsupported up_axis {up_axis!r}")
+        try:
+            from .real2sim.scan2sim import scan_to_sim_asset
+        except ImportError as exc:
+            raise ToolFail("UNSUPPORTED", f"real2sim scan2sim is unavailable: {exc}") from None
+        extra_kwargs: dict[str, Any] = {}
+        sig_params = inspect.signature(scan_to_sim_asset).parameters
+        if "up_axis" in sig_params:
+            extra_kwargs["up_axis"] = up_axis
+        if "preserve_texture" in sig_params:
+            extra_kwargs["preserve_texture"] = bool(preserve_texture)
+        try:
+            meta = scan_to_sim_asset(
+                mesh_path,
+                out_root,
+                asset_id=asset_id,
+                unit=unit,
+                mass_kg=mass_kg,
+                material=material,
+                semantic_label=semantic_label,
+                max_visual_faces=max_faces,
+                collision_method=collision,
+                coacd_max_hulls=max_hulls,
+                **extra_kwargs,
+            )
+        except ImportError as exc:
+            raise ToolFail("UNSUPPORTED", str(exc)) from None
+        except (ValueError, FileNotFoundError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+        return meta.to_dict()
+
+    def real2sim_build_scene(
+        self,
+        output_dir: str,
+        scene_spec: dict | None = None,
+        capture_bundle: dict | None = None,
+        scene_id: str | None = None,
+        asset_library_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Compile a SceneSpec or CaptureBundle into a validated MuJoCo scene pack."""
+        if self.read_only:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "real2sim_build_scene is disabled in --read-only mode",
+                hint="restart rebot-mcp without --read-only to enable control or write tools",
+            )
+        if (scene_spec is None) == (capture_bundle is None):
+            raise ToolFail("INVALID_ARGUMENT", "provide exactly one of scene_spec or capture_bundle")
+        out_path = self._resolve_real2sim_path(output_dir, must_exist=False, allow_file=False)
+        lib_path = (
+            self._resolve_real2sim_path(asset_library_dir, must_exist=False, allow_file=False)
+            if asset_library_dir is not None
+            else None
+        )
+        try:
+            from .real2sim.adapters.rebot_scene import validate_rebot_scene_pack
+            from .real2sim.compile_mujoco import compile_mujoco_scene_pack
+            from .real2sim.spec import (
+                CaptureBundle,
+                SceneSpec,
+                capture_bundle_to_scene_spec,
+                validate_id,
+            )
+        except ImportError as exc:
+            raise ToolFail("UNSUPPORTED", f"real2sim build_scene is unavailable: {exc}") from None
+        try:
+            if scene_spec is not None:
+                spec = SceneSpec.from_dict(scene_spec)
+                if scene_id is not None:
+                    spec.id = validate_id(scene_id, "scene_id")
+                    if not spec.name:
+                        spec.name = spec.id
+            else:
+                assert capture_bundle is not None
+                bundle = CaptureBundle.from_dict(capture_bundle)
+                resolved_scene_id = scene_id or out_path.name or "captured_scene"
+                spec = capture_bundle_to_scene_spec(
+                    bundle,
+                    scene_id=resolved_scene_id,
+                    asset_library_dir=lib_path,
+                )
+            out_dir = compile_mujoco_scene_pack(spec, out_path, asset_library_dir=lib_path)
+            validate_rebot_scene_pack(out_dir)
+        except (ValueError, FileNotFoundError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+        world_root = ET.fromstring((out_dir / "world.xml").read_text(encoding="utf-8"))
+        mesh_count = len(world_root.findall("./asset/mesh"))
+        return {
+            "output_dir": str(out_dir),
+            "scene_id": spec.id,
+            "objects": len(spec.objects),
+            "mesh_count": mesh_count,
+            "valid": True,
+        }
+
+    def real2sim_verify_scene(
+        self,
+        pack_dir: str,
+        duration_s: float = 2.0,
+        table_z: float = 0.0,
+        render_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Run headless MuJoCo physics verification on a compiled scene pack."""
+        if self.read_only:
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "real2sim_verify_scene is disabled in --read-only mode",
+                hint="restart rebot-mcp without --read-only to enable control or write tools",
+            )
+        pack_path = self._resolve_real2sim_path(pack_dir, must_exist=True, allow_file=False)
+        rdir_path = (
+            self._resolve_real2sim_path(render_dir, must_exist=False, allow_file=False)
+            if render_dir is not None
+            else None
+        )
+        try:
+            from .real2sim.verify import verify_scene_pack
+        except ImportError as exc:
+            raise ToolFail("UNSUPPORTED", f"real2sim verify is unavailable: {exc}") from None
+        try:
+            report = verify_scene_pack(
+                pack_path,
+                duration_s=duration_s,
+                table_z=table_z,
+                render_dir=rdir_path,
+            )
+        except ImportError as exc:
+            raise ToolFail("UNSUPPORTED", str(exc)) from None
+        except (ValueError, FileNotFoundError, ET.ParseError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+        return report.to_dict()
+
 
 _SANDBOX_MAX_FILES = SANDBOX_MAX_FILES
 _SANDBOX_MAX_VISITED_ENTRIES = 512
@@ -2817,6 +3014,78 @@ def build_server(
             fps: Annotated[float | None, Field(gt=0, le=120.0)] = None,
         ) -> dict:
             return await policy_motion(ctrl.run_onboard_policy, policy_id, mode, max_seconds, fps)
+
+        @tool(
+            "Convert a 3D mesh or point cloud file (under --sandbox-pack-root) into a MuJoCo-ready asset "
+            "directory (<output_root>/<asset_id>/) with visual.obj, convex collision hulls, and asset.json."
+        )
+        async def real2sim_scan_asset(
+            input_mesh: str,
+            output_root: str,
+            asset_id: str | None = None,
+            unit: Literal["auto", "mm", "cm", "m"] = "auto",
+            up_axis: Literal["z", "y", "x", "-z", "-y", "-x"] = "z",
+            mass_kg: float | None = None,
+            material: str = "default",
+            semantic_label: str = "",
+            max_faces: int = 10000,
+            max_hulls: int = 8,
+            collision: Literal["auto", "coacd", "convex_hull"] = "auto",
+            preserve_texture: bool = True,
+        ) -> dict:
+            return await run(
+                ctrl.real2sim_scan_asset,
+                input_mesh,
+                output_root,
+                asset_id,
+                unit,
+                up_axis,
+                mass_kg,
+                material,
+                semantic_label,
+                max_faces,
+                max_hulls,
+                collision,
+                preserve_texture,
+            )
+
+        @tool(
+            "Compile a SceneSpec or CaptureBundle (mutually exclusive) into a MuJoCo scene pack "
+            "directory under --sandbox-pack-root and validate it for rebot_companion.scenes."
+        )
+        async def real2sim_build_scene(
+            output_dir: str,
+            scene_spec: dict | None = None,
+            capture_bundle: dict | None = None,
+            scene_id: str | None = None,
+            asset_library_dir: str | None = None,
+        ) -> dict:
+            return await run(
+                ctrl.real2sim_build_scene,
+                output_dir,
+                scene_spec,
+                capture_bundle,
+                scene_id,
+                asset_library_dir,
+            )
+
+        @tool(
+            "Run headless MuJoCo physics stability verification on a compiled scene pack directory "
+            "under --sandbox-pack-root, checking NaN/Inf, displacement, speed, and table penetration."
+        )
+        async def real2sim_verify_scene(
+            pack_dir: str,
+            duration_s: float = 2.0,
+            table_z: float = 0.0,
+            render_dir: str | None = None,
+        ) -> dict:
+            return await run(
+                ctrl.real2sim_verify_scene,
+                pack_dir,
+                duration_s,
+                table_z,
+                render_dir,
+            )
 
     return server
 
