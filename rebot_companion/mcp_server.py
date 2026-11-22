@@ -1653,6 +1653,7 @@ class Controller:
         motion: str | None = None,
         axes: str | None = None,
         pose_refine: str | None = None,
+        settle_min_s: float | None = None,
     ) -> dict:
         self._require_control_allowed("measure_objects_multiview")
         if box_norm is None and frame_id is not None:
@@ -1676,6 +1677,7 @@ class Controller:
             motion=motion,
             axes=axes,
             pose_refine=pose_refine,
+            settle_min_s=settle_min_s,
         )
         out = self._action_dict(res.action)
         out["measurement"] = res.to_dict()
@@ -2980,13 +2982,17 @@ def build_server(
             "'orbit' (default, turn about the object) or 'translate' (keep the orientation, shift the camera); axes "
             "'x' (default for orbit) or 'xy' (default for translate, 3..5 views, default 5; better for plain "
             "objects). pose_refine 'auto' (default: correct each view's camera rotation from the table texture "
-            "and visible ArUco markers), 'aruco' (markers only, MARKERS_UNAVAILABLE without them) or 'off'. Uses "
+            "and visible ArUco markers), 'aruco' (markers only, MARKERS_UNAVAILABLE without them) or 'off'. "
+            "settle_min_s (0.5..3.0, armd default 2.0): wait at each view pose before the stillness check; shorter "
+            "saves time and can end in more retries or MOVED. Uses "
             "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
             "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "
             "the action plus measurement{method, objects[{label, score, centroid_m, top_z_m, height_m, width_m, "
             "length_m, yaw_deg, n_points, reproj_rms_px, views_used}], table_check{n_points, median_abs_mm, "
-            "p90_abs_mm}, views, why} (base frame, metres). The user must be at the arm for the first runs. "
-            "Fails with TARGET_LOST, TOO_FEW_POINTS, IK_UNREACHABLE / WORKSPACE_VIOLATION (a view pose). Needs "
+            "p90_abs_mm}, views, why, timing, settle_min_s, camera_hold, frame_source, pose_refine} (base frame, "
+            "metres; the last five null on an older armd). The user must be at the arm for the first runs. "
+            "Fails with TARGET_LOST, TOO_FEW_POINTS, NOT_SETTLED / MOVED (the arm did not hold still at a view), "
+            "IK_UNREACHABLE / WORKSPACE_VIOLATION (a view pose). Needs "
             "capability 'measure_multiview'. Blocks until done."
         )
         async def measure_objects_multiview(
@@ -3002,6 +3008,7 @@ def build_server(
             motion: Literal["orbit", "translate"] | None = None,
             axes: Literal["x", "xy"] | None = None,
             pose_refine: Literal["auto", "aruco", "off"] | None = None,
+            settle_min_s: Annotated[float | None, Field(ge=0.5, le=3.0, allow_inf_nan=False)] = None,
         ) -> dict:
             return await run_motion(
                 ctrl.measure_objects_multiview,
@@ -3017,6 +3024,7 @@ def build_server(
                 motion,
                 axes,
                 pose_refine,
+                settle_min_s,
             )
 
         @tool(

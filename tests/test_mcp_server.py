@@ -2406,6 +2406,9 @@ async def test_measure_objects_tool_is_lease_free(armd, make_ctrl):
         tools = {t.name: t for t in (await c.list_tools()).tools}
         assert "32-54 mm" in tools["measure_objects"].description
         assert "no depth model" in tools["measure_objects_multiview"].description
+        settle = tools["measure_objects_multiview"].input_schema["properties"]["settle_min_s"]
+        num = next(t for t in settle["anyOf"] if t.get("type") == "number")
+        assert (num["minimum"], num["maximum"]) == (0.5, 3.0) and settle.get("default") is None
         r = body(await c.call_tool("measure_objects", {"min_score": 0.5}))
         assert armd.measure_bodies[-1] == {"min_score": 0.5}
         assert r["count"] == 2 and [o["label"] for o in r["objects"]] == ["cup", "banana"]
@@ -2450,6 +2453,13 @@ async def test_measure_objects_multiview_tool(armd, make_ctrl):
         await c.call_tool("measure_objects_multiview", {"label": "banana", "pose_refine": "aruco"})
         assert armd.action_bodies[-1][1]["pose_refine"] == "aruco"
         assert (await c.call_tool("measure_objects_multiview", {"pose_refine": "markers"})).is_error
+        assert "settle_min_s" not in armd.action_bodies[-1][1], "omitted unless given"
+        await c.call_tool("measure_objects_multiview", {"label": "banana", "settle_min_s": 1.5})
+        assert armd.action_bodies[-1][1]["settle_min_s"] == 1.5
+        n = len(armd.action_bodies)
+        for bad in (0.4, 3.5):
+            assert (await c.call_tool("measure_objects_multiview", {"settle_min_s": bad})).is_error
+        assert len(armd.action_bodies) == n
         assert body(await c.call_tool("measure_objects_multiview", {"frame_id": 3}))["code"] == "INVALID_ARGUMENT"
         armd.action_failure = ("TOO_FEW_POINTS", "12 points on the object (need 30)")
         err = body(await c.call_tool("measure_objects_multiview", {"label": "banana"}))
