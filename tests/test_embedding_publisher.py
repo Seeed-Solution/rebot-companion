@@ -1381,3 +1381,102 @@ def test_r1_b02_push_http_requires_explicit_oldest_captured_at_ms_for_temporal_c
         pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1000.0, now_ms=1000.0)
     assert len(client.handshake_requests) == 0
     assert len(client.embeddings) == 0
+
+
+def test_r2_b1_default_clock_accounts_for_encoding_and_handshake_elapsed_with_explicit_now_ms(
+    tmp_path: Path,
+) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    class _SlowHandshakeAndRetryClient:
+        def __init__(self, handshake_sleep_s: float = 0.0, force_409_once: bool = False) -> None:
+            self.handshake_sleep_s = handshake_sleep_s
+            self.force_409_once = force_409_once
+            self.generation = 0
+            self.handshakes: list[dict[str, Any]] = []
+            self.embeddings: list[dict[str, Any]] = []
+
+        def request(self, method: str, path: str, json: Any = None, **kwargs: Any) -> Any:
+            assert method == "POST"
+            if path == "/api/v1/vision/clock-handshake":
+                self.handshakes.append(dict(json))
+                if json["phase"] == "init":
+                    if self.handshake_sleep_s > 0.0:
+                        time.sleep(self.handshake_sleep_s)
+                    return _StrictMockArmdVisionClient._make_resp(
+                        200,
+                        {"phase": "challenge", "challenge_id": "ch-r2", "server_monotonic_ms": 10000},
+                    )
+                if json["phase"] == "confirm":
+                    self.generation += 1
+                    return _StrictMockArmdVisionClient._make_resp(
+                        200,
+                        {
+                            "phase": "confirmed",
+                            "handshake_generation": self.generation,
+                            "ttl_ms": 5000.0,
+                            "effective_uncertainty_ms": 1,
+                        },
+                    )
+            if path == "/api/v1/vision/embedding":
+                if self.force_409_once:
+                    self.force_409_once = False
+                    return _StrictMockArmdVisionClient._make_resp(
+                        409,
+                        {"error": "handshake expired", "code": "HANDSHAKE_EXPIRED"},
+                    )
+                self.embeddings.append(dict(json))
+                return _StrictMockArmdVisionClient._make_resp(200, {"ok": True, "frame_id": json["frame_id"]})
+            raise AssertionError(f"Unexpected path {path}")
+
+    # 1) Slow encoder (0.08s) with default clock and explicit now_ms=1000.0, captured_at_ms=1000.0,
+    #    max_staleness_ms=50.0 -> encoding elapsed time pushes post_now past staleness limit.
+    def _slow_enc(_x: np.ndarray) -> np.ndarray:
+        time.sleep(0.08)
+        return np.ones((4,), dtype=np.float32)
+
+    client_enc = _SlowHandshakeAndRetryClient()
+    pub_enc = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=_slow_enc,
+        embedding_dim=4,
+        max_staleness_ms=50.0,
+        client=client_enc,
+        allow_test_encoder_http=True,
+    )
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_enc.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="http")
+    assert len(client_enc.embeddings) == 0
+    assert len(client_enc.handshakes) == 0
+
+    # 2) Pre-handshake/handshake elapsed wall time on default clock with explicit now_ms=1000.0
+    client_hs = _SlowHandshakeAndRetryClient(handshake_sleep_s=0.07)
+    pub_hs = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=50.0,
+        client=client_hs,
+        allow_test_encoder_http=True,
+    )
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_hs.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1000.0, now_ms=1000.0)
+    assert len(client_hs.embeddings) == 0
+
+    # 3) 409 retry path on default clock with explicit now_ms=1000.0 advances post_renew_now by wall elapsed
+    client_retry = _SlowHandshakeAndRetryClient(handshake_sleep_s=0.0, force_409_once=True)
+    pub_retry = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=50.0,
+        client=client_retry,
+        allow_test_encoder_http=True,
+    )
+    pub_retry.clock_handshake(now_ms=1000.0)
+    client_retry.handshake_sleep_s = 0.07  # Sleep during 409 renewal handshake
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_retry.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1000.0, now_ms=1000.0)
+    assert len(client_retry.embeddings) == 0

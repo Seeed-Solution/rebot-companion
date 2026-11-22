@@ -1208,10 +1208,18 @@ class EmbeddingPublisher:
         *,
         oldest_cap_ms: int | None = None,
         use_live_clock_on_renew: bool = True,
+        tx_wall_t0: float | None = None,
     ) -> dict[str, Any]:
+        if tx_wall_t0 is None:
+            tx_wall_t0 = self._clock_ms()
         oldest_ms = cap_ms if oldest_cap_ms is None else int(oldest_cap_ms)
-        gen = self.ensure_handshake(now_ms=None if use_live_clock_on_renew else now)
-        post_hs_now = self._clock_ms() if use_live_clock_on_renew else now
+        if use_live_clock_on_renew:
+            gen = self.ensure_handshake(now_ms=None)
+            post_hs_now = self._clock_ms()
+        else:
+            effective_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
+            gen = self.ensure_handshake(now_ms=effective_now)
+            post_hs_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
         self._check_http_freshness(cap_ms, oldest_ms, post_hs_now)
         payload = {
             "frame_id": fid,
@@ -1235,8 +1243,9 @@ class EmbeddingPublisher:
                 new_gen = self.clock_handshake()
                 post_renew_now = self._clock_ms()
             else:
-                new_gen = self.clock_handshake(now_ms=now)
-                post_renew_now = now
+                renew_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
+                new_gen = self.clock_handshake(now_ms=renew_now)
+                post_renew_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
             self._check_http_freshness(cap_ms, oldest_ms, post_renew_now)
             retry_fid = self._frame_id + 1
             self._frame_id = retry_fid
@@ -1254,6 +1263,7 @@ class EmbeddingPublisher:
     ) -> dict[str, Any]:
         """Push a single embedding frame to ``armd`` via ``POST /api/v1/vision/embedding``."""
         with self._lock:
+            tx_wall_t0 = self._clock_ms()
             vec, cap_ms, oldest_cap_ms, now = self._validate_http_candidate(
                 embedding,
                 captured_at_ms=captured_at_ms,
@@ -1269,6 +1279,7 @@ class EmbeddingPublisher:
                 now,
                 oldest_cap_ms=oldest_cap_ms,
                 use_live_clock_on_renew=use_live,
+                tx_wall_t0=tx_wall_t0,
             )
             self._last_http_captured_at_ms = cap_ms
             return resp
@@ -1317,10 +1328,17 @@ class EmbeddingPublisher:
 
         pre_now = self._clock_ms() if now_ms is None else float(now_ms)
         cap_ms = pre_now if captured_at_ms is None else float(captured_at_ms)
+        enc_wall_t0 = self._clock_ms()
         vec, clip_start_ms, clip_end_ms, pending_clip = self._encode_frame_with_bounds(
             frame, captured_at_ms=cap_ms, now_ms=pre_now, commit_clip=False
         )
-        post_now = self._clock_ms() if now_ms is None else float(now_ms)
+        enc_wall_t1 = self._clock_ms()
+        if now_ms is None:
+            post_now = enc_wall_t1
+        elif self._has_custom_clock:
+            post_now = max(float(now_ms), enc_wall_t1)
+        else:
+            post_now = float(now_ms) + max(0.0, enc_wall_t1 - enc_wall_t0)
 
         if mode == "inprocess":
             te = self.push_inprocess(
@@ -1365,6 +1383,7 @@ class EmbeddingPublisher:
                 now_checked,
                 oldest_cap_ms=oldest_int_ms,
                 use_live_clock_on_renew=self._has_custom_clock or now_ms is None,
+                tx_wall_t0=enc_wall_t1,
             )
             te = self.ring_buffer.push(
                 vec,
