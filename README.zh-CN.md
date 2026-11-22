@@ -29,7 +29,7 @@
 
 ## 核心特性
 
-- **面向 AI Agent 的 stdio MCP 服务器（`rebot-mcp`）**：默认提供 24 个工具（状态、快照、检测、运动、夹爪、停止、命名位姿、放置、禁入区、故障恢复、碰撞保护、安全说明）。可用于支持 stdio 服务器的 MCP 客户端；端到端测试使用 Python `mcp` 客户端连接真机。清除故障和从驾驶舱接管默认关闭，需启动时显式开启（见 [MCP 服务器](#mcp-服务器agent-控制)）。
+- **面向 AI Agent 的 stdio MCP 服务器（`rebot-mcp`）**：**默认 40 个工具**（加 `--allow-clear-fault` 和 `--allow-safety-config` 最多 **43** 个；`--read-only` 模式下 **16 个**不需要租约的工具：从不获取控制租约，包括 `detect` 推理触发、`grasp_dry_run` 和 `e_stop`，因此并非全部是只读查询）。覆盖状态与环境信息、快照、检测、不需要租约的 `grasp_dry_run`、单视角/多视角物体测量、运动、夹爪、停止、命名位姿、放置、序列/轨迹、禁入区、故障恢复、碰撞保护、安全说明、沙箱包、real2sim 场景构建和板载策略运行。可用于支持 stdio 服务器的 MCP 客户端；端到端测试使用 Python `mcp` 客户端连接真机。运动、获取租约和写入默认只对 `mock`/`sim` follower 开放，除非传入 `--allow-real-arm`；清除故障和从驾驶舱接管默认关闭，需启动时显式开启（见 [MCP 服务器](#mcp-服务器agent-控制)）。
 - **手眼标定**：眼在手外（闭式 Horn 点配准）与眼在手上（Park & Martin $AX=XB$），测试中与 OpenCV `CALIB_HAND_EYE_PARK` 交叉对比。精度仅在合成数据上验证，尚未在真机上实测。
 - **两阶段**：阶段 1 由 Agent 编排工具；阶段 2 为不依赖大模型的本地确定性抓放流水线。
 - **运动学**：完整 URDF 正运动学（测试中与独立 URDF 解析器相差 0.1 mm 以内）及 B601-DM 平面解析逆运动学。
@@ -233,9 +233,11 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | 机械零位检查；结果带 `stop_rad`、`offset_rad`、`pass_`（`.passed`） |
 | `gripper_calibration()`、`set_gripper_calibration(points, offset_rad=None)` | 读取标定（GET）；写入开度表与零位偏差（WS） |
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | 经 armd 运行一次检测，返回检测列表（支持 OBB 字段 `angle_deg`、`angle_conf`、`grasp_width_px`、`obb_corners_norm`、`mask_focus`） |
-| `grasp(detection)` 或 `grasp("cup", box=(x0, y0, x1, y1))` | armd 的抓取动作；结果中的 `.holding` |
-| `grasp_dry_run(detection)` | 检查目标抓取可达性，不产生运动且无需租约 |
-| `grasp_any(label=None, min_score=0.3, max_candidates=5)` | 检测物体、按得分顺序 dry-run，抓取首个可达目标 |
+| `grasp(detection, task=None)` 或 `grasp("cup", box=(x0, y0, x1, y1))` | armd 的抓取动作；结果中的 `.holding`；`task` 指定 armd 中保存的抓取任务（能力 `grasp_tasks`） |
+| `grasp_dry_run(detection, task=None)` | 检查目标抓取可达性，不产生运动且无需租约；不支持的任务返回 `(False, "TASK_UNSUPPORTED", reason)` |
+| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | 检测物体、按得分顺序 dry-run，抓取首个可达目标；`TASK_UNSUPPORTED` 只抛出一次 `ActionFailed` |
+| `measure(label=None, min_score=0.3)` | 在当前位姿用 armd 的深度模型做单视角尺寸估计；不运动，不需要租约 |
+| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, timeout=None, motion=None, axes=None, debug=False, pose_refine=None, settle_min_s=None)` | **会移动机械臂**，到物体周围 2..5 个视点位姿，三角测量物体尺寸和位置（能力 `measure_multiview`）；见 [AGENTS.md](AGENTS.md#measuring-objects) |
 | `state()` | 最新 observation（`positions`、`safety_state`、`is_torqued`、`fault` 等） |
 | `poses()`、`save_pose(name)`、`delete_pose(name)`、`move_to_pose(name, speed_scale=1.0)` | 保存在 armd 中的命名位姿 |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | 放下手中物体：抬升、接近、下降、张开、撤离（能力 `place`） |
@@ -260,9 +262,10 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 - `recover()` 只清除 observation 中 `fault.recoverable` 为 true 的故障（看门狗超时、控制周期超时、
   交接未稳定）。急停、其他故障，以及不报告故障码的 armd 上的所有故障，都抛出 `ArmFaultError`；
   这些故障需要检查机械臂后在 Web 驾驶舱中清除。离开 `with` 块时也不会清除它们。
-- `guard(timeout_s)`：后台线程在 `timeout_s` 秒内没有调用 `feed()` 时释放租约（在 `Arm` 方法内部的
-  时间算作已调用，上限为该调用自身的超时加 15 秒：运动用 `timeout` 或 60 秒，其他调用 30 秒），
-  之后由 armd 的租约看门狗处理机械臂，后续调用都抛出 `GuardTimeout`。
+- `guard(timeout_s)`：后台线程在 `timeout_s` 秒内没有调用 `feed()` 时释放租约。在 `Arm` 方法内部的
+  时间不计入，上限为该调用自身的超时加 15 秒（运动用 `timeout` 或 60 秒，其他调用 30 秒）；调用方法不等于
+  `feed()`，只轮询 `state()` 或 `detect()` 的循环仍须调用 `feed()`。之后由 armd 的租约看门狗处理机械臂，
+  后续调用都抛出 `GuardTimeout`。
 - 命名位姿、`move_to_pose`、`obs_hz` 和故障码需要报告 capabilities 版本 6（`poses`、`obs_rate`、
   `fault_codes`）的 armd。旧版 armd 上位姿相关方法抛出 `UnsupportedError`（`code == "UNSUPPORTED"`），
   不发送 `obs_hz`（armd 按每个控制周期推送），`recover()` 不清除故障。
@@ -270,7 +273,7 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 ### 操作员 PIN
 
 rebot-armd 1.4.1（rc10 及以后）可以强制操作员 PIN。启用后，仅限操作员的调用在程序解锁前抛出
-`OperatorRequired`（错误码 `OPERATOR_REQUIRED`）：`detect()`、`save_pose` / `delete_pose`、序列保存、
+`OperatorRequired`（错误码 `OPERATOR_REQUIRED`）：`detect()`、`measure()` / `measure_multiview()`、`save_pose` / `delete_pose`、序列保存、
 禁入区、碰撞保护与夹爪标定的写入、录制、轨迹导入，以及清除锁存的急停。
 
 - PIN 在 reCamera 控制台设置：rebot-teleop 设置，分组 **Operator Access**。
@@ -428,7 +431,8 @@ HTTP 超时或回复 `success: false` 时抛出 `CameraTriggerTimeout`；空列�
 ```bash
 uv run --directory /path/to/rebot-companion --extra agent rebot-mcp \
   --armd http://192.168.42.1:8765 --camera-ws ws://192.168.42.1:8001/ \
-  [--client-id rebot-mcp] [--no-auto-lease] [--decoder auto|pyav|ffmpeg] \
+  [--client-id rebot-mcp] [--no-auto-lease] [--read-only] [--sim-only] [--allow-real-arm] \
+  [--decoder auto|pyav|ffmpeg] [--sandbox-pack-root DIR] \
   [--allow-clear-fault] [--allow-preempt] [--allow-safety-config] [--log-level INFO]
 ```
 
@@ -472,10 +476,14 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `--camera-ws` | `ws://192.168.42.1:8001/` | 用于快照的相机 H.264 流 |
 | `--client-id` | `rebot-mcp` | 其他客户端看到的租约名称 |
 | `--no-auto-lease` | 关 | 在 `take_control` 之前不获取租约 |
+| `--read-only` | **关** | 只注册 16 个不需要租约的工具（从不获取控制租约；包括 `detect` 推理触发、`grasp_dry_run` 和 `e_stop`，并非全部是只读查询）（优先级最高） |
+| `--sim-only` | **关** | 除非 `safety_describe.device.follower` 为 `mock` 或 `sim`，拒绝运动、力矩、租约、配置写入（包括 `save_pose`）以及沙箱上传/激活（覆盖 `--allow-real-arm`） |
+| `--allow-real-arm` | **关** | 在真实或未知 follower 上允许运动、租约和写入工具（被 `--read-only` 和 `--sim-only` 覆盖） |
 | `--decoder` | `auto` | `pyav`、`ffmpeg`，或 `auto`（已安装 PyAV 时用 PyAV） |
-| `--allow-clear-fault` | **关** | 增加 `clear_fault` 工具 |
-| `--allow-preempt` | **关** | 给 `take_control` 增加 `force` 参数（从 Web 驾驶舱抢占控制） |
-| `--allow-safety-config` | **关** | 增加 `set_keepout` 和 `set_collision_guard` 工具（默认：禁入区与碰撞保护为只读） |
+| `--sandbox-pack-root` | `[]` | 允许 `pack_dir` 上传的上位机根目录；可重复（也读取 `REBOT_MCP_PACK_ROOTS`） |
+| `--allow-clear-fault` | **关** | 增加 `clear_fault` 工具（`--read-only` 下忽略） |
+| `--allow-preempt` | **关** | 给 `take_control` 增加 `force` 参数（从 Web 驾驶舱抢占控制；`--read-only` 下忽略） |
+| `--allow-safety-config` | **关** | 增加 `set_keepout` 和 `set_collision_guard` 工具（默认：禁入区与碰撞保护为只读；`--read-only` 下忽略） |
 | `--operator-token` | `None` | 受保护命令使用的操作员令牌（或 `REBOT_OPERATOR_TOKEN`） |
 | `--operator-pin` | `None` | 操作员 PIN，仅限操作员的调用按需解锁（或 `REBOT_OPERATOR_PIN`，推荐：命令行参数会出现在进程列表中） |
 | `--allow-insecure-auth` | `None` | 允许通过明文非回环 `http://` / `ws://` 发送操作员凭据（`--armd http://192.168.42.1:8765` 配合 PIN 或令牌时需要） |
@@ -484,16 +492,19 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 
 | 工具 | 输入 | 结果 |
 |---|---|---|
-| `get_state` | — | 安全状态、故障、力矩、租约、关节（位置 / 指令 / 速度 / 力矩 / 温度）、`tcp`（上位机 FK：`xyz_m`、`rpy_deg`、`quat` [w,x,y,z]）、夹爪、最近的 `action`、`epoch_id`。不需要租约 |
+| `get_state` | — | 安全状态、故障、力矩、租约、关节（位置 / 指令 / 速度 / 力矩 / 温度）、当前末端的 `tcp`（armd `obs.tcp`，否则用 observation schema 中 `active_tool.tcp_offset_m` 做上位机 FK；`xyz_m`、`rpy_deg`、`quat` [w,x,y,z]；未知时为 null）、夹爪、最近的 `action`、`epoch_id`、`environment: {follower, is_sim, sandbox_mode, profile_id}`。不需要租约 |
 | `snapshot` | `max_width`（800，64..1920）、`quality`（80，10..95） | JPEG 图像 + JSON `{width, height, device_ts_ms, age_ms}` |
 | `snapshot_annotated` | `min_score`（0.3）、`max_width`、`quality` | 叠加最新检测框的 JPEG + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms`（2500，0..5000）、`min_score`（0.3）、`pipelines`（`yolo` / `aruco` / `both`，默认 both） | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`；检测程序报告 `per_request_pipelines` 时（rebot-vision >= 1.3，感知接口版本 2）以 `{"pipelines": [...]}` 调用 `POST /api/v1/detection/trigger`；旧版检测程序运行其当前模式，结果中的 `pipelines` 为 null；返回 404 时：开启推理 → `latest` → 关闭（仅当推理是本次开启的） |
+| `grasp_dry_run` | `label`、`box_norm`（`[x0, y0, x1, y1]`），可选 `frame_id`、`ts_ms`、`task`、`timeout_s` | `{reachable, code, message}`，通过不需要租约的 REST `POST /api/v1/action/grasp`（`dry_run: true`）；`--read-only` 下可用，真实机械臂上不需要 `--allow-real-arm`。可选的 `task` 需要能力 `grasp_tasks` |
+| `measure_objects` | 可选 `label`、`min_score`（0.3） | 单视角深度模型尺寸估计（`{frame_id, table_fit, objects, reasons, note}`）；不运动，不需要租约（`--read-only` 下可用） |
+| `measure_objects_multiview` | 可选 `label`、`box_norm`、`frame_id`、`min_score`（0.3）、`views`（3，2..5）、`baseline_m`（0.08，0.03..0.12）、`speed_scale`（0.3，0.1..0.5）、`return_to_start`、`motion`（`orbit` / `translate`）、`axes`（`x` / `xy`）、`pose_refine`（`auto` / `aruco` / `off`）、`settle_min_s`（armd 默认 1.0，0.5..3.0；仅在给出时发送）、`timeout_s` | **会移动机械臂**，绕物体运动并三角测量尺寸（`measurement`，armd 1.5.0 起带 `timing`、`settle_min_s`、`camera_hold`、`frame_source`、`pose_refine`，否则为 null）；机械臂在某个视点不能保持静止时以 `NOT_SETTLED` / `MOVED` 失败；能力 `measure_multiview` |
 | `move_to` | `x, y, z`（m）、`roll_deg/pitch_deg/yaw_deg` 或 `quat`、`speed_mps`（≤ 0.15，默认 0.05）、`timeout_s`（≤ 60） | `{action_id, state, settled, tcp_after, duration_s}`；`end_link` 直线运动；省略姿态 = 保持当前姿态 |
 | `move_relative` | `frame`（`base`/`tool`/`camera`）、`dx/dy/dz`（每项 ≤ 0.30 m）、`dyaw_deg/dpitch_deg/droll_deg`（每项 ≤ 90）、`level`、`speed_mps` | 同 `move_to` |
 | `gripper` | `command`（`open`/`close`/`move`）、`fraction`（0 闭合 .. 1 张开）、`grasp` | `{holding, gap_rad, torque_nm, fraction, state}` |
 | `home` / `park` | — | 动作结果；`park` 结束于 Idle 且力矩关闭 |
 | `stop` | — | `{state}`；在其他工具运动时也可执行 |
-| `e_stop` | — | `{safety_state, epoch_id}`；不需要租约 |
+| `e_stop` | — | `{safety_state, epoch_id}`；不需要租约；始终可用，包括 `--read-only` |
 | `enable` | — | 开启力矩 |
 | `list_poses` | — | `{count, poses[{name, positions, tcp}]}`；不需要租约。需要 armd 能力 `poses` |
 | `save_pose` | `name`（字母、数字、`_`、`-`；最长 64） | 以 `name` 保存当前关节位置，同名位姿被替换。会修改设备上保存的位姿。能力 `poses` |
@@ -511,6 +522,17 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `clear_fault` | — | 清除 EStop 或 Fault；仅在 `--allow-clear-fault` 时列出 |
 | `take_control` | `force`（仅在 `--allow-preempt` 时） | 获取空闲租约；带 `--allow-preempt` 时，`force=true` 从 Web 驾驶舱抢占控制 |
 | `release_control` | — | 释放租约；机械臂带力矩时，armd 看门狗会将其收纳 |
+| `sandbox_catalog` | — | 列出服务器上的场景、末端、策略、当前模式和内置本地包；不需要租约 |
+| `sandbox_status` | — | 当前沙箱模式、激活的场景/末端/策略 ID、任务阶段、I/O 和策略状态；不需要租约 |
+| `upload_sandbox_pack` | `kind`、`pack_dir` 或 `files`，可选 `pack_id` | 校验场景/末端/策略包并上传到 armd 的沙箱存储 |
+| `activate_sandbox` | `mode`（`none`/`wasm`/`sim`），可选 `scene`、`tool`、`policy`、`seed`、`auto_start_policy` | 在 armd 上激活沙箱仿真包 |
+| `upload_scene_pack`、`upload_tool_pack` | `pack_dir`（位于 `--sandbox-pack-root` 下）或 `inline_files`（相对路径 → UTF-8 文本或 `base64:...`），可选 `pack_id` | 校验并上传场景包或末端包（MJCF + STL/OBJ；不支持 URDF；总计 ≤ 10 MiB，单个网格 ≤ 4 MiB，≤ 16 个网格，XML ≤ 512 KiB）；不需要租约 |
+| `real2sim_scan_asset` | `input_mesh`、`output_root`（位于 `--sandbox-pack-root` 下），可选 `asset_id`、`unit`（`auto`/`mm`/`cm`/`m`）、`up_axis`、`mass_kg`、`material`、`semantic_label`、`max_faces`（10000）、`max_hulls`（8）、`collision`（`auto`/`coacd`/`convex_hull`）、`preserve_texture` | 网格或点云 → MuJoCo 资产目录（`visual.obj`、凸包碰撞体、`asset.json`）；需要 `real2sim` extra，否则返回 `UNSUPPORTED` |
+| `real2sim_build_scene` | `output_dir`、`scene_spec` 或 `capture_bundle`，可选 `scene_id`、`asset_library_dir` | 把 SceneSpec 或 CaptureBundle 编译为 MuJoCo 场景包并校验 |
+| `real2sim_verify_scene` | `pack_dir`、`duration_s`（2.0）、`table_z`（0.0），可选 `render_dir` | 无界面 MuJoCo 稳定性检查（NaN/Inf、位移、速度、穿透桌面） |
+| `policy_runtime_status` | — | 读取 armd 板载策略运行时的能力和实时执行状态；不需要租约 |
+| `run_onboard_policy` | `policy_id`、`mode`（`shadow`/`live_sim`，默认 `shadow`）、`max_seconds`（10.0，≤ 300），可选 `fps` | 在 armd 上以 `shadow` 或 `live_sim` 模式运行已上传的策略 |
+| `stop_onboard_policy` | — | 停止 armd 上正在运行的板载策略（`/api/v1/action/policy/stop`）；需要本 MCP 服务器持有控制租约（其他客户端持有控制时返回 `NO_LEASE`；不能停止其他客户端的运行） |
 
 `save_pose` 会写入设备（位姿文件），默认已注册；`set_keepout` 和 `set_collision_guard` 默认隐藏，仅在传入 `--allow-safety-config` 时暴露。
 需要能力的工具在 armd 版本较旧时返回 `UNSUPPORTED`，提示 "Update rebot-armd"。
@@ -529,7 +551,11 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 
 租约与安全规则：
 
-- 启动时服务器尝试以非 force 方式获取租约。如果 Web 驾驶舱或其他客户端持有租约，服务器继续运行但
+- **模式优先级**：`--read-only` > `--sim-only` > `--allow-real-arm`。
+  - `--read-only`：只注册 16 个不需要租约的工具（从不获取控制租约；包括 `detect` 推理触发、`grasp_dry_run` 和 `e_stop`，并非全部是只读查询）；启动、延迟加载和重连时都不获取租约；覆盖 `--allow-clear-fault`、`--allow-preempt`、`--allow-safety-config`、`--sim-only` 和 `--allow-real-arm`。
+  - `--sim-only`：即使同时给出 `--allow-real-arm`，除非 `safety_describe.device.follower` 为 `mock` 或 `sim`，也拒绝运动、力矩、租约获取/抢占、配置写入（包括 `save_pose`）以及 `upload_sandbox_pack`/`activate_sandbox`。
+  - 默认（不带 `--allow-real-arm`）：只有 `safety_describe.device.follower` 为 `mock` 或 `sim` 时才允许运动、获取租约和写入工具；真实或未知 follower 只能使用只读工具和 `e_stop`，不发出任何租约调用，并在启动、延迟加载、重连和工具调用时重新核对。`sandbox_mode`（`"wasm"` / `"sim"`）从不作为 follower 身份使用。
+- 启动时服务器尝试以非 force 方式获取租约（`--read-only`、`--no-auto-lease` 或 follower 检查拒绝时跳过）。如果 Web 驾驶舱或其他客户端持有租约，服务器继续运行但
   不持有租约，执行器工具返回 `LEASE_BUSY`；每次执行器调用会重试一次非 force 获取。服务器不会自行发送
   `force=true`。
 - 服务器持有租约期间，150 ms 心跳维持租约；驾驶舱的非 force 重试不会接管。
@@ -551,7 +577,7 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
   由 armd 的租约看门狗处理（见[机械臂控制](#机械臂控制)）。
 
 错误以 `isError` 结果返回，文本为 JSON `{code, message, hint, safety_state}`；错误码包括
-`LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
+`PERMISSION_DENIED`、`LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
 `WORKSPACE_VIOLATION`、`IK_UNREACHABLE`、`IK_BRANCH_FLIP`、`MOTION_BUSY`、`MOTION_TIMEOUT`
 （已发送 stop）、`TRACKING_STALL`、`STOPPED`、`SUPERSEDED`、`BUSY`、`CAMERA_UNAVAILABLE`、
 `SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`、`OPERATOR_REQUIRED`、`INVALID_PIN`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
@@ -620,6 +646,8 @@ uv run python examples/02_hand_eye_calib.py --from-web-export rebot_hand_eye_202
 用手摆放机械臂（力矩关闭）或用遥操作，保持静止后按 Enter。每次采集会检查机械臂没有运动
 （|v| <= 0.02 rad/s，`--vel-threshold`，检测后再检查一次），触发一次检测，选取标记 id，用 FK 计算
 TCP 位姿，拒绝与已有样本距离小于 10 mm 的样本，并追加到 `calib_samples.json`（`--resume` 继续上次会话）。
+TCP 为当前末端的 TCP：取 armd observation schema 中的 `active_tool.tcp_offset_m`（原装夹爪为零）；偏移与已有样本
+不同的采集会被拒绝。
 `s` 求解并打印残差表，`d` 求解并写入 `calibration.json`。
 
 ### 标定文件格式
@@ -852,11 +880,13 @@ rebot-companion 安装到已装有 lerobot 的 Python 环境（例如训练环�
 
 | 选项 | 含义 |
 |---|---|
-| `--policy` | LeRobot 预训练目录或 Hub repo id；`replay:<数据集根目录>:<episode>`（该 episode 的 `action` 列）；`sine:<关节>:<振幅 rad>:<周期 s>`（关节 1..7 或关节名，振幅 <= 0.5 rad）；可加 `scripted:` 前缀；其他 `<词>:` 前缀会被拒绝（不当作 Hub repo id 查找）。运行时输出学习策略来自本地目录还是 Hub |
+| `--policy` | LeRobot 预训练目录或 Hub repo id；`onnx:<policy_dir>`（或包含 `policy.json` + `model.onnx` 的目录，格式 `rebot-onnx-policy/v1`，需要 `--extra onnx`；在 SO-ARM101 上 `policy.json` 必须写明 `"unit_mode"`（浏览器 WASM 缺省时按 `"rad"`），或显式传 `--action-units`/`--state-units` 并加 `--override-unit-mode`）；`replay:<数据集根目录>:<episode>`（该 episode 的 `action` 列）；`sine:<关节>:<振幅 rad>:<周期 s>`（关节 1..7 或关节名，振幅 <= 0.5 rad）；可加 `scripted:` 前缀；其他 `<词>:` 前缀会被拒绝（不当作 Hub repo id 查找）。运行时输出学习策略来自本地目录还是 Hub |
 | `--fps` | 每秒策略步数。默认：`replay` 取数据集 fps；学习策略取其 `train_config.json` 中的 fps（`env.fps`、`dataset.fps`，否则读训练数据集的 `meta/info.json`，路径为 `dataset.root` 或 `$HF_LEROBOT_HOME/<dataset.repo_id>`），都找不到时必须传 `--fps`；`sine` 为 30。传入的 `--fps` 与其不同时输出警告 |
 | `--servo-hz` | servo 帧率（默认 50，即 armd 控制频率） |
 | `--max-seconds` | 运行时长（默认 60） |
 | `--max-steps` | 运行这么多个策略步后停止（默认不限） |
+| `--action-units`、`--state-units` | 策略动作 / 观测的单位：`auto`（默认，从数据集/策略的 `meta/info.json` 或 `policy.json` 读取 `unit_mode`，读不到时用 `rad`；在 SO-ARM101 上，没有 `unit_mode` 的 `policy.json` 直接拒绝，除非用 `--override-unit-mode` 显式给出单位）、`rad`、`so101_norm` 或 `deg` |
+| `--override-unit-mode` | 允许显式的 `--action-units` 或 `--state-units` 覆盖与之冲突的策略元数据 `unit_mode` |
 | `--task` | 传给策略的任务文本（语言条件策略） |
 | `--device` | torch 设备（默认有 CUDA 时用 `cuda`，否则 `cpu`） |
 | `--no-park` | 结束时保持位置，不停靠 |
@@ -864,12 +894,13 @@ rebot-companion 安装到已装有 lerobot 的 Python 环境（例如训练环�
 | `--log` | 每步一行 JSON（观测延迟、相机延迟、推理 ms、步延迟、动作、状态），最后一行为汇总 |
 | `--i-am-at-the-arm` | armd 的 follower（`GET /api/v1/safety/describe` 的 `device.follower`）不是 `mock` 或 `sim`、或无法读取时必须加 |
 
-schema 没有给出 7 个有限且 min < max 的关节限位时，运行器在获取租约前拒绝运行。
+schema 没有给出有限且 min < max 的关节限位，或策略动作维度与机械臂自由度不符（B601-DM 为 7，SO-ARM101 为 6）时，
+运行器在获取租约前拒绝运行。动态夹爪关节（`schema.gripper_joint`）自动不受领先量裁剪限制。
 
-观测与 `rebot-record` 写入的一行相同：`observation.state` = armd `positions`（7，float32）；策略有
+观测与 `rebot-record` 写入的一行相同：`observation.state` = armd `positions`（换算为 `--state-units`，float32）；策略有
 `observation.velocity` / `observation.effort` 输入时取 `velocities` / `torques`；策略唯一的图像输入
 （例如 `observation.images.recamera`）= 最新解码的 reCamera 帧，RGB uint8，用 PyAV 缩放到策略输入的
-高和宽（录制器编码前用同一个 PyAV 调用缩放）。动作（7）是关节目标，即录制时的 `commanded_positions`。
+高和宽（录制器编码前用同一个 PyAV 调用缩放）。动作是关节目标，即录制时的 `commanded_positions`（从 `--action-units` 换算回 armd 弧度）。
 学习策略用 lerobot 的 `PreTrainedConfig.from_pretrained`、`get_policy_class(type).from_pretrained`
 和保存的前/后处理器（`make_pre_post_processors`）加载，每步调用 `predict_action`（每步一个动作；ACT
 类策略返回其动作块中的下一个动作）。有多个相机或其他输入的策略会被拒绝。

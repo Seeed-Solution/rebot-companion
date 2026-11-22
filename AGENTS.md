@@ -215,12 +215,21 @@ Two ways to get an object's size and position. Both need the operator session wh
   (`median_abs_mm`, `p90_abs_mm`) compares triangulated table points with the calibrated table plane: a
   self-check of the camera and arm calibration. Results are in the base frame, metres.
   `height_m` is the stereo height. On a newer armd, `footprint_source` says where `length_m`, `width_m`,
-  `yaw_deg` and `centroid_m` come from: `seg_mask` (segmentation contours of the views), `classical_mask`
+  `yaw_deg`, `centroid_m` and `top_z_m` come from: `seg_mask` (segmentation contours of the views), `classical_mask`
   (colour masks of the snapshots), `mixed_mask`, or `stereo_points` (the triangulated points, when the
-  silhouettes were missing or did not agree). Length and width are straight spans of the minimum-area
-  rectangle: a banana's length along its curve is longer. `length_confidence` / `width_confidence` are
-  `medium` or `low`: quality grades, not probabilities; measure one object of known size before relying
-  on them.
+  silhouettes were missing or did not agree). Length and width are the sides of the minimum-area
+  rectangle around the outline: a banana's length along its curve is longer, and for a curved object the
+  width is not its thickness. `length_confidence` / `width_confidence` are `medium` or `low`: quality
+  grades, not probabilities; measure one object of known size before relying on them.
+  Replayed on a PC from 8 recorded real-arm runs (B601-DM, toy banana), the silhouette footprint gave
+  length 180.7-193.4 mm and width 62.7-68.4 mm, against 50-154 mm and 31-85 mm from the triangulated
+  points; heights did not change. All 8 used `classical_mask` (the recordings have no model contours);
+  `seg_mask` is tested on a PC only, not on the device. Accuracy against a ruler: not measured.
+  Measured duration (real B601-DM, armd 1.5.0-rc4, 2026-11-22, toy banana centred at the start pose,
+  `baseline_m=0.05`, `speed_scale=0.3`; 6 runs, all succeeded, no `MOVED` / `NOT_SETTLED`, no faults):
+  orbit 3 views 15.0-15.1 s at `settle_min_s=2.0` and 13.2-15.0 s at 1.0; translate `axes="xy"` 5 views
+  24.5 s; orbit 3 views with `pose_refine="aruco"` 16.6 s. Heights 29.5-38.0 mm over the 6 runs; the
+  banana's true size was not measured.
 
 ```python
 with Arm() as arm:
@@ -321,7 +330,8 @@ enforces it.
 `move_relative`, `gripper`, `home`, `park`, `stop`, `e_stop`, `enable`, `take_control`,
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`,
 `recover`, `collision_guard_status`, `describe_safety`, `sandbox_catalog`,
-`sandbox_status`, `upload_sandbox_pack`, `activate_sandbox`, `list_sequences`, `run_sequence` and
+`sandbox_status`, `upload_sandbox_pack`, `upload_scene_pack`, `upload_tool_pack`, `activate_sandbox`,
+`real2sim_scan_asset`, `real2sim_build_scene`, `real2sim_verify_scene`, `list_sequences`, `run_sequence` and
 `list_episodes`, `policy_runtime_status`, `run_onboard_policy` (modes `shadow` / `live_sim` only) and
 `stop_onboard_policy` (`set_keepout` and `set_collision_guard` are disabled by default and require
 `--allow-safety-config`). `move_to` takes `yaw_outward=true` (as `yaw="outward"` in `Arm.move_to`).
