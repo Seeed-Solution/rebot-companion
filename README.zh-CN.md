@@ -239,7 +239,7 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `state()` | 最新 observation（`positions`、`safety_state`、`is_torqued`、`fault` 等） |
 | `poses()`、`save_pose(name)`、`delete_pose(name)`、`move_to_pose(name, speed_scale=1.0)` | 保存在 armd 中的命名位姿 |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | 放下手中物体：抬升、接近、下降、张开、撤离（能力 `place`） |
-| `stop()`、`e_stop()` | 停止并保持；锁存急停 |
+| `stop()`、`e_stop()` | 停止并保持（不锁存；`/api/v1/motion/stop`，与 Web 驾驶舱的 Stop 按钮相同）；锁存急停 |
 | `wait_until_clear(timeout_s=10)` | 动作因 `COLLISION` 失败后：阻塞到机械臂自行恢复（能力 `collision_guard`） |
 | `set_collision_guard(enabled=None, sensitivity=None)`、`collision_guard()` | 开关碰撞保护、设置 `"low"`/`"medium"`/`"high"`、读取配置（能力 `collision_guard`） |
 | `recover(max_attempts=1)` | 清除 armd 标记为可恢复的故障，然后上力矩 |
@@ -971,6 +971,9 @@ eye_in_hand 文件都可用。没有标定文件时，两个示例使用一个�
 
 - 机械臂有力矩时，人、手和散落物品不要进入其可达范围。随时能使用 Web 驾驶舱或其他急停手段；
   `ArmdClient.e_stop()` 和 MCP 的 `e_stop` 工具不需要租约。
+- Web 驾驶舱有 **Stop** 按钮（键盘 Escape）和 **E-stop** 按钮（键盘空格）。Stop 发送
+  `/api/v1/motion/stop`，与 `Arm.stop()` 和 MCP 的 `stop` 工具相同：运动结束，机械臂保持力矩停在原位，
+  不锁存。E-stop 锁存，需在 Web 驾驶舱清除。
 - 限制由 rebot-armd 执行。在其源码（commit `5aba3d5`）中：关节位置和速度限位；工作空间检查（地面、
   盒体和可达范围边界），超出的目标和笛卡尔路径以 `WORKSPACE_VIOLATION` 拒绝；笛卡尔速度上限（线速度
   ≤ 0.15 m/s，角速度 ≤ 1.0 rad/s）；有力矩时心跳停止，租约看门狗停靠机械臂（或原地锁定并锁存故障）。

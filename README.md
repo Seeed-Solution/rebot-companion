@@ -245,7 +245,7 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `state()` | latest observation (`positions`, `safety_state`, `is_torqued`, `fault`, ...) |
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale=1.0)` | named poses stored in armd |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | put the held object down: lift, approach, descend, open, retreat (capability `place`) |
-| `stop()`, `e_stop()` | stop and hold; latched emergency stop |
+| `stop()`, `e_stop()` | stop and hold (not latched; `/api/v1/motion/stop`, the same as the cockpit Stop button); latched emergency stop |
 | `wait_until_clear(timeout_s=10)` | after a `COLLISION` action failure: block until the arm has resumed (capability `collision_guard`) |
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the collision guard, set `"low"`/`"medium"`/`"high"`, read its configuration (capability `collision_guard`) |
 | `recover(max_attempts=1)` | clear a fault that armd marks recoverable, then torque on |
@@ -528,7 +528,7 @@ Tools:
 | `detect` | `wait_ms` (2500, 0..5000), `min_score` (0.3), `pipelines` (`yolo` / `aruco` / `both`, default both) | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`; uses `POST /api/v1/detection/trigger` with `{"pipelines": [...]}` when the detector reports `per_request_pipelines` (rebot-vision >= 1.3, perception API 2); older detectors run their current mode and `pipelines` in the result is null; on 404: enable inference → `latest` → disable (only if it enabled inference) |
 | `grasp_dry_run` | `label`, `box_norm` (`[x0, y0, x1, y1]`), optional `frame_id`, `ts_ms`, `task`, `timeout_s` | `{reachable, code, message}` via lease-free REST `POST /api/v1/action/grasp` (`dry_run: true`); available under `--read-only` and on real arms without `--allow-real-arm`. Optional `task` needs capability `grasp_tasks` |
 | `measure_objects` | optional `label`, `min_score` (0.3) | single-view depth-model size estimate (`{frame_id, table_fit, objects, reasons, note}`); no motion, no lease (available under `--read-only`) |
-| `measure_objects_multiview` | optional `label`, `box_norm`, `frame_id`, `min_score` (0.3), `views` (3, 2..5), `baseline_m` (0.08, 0.03..0.12), `speed_scale` (0.3, 0.1..0.5), `return_to_start`, `timeout_s` | **moves the arm** around the object and triangulates sizes (`measurement`); capability `measure_multiview` |
+| `measure_objects_multiview` | optional `label`, `box_norm`, `frame_id`, `min_score` (0.3), `views` (3, 2..5), `baseline_m` (0.08, 0.03..0.12), `speed_scale` (0.3, 0.1..0.5), `return_to_start`, `motion` (`orbit` / `translate`), `axes` (`x` / `xy`), `pose_refine` (`auto` / `aruco` / `off`), `settle_min_s` (armd default 2.0, 0.5..3.0; sent only when given), `timeout_s` | **moves the arm** around the object and triangulates sizes (`measurement`, with `timing`, `settle_min_s`, `camera_hold`, `frame_source`, `pose_refine` from armd 1.5.0, else null); fails with `NOT_SETTLED` / `MOVED` when the arm does not hold still at a view; capability `measure_multiview` |
 | `move_to` | `x, y, z` (m), `roll_deg/pitch_deg/yaw_deg` or `quat`, `speed_mps` (≤ 0.15, default 0.05), `timeout_s` (≤ 60) | `{action_id, state, settled, tcp_after, duration_s}`; straight line of `end_link`; orientation omitted = keep |
 | `move_relative` | `frame` (`base`/`tool`/`camera`), `dx/dy/dz` (each ≤ 0.30 m), `dyaw_deg/dpitch_deg/droll_deg` (each ≤ 90), `level`, `speed_mps` | same as `move_to` |
 | `gripper` | `command` (`open`/`close`/`move`), `fraction` (0 closed .. 1 open), `grasp` | `{holding, gap_rad, torque_nm, fraction, state}` |
@@ -1127,6 +1127,9 @@ arm safe to stand next to.
 - Keep people, hands and loose objects out of the arm's reach while it is torqued. Keep the
   web cockpit or another E-stop path at hand; `ArmdClient.e_stop()` and the MCP `e_stop` tool
   work without a lease.
+- The cockpit has a **Stop** button (keyboard: Escape) and an **E-stop** button (keyboard: Space).
+  Stop sends `/api/v1/motion/stop`, as `Arm.stop()` and the MCP `stop` tool do: the motion ends and
+  the arm holds with torque on; nothing is latched. E-stop latches until it is cleared in the cockpit.
 - rebot-armd is the component that enforces limits. In its source (commit `5aba3d5`): joint
   position and velocity limits, a workspace check (floor, box and reach bounds) that rejects
   targets and Cartesian paths outside it with `WORKSPACE_VIOLATION`, Cartesian speed caps
