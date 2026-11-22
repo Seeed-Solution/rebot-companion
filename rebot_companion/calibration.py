@@ -79,7 +79,7 @@ class HandEyeResult:
         joints: Sequence[float] | None = None,
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+        joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
         schema: Any = None,
     ) -> Transform:
         """``T_cam_to_base``. For eye_in_hand, ``joints`` are the raw armd positions when the image was taken."""
@@ -136,11 +136,28 @@ def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = 
             raise ValueError("Local B601 kinematics cannot be used for unlabeled non-7-DOF arm")
 
 
+def _require_joint_map(
+    joint_map: kinematics.JointMap | None,
+    schema: Any = None,
+) -> kinematics.JointMap:
+    """Resolve an explicit/schema JointMap or raise CalibrationError instead of AttributeError."""
+    if joint_map is not None:
+        return joint_map
+    if schema is not None:
+        resolved = kinematics.JointMap.from_schema(schema)
+        if resolved is not None:
+            return resolved
+    raise CalibrationError(
+        "joint_map is required (observation schema has no valid model_joint_map; "
+        "pass kinematics.B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
+    )
+
+
 def gripper_pose(
     joints: Sequence[float],
     sign: Sequence[float] = kinematics.DEFAULT_SIGN,
     offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-    joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+    joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
     schema: Any = None,
 ) -> Transform:
     """``T_base_gripper`` from raw armd joint positions (J1..J6 via the URDF chain; gripper ignored).
@@ -151,7 +168,8 @@ def gripper_pose(
     """
     if schema is not None:
         check_b601_compatibility(schema)
-    return kinematics.tcp_pose_from_joints(joints, sign, offset, joint_map)
+    jm = _require_joint_map(joint_map, schema)
+    return kinematics.tcp_pose_from_joints(joints, sign, offset, jm)
 
 
 class CalibrationError(ValueError):
@@ -203,7 +221,7 @@ class CalibrationSample:
         d: dict[str, Any],
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+        joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
     ) -> CalibrationSample:
         """Parse an SDK sample or a rebot-armd Web export sample.
 
@@ -214,8 +232,9 @@ class CalibrationSample:
         if d.get("T_base_gripper") is not None:
             G = Transform.from_matrix(d["T_base_gripper"])
         elif joints is not None and len(joints) >= 4:
+            jm = _require_joint_map(joint_map)
             G = Transform.from_rot_trans(
-                kinematics.tcp_pose_from_joints(joints, sign, offset, joint_map).rotation, d["p_base"]
+                kinematics.tcp_pose_from_joints(joints, sign, offset, jm).rotation, d["p_base"]
             )
         else:
             G = Transform.from_rot_trans(np.eye(3), d["p_base"])
@@ -555,7 +574,7 @@ class HandEyeCalibration:
         mode: str | None = None,
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP,
+        joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
     ) -> HandEyeCalibration:
         """Create a calibration populated with the samples of an SDK file or Web export (not solved)."""
         data = cls._read(filepath)

@@ -737,11 +737,45 @@ class JointLimit:
     max_acceleration: float
 
 
-_ACTIVE_TOOL_ID_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
+_ACTIVE_TOOL_ID_RE = re.compile(r"\A[a-zA-Z0-9_.-]{1,64}\Z")
 _ACTIVE_TOOL_KINDS = frozenset(("gripper", "suction", "screwdriver"))
 _ACTIVE_TOOL_DIGEST_RE = re.compile(r"\Av1:[0-9a-f]{64}\Z")
 _ACTIVE_TOOL_PACK_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _MAX_TCP_OFFSET_NORM_M = 0.30
+
+
+def _parse_model_joint_map(raw: Any) -> list[dict]:
+    """Parse ``model_joint_map`` fail-closed without dropping null or malformed slots."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        log.warning("ignoring invalid model_joint_map in observation schema: expected list")
+        return []
+    out: list[dict] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            log.warning(
+                "ignoring invalid model_joint_map in observation schema: slot %d is %s",
+                idx,
+                type(item).__name__,
+            )
+            return []
+        raw_s = item.get("sign")
+        raw_o = item.get("offset_rad")
+        if _is_bool(raw_s) or _is_bool(raw_o):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d has bool field", idx)
+            return []
+        try:
+            s = float(raw_s)
+            o = float(raw_o)
+        except (TypeError, ValueError, OverflowError):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d has non-numeric field", idx)
+            return []
+        if s not in (1.0, -1.0) or not math.isfinite(o):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d out of range", idx)
+            return []
+        out.append(dict(item))
+    return out
 
 
 @dataclass
@@ -768,9 +802,9 @@ class ActiveTool:
             raise ValueError(f"unsupported active_tool.schema_version: {schema_version!r} (expected 1)")
 
         raw_id = d.get("id")
-        if not isinstance(raw_id, str) or not _ACTIVE_TOOL_ID_RE.fullmatch(raw_id):
+        if not isinstance(raw_id, str) or raw_id in (".", "..") or not _ACTIVE_TOOL_ID_RE.fullmatch(raw_id):
             raise ValueError(
-                f"active_tool.id must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$, got {raw_id!r}"
+                f"active_tool.id must be 1..64 chars of [a-zA-Z0-9_.-] and not '.' or '..', got {raw_id!r}"
             )
         tool_id = raw_id
 
@@ -958,7 +992,7 @@ class ObservationSchema:
             fields=list(d.get("fields") or []),
             capabilities=dict(d.get("capabilities") or {}),
             speed_cap=d.get("speed_cap") if isinstance(d.get("speed_cap"), dict) else None,
-            model_joint_map=[m for m in d.get("model_joint_map") or [] if isinstance(m, dict)],
+            model_joint_map=_parse_model_joint_map(d.get("model_joint_map")),
             profile_id=profile_id,
             arm_dof=arm_dof,
             gripper_joint=gripper_joint,

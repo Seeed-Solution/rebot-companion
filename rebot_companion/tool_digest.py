@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,14 @@ MAX_SAFE_MICRO_INT = 9_007_199_254_740_991
 
 VALID_TOOL_KINDS = frozenset({"gripper", "suction", "screwdriver"})
 VALID_HOLDING_MODES = frozenset({"torque_and_gap", "position_gap", "load_and_gap"})
+KNOWN_ROBOT_PROFILES = frozenset({"b601dm", "b601rs", "so101", "so100"})
+_VALID_TOOL_ID_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z")
+_ROBOT_GRIPPER_LIMITS: dict[str, tuple[float, float]] = {
+    "b601dm": (-5.75, 0.10),
+    "so101": (-0.174533, 1.745329),
+    "so100": (-0.174533, 1.745329),
+}
+_B601DM_SIM_DEFAULT_JAW_OPENING: list[list[float]] = [[-5.7, 0.085], [0.0, 0.0]]
 
 _ROBOT_ALIASES: dict[str, str] = {
     "rebot_b601dm": "b601dm",
@@ -153,7 +162,7 @@ def _check_vec3(val: Any, name: str, *, max_norm: float | None = None) -> list[f
     coords = [_finite_float(v, f"{name}[{i}]") for i, v in enumerate(val)]
     if max_norm is not None:
         norm = math.sqrt(sum(c * c for c in coords))
-        if norm > max_norm + 1e-12:
+        if norm > max_norm:
             raise ValueError(f"|{name}|={norm:.4f} m exceeds maximum {max_norm:.2f} m")
     return coords
 
@@ -328,8 +337,8 @@ def validate_armd_overlay(
                 raise ValueError(f"armd.grasp.max_grasp_width_m={max_w} must be in [0.0, {MAX_JAW_OPENING_M}]")
             eff_max_w = max_w
         grasp_h = _opt_finite_float(grasp.get("grasp_height_m"), "armd.grasp.grasp_height_m")
-        if grasp_h is not None and grasp_h < 0.0:
-            raise ValueError("armd.grasp.grasp_height_m must be >= 0")
+        if grasp_h is not None and not (0.005 <= grasp_h <= 0.2):
+            raise ValueError("armd.grasp.grasp_height_m must be in [0.005, 0.2] m")
         edge_to_low = _opt_finite_float(grasp.get("edge_to_low_m"), "armd.grasp.edge_to_low_m")
         if edge_to_low is not None and not (-MAX_EDGE_TO_LOW_ABS_M <= edge_to_low <= MAX_EDGE_TO_LOW_ABS_M):
             raise ValueError(
@@ -437,6 +446,94 @@ def _merge_gripper_policy(
     return merged
 
 
+def _validate_merged_gripper_policy(
+    merged: Mapping[str, Any],
+    *,
+    robot: str,
+    max_grasp_width_m: float | None = None,
+) -> None:
+    """Validate all post-merge gripper_policy invariants, matching Rust ``validate_effective_gripper_policy``."""
+    closed_rad = _opt_finite_float(merged.get("closed_rad"), "gripper_policy.closed_rad")
+    open_rad = _opt_finite_float(merged.get("open_rad"), "gripper_policy.open_rad")
+    holding_gap_rad = _opt_finite_float(merged.get("holding_gap_rad"), "gripper_policy.holding_gap_rad")
+    holding_torque_nm = _opt_finite_float(merged.get("holding_torque_nm"), "gripper_policy.holding_torque_nm")
+    squeeze_rad = _opt_finite_float(merged.get("squeeze_rad"), "gripper_policy.squeeze_rad")
+
+    if any(v is None for v in (closed_rad, open_rad, holding_gap_rad, holding_torque_nm, squeeze_rad)):
+        raise ValueError("gripper_policy requires finite closed_rad, open_rad, holding_gap_rad, holding_torque_nm, squeeze_rad")
+    assert closed_rad is not None and open_rad is not None
+    assert holding_gap_rad is not None and holding_torque_nm is not None and squeeze_rad is not None
+
+    lim = _ROBOT_GRIPPER_LIMITS.get(robot)
+    if lim is not None:
+        if not (lim[0] <= closed_rad <= lim[1]) or not (lim[0] <= open_rad <= lim[1]):
+            raise ValueError(
+                f"Invalid gripper policy: closed_rad={closed_rad} / open_rad={open_rad} outside {robot} limits {lim}"
+            )
+    if abs(closed_rad - open_rad) < 0.1:
+        raise ValueError("Invalid gripper policy: |closed_rad - open_rad| must be >= 0.1 rad")
+    if holding_gap_rad < 0.0:
+        raise ValueError("Invalid gripper policy: holding_gap_rad must be >= 0")
+    if holding_torque_nm < 0.0:
+        raise ValueError("Invalid gripper policy: holding_torque_nm must be >= 0")
+    if not (0.0 <= squeeze_rad <= 0.5):
+        raise ValueError("Invalid gripper policy: squeeze_rad must be in [0.0, 0.5]")
+
+    load_frac = _opt_finite_float(merged.get("holding_load_fraction"), "gripper_policy.holding_load_fraction")
+    if load_frac is not None and not (0.0 <= load_frac <= 1.0):
+        raise ValueError("Invalid gripper policy: holding_load_fraction must be in [0.0, 1.0]")
+
+    max_close_torque = _opt_finite_float(merged.get("max_close_torque_nm"), "gripper_policy.max_close_torque_nm")
+    contact_torque = _opt_finite_float(merged.get("contact_torque_nm"), "gripper_policy.contact_torque_nm")
+    max_lead_rad = _opt_finite_float(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad")
+    for label, val in (
+        ("max_close_torque_nm", max_close_torque),
+        ("contact_torque_nm", contact_torque),
+        ("max_lead_rad", max_lead_rad),
+    ):
+        if val is not None and val <= 0.0:
+            raise ValueError(f"Invalid gripper policy: {label} must be > 0")
+    if contact_torque is not None and max_close_torque is not None and contact_torque >= max_close_torque:
+        raise ValueError("Invalid gripper policy: contact_torque_nm must be below max_close_torque_nm")
+
+    raw_hm = merged.get("holding_mode")
+    if raw_hm is None:
+        holding_mode = "torque_and_gap"
+    elif isinstance(raw_hm, str) and raw_hm in VALID_HOLDING_MODES:
+        holding_mode = raw_hm
+    else:
+        raise ValueError(
+            f"Invalid gripper_policy.holding_mode {raw_hm!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
+        )
+    if holding_mode == "load_and_gap" and (load_frac is None or load_frac <= 0.0):
+        raise ValueError("Invalid gripper policy: load_and_gap holding mode requires holding_load_fraction > 0.0")
+
+    raw_jaw = merged.get("jaw_opening_nominal")
+    if raw_jaw is None and "jaw_opening" in merged:
+        jo = merged["jaw_opening"]
+        raw_jaw = jo.get("points") if isinstance(jo, Mapping) else jo
+    if raw_jaw is not None:
+        parsed_jaw = validate_jaw_opening_points(
+            raw_jaw,
+            closed_rad=closed_rad,
+            open_rad=open_rad,
+            max_grasp_width_m=max_grasp_width_m,
+            name="gripper_policy.jaw_opening_nominal",
+        )
+        if lim is not None:
+            for idx, pt in enumerate(parsed_jaw):
+                if not (lim[0] <= pt[0] <= lim[1]):
+                    raise ValueError(
+                        f"Invalid gripper policy: jaw_opening_nominal[{idx}][0]={pt[0]} outside {robot} limits {lim}"
+                    )
+    elif max_grasp_width_m is not None and max_grasp_width_m > 0.0 and robot == "b601dm":
+        w_open = _interp_jaw_opening(_B601DM_SIM_DEFAULT_JAW_OPENING, open_rad)
+        if w_open + 1e-6 < max_grasp_width_m:
+            raise ValueError(
+                f"Invalid gripper policy: reachable open width {w_open:.4f} m is below max_grasp_width_m {max_grasp_width_m:.4f} m"
+            )
+
+
 def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if merged is None:
         return None
@@ -462,12 +559,12 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
     raw_holding_mode = merged.get("holding_mode")
     if raw_holding_mode is None:
         holding_mode = "torque_and_gap"
+    elif isinstance(raw_holding_mode, str) and raw_holding_mode in VALID_HOLDING_MODES:
+        holding_mode = raw_holding_mode
     else:
-        holding_mode = str(raw_holding_mode).strip().lower()
-        if holding_mode not in VALID_HOLDING_MODES:
-            raise ValueError(
-                f"Invalid gripper_policy.holding_mode {raw_holding_mode!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
-            )
+        raise ValueError(
+            f"Invalid gripper_policy.holding_mode {raw_holding_mode!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
+        )
 
     return {
         "closed_urad": _to_micro_opt(merged.get("closed_rad"), "gripper_policy.closed_rad"),
@@ -488,15 +585,14 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
 
 def validate_reserved_default_tool(raw: Mapping[str, Any], *, tool_xml: str | None = None) -> None:
     """Reject any custom composition, XML, site, offset, IO, assets, or armd overlay under ``id='default'``."""
-    raw_kind = raw.get("kind")
-    kind = "gripper" if raw_kind is None else str(raw_kind).strip().lower()
-    if kind != "gripper":
-        raise ValueError("Reserved tool id 'default' must have kind 'gripper'")
+    if "kind" in raw:
+        raw_kind = raw["kind"]
+        if not isinstance(raw_kind, str) or raw_kind != "gripper":
+            raise ValueError("Reserved tool id 'default' must have kind 'gripper'")
 
-    raw_attach = raw.get("attach_body")
-    if raw_attach is not None:
-        ab = str(raw_attach).strip()
-        if ab and ab != "end_link":
+    if "attach_body" in raw:
+        raw_attach = raw["attach_body"]
+        if not isinstance(raw_attach, str) or (raw_attach.strip() and raw_attach != "end_link"):
             raise ValueError("Reserved tool id 'default' cannot override attach_body")
 
     if tool_xml is not None and str(tool_xml).strip():
@@ -546,26 +642,62 @@ def canonical_tool_config_payload(
     else:
         raise ValueError(f"manifest must be a mapping or ToolManifest, got {type(manifest).__name__}")
 
-    robot = normalize_robot_id(robot_id)
-    if not robot:
+    if not isinstance(robot_id, str) or not robot_id.strip():
         raise ValueError("robot_id must be a non-empty string")
+    robot = normalize_robot_id(robot_id)
+    if robot not in KNOWN_ROBOT_PROFILES:
+        raise ValueError(f"unknown robot profile {robot_id!r}")
 
-    tool_id = str(raw.get("id") or "default").strip() or "default"
-    raw_kind = raw.get("kind")
-    kind = "gripper" if raw_kind is None else str(raw_kind).strip().lower()
-    if kind not in VALID_TOOL_KINDS:
-        raise ValueError(f"Invalid tool kind {kind!r}; expected one of {sorted(VALID_TOOL_KINDS)}")
+    if "id" not in raw or not isinstance(raw["id"], str):
+        raise ValueError(f"tool id must be a string, got {raw.get('id')!r}")
+    tool_id = raw["id"]
+    if tool_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(tool_id):
+        raise ValueError(f"Invalid tool id {tool_id!r}; expected 1..64 of A-Z, a-z, 0-9, _, -, .")
 
-    raw_attach = raw.get("attach_body")
-    attach_body = str(raw_attach).strip() if raw_attach is not None else None
-    if attach_body and attach_body != "end_link":
-        raise ValueError(f"Unsupported attach_body {attach_body!r}; only 'end_link' is supported")
+    if "kind" not in raw:
+        kind = "gripper"
+    else:
+        raw_kind = raw["kind"]
+        if not isinstance(raw_kind, str) or raw_kind not in VALID_TOOL_KINDS:
+            raise ValueError(f"Invalid tool kind {raw_kind!r}; expected one of {sorted(VALID_TOOL_KINDS)}")
+        kind = raw_kind
+
+    if "attach_body" not in raw:
+        attach_body: str | None = None
+    else:
+        raw_attach = raw["attach_body"]
+        if not isinstance(raw_attach, str):
+            raise ValueError(f"attach_body must be a string, got {raw_attach!r}")
+        if raw_attach.strip() and raw_attach != "end_link":
+            raise ValueError(f"Unsupported attach_body {raw_attach!r}; only 'end_link' is supported")
+        attach_body = raw_attach if raw_attach.strip() else None
+
+    if "tool_xml" in raw and not isinstance(raw["tool_xml"], str):
+        raise ValueError(f"tool_xml must be a string, got {raw['tool_xml']!r}")
+
+    if "robots" in raw:
+        raw_robots = raw["robots"]
+        if not isinstance(raw_robots, list) or not all(isinstance(r, str) for r in raw_robots):
+            raise ValueError(f"tool '{tool_id}': robots must be a list of strings, got {raw_robots!r}")
+        if raw_robots:
+            allowed_robots: list[str] = []
+            for r in raw_robots:
+                norm_r = normalize_robot_id(r)
+                if norm_r not in KNOWN_ROBOT_PROFILES:
+                    raise ValueError(f"tool '{tool_id}': unknown robot target {r!r}")
+                allowed_robots.append(norm_r)
+            if robot not in allowed_robots:
+                raise ValueError(
+                    f"tool '{tool_id}': robot '{robot}' is not in supported robots {allowed_robots}"
+                )
 
     is_stock = tool_id == "default"
     is_gripper = kind == "gripper"
 
     if is_stock:
         validate_reserved_default_tool(raw, tool_xml=tool_xml)
+    elif is_gripper and robot == "b601rs":
+        raise ValueError(f"tool '{tool_id}' has kind 'gripper' but profile has no gripper joint")
 
     has_explicit_tcp = "tcp_offset" in raw and raw["tcp_offset"] is not None
     if has_explicit_tcp:
@@ -580,6 +712,8 @@ def canonical_tool_config_payload(
     tcp_offset_um = [_to_micro(c, f"tcp_offset[{i}]") for i, c in enumerate(tcp_coords)]
 
     armd = raw.get("armd")
+    if armd is not None and not isinstance(armd, Mapping):
+        raise ValueError("armd overlay must be a JSON object")
     armd_map: Mapping[str, Any] = armd if isinstance(armd, Mapping) else {}
 
     if not is_gripper:
@@ -625,6 +759,14 @@ def canonical_tool_config_payload(
                 max_grasp_width_m=eff_max_w,
                 kind=kind,
                 attach_body=attach_body,
+            )
+        if armd_gp is not None and merged_gp is None:
+            raise ValueError(f"tool '{tool_id}': profile has no base gripper_policy to overlay")
+        if merged_gp is not None:
+            _validate_merged_gripper_policy(
+                merged_gp,
+                robot=robot,
+                max_grasp_width_m=eff_max_w,
             )
         gripper_policy_out = _canonical_gripper_policy(merged_gp)
         max_grasp_width_um = _to_micro_opt(eff_max_w, "armd.grasp.max_grasp_width_m")
@@ -746,8 +888,8 @@ def resolve_tool_config_via_armd(
                 encoding="utf-8",
                 delete=False,
             ) as tmp:
-                json.dump(raw, tmp, ensure_ascii=False)
                 tmp_path = tmp.name
+                json.dump(raw, tmp, ensure_ascii=False)
             json_arg = tmp_path
 
         cmd = [str(armd_bin), "--tool-info", json_arg]
@@ -782,10 +924,50 @@ def _reject_default_custom_tool_xml(manifest: Mapping[str, Any] | Any, tool_xml:
     if tool_xml is None or not str(tool_xml).strip():
         return
     raw = manifest.to_dict() if hasattr(manifest, "to_dict") and callable(manifest.to_dict) else manifest
-    if isinstance(raw, Mapping):
-        tool_id = str(raw.get("id") or "default").strip() or "default"
-        if tool_id == "default":
-            raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
+    if isinstance(raw, Mapping) and raw.get("id") == "default":
+        raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
+
+
+def _resolve_canonical_json_and_digest(
+    manifest: Mapping[str, Any] | Any,
+    robot_id: str,
+    resolved_gripper_policy: Mapping[str, Any] | None = None,
+    *,
+    tool_xml: str | None = None,
+) -> tuple[str, str]:
+    """Resolve ``(canonical_json, config_digest)`` via Rust ``armd --tool-info`` when available."""
+    _reject_default_custom_tool_xml(manifest, tool_xml)
+    if resolved_gripper_policy is not None and not isinstance(resolved_gripper_policy, Mapping):
+        raise ValueError(
+            f"resolved_gripper_policy must be a mapping or None, got {type(resolved_gripper_policy).__name__}"
+        )
+    if _find_armd_bin() is not None:
+        armd_info = resolve_tool_config_via_armd(manifest, robot_id)
+        armd_json = str(armd_info["canonical_json"])
+        armd_digest = str(armd_info["config_digest"])
+        if resolved_gripper_policy is not None:
+            payload = canonical_tool_config_payload(
+                manifest,
+                robot_id,
+                resolved_gripper_policy,
+                tool_xml=tool_xml,
+            )
+            py_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            if py_json != armd_json:
+                raise ValueError(
+                    "resolved_gripper_policy conflicts with authoritative armd --tool-info resolution"
+                )
+        return armd_json, armd_digest
+
+    payload = canonical_tool_config_payload(
+        manifest,
+        robot_id,
+        resolved_gripper_policy,
+        tool_xml=tool_xml,
+    )
+    canonical_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    return canonical_json, f"v1:{digest}"
 
 
 def canonical_tool_config_json(
@@ -797,20 +979,17 @@ def canonical_tool_config_json(
 ) -> str:
     """Serialize canonical tool config payload as compact sorted-key UTF-8 JSON.
 
-    Prefers Rust ``armd --tool-info`` as the single source of truth when available and
-    ``resolved_gripper_policy`` is not overridden; falls back to pure-Python serialization
-    when ``armd`` is unavailable.
+    Always delegates to Rust ``armd --tool-info`` when available (never bypassing Rust
+    validation when ``resolved_gripper_policy`` is passed); falls back to pure-Python
+    serialization when ``armd`` is unavailable.
     """
-    _reject_default_custom_tool_xml(manifest, tool_xml)
-    if resolved_gripper_policy is None and _find_armd_bin() is not None:
-        return str(resolve_tool_config_via_armd(manifest, robot_id)["canonical_json"])
-    payload = canonical_tool_config_payload(
+    canonical_json, _ = _resolve_canonical_json_and_digest(
         manifest,
         robot_id,
         resolved_gripper_policy,
         tool_xml=tool_xml,
     )
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return canonical_json
 
 
 def compute_tool_config_digest(
@@ -821,14 +1000,10 @@ def compute_tool_config_digest(
     tool_xml: str | None = None,
 ) -> str:
     """Compute ``v1:<sha256>`` canonical tool config digest via ``armd --tool-info`` or Python fallback."""
-    _reject_default_custom_tool_xml(manifest, tool_xml)
-    if resolved_gripper_policy is None and _find_armd_bin() is not None:
-        return str(resolve_tool_config_via_armd(manifest, robot_id)["config_digest"])
-    canonical_json = canonical_tool_config_json(
+    _, digest = _resolve_canonical_json_and_digest(
         manifest,
         robot_id,
         resolved_gripper_policy,
         tool_xml=tool_xml,
     )
-    digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
-    return f"v1:{digest}"
+    return digest

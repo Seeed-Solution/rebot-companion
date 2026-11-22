@@ -148,12 +148,22 @@ def compose_mjcf_fallback(
 
     # 2. Tool composition
     tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
-    tool_id = (tm or {}).get("id") or tool_preset or "default"
-    if tool_id == "default":
-        if tm is not None:
+    eff_tcp: list[float] | None = None
+    if tm is not None:
+        parsed_tm = tool_manifest if isinstance(tool_manifest, ToolManifest) else ToolManifest.from_dict(tm)
+        tool_id = parsed_tm.id
+        if tool_id == "default":
             validate_reserved_default_tool(tm, tool_xml=tool_xml)
-        elif tool_xml and tool_xml.strip():
-            raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
+        else:
+            eff_tcp = resolve_effective_tcp_offset(parsed_tm, tool_xml=tool_xml)
+    else:
+        tool_id = tool_preset or "default"
+        if tool_id == "default":
+            if tool_xml and tool_xml.strip():
+                raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
+        else:
+            raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
+
     if tool_id != "default" and tool_xml and tool_xml.strip():
         tool_root = ET.fromstring(tool_xml)
 
@@ -179,9 +189,15 @@ def compose_mjcf_fallback(
                 elif elem.tag == "actuator" and child.get("name") in replace_actuators:
                     elem.remove(child)
 
-        # Inject tool elements
+        # Inject tool elements (avoid duplicate <site name="tcp"> if base already defines one)
+        base_has_tcp_site = any(elem.get("name") == "tcp" for elem in root.iter("site"))
         tool_wb = tool_root.find("worldbody") if tool_root.tag != "worldbody" else tool_root
         if tool_wb is not None and attach_node is not None:
+            if base_has_tcp_site:
+                for parent in list(tool_wb.iter()):
+                    for site_elem in list(parent.findall("site")):
+                        if site_elem.get("name") == "tcp":
+                            parent.remove(site_elem)
             for child in list(tool_wb):
                 attach_node.append(child)
 
@@ -210,12 +226,6 @@ def compose_mjcf_fallback(
                 base_asset.append(child)
 
         # Keep base <site name="tcp"> pos aligned with resolved effective TCP offset
-        if isinstance(tool_manifest, ToolManifest):
-            eff_tcp = resolve_effective_tcp_offset(tool_manifest, tool_xml=tool_xml)
-        elif tm is not None:
-            eff_tcp = resolve_effective_tcp_offset(ToolManifest.from_dict(tm), tool_xml=tool_xml)
-        else:
-            eff_tcp = None
         if eff_tcp is not None:
             pos_str = f"{eff_tcp[0]} {eff_tcp[1]} {eff_tcp[2]}"
             for elem in root.iter("site"):

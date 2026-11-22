@@ -124,7 +124,16 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         return "rejected: arm is moving; hold it still and retry"
 
     # armd's motor -> URDF map (B601-DM: URDF joint6 = motor - pi/2)
-    G = kinematics.tcp_pose_from_joints(pos, sign, offset, kinematics.JointMap.from_schema(arm.get_schema()))
+    schema = arm.get_schema()
+    joint_map = kinematics.JointMap.from_schema(schema)
+    if joint_map is None:
+        profile_id = (getattr(schema, "profile_id", None) or "").strip().lower().replace("_", "-")
+        b601_profiles = {"", "b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
+        if profile_id in b601_profiles and getattr(schema, "dof", 7) == 7:
+            joint_map = kinematics.B601DM_JOINT_MAP
+        else:
+            return f"rejected: observation schema (profile={getattr(schema, 'profile_id', None)!r}) has no valid model_joint_map"
+    G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:
             return f"rejected: TCP within 10 mm of sample #{i + 1}; move further"

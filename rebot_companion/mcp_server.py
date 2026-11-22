@@ -594,8 +594,11 @@ class Controller:
             return None, "safety_describe.device is missing", describe
         follower = _normalize_follower(dev.get("follower"))
         describe_profile_id = _normalize_follower(dev.get("profile_id"))
-        raw_dof = dev.get("dof")
-        dof = raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else None
+        if "dof" in dev and dev.get("dof") is not None:
+            raw_dof = dev.get("dof")
+            dof: Any = raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else ("invalid",)
+        else:
+            dof = None
         tool_id, tool_config_digest = self._extract_describe_tool_signature(describe, dev)
         raw_describe_jm = dev.get("model_joint_map") if "model_joint_map" in dev else describe.get("model_joint_map")
         if raw_describe_jm is not None:
@@ -792,9 +795,20 @@ class Controller:
             return None
         if getattr(sch, "arm_dof", None) != 6:
             return None
+        desc_follower = self._last_device_key[0]
         desc_profile = self._last_device_key[1]
+        desc_dof = self._last_device_key[2]
         desc_tool_id = self._last_device_key[3]
         desc_tool_digest = self._last_device_key[4]
+        if desc_follower is not None and desc_follower.lower().replace("_", "-") in (
+            "so-arm101",
+            "so101",
+            "so-arm100",
+            "so100",
+        ):
+            return None
+        if desc_dof is not None and getattr(sch, "dof", None) != desc_dof:
+            return None
         if desc_profile is not None and sch.profile_id != desc_profile:
             return None
         try:

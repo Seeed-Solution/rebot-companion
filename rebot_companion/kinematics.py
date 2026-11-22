@@ -26,7 +26,7 @@ defaults 1 / 0). Index 6 is the gripper and is not part of the FK.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -126,10 +126,16 @@ class JointMap:
             if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)) and len(entries) >= 6:
                 parsed_sign: list[float] = []
                 parsed_off: list[float] = []
-                for e in entries[:6]:
+                for e in entries:
+                    if not isinstance(e, Mapping):
+                        return None
                     raw_s = e["sign"]
                     raw_o = e["offset_rad"]
-                    if isinstance(raw_s, bool) or isinstance(raw_o, bool):
+                    if isinstance(raw_s, bool) or isinstance(raw_o, bool) or (
+                        type(raw_s).__name__ in ("bool", "bool_") and type(raw_s).__module__.split(".")[0] == "numpy"
+                    ) or (
+                        type(raw_o).__name__ in ("bool", "bool_") and type(raw_o).__module__.split(".")[0] == "numpy"
+                    ):
                         return None
                     s = float(raw_s)
                     o = float(raw_o)
@@ -137,8 +143,8 @@ class JointMap:
                         return None
                     parsed_sign.append(s)
                     parsed_off.append(o)
-                return cls(tuple(parsed_sign), tuple(parsed_off))
-        except (KeyError, TypeError, ValueError):
+                return cls(tuple(parsed_sign[:6]), tuple(parsed_off[:6]))
+        except (KeyError, TypeError, ValueError, OverflowError):
             pass
         return None
 
@@ -252,6 +258,11 @@ def tcp_pose_from_joints(
     (B601-DM: URDF joint6 = motor - pi/2), 0 motor when absent; the gripper (index 6) is ignored.
     ``tcp_offset`` translates the TCP in the ``end_link`` frame.
     """
+    if joint_map is None:
+        raise ValueError(
+            "joint_map is required (observation schema has no valid model_joint_map; "
+            "pass B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
+        )
     if len(positions) < 4:
         raise ValueError(f"need at least 4 joint positions, got {len(positions)}")
     q = joint_map.to_model(positions)
