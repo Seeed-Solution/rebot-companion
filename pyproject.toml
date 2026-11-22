@@ -1,6 +1,6 @@
 [project]
 name = "rebot-companion"
-version = "0.1.0"
+version = "1.5.0"
 description = "Python SDK and MCP server for a reBot B601-DM arm driven by rebot-armd, with Seeed reCamera snapshots and detections"
 readme = "README.md"
 license = "MIT"
