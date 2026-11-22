@@ -68,7 +68,7 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | list of `Detection` (`label`, `score`, `box_norm`, `center_norm`, `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `mask_focus`) |
 | `grasp(detection, task=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) |
 | `measure(label=None, min_score=0.3)` | single-view depth-model estimate, no motion, no lease: `MeasureResult` (`objects` of `MeasuredObject` with `label`, `score`, `box_norm`, `height_m`, `width_m`, `length_m`, `depth_m`, `why`; `table_fit`, `why`, `raw`); see "Measuring objects" |
-| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, motion=None, axes=None)` | MOVES THE ARM; triangulates from 2..5 views; `motion` `"orbit"` (default) or `"translate"`, `axes` `"x"` or `"xy"` (see "Measuring objects"): `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`); capability `measure_multiview`, else `UnsupportedError` |
+| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, motion=None, axes=None, pose_refine=None)` | MOVES THE ARM; triangulates from 2..5 views; `motion` `"orbit"` (default) or `"translate"`, `axes` `"x"` or `"xy"`, `pose_refine` `"auto"` / `"aruco"` / `"off"` (see "Measuring objects"): `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`); capability `measure_multiview`, else `UnsupportedError` |
 | `grasp_dry_run(detection, task=None)` | `(reachable, code, message)` without moving or lease; an unsupported task gives `(False, "TASK_UNSUPPORTED", reason)` |
 | `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task`, the first dry-run decides and `TASK_UNSUPPORTED` is raised once |
 | `gripper_open()`, `gripper_close(grasp=True)`, `gripper_move(fraction)` | 0 closed .. 1 open |
@@ -186,7 +186,10 @@ Two ways to get an object's size and position. Both need the operator session wh
   camera about the object; `motion="translate"` keeps its orientation and shifts it parallel to the image.
   `axes="xy"` (default for translate, 3..5 views, default 5) spreads the views over both image axes, so outlines of
   every direction are matched: use it for plain objects without texture. armd refuses a view whose image would cut
-  the object (`OUT_OF_FRAME`) and tries a smaller offset. Which motion measures better on the real arm is not yet
+  the object (`OUT_OF_FRAME`) and tries a smaller offset. `pose_refine="auto"` (default on a newer armd) corrects each view's camera rotation from the
+  table texture and from ArUco markers the camera sees; on the real arm (B601-DM, rc25) this brought the toy banana's
+  height to 34.1-35.6 mm over 3 runs (14-41 mm before). An ArUco sheet under or beside the object makes it more
+  robust; `pose_refine="aruco"` uses only the markers and fails with `MARKERS_UNAVAILABLE` without them. Which motion measures better on the real arm is not yet
   measured. `result.table_check`
   (`median_abs_mm`, `p90_abs_mm`) compares triangulated table points with the calibrated table plane: a
   self-check of the camera and arm calibration. Results are in the base frame, metres.
@@ -275,6 +278,7 @@ enforces it.
 | `DETECTION_UNAVAILABLE` (`measure`) | the vision provider did not answer | check the camera and detector, then retry once |
 | `TARGET_LOST` (`measure_multiview`) | the object left the view at a view pose | start where the whole object is in view, or use a smaller `baseline_m` |
 | `TOO_FEW_POINTS` (`measure_multiview`) | too few points on the object to triangulate | light the object evenly, use `motion="translate"` (axes `xy`), more `views` or a larger `baseline_m`; a plain object as bright as the table cannot be measured |
+| `MARKERS_UNAVAILABLE` (`measure_multiview`) | `pose_refine="aruco"` and a view saw too few ArUco markers | put the ArUco sheet in view, or use `pose_refine="auto"` |
 | `OUT_OF_FRAME` (`measure_multiview`) | every offset of a view would move the object out of the image | start with the object nearer the image centre or use a smaller `baseline_m` |
 | `IK_UNREACHABLE`, `WORKSPACE_VIOLATION` (`measure_multiview`) | a view pose is out of reach, outside the workspace or in a keep-out box | start closer to the object or use a smaller `baseline_m`; do not loop |
 | `POLICY_TOO_SLOW` | armd refused a live policy start: inference is slower than the requested fps | use a smaller model or a lower fps; the message gives the highest fps the model holds |
