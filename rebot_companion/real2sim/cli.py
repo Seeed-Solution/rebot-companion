@@ -1,0 +1,293 @@
+"""CLI entry point ``rebot-real2sim`` for scan2sim, build, verify, and deploy."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from .compile_mujoco import compile_mujoco_scene_pack
+from .scan2sim import MATERIAL_DENSITY_KG_M3, scan_to_sim_asset
+from .spec import CaptureBundle, SceneSpec, capture_bundle_to_scene_spec, validate_id
+from .verify import verify_scene_pack
+
+
+def _cmd_scan2sim(args: argparse.Namespace) -> int:
+    meta = scan_to_sim_asset(
+        args.input_mesh,
+        args.output_root,
+        asset_id=args.id,
+        unit=args.unit,
+        mass_kg=args.mass_kg,
+        material=args.material,
+        semantic_label=args.label,
+        max_visual_faces=args.max_faces,
+        collision_method=args.collision,
+        coacd_max_hulls=args.max_hulls,
+        up_axis=args.up_axis,
+        preserve_texture=not args.no_texture,
+    )
+    print(json.dumps(meta.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    if args.spec is not None:
+        spec = SceneSpec.load_json(args.spec)
+        if args.id is not None:
+            spec.id = validate_id(args.id, "scene_id")
+            if not spec.name:
+                spec.name = spec.id
+    else:
+        bundle = CaptureBundle.load_json(args.bundle)
+        scene_id = args.id or Path(args.output).expanduser().resolve().name or "captured_scene"
+        spec = capture_bundle_to_scene_spec(
+            bundle,
+            scene_id=scene_id,
+            asset_library_dir=args.assets,
+        )
+
+    out_dir = compile_mujoco_scene_pack(spec, args.output, asset_library_dir=args.assets)
+    print(json.dumps({"output_dir": str(out_dir), "scene_id": spec.id, "objects": len(spec.objects)}, indent=2))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    report = verify_scene_pack(
+        args.pack_dir,
+        duration_s=args.duration,
+        table_z=args.table_z,
+        render_dir=args.render_dir,
+    )
+    print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    return 0 if report.ok else 1
+
+
+def _cmd_deploy(args: argparse.Namespace) -> int:
+    from .adapters.rebot_scene import deploy_rebot_scene_pack
+
+    res: dict[str, Any] = deploy_rebot_scene_pack(
+        args.pack_dir,
+        host=args.host,
+        port=args.port,
+        activate=args.activate,
+        mode=args.mode,
+        tool=args.tool,
+        seed=args.seed,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_capture(args: argparse.Namespace) -> int:
+    from .adapters.rebot_capture import capture_scene_bundle
+
+    if args.verify and not args.build_pack:
+        raise ValueError("--verify requires --build-pack")
+
+    extra_targets: list[dict[str, Any]] | None = None
+    if args.extra_targets is not None:
+        extra_path = Path(args.extra_targets).expanduser().resolve()
+        raw_extra = json.loads(extra_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_extra, list):
+            raise ValueError(f"--extra-targets JSON must be a list, got {type(raw_extra).__name__}")
+        extra_targets = raw_extra
+
+    out_dir = Path(args.output).expanduser().resolve()
+    scan_pose = None if args.no_move else args.scan_pose
+    bundle = capture_scene_bundle(
+        out_dir,
+        host=args.host,
+        port=args.port,
+        scan_pose=scan_pose,
+        label=args.label,
+        min_score=args.min_score,
+        max_objects=args.max_objects,
+        extra_targets=extra_targets,
+        views=args.views,
+        baseline_m=args.baseline_m,
+        speed_scale=args.speed_scale,
+        motion=args.motion,
+        axes=args.axes,
+        single_view_only=args.single_view_only,
+        save_snapshot=args.save_snapshot,
+        allow_insecure_operator_auth=True if args.allow_insecure_auth else None,
+        table_z=args.table_z,
+    )
+
+    result: dict[str, Any] = {
+        "output_dir": str(out_dir),
+        "bundle_path": str(out_dir / "capture_bundle.json"),
+        "bundle": bundle.to_dict(),
+    }
+
+    exit_code = 0
+    if args.build_pack is not None:
+        pack_out = Path(args.build_pack).expanduser().resolve()
+        scene_id = args.scene_id or pack_out.name or "captured_scene"
+        spec = capture_bundle_to_scene_spec(
+            bundle,
+            scene_id=scene_id,
+            asset_library_dir=args.assets,
+        )
+        pack_dir = compile_mujoco_scene_pack(spec, pack_out, asset_library_dir=args.assets)
+        result["pack"] = {
+            "output_dir": str(pack_dir),
+            "scene_id": spec.id,
+            "objects": len(spec.objects),
+        }
+        if args.verify:
+            report = verify_scene_pack(
+                pack_dir,
+                table_z=bundle.table_z,
+                render_dir=args.render_dir,
+            )
+            result["verify"] = report.to_dict()
+            if not report.ok:
+                exit_code = 1
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return exit_code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="rebot-real2sim", description="Real-to-Sim asset and scene pipeline")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_scan = sub.add_parser("scan2sim", help="Convert a 3D mesh or point cloud into a MuJoCo asset")
+    p_scan.add_argument("input_mesh", help="Input mesh or point cloud file (.obj, .stl, .ply, .glb, ...)")
+    p_scan.add_argument("--output-root", required=True, help="Root directory for generated asset folders")
+    p_scan.add_argument("--id", default=None, help="Asset ID (defaults to sanitized input filename)")
+    p_scan.add_argument("--unit", choices=("auto", "mm", "cm", "m"), default="auto", help="Input geometry unit")
+    p_scan.add_argument("--mass-kg", type=float, default=None, help="Explicit mass in kg (overrides material density)")
+    p_scan.add_argument(
+        "--material",
+        choices=sorted(MATERIAL_DENSITY_KG_M3),
+        default="default",
+        help="Material density preset used when --mass-kg is omitted",
+    )
+    p_scan.add_argument(
+        "--collision",
+        choices=("auto", "coacd", "convex_hull"),
+        default="auto",
+        help="Convex decomposition method",
+    )
+    p_scan.add_argument("--max-faces", type=int, default=10000, help="Target max faces for visual mesh")
+    p_scan.add_argument("--max-hulls", type=int, default=8, help="Max convex hulls for CoACD collision decomposition")
+    p_scan.add_argument("--label", default="", help="Semantic label stored in asset.json")
+    p_scan.add_argument(
+        "--up-axis",
+        choices=("z", "y", "x", "-z", "-y", "-x"),
+        default="z",
+        help="Source mesh up-axis aligned to +Z before grounding",
+    )
+    p_scan.add_argument(
+        "--no-texture",
+        action="store_true",
+        help="Disable texture/color extraction and sidecar MTL/image export",
+    )
+    p_scan.set_defaults(func=_cmd_scan2sim)
+
+    p_build = sub.add_parser("build", help="Compile a SceneSpec or CaptureBundle into a MuJoCo scene pack")
+    src_group = p_build.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--spec", default=None, help="Path to SceneSpec JSON file")
+    src_group.add_argument("--bundle", default=None, help="Path to CaptureBundle JSON file")
+    p_build.add_argument("--output", required=True, help="Destination scene pack directory")
+    p_build.add_argument("--assets", default=None, help="Asset library root directory containing <asset_id>/asset.json")
+    p_build.add_argument("--id", default=None, help="Override scene id")
+    p_build.set_defaults(func=_cmd_build)
+
+    p_verify = sub.add_parser("verify", help="Verify a compiled MuJoCo scene pack in headless simulation")
+    p_verify.add_argument("pack_dir", help="Compiled scene pack directory")
+    p_verify.add_argument("--duration", type=float, default=2.0, help="Simulation duration in seconds")
+    p_verify.add_argument("--table-z", type=float, default=0.0, help="Table plane Z height in metres")
+    p_verify.add_argument("--render-dir", default=None, help="Optional directory to write top/oblique PNG renders")
+    p_verify.set_defaults(func=_cmd_verify)
+
+    p_deploy = sub.add_parser("deploy", help="Validate, upload, and optionally activate a scene pack on armd")
+    p_deploy.add_argument("pack_dir", help="Compiled scene pack directory")
+    p_deploy.add_argument("--host", default="127.0.0.1", help="armd HTTP host")
+    p_deploy.add_argument("--port", type=int, default=8765, help="armd HTTP port")
+    p_deploy.add_argument("--activate", action="store_true", help="Activate the scene after uploading")
+    p_deploy.add_argument("--mode", default="sim", help="Sandbox mode used with --activate")
+    p_deploy.add_argument("--tool", default=None, help="Optional tool id used with --activate")
+    p_deploy.add_argument("--seed", type=int, default=None, help="Optional seed used with --activate")
+    p_deploy.set_defaults(func=_cmd_deploy)
+
+    p_cap = sub.add_parser("capture", help="Capture tabletop objects from a live or simulated arm into CaptureBundle")
+    p_cap.add_argument("--output", required=True, help="Output directory for capture_bundle.json")
+    p_cap.add_argument("--host", default="127.0.0.1", help="armd host")
+    p_cap.add_argument("--port", type=int, default=8765, help="armd port")
+    p_cap.add_argument("--scan-pose", default="scan", help="Saved pose name to move to before scanning")
+    p_cap.add_argument("--no-move", action="store_true", help="Do not move to a saved scan pose before measuring")
+    p_cap.add_argument("--label", default=None, help="Optional detection label filter")
+    p_cap.add_argument("--min-score", type=float, default=0.3, help="Minimum detection score (0..1)")
+    p_cap.add_argument("--max-objects", type=int, default=10, help="Maximum objects to measure (1..30)")
+    p_cap.add_argument(
+        "--motion",
+        choices=("orbit", "translate"),
+        default="translate",
+        help="Multi-view camera motion mode",
+    )
+    p_cap.add_argument("--axes", choices=("x", "xy"), default="xy", help="Multi-view motion axes")
+    p_cap.add_argument("--views", type=int, default=None, help="Number of views (2..5)")
+    p_cap.add_argument("--baseline-m", type=float, default=0.08, help="Multi-view baseline in metres (0.03..0.12)")
+    p_cap.add_argument("--speed-scale", type=float, default=0.3, help="Motion speed scale (0.1..0.5)")
+    p_cap.add_argument("--table-z", type=float, default=0.0, help="Table plane Z height in metres")
+    p_cap.add_argument(
+        "--single-view-only",
+        action="store_true",
+        help="Use non-moving single-view depth estimate (arm.measure) instead of multi-view",
+    )
+    p_cap.add_argument(
+        "--extra-targets",
+        default=None,
+        help="Path to JSON list of extra {label, box_norm} targets for non-YOLO objects",
+    )
+    p_cap.add_argument("--save-snapshot", action="store_true", help="Attempt to save camera snapshot.jpg")
+    p_cap.add_argument(
+        "--allow-insecure-auth",
+        action="store_true",
+        help="Allow sending operator PIN/token over plain HTTP to non-loopback hosts",
+    )
+    p_cap.add_argument("--build-pack", default=None, help="Immediately compile captured bundle into this pack dir")
+    p_cap.add_argument("--assets", default=None, help="Asset library root directory used with --build-pack")
+    p_cap.add_argument("--scene-id", default=None, help="Override scene id used with --build-pack")
+    p_cap.add_argument("--verify", action="store_true", help="Run MuJoCo physics verification after --build-pack")
+    p_cap.add_argument("--render-dir", default=None, help="Optional directory for verification renders")
+    p_cap.set_defaults(func=_cmd_capture)
+
+    return parser
+
+
+def _normalize_cli_argv(argv: Sequence[str]) -> list[str]:
+    items = list(argv)
+    out: list[str] = []
+    idx = 0
+    while idx < len(items):
+        tok = items[idx]
+        if tok == "--up-axis" and idx + 1 < len(items) and items[idx + 1] in ("-z", "-y", "-x"):
+            out.append(f"--up-axis={items[idx + 1]}")
+            idx += 2
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    raw_argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(_normalize_cli_argv(raw_argv))
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"rebot-real2sim: error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

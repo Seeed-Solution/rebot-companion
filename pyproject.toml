@@ -40,6 +40,7 @@ rebot-policy-export = "rebot_companion.policy_export:main"
 rebot-gripper-calib = "rebot_companion.gripper_calib:main"
 rebot-teleop-leader = "rebot_companion.leader_teleop:main"
 rebot-scene = "rebot_companion.scenes.cli:main"
+rebot-real2sim = "rebot_companion.real2sim.cli:main"
 rebot-deploy = "rebot_companion.app_deploy:main"
 rebot-dataset = "rebot_companion.dataset_cli:main"
 
@@ -64,6 +65,15 @@ policy = [
 ]
 onnx = [
     "onnxruntime>=1.18",
+]
+real2sim = [
+    "trimesh>=4.0",
+    "fast-simplification>=0.1",
+    "mujoco>=3.0",
+    "pillow>=10",
+]
+real2sim-coacd = [
+    "coacd>=1.0",
 ]
 
 [build-system]
