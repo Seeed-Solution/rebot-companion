@@ -99,31 +99,7 @@ def velocities_of(obs) -> list[float]:
 
 def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibration, sign, offset) -> str:
     """Capture one sample. Returns a status message."""
-    obs = arm.get_observation()
-    pos = list(obs.joint_positions)
-    if len(pos) < 4:
-        return f"rejected: observation has {len(pos)} joints (< 4); is armd connected to the arm?"
-    if any(abs(v) > args.vel_threshold for v in velocities_of(obs)):
-        return "rejected: arm is moving; hold it still and retry"
-
-    markers = cam.trigger(wait_ms=args.trigger_wait_ms)
-    if args.marker_id is not None:
-        markers = [m for m in markers if m.id == args.marker_id]
-    elif calib.marker_id is not None:
-        markers = [m for m in markers if m.id == calib.marker_id]
-    if not markers:
-        want = args.marker_id if args.marker_id is not None else calib.marker_id
-        return "rejected: no marker detected" + (f" with id {want}" if want is not None else "")
-    m = markers[0]
-
-    obs2 = arm.get_observation()
-    pos2 = list(obs2.joint_positions)
-    if len(pos2) < 4 or max(abs(a - b) for a, b in zip(pos[:6], pos2[:6])) > 0.002:
-        return "rejected: arm moved during detection; retry"
-    if any(abs(v) > args.vel_threshold for v in velocities_of(obs2)):
-        return "rejected: arm is moving; hold it still and retry"
-
-    # armd's motor -> URDF map (B601-DM: URDF joint6 = motor - pi/2)
+    # Pre-check schema, profile/DOF compatibility, and motor -> URDF joint map before reading/triggering camera.
     schema = arm.get_schema()
     raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
     if not isinstance(raw_profile, str) or not raw_profile.strip():
@@ -159,6 +135,33 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
             joint_map = kinematics.B601DM_JOINT_MAP
         else:
             return f"rejected: observation schema (profile={raw_profile!r}) has no valid model_joint_map"
+
+    obs = arm.get_observation()
+    pos = list(obs.joint_positions)
+    if len(pos) < 6:
+        return f"rejected: observation has {len(pos)} joints (< 6); all 6 arm joints are required"
+    if any(abs(v) > args.vel_threshold for v in velocities_of(obs)):
+        return "rejected: arm is moving; hold it still and retry"
+
+    markers = cam.trigger(wait_ms=args.trigger_wait_ms)
+    if args.marker_id is not None:
+        markers = [m for m in markers if m.id == args.marker_id]
+    elif calib.marker_id is not None:
+        markers = [m for m in markers if m.id == calib.marker_id]
+    if not markers:
+        want = args.marker_id if args.marker_id is not None else calib.marker_id
+        return "rejected: no marker detected" + (f" with id {want}" if want is not None else "")
+    m = markers[0]
+
+    obs2 = arm.get_observation()
+    pos2 = list(obs2.joint_positions)
+    if len(pos2) < 6:
+        return f"rejected: observation has {len(pos2)} joints (< 6); all 6 arm joints are required"
+    if max(abs(a - b) for a, b in zip(pos[:6], pos2[:6])) > 0.002:
+        return "rejected: arm moved during detection; retry"
+    if any(abs(v) > args.vel_threshold for v in velocities_of(obs2)):
+        return "rejected: arm is moving; hold it still and retry"
+
     G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map)
     for i, s in enumerate(calib.samples):
         if np.linalg.norm(s.p_base - G.translation) < 0.01:

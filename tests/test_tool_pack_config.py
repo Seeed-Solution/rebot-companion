@@ -573,7 +573,9 @@ def test_builtin_tool_packs_drift_aligned_and_bundle_export(tmp_path: Path):
         '<actuator><velocity name="m7" joint="finger_left"/></actuator></mujoco>'
     )
     composed = compose_mjcf_fallback(base_xml, tool_manifest=finray_m, tool_xml=finray_xml)
-    assert "finray_tcp" in composed
+    assert 'name="tcp"' in composed
+    assert "0.0288 0.0 0.0" in composed
+    assert 'name="finray_tcp"' not in composed
     assert "finray_jaw_coupling" in composed
     assert "m7_finray" in composed
     assert 'name="palm"' in composed  # Plan A mounts on existing B601-DM palm
@@ -1944,13 +1946,12 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
 
     import numpy as np
 
-    from rebot.client import ActiveTool, ArmObservation, ObservationSchema
+    from rebot.client import ActiveTool
     from rebot_companion import calibration, kinematics
     from rebot_companion.calibration import HandEyeCalibration, HandEyeResult, Transform
     from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
     from rebot_companion.scenes.spec import ToolManifest
 
-    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
     home_joints = [0.0, 0.2, 0.3, 0.0, 0.1, -0.2, 0.0]
 
     # M1: examples/02_hand_eye_calib.py rejects empty/non-B601 profile_id and dof/arm_dof mismatch before saving
@@ -2016,67 +2017,6 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
     )
     with pytest.raises(calibration.CalibrationError):
         calibration.gripper_pose(rs_joints, schema={"dof": 7, "profile_id": "b601dm", "limits": []})
-
-    # M3: malformed present fields in safety_describe fail-closed on _host_fk_tcp and MCP move_to
-    valid_sch = ObservationSchema.from_dict(
-        {
-            "dof": 7,
-            "arm_dof": 6,
-            "orientation_dof": 3,
-            "profile_id": "b601dm",
-            "limits": [],
-            "model_joint_map": _b601dm_joint_map(),
-            "active_tool": {
-                "schema_version": 1,
-                "id": "default",
-                "is_stock": True,
-                "kind": "gripper",
-                "tcp_offset_m": [0.0, 0.0, 0.0],
-                "config_digest": "v1:" + "0" * 64,
-                "pack_digest": None,
-                "commissioning_required": False,
-            },
-        }
-    )
-    for bad_describe in (
-        {
-            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "model_joint_map": None},
-            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
-        },
-        {
-            "device": {"follower": "sim", "profile_id": [], "dof": 7},
-            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
-        },
-        {
-            "device": {"follower": "sim", "profile_id": "b601dm", "dof": None},
-            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
-        },
-        {
-            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
-            "active_tool": {"id": [], "config_digest": 42},
-        },
-        {
-            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
-            "active_tool": None,
-        },
-    ):
-        c_m3 = MagicMock()
-        c_m3.get_safety_describe.return_value = bad_describe
-        c_m3.get_schema.return_value = valid_sch
-        ctrl_m3 = mcp_mod.Controller(c_m3, MagicMock(), MagicMock(), auto_lease=False)
-        assert ctrl_m3._host_fk_tcp(home_joints, probe=True) is None, bad_describe
-
-        sess_m3 = MagicMock()
-        sess_m3.has_lease = True
-        sess_m3.lease_lost = None
-        sess_m3.closed_reason = None
-        sess_m3.latest_observation.return_value = ArmObservation.from_dict(
-            {"timestamp": 1.0, "positions": list(home_joints), "velocities": [0.0] * 7}
-        )
-        ctrl_m3.session = sess_m3
-        with pytest.raises(mcp_mod.ToolFail, match="current TCP orientation unavailable"):
-            ctrl_m3.move_to(0.25, 0.0, 0.15, 0.0, None, None, None, None, None)
-        sess_m3.move_to.assert_not_called()
 
     # M4: io and assets match Rust Vec<serde_json::Value> (non-dict items allowed, parity with armd --tool-info)
     vec_val_manifest = {
@@ -2171,27 +2111,6 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
         mp.setenv("ARMD_BIN", "")
         with pytest.raises(ValueError, match="0.30"):
             compute_tool_config_digest({"id": "ulp_tool", "kind": "gripper", "tcp_offset": ulp_vec}, "b601dm")
-    c_ulp = MagicMock()
-    c_ulp.get_safety_describe.return_value = {
-        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
-        "active_tool": {"id": "ulp_tool", "config_digest": "v1:" + "a" * 64},
-    }
-    ulp_sch = ObservationSchema.from_dict(
-        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "limits": [], "model_joint_map": _b601dm_joint_map()}
-    )
-    ulp_sch.active_tool = ActiveTool(
-        schema_version=1,
-        id="ulp_tool",
-        is_stock=False,
-        kind="gripper",
-        tcp_offset_m=tuple(ulp_vec),
-        config_digest="v1:" + "a" * 64,
-        pack_digest=None,
-        commissioning_required=True,
-    )
-    c_ulp.get_schema.return_value = ulp_sch
-    ctrl_ulp = mcp_mod.Controller(c_ulp, MagicMock(), MagicMock(), auto_lease=False)
-    assert ctrl_ulp._host_fk_tcp(home_joints, probe=True) is None
 
     # Minor 2: ActiveTool.from_dict strict integer schema_version and numeric tcp_offset_m
     for bad_sv in ("1", 1.0, True):
@@ -2247,3 +2166,298 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
                     "b601dm",
                     resolved_gripper_policy={**gp_base, "settle_ms": bad_settle},
                 )
+
+
+def test_r3_r4_mcp_host_fk_guards():
+    from rebot.client import ActiveTool, ArmObservation, ObservationSchema
+
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    home_joints = [0.0, 0.2, 0.3, 0.0, 0.1, -0.2, 0.0]
+
+    valid_sch = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "orientation_dof": 3,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "0" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+
+    # R3 M3 + R4 M4: malformed or conflicting safety_describe tool/device fields fail closed
+    for bad_describe in (
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "model_joint_map": None},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": [], "dof": 7},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": None},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+            "active_tool": {"id": [], "config_digest": 42},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+            "active_tool": None,
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+            "active_tool": {},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "tool_id": []},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "tool_config_digest": 42},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+        {
+            "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "tool_id": "other"},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        },
+    ):
+        c_m = MagicMock()
+        c_m.get_safety_describe.return_value = bad_describe
+        c_m.get_schema.return_value = valid_sch
+        ctrl_m = mcp_mod.Controller(c_m, MagicMock(), MagicMock(), auto_lease=False)
+        assert ctrl_m._host_fk_tcp(home_joints, probe=True) is None, bad_describe
+
+        sess_m = MagicMock()
+        sess_m.has_lease = True
+        sess_m.lease_lost = None
+        sess_m.closed_reason = None
+        sess_m.latest_observation.return_value = ArmObservation.from_dict(
+            {"timestamp": 1.0, "positions": list(home_joints), "velocities": [0.0] * 7}
+        )
+        ctrl_m.session = sess_m
+        with pytest.raises(mcp_mod.ToolFail, match="current TCP orientation unavailable"):
+            ctrl_m.move_to(0.25, 0.0, 0.15, 0.0, None, None, None, None, None)
+        sess_m.move_to.assert_not_called()
+
+    # R4 M3: profile/DOF mismatch in _host_fk_tcp (b601dm with dof=6, b601rs with dof=7)
+    for prof, bad_dof in (("b601dm", 6), ("b601rs", 7)):
+        c_dof = MagicMock()
+        c_dof.get_safety_describe.return_value = {
+            "device": {"follower": "sim", "profile_id": prof, "dof": bad_dof},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "0" * 64},
+        }
+        bad_dof_sch = ObservationSchema.from_dict(
+            {
+                "dof": bad_dof,
+                "arm_dof": 6,
+                "profile_id": prof,
+                "limits": [],
+                "model_joint_map": _b601dm_joint_map(),
+                "active_tool": {
+                    "schema_version": 1,
+                    "id": "default",
+                    "is_stock": True,
+                    "kind": "gripper",
+                    "tcp_offset_m": [0.0, 0.0, 0.0],
+                    "config_digest": "v1:" + "0" * 64,
+                    "pack_digest": None,
+                    "commissioning_required": False,
+                },
+            }
+        )
+        c_dof.get_schema.return_value = bad_dof_sch
+        ctrl_dof = mcp_mod.Controller(c_dof, MagicMock(), MagicMock(), auto_lease=False)
+        assert ctrl_dof._host_fk_tcp(home_joints, probe=True) is None, (prof, bad_dof)
+
+    # R3 m1: 1-ULP vector > 0.30 m rejected in MCP _host_fk_tcp
+    ulp_vec = [0.12563852293919395, 0.23291785901020606, 0.14129484246694715]
+    c_ulp = MagicMock()
+    c_ulp.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "ulp_tool", "config_digest": "v1:" + "a" * 64},
+    }
+    ulp_sch = ObservationSchema.from_dict(
+        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "limits": [], "model_joint_map": _b601dm_joint_map()}
+    )
+    ulp_sch.active_tool = ActiveTool(
+        schema_version=1,
+        id="ulp_tool",
+        is_stock=False,
+        kind="gripper",
+        tcp_offset_m=tuple(ulp_vec),
+        config_digest="v1:" + "a" * 64,
+        pack_digest=None,
+        commissioning_required=True,
+    )
+    c_ulp.get_schema.return_value = ulp_sch
+    ctrl_ulp = mcp_mod.Controller(c_ulp, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_ulp._host_fk_tcp(home_joints, probe=True) is None
+
+
+def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import xml.etree.ElementTree as ET
+
+    from rebot_companion import kinematics
+    from rebot_companion.calibration import HandEyeCalibration, Transform
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
+    from rebot_companion.scenes.spec import ToolManifest, scaffold_pack
+
+    # M1: ObservationSchema.from_dict requires strict int for dof and arm_dof
+    for bad_dof in (7.9, True, "7"):
+        with pytest.raises(ValueError, match="dof"):
+            ObservationSchema.from_dict({"dof": bad_dof, "limits": []})
+    for bad_arm_dof in (6.9, False, "6"):
+        with pytest.raises(ValueError, match="arm_dof"):
+            ObservationSchema.from_dict({"dof": 7, "arm_dof": bad_arm_dof, "limits": []})
+
+    # M2 + m1: examples/02_hand_eye_calib.py pre-checks schema before camera trigger and requires >=6 joints on both reads
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("ex_hand_eye_calib_r4", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    args = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "samples.json")
+    cam_pre = MagicMock()
+    arm_pre = MagicMock()
+    arm_pre.get_schema.return_value = {"dof": 7, "profile_id": "so-arm101", "limits": []}
+    msg_pre = ex_mod.capture(args, arm_pre, cam_pre, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_pre.startswith("rejected:")
+    arm_pre.get_observation.assert_not_called()
+    cam_pre.trigger.assert_not_called()
+
+    valid_b601_schema = {"dof": 7, "profile_id": "b601dm", "model_joint_map": _b601dm_joint_map(), "limits": []}
+    marker = MagicMock(
+        id=0,
+        pose=Transform.from_rot_trans(np.eye(3), np.array([0.0, 0.0, 0.4])),
+        reprojection_error=0.1,
+        corners=[],
+    )
+    # Reject <6 joints on first read
+    obs4 = MagicMock(joint_positions=[0.0, 0.1, 0.2, 0.3], velocities=[0.0] * 4)
+    arm_4 = MagicMock()
+    arm_4.get_schema.return_value = valid_b601_schema
+    arm_4.get_observation.return_value = obs4
+    cam_4 = MagicMock()
+    msg_4 = ex_mod.capture(args, arm_4, cam_4, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_4.startswith("rejected:") and "< 6" in msg_4
+    cam_4.trigger.assert_not_called()
+
+    # Reject <6 joints on second read
+    obs7 = MagicMock(joint_positions=[0.0, 0.1, 0.2, 0.3, 0.0, 1.57, 0.0], velocities=[0.0] * 7)
+    arm_second4 = MagicMock()
+    arm_second4.get_schema.return_value = valid_b601_schema
+    arm_second4.get_observation.side_effect = [obs7, obs4]
+    cam_second4 = MagicMock()
+    cam_second4.trigger.return_value = [marker]
+    calib_s4 = HandEyeCalibration()
+    msg_s4 = ex_mod.capture(args, arm_second4, cam_second4, calib_s4, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_s4.startswith("rejected:") and "< 6" in msg_s4
+    assert len(calib_s4.samples) == 0
+
+    with pytest.raises(ValueError, match="at least 6"):
+        kinematics.B601DM_JOINT_MAP.to_model([0.0, 0.1, 0.2, 0.3])
+
+    # M5: compose_mjcf_fallback respects <compiler angle="degree|radian" eulerseq="..."/> for site euler
+    base_deg = (
+        '<mujoco model="deg"><compiler angle="degree"/><worldbody>'
+        '<body name="end_link"><site name="tcp" pos="0 0 0" euler="0 0 90"/></body>'
+        "</worldbody></mujoco>"
+    )
+    comp_deg = compose_mjcf_fallback(base_deg, tool_manifest={"id": "rot_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]})
+    site_deg = next(s for s in ET.fromstring(comp_deg).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in site_deg.get("pos", "").split()], [0.0, 0.1, 0.0], atol=1e-9)
+
+    base_bad_seq = (
+        '<mujoco model="badseq"><compiler angle="degree" eulerseq="bad"/><worldbody>'
+        '<body name="end_link"><site name="tcp" pos="0 0 0" euler="0 0 90"/></body>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="eulerseq"):
+        compose_mjcf_fallback(base_bad_seq, tool_manifest={"id": "rot_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]})
+
+    # M6: compose_mjcf_fallback re-validates directly constructed ToolManifest objects
+    bad_tm = ToolManifest(id="direct_bad", name="Bad", attach_body="link5", tcp_offset=[0.01, 0.0, 0.0])
+    with pytest.raises(ValueError, match="attach_body"):
+        compose_mjcf_fallback(
+            '<mujoco model="b"><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>',
+            tool_manifest=bad_tm,
+        )
+
+    # M7: scene_world_xml injecting <body name="end_link"> cannot spoof missing robot end_link
+    with pytest.raises(ValueError, match="end_link"):
+        compose_mjcf_fallback(
+            '<mujoco model="no_end"><worldbody><body name="link5"/></worldbody></mujoco>',
+            scene_world_xml='<mujoco><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>',
+            tool_manifest={"id": "spoof_test", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]},
+        )
+
+    # M8: custom tcp_site declared in manifest is stripped from tool XML alongside tcp
+    comp_tip = compose_mjcf_fallback(
+        '<mujoco model="base"><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>',
+        tool_manifest={"id": "tip_tool", "kind": "suction", "tcp_site": "tip", "tcp_offset": [0.02, 0.0, 0.0]},
+        tool_xml='<mujoco model="t"><worldbody><site name="tip" pos="0.02 0 0"/><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
+    )
+    tip_sites = [s for s in ET.fromstring(comp_tip).iter("site") if s.get("name") == "tip"]
+    assert tip_sites == []
+
+    # M9 + m2: scaffold_pack validates pack_id (rejecting 'default' before overwrite, allowing 'pad.v2')
+    sc_dir = tmp_path / "existing_tool"
+    sc_dir.mkdir()
+    (sc_dir / "tool.json").write_text('{"keep": true}', encoding="utf-8")
+    (sc_dir / "tool.xml").write_text("<keep/>", encoding="utf-8")
+    with pytest.raises(ValueError, match="default"):
+        scaffold_pack(sc_dir, kind="tool", pack_id="default", overwrite=True)
+    assert (sc_dir / "tool.json").read_text(encoding="utf-8") == '{"keep": true}'
+    assert (sc_dir / "tool.xml").read_text(encoding="utf-8") == "<keep/>"
+    v2_dir = scaffold_pack(tmp_path / "pad_v2", kind="tool", pack_id="pad.v2")
+    assert json.loads((v2_dir / "tool.json").read_text(encoding="utf-8"))["id"] == "pad.v2"
+
+    # M10: id="default" rejects empty-string tcp_site, driven_joint, coupled_joint, actuator
+    for bad_key in ("tcp_site", "driven_joint", "coupled_joint", "actuator"):
+        with monkeypatch.context() as mp:
+            mp.setenv("ARMD_BIN", "")
+            with pytest.raises(ValueError, match="default"):
+                compute_tool_config_digest({"id": "default", "kind": "gripper", bad_key: ""}, "b601dm")
+
+    # M11: Rust f32 narrowing parity for squeeze_rad=0.500000001 (accepted) and contact_torque_nm=0.999999999 < 1.0 (rejected)
+    sq_ok_manifest = {
+        "id": "f32_sq_ok",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {"gripper_policy": {"squeeze_rad": 0.500000001}},
+    }
+    armd_sq = compute_tool_config_digest(sq_ok_manifest, "b601dm")
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        py_sq = compute_tool_config_digest(sq_ok_manifest, "b601dm")
+    assert py_sq == armd_sq
+
+    ct_bad_manifest = {
+        "id": "f32_ct_bad",
+        "kind": "gripper",
+        "robots": ["b601dm"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {"gripper_policy": {"contact_torque_nm": 0.999999999, "max_close_torque_nm": 1.0}},
+    }
+    with pytest.raises(ValueError):
+        compute_tool_config_digest(ct_bad_manifest, "b601dm")
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="contact_torque_nm"):
+            compute_tool_config_digest(ct_bad_manifest, "b601dm")

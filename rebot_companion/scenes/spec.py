@@ -564,14 +564,19 @@ def scaffold_pack(
     overwrite: bool = False,
 ) -> Path:
     """Create a starter custom scene or custom tool directory."""
-    dest = Path(target_dir).expanduser().resolve()
-    resolved_id = (pack_id or dest.name or f"custom_{kind}").strip()
-    if not VALID_ID_RE.fullmatch(resolved_id):
-        raise ValueError(f"Invalid pack id {resolved_id!r}")
     if kind not in {"scene", "tool"}:
         raise ValueError(f"kind must be 'scene' or 'tool', got {kind!r}")
+    dest = Path(target_dir).expanduser().resolve()
+    resolved_id = (pack_id or dest.name or f"custom_{kind}").strip()
+    if kind == "scene":
+        if not VALID_ID_RE.fullmatch(resolved_id):
+            raise ValueError(f"Invalid pack id {resolved_id!r}")
+    else:
+        if resolved_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(resolved_id):
+            raise ValueError(f"Invalid pack id {resolved_id!r}")
+        if resolved_id == "default":
+            raise ValueError("Reserved tool id 'default' cannot be scaffolded")
 
-    dest.mkdir(parents=True, exist_ok=True)
     if kind == "scene":
         manifest_path = dest / "scene.json"
         xml_path = dest / "world.xml"
@@ -615,8 +620,12 @@ def scaffold_pack(
             ],
             "assets": [],
         }
+        xml_text = _STARTER_WORLD_XML.format(pack_id=resolved_id)
+        SceneManifest.from_dict(manifest, source_dir=dest)
+        validate_xml_security(xml_text, required_elem="worldbody", source_name="world.xml")
+        dest.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        xml_path.write_text(_STARTER_WORLD_XML.format(pack_id=resolved_id), encoding="utf-8")
+        xml_path.write_text(xml_text, encoding="utf-8")
         return validate_scene_dir(dest).source_dir or dest
 
     manifest_path = dest / "tool.json"
@@ -646,6 +655,10 @@ def scaffold_pack(
         "io": [],
         "assets": [],
     }
+    xml_text = _STARTER_TOOL_XML.format(pack_id=resolved_id)
+    ToolManifest.from_dict(manifest, source_dir=dest)
+    validate_xml_security(xml_text, required_elem=None, source_name="tool.xml")
+    dest.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    xml_path.write_text(_STARTER_TOOL_XML.format(pack_id=resolved_id), encoding="utf-8")
+    xml_path.write_text(xml_text, encoding="utf-8")
     return validate_tool_dir(dest).source_dir or dest

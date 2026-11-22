@@ -104,10 +104,10 @@ class JointMap:
     offset_rad: tuple[float, ...] = B601DM_MODEL_OFFSETS_RAD
 
     def to_model(self, positions: Sequence[float]) -> list[float]:
-        """Motor positions (index 0..5; missing = 0) -> URDF angles J1..J6."""
-        return [
-            self.sign[i] * (float(positions[i]) if i < len(positions) else 0.0) + self.offset_rad[i] for i in range(6)
-        ]
+        """Motor positions (J1..J6; all 6 joints required) -> URDF angles J1..J6."""
+        if len(positions) < 6:
+            raise ValueError(f"need at least 6 joint positions for JointMap.to_model, got {len(positions)}")
+        return [self.sign[i] * float(positions[i]) + self.offset_rad[i] for i in range(6)]
 
     def to_motor(self, q: Sequence[float]) -> list[float]:
         """URDF angles J1..J6 -> motor positions."""

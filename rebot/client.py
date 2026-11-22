@@ -320,6 +320,12 @@ def _req_int(v: Any, name: str = "value") -> int:
         raise ValueError(f"{name} must be an integer, got {v!r}") from exc
 
 
+def _strict_int(v: Any, name: str = "value") -> int:
+    if _is_bool(v) or not isinstance(v, numbers.Integral):
+        raise ValueError(f"{name} must be an integer, got {v!r}")
+    return int(v)
+
+
 def _req_float(v: Any, name: str = "value") -> float:
     return _checked_finite_float(v, name, type_desc="a float")
 
@@ -962,16 +968,20 @@ class ObservationSchema:
 
     @classmethod
     def from_dict(cls, d: dict) -> ObservationSchema:
-        dof = int(d["dof"])
+        dof = _strict_int(d["dof"], "observation_schema.dof")
         raw_arm_dof = d.get("arm_dof")
         if raw_arm_dof is not None:
-            arm_dof = int(raw_arm_dof)
+            arm_dof = _strict_int(raw_arm_dof, "observation_schema.arm_dof")
         else:
             arm_dof = 6 if dof == 7 else (dof if dof < 6 else None)
 
         if "gripper_joint" in d:
             raw_gripper_joint = d["gripper_joint"]
-            gripper_joint = int(raw_gripper_joint) if raw_gripper_joint is not None else None
+            gripper_joint = (
+                _strict_int(raw_gripper_joint, "observation_schema.gripper_joint")
+                if raw_gripper_joint is not None
+                else None
+            )
         else:
             gripper_joint = 6 if dof == 7 and arm_dof != 7 else None
 
@@ -980,7 +990,7 @@ class ObservationSchema:
 
         raw_orientation_dof = d.get("orientation_dof")
         if raw_orientation_dof is not None:
-            orientation_dof = int(raw_orientation_dof)
+            orientation_dof = _strict_int(raw_orientation_dof, "observation_schema.orientation_dof")
         else:
             orientation_dof = 3 if arm_dof == 6 else (2 if arm_dof == 5 else None)
 

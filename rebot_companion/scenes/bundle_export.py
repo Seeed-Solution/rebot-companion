@@ -125,7 +125,36 @@ def _parse_mjcf_vec3(raw: str, attr: str) -> list[float]:
     return vals
 
 
-def _parse_mjcf_site_rotation(site_elem: ET.Element) -> list[list[float]]:
+def _parse_mjcf_compiler(root: ET.Element) -> tuple[str, str]:
+    angle = "degree"
+    eulerseq = "xyz"
+    for comp in root.findall("compiler"):
+        if "angle" in comp.attrib:
+            angle = comp.attrib["angle"].strip().lower()
+        if "eulerseq" in comp.attrib:
+            eulerseq = comp.attrib["eulerseq"].strip()
+    if angle not in ("degree", "radian"):
+        raise ValueError(f"Unsupported MuJoCo <compiler angle={angle!r}>")
+    if len(eulerseq) != 3 or not (all(c in "xyz" for c in eulerseq) or all(c in "XYZ" for c in eulerseq)):
+        raise ValueError(f"Unsupported MuJoCo <compiler eulerseq={eulerseq!r}>")
+    return angle, eulerseq
+
+
+def _axis_mat3(axis: str, theta: float) -> list[list[float]]:
+    c, s = math.cos(theta), math.sin(theta)
+    ax = axis.lower()
+    if ax == "x":
+        return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+    if ax == "y":
+        return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+def _mat3_mul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]:
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _parse_mjcf_site_rotation(site_elem: ET.Element, *, root: ET.Element | None = None) -> list[list[float]]:
     q_raw = site_elem.get("quat")
     if q_raw is not None:
         parts = q_raw.split()
@@ -145,15 +174,14 @@ def _parse_mjcf_site_rotation(site_elem: ET.Element) -> list[list[float]]:
         ]
     e_raw = site_elem.get("euler")
     if e_raw is not None:
-        r, p, yaw = _parse_mjcf_vec3(e_raw, "euler")
-        cr, sr = math.cos(r), math.sin(r)
-        cp, sp = math.cos(p), math.sin(p)
-        cy, sy = math.cos(yaw), math.sin(yaw)
-        return [
-            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-            [-sp, cp * sr, cp * cr],
-        ]
+        angles = _parse_mjcf_vec3(e_raw, "euler")
+        angle_unit, eulerseq = _parse_mjcf_compiler(root) if root is not None else ("degree", "xyz")
+        if angle_unit == "degree":
+            angles = [math.radians(a) for a in angles]
+        mats = [_axis_mat3(ax, ang) for ax, ang in zip(eulerseq, angles)]
+        if eulerseq.islower():
+            return _mat3_mul(_mat3_mul(mats[0], mats[1]), mats[2])
+        return _mat3_mul(_mat3_mul(mats[2], mats[1]), mats[0])
     for unsupported in ("axisangle", "xyaxes", "zaxis"):
         if site_elem.get(unsupported) is not None:
             raise ValueError(
@@ -180,7 +208,41 @@ def compose_mjcf_fallback(
     if worldbody is None:
         worldbody = ET.SubElement(root, "worldbody")
 
-    # 1. Remove cube if scene is active
+    # Validate tool manifest before composition (including direct ToolManifest instances)
+    parsed_tm: ToolManifest | None = None
+    eff_tcp: list[float] | None = None
+    if tool_manifest is not None:
+        raw_tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
+        parsed_tm = ToolManifest.from_dict(raw_tm)
+        tm: dict[str, Any] | None = parsed_tm.to_dict()
+        tool_id = parsed_tm.id
+        if tool_id == "default":
+            validate_reserved_default_tool(tm, tool_xml=tool_xml)
+        else:
+            eff_tcp = resolve_effective_tcp_offset(parsed_tm, tool_xml=tool_xml)
+    else:
+        tm = None
+        tool_id = tool_preset or "default"
+        if tool_id == "default":
+            if tool_xml and tool_xml.strip():
+                raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
+        else:
+            raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
+
+    has_tool_xml = bool(tool_xml and tool_xml.strip())
+    attach_body_name = parsed_tm.attach_body if parsed_tm is not None else "end_link"
+
+    # Locate attach_body on the original base robot tree BEFORE merging scene bodies
+    attach_node = next(
+        (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
+        None,
+    )
+    if tool_id != "default" and attach_node is None:
+        raise ValueError(
+            f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
+        )
+
+    # 1. Remove cube if scene is active and merge scene worldbody/asset
     if scene_world_xml and scene_world_xml.strip():
         for body in list(worldbody.findall("body")):
             if body.get("name") == "cube":
@@ -199,29 +261,9 @@ def compose_mjcf_fallback(
                 base_asset.append(child)
 
     # 2. Tool composition
-    tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
-    parsed_tm: ToolManifest | None = None
-    eff_tcp: list[float] | None = None
-    if tm is not None:
-        parsed_tm = tool_manifest if isinstance(tool_manifest, ToolManifest) else ToolManifest.from_dict(tm)
-        tool_id = parsed_tm.id
-        if tool_id == "default":
-            validate_reserved_default_tool(tm, tool_xml=tool_xml)
-        else:
-            eff_tcp = resolve_effective_tcp_offset(parsed_tm, tool_xml=tool_xml)
-    else:
-        tool_id = tool_preset or "default"
-        if tool_id == "default":
-            if tool_xml and tool_xml.strip():
-                raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
-        else:
-            raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
-
-    has_tool_xml = bool(tool_xml and tool_xml.strip())
-    attach_body_name = parsed_tm.attach_body if parsed_tm is not None else "end_link"
-
     if tool_id != "default" and has_tool_xml:
         assert tool_xml is not None
+        assert attach_node is not None
         tool_root = ET.fromstring(tool_xml)
 
         # Elements to replace
@@ -242,23 +284,15 @@ def compose_mjcf_fallback(
                 elif elem.tag == "actuator" and child.get("name") in replace_actuators:
                     elem.remove(child)
 
-    attach_node = next(
-        (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
-        None,
-    )
-    if tool_id != "default" and attach_node is None:
-        raise ValueError(
-            f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
-        )
-
-    if tool_id != "default" and has_tool_xml:
-        assert attach_node is not None
-        # Inject tool elements (always strip tool <site name="tcp"> so tcp sits directly under attach_body)
+        # Inject tool elements (strip <site name="tcp"> and any declared custom tcp_site from tool XML)
+        strip_site_names = {"tcp"}
+        if parsed_tm is not None and parsed_tm.tcp_site:
+            strip_site_names.add(parsed_tm.tcp_site)
         tool_wb = tool_root.find("worldbody") if tool_root.tag != "worldbody" else tool_root
         if tool_wb is not None:
             for parent in list(tool_wb.iter()):
                 for site_elem in list(parent.findall("site")):
-                    if site_elem.get("name") == "tcp":
+                    if site_elem.get("name") in strip_site_names:
                         parent.remove(site_elem)
             for child in list(tool_wb):
                 attach_node.append(child)
@@ -307,7 +341,7 @@ def compose_mjcf_fallback(
                 raw_base_pos = site_elem.get("pos")
                 base_pos = _parse_mjcf_vec3(raw_base_pos, "pos") if raw_base_pos is not None else [0.0, 0.0, 0.0]
                 if any(c != 0.0 for c in eff_tcp):
-                    r_site = _parse_mjcf_site_rotation(site_elem)
+                    r_site = _parse_mjcf_site_rotation(site_elem, root=root)
                     composed = [
                         base_pos[i] + r_site[i][0] * eff_tcp[0] + r_site[i][1] * eff_tcp[1] + r_site[i][2] * eff_tcp[2]
                         for i in range(3)

@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -166,6 +167,14 @@ def _opt_finite_float(val: Any, name: str) -> float | None:
     if val is None:
         return None
     return _finite_float(val, name)
+
+
+def _to_f32(val: float) -> float:
+    """Narrow a finite Python float to IEEE-754 float32 matching Rust ``as f32``."""
+    try:
+        return struct.unpack("f", struct.pack("f", float(val)))[0]
+    except OverflowError as exc:
+        raise ValueError(f"value {val!r} overflows IEEE-754 float32") from exc
 
 
 def _to_micro(val: Any, name: str) -> int:
@@ -385,39 +394,53 @@ def validate_armd_overlay(
 
         eff_closed = _opt_finite_float(gp.get("closed_rad"), "armd.gripper_policy.closed_rad")
         eff_open = _opt_finite_float(gp.get("open_rad"), "armd.gripper_policy.open_rad")
-        if eff_closed is None:
+        if eff_closed is not None:
+            _to_micro(eff_closed, "armd.gripper_policy.closed_rad")
+        else:
             eff_closed = closed_rad
-        if eff_open is None:
+        if eff_open is not None:
+            _to_micro(eff_open, "armd.gripper_policy.open_rad")
+        else:
             eff_open = open_rad
 
         holding_gap = _opt_finite_float(gp.get("holding_gap_rad"), "armd.gripper_policy.holding_gap_rad")
-        if holding_gap is not None and holding_gap < 0.0:
-            raise ValueError("armd.gripper_policy.holding_gap_rad must be >= 0")
+        if holding_gap is not None:
+            _to_micro(holding_gap, "armd.gripper_policy.holding_gap_rad")
+            if _to_f32(holding_gap) < 0.0:
+                raise ValueError("armd.gripper_policy.holding_gap_rad must be >= 0")
 
         holding_torque = _opt_finite_float(gp.get("holding_torque_nm"), "armd.gripper_policy.holding_torque_nm")
-        if holding_torque is not None and holding_torque < 0.0:
-            raise ValueError("armd.gripper_policy.holding_torque_nm must be >= 0")
+        if holding_torque is not None:
+            _to_micro(holding_torque, "armd.gripper_policy.holding_torque_nm")
+            if _to_f32(holding_torque) < 0.0:
+                raise ValueError("armd.gripper_policy.holding_torque_nm must be >= 0")
 
         squeeze = _opt_finite_float(gp.get("squeeze_rad"), "armd.gripper_policy.squeeze_rad")
-        if squeeze is not None and not (0.0 <= squeeze <= 0.5):
-            raise ValueError("armd.gripper_policy.squeeze_rad must be in [0.0, 0.5]")
+        if squeeze is not None:
+            _to_micro(squeeze, "armd.gripper_policy.squeeze_rad")
+            if not (0.0 <= _to_f32(squeeze) <= 0.5):
+                raise ValueError("armd.gripper_policy.squeeze_rad must be in [0.0, 0.5]")
 
         contact_torque = _opt_finite_float(gp.get("contact_torque_nm"), "armd.gripper_policy.contact_torque_nm")
-        if contact_torque is not None and contact_torque <= 0.0:
-            raise ValueError("armd.gripper_policy.contact_torque_nm must be > 0")
+        if contact_torque is not None:
+            _to_micro(contact_torque, "armd.gripper_policy.contact_torque_nm")
+            if _to_f32(contact_torque) <= 0.0:
+                raise ValueError("armd.gripper_policy.contact_torque_nm must be > 0")
 
         max_close_torque = _opt_finite_float(gp.get("max_close_torque_nm"), "armd.gripper_policy.max_close_torque_nm")
-        if max_close_torque is not None and max_close_torque <= 0.0:
-            raise ValueError("armd.gripper_policy.max_close_torque_nm must be > 0")
+        if max_close_torque is not None:
+            _to_micro(max_close_torque, "armd.gripper_policy.max_close_torque_nm")
+            if _to_f32(max_close_torque) <= 0.0:
+                raise ValueError("armd.gripper_policy.max_close_torque_nm must be > 0")
 
-        if contact_torque is not None and max_close_torque is not None and contact_torque >= max_close_torque:
+        if contact_torque is not None and max_close_torque is not None and _to_f32(contact_torque) >= _to_f32(max_close_torque):
             raise ValueError("armd.gripper_policy.contact_torque_nm must be < max_close_torque_nm")
 
         if gp.get("jaw_opening_nominal") is not None:
             validate_jaw_opening_points(
                 gp["jaw_opening_nominal"],
-                closed_rad=eff_closed,
-                open_rad=eff_open,
+                closed_rad=_to_f32(eff_closed) if eff_closed is not None else None,
+                open_rad=_to_f32(eff_open) if eff_open is not None else None,
                 max_grasp_width_m=eff_max_w,
             )
 
@@ -483,24 +506,31 @@ def _validate_merged_gripper_policy(
     max_grasp_width_m: float | None = None,
 ) -> None:
     """Validate all post-merge gripper_policy invariants, matching Rust ``validate_effective_gripper_policy``."""
-    closed_rad = _opt_finite_float(merged.get("closed_rad"), "gripper_policy.closed_rad")
-    open_rad = _opt_finite_float(merged.get("open_rad"), "gripper_policy.open_rad")
-    holding_gap_rad = _opt_finite_float(merged.get("holding_gap_rad"), "gripper_policy.holding_gap_rad")
-    holding_torque_nm = _opt_finite_float(merged.get("holding_torque_nm"), "gripper_policy.holding_torque_nm")
-    squeeze_rad = _opt_finite_float(merged.get("squeeze_rad"), "gripper_policy.squeeze_rad")
+    closed_rad_f64 = _opt_finite_float(merged.get("closed_rad"), "gripper_policy.closed_rad")
+    open_rad_f64 = _opt_finite_float(merged.get("open_rad"), "gripper_policy.open_rad")
+    holding_gap_f64 = _opt_finite_float(merged.get("holding_gap_rad"), "gripper_policy.holding_gap_rad")
+    holding_torque_f64 = _opt_finite_float(merged.get("holding_torque_nm"), "gripper_policy.holding_torque_nm")
+    squeeze_f64 = _opt_finite_float(merged.get("squeeze_rad"), "gripper_policy.squeeze_rad")
 
-    if any(v is None for v in (closed_rad, open_rad, holding_gap_rad, holding_torque_nm, squeeze_rad)):
+    if any(v is None for v in (closed_rad_f64, open_rad_f64, holding_gap_f64, holding_torque_f64, squeeze_f64)):
         raise ValueError("gripper_policy requires finite closed_rad, open_rad, holding_gap_rad, holding_torque_nm, squeeze_rad")
-    assert closed_rad is not None and open_rad is not None
-    assert holding_gap_rad is not None and holding_torque_nm is not None and squeeze_rad is not None
+    assert closed_rad_f64 is not None and open_rad_f64 is not None
+    assert holding_gap_f64 is not None and holding_torque_f64 is not None and squeeze_f64 is not None
+
+    closed_rad = _to_f32(closed_rad_f64)
+    open_rad = _to_f32(open_rad_f64)
+    holding_gap_rad = _to_f32(holding_gap_f64)
+    holding_torque_nm = _to_f32(holding_torque_f64)
+    squeeze_rad = _to_f32(squeeze_f64)
 
     lim = _ROBOT_GRIPPER_LIMITS.get(robot)
     if lim is not None:
-        if not (lim[0] <= closed_rad <= lim[1]) or not (lim[0] <= open_rad <= lim[1]):
+        lim_lo, lim_hi = _to_f32(lim[0]), _to_f32(lim[1])
+        if not (lim_lo <= closed_rad <= lim_hi) or not (lim_lo <= open_rad <= lim_hi):
             raise ValueError(
                 f"Invalid gripper policy: closed_rad={closed_rad} / open_rad={open_rad} outside {robot} limits {lim}"
             )
-    if abs(closed_rad - open_rad) < 0.1:
+    if abs(closed_rad - open_rad) < _to_f32(0.1):
         raise ValueError("Invalid gripper policy: |closed_rad - open_rad| must be >= 0.1 rad")
     if holding_gap_rad < 0.0:
         raise ValueError("Invalid gripper policy: holding_gap_rad must be >= 0")
@@ -513,16 +543,21 @@ def _validate_merged_gripper_policy(
     if isinstance(raw_settle, bool) or not isinstance(raw_settle, int) or not (1 <= raw_settle <= 5000):
         raise ValueError(f"Invalid gripper policy: settle_ms={raw_settle!r} must be an integer in 1..=5000")
 
-    load_frac = _opt_finite_float(merged.get("holding_load_fraction"), "gripper_policy.holding_load_fraction")
+    load_frac_f64 = _opt_finite_float(merged.get("holding_load_fraction"), "gripper_policy.holding_load_fraction")
+    load_frac = _to_f32(load_frac_f64) if load_frac_f64 is not None else None
     if load_frac is not None and not (0.0 <= load_frac <= 1.0):
         raise ValueError("Invalid gripper policy: holding_load_fraction must be in [0.0, 1.0]")
 
-    max_close_torque = _opt_finite_float(merged.get("max_close_torque_nm"), "gripper_policy.max_close_torque_nm")
-    contact_torque = _opt_finite_float(merged.get("contact_torque_nm"), "gripper_policy.contact_torque_nm")
-    max_lead_rad = _opt_finite_float(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad")
-    stream_contact_speed = _opt_finite_float(
+    max_close_f64 = _opt_finite_float(merged.get("max_close_torque_nm"), "gripper_policy.max_close_torque_nm")
+    contact_f64 = _opt_finite_float(merged.get("contact_torque_nm"), "gripper_policy.contact_torque_nm")
+    max_lead_f64 = _opt_finite_float(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad")
+    stream_speed_f64 = _opt_finite_float(
         merged.get("stream_contact_speed_rad_s"), "gripper_policy.stream_contact_speed_rad_s"
     )
+    max_close_torque = _to_f32(max_close_f64) if max_close_f64 is not None else None
+    contact_torque = _to_f32(contact_f64) if contact_f64 is not None else None
+    max_lead_rad = _to_f32(max_lead_f64) if max_lead_f64 is not None else None
+    stream_contact_speed = _to_f32(stream_speed_f64) if stream_speed_f64 is not None else None
     for label, val in (
         ("max_close_torque_nm", max_close_torque),
         ("contact_torque_nm", contact_torque),
@@ -649,7 +684,7 @@ def validate_reserved_default_tool(raw: Mapping[str, Any], *, tool_xml: str | No
         raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
 
     raw_tcp_site = raw.get("tcp_site")
-    if raw_tcp_site is not None and (not isinstance(raw_tcp_site, str) or raw_tcp_site.strip() not in ("", "tcp")):
+    if raw_tcp_site is not None and (not isinstance(raw_tcp_site, str) or raw_tcp_site.strip() != "tcp"):
         raise ValueError("Reserved tool id 'default' cannot override tcp_site")
 
     if "tcp_offset" in raw and raw["tcp_offset"] is not None:
@@ -664,8 +699,7 @@ def validate_reserved_default_tool(raw: Mapping[str, Any], *, tool_xml: str | No
                 raise ValueError(f"Reserved tool id 'default' cannot specify {list_key}")
 
     for str_key in ("driven_joint", "coupled_joint", "actuator"):
-        val = raw.get(str_key)
-        if val is not None and (not isinstance(val, str) or val.strip() != ""):
+        if raw.get(str_key) is not None:
             raise ValueError(f"Reserved tool id 'default' cannot specify {str_key}")
 
     if raw.get("armd") is not None:

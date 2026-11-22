@@ -518,35 +518,45 @@ class Controller:
 
     @staticmethod
     def _extract_describe_tool_signature(describe: dict, dev: dict) -> tuple[Any, Any]:
-        if "active_tool" in describe or "active_tool" in dev:
-            active = describe["active_tool"] if "active_tool" in describe else dev["active_tool"]
-            if not isinstance(active, dict):
+        ids: list[Any] = []
+        digests: list[Any] = []
+
+        for container in (describe, dev):
+            if "active_tool" not in container:
+                continue
+            active = container["active_tool"]
+            if not isinstance(active, dict) or not active:
                 return ("invalid",), ("invalid",)
             if "id" in active:
-                tid: Any = _normalize_follower(active["id"]) or ("invalid",)
-            else:
-                tid = None
+                ids.append(_normalize_follower(active["id"]) or ("invalid",))
             if "config_digest" in active:
-                tdig: Any = _normalize_follower(active["config_digest"]) or ("invalid",)
-            else:
-                tdig = None
-            return tid, tdig
+                digests.append(_normalize_follower(active["config_digest"]) or ("invalid",))
 
-        if "tool_id" in dev or "tool_id" in describe:
-            raw_tid = dev["tool_id"] if "tool_id" in dev else describe["tool_id"]
-            tool_id: Any = _normalize_follower(raw_tid) or ("invalid",)
+        for container in (dev, describe):
+            if "tool_id" in container:
+                ids.append(_normalize_follower(container["tool_id"]) or ("invalid",))
+            if "tool_config_digest" in container:
+                digests.append(_normalize_follower(container["tool_config_digest"]) or ("invalid",))
+
+        if any(val == ("invalid",) for val in ids):
+            final_id: Any = ("invalid",)
+        elif len(set(ids)) > 1:
+            final_id = ("invalid",)
+        elif ids:
+            final_id = ids[0]
         else:
-            tool_id = None
+            final_id = None
 
-        if "tool_config_digest" in dev or "tool_config_digest" in describe:
-            raw_tdig = (
-                dev["tool_config_digest"] if "tool_config_digest" in dev else describe["tool_config_digest"]
-            )
-            tool_digest: Any = _normalize_follower(raw_tdig) or ("invalid",)
+        if any(val == ("invalid",) for val in digests):
+            final_digest: Any = ("invalid",)
+        elif len(set(digests)) > 1:
+            final_digest = ("invalid",)
+        elif digests:
+            final_digest = digests[0]
         else:
-            tool_digest = None
+            final_digest = None
 
-        return tool_id, tool_digest
+        return final_id, final_digest
 
     @staticmethod
     def _joint_map_signature(schema_or_map: Any) -> tuple[tuple[float, float], ...] | None:
@@ -852,6 +862,14 @@ class Controller:
                     require_profile=True,
                 )
         except ValueError:
+            return None
+        sch_dof = getattr(sch, "dof", None)
+        if isinstance(sch_dof, bool) or not isinstance(sch_dof, int) or sch_dof not in (6, 7):
+            return None
+        sch_profile_norm = str(sch.profile_id).strip().lower().replace("_", "-")
+        if sch_profile_norm in {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"} and sch_dof != 6:
+            return None
+        if sch_profile_norm in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and sch_dof != 7:
             return None
         active_tool = getattr(sch, "active_tool", None)
         if active_tool is None:
