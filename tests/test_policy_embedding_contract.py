@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -1171,3 +1172,133 @@ def test_m8_device_ts_requires_measured_clock_mapping_and_enforces_uncertainty(
     assert res_reset.reason == "embedding_stale"
     assert res_reset.capture_age_known is False
     assert res_reset.capture_age_source == "unknown"
+
+
+def test_m5_startup_ramp_enforces_embedding_freshness(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)  # 0.2 rad gap -> triggers startup ramp
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "ramp_emb_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="ramp_emb_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 100,
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": 100,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _RampCamFrame:
+        frame: np.ndarray
+        seq: int
+        captured_at_ms: float
+
+    # 1. Camera freezes after filling T=4 warm-up -> ramp stops early with embedding_stale.
+    class _FreezeDuringRampCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+            self.frozen_ts: float | None = None
+
+        def latest(self) -> tuple[float, _RampCamFrame]:
+            now = time.monotonic()
+            if self.seq < 4:
+                self.seq += 1
+                self.frozen_ts = now * 1000.0
+            assert self.frozen_ts is not None
+            return (
+                self.frozen_ts / 1000.0,
+                _RampCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, self.frozen_ts),
+            )
+
+    armd.servo_log.clear()
+    res_frozen = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _FreezeDuringRampCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=100,
+            max_window_span_ms=500,
+        ),
+        ramp_seconds=0.8,
+        max_steps=5,
+        max_seconds=3.0,
+    ).run()
+    assert res_frozen.reason == "embedding_stale"
+    assert res_frozen.duration_s < 0.7
+
+    # 2. Frame expires while sender waits for _send_lock during ramp -> stops with embedding_stale
+    # and does NOT emit the stale ramp servo frame.
+    armd.servo_log.clear()
+    runner_lock_delay = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _FreezeDuringRampCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=100,
+            max_window_span_ms=500,
+        ),
+        ramp_seconds=0.8,
+        max_steps=5,
+        max_seconds=3.0,
+    )
+
+    real_send_lock = runner_lock_delay._send_lock
+
+    class _DelayedSenderLockProxy:
+        def __init__(self) -> None:
+            self._delayed_once = False
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if not self._delayed_once and threading.current_thread().name == "policy-servo":
+                self._delayed_once = True
+                time.sleep(0.15)
+            return real_send_lock.acquire(blocking, timeout)
+
+        def release(self) -> None:
+            real_send_lock.release()
+
+        def __enter__(self) -> _DelayedSenderLockProxy:
+            self.acquire()
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            self.release()
+
+    runner_lock_delay._send_lock = _DelayedSenderLockProxy()  # type: ignore[assignment]
+    res_delayed = runner_lock_delay.run()
+    assert res_delayed.reason == "embedding_stale"
+    assert armd.servo_log == []

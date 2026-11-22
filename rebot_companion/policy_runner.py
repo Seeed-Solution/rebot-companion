@@ -1568,6 +1568,7 @@ class PolicyRunner:
         self._last_emb_cam_unc_ms: float = 0.0
         self._emb_max_staleness_ms: float | None = None
         self._emb_max_window_span_ms: float | None = None
+        self._emb_ramp_deadline_ms: float | None = None
         self._emb_capture_age_known: bool | None = None
         self._emb_capture_age_ms: float | None = None
         self._emb_capture_age_source: str | None = None
@@ -2456,6 +2457,28 @@ class PolicyRunner:
             o[emb_key] = emb
         return True
 
+    def _update_emb_ramp_deadline(self, now_ms: float | None = None) -> None:
+        assert self.embedding_publisher is not None
+        check_ms = time.monotonic() * 1000.0 if now_ms is None else now_ms
+        _, meta = self.embedding_publisher.ring_buffer.assemble(
+            now_ms=check_ms,
+            max_staleness_ms=self._emb_max_staleness_ms,
+            max_window_span_ms=self._emb_max_window_span_ms,
+        )
+        eff_stale = (
+            float(self._emb_max_staleness_ms)
+            if self._emb_max_staleness_ms is not None
+            else float(self.embedding_publisher.ring_buffer.max_staleness_ms)
+        )
+        eff_span = (
+            float(self._emb_max_window_span_ms)
+            if self._emb_max_window_span_ms is not None
+            else float(self.embedding_publisher.ring_buffer.max_window_span_ms)
+        )
+        deadline_ms = min(float(meta["newest_ms"]) + eff_stale, float(meta["oldest_ms"]) + eff_span)
+        with self._lock:
+            self._emb_ramp_deadline_ms = deadline_ms
+
     # ---- servo sender --------------------------------------------------------
 
     def _shape(
@@ -2561,6 +2584,26 @@ class PolicyRunner:
                 with self._send_lock:
                     if self._stop.is_set() or time.monotonic() >= self._deadline:
                         break
+                    if ramping and _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+                        now_ms = time.monotonic() * 1000.0
+                        with self._lock:
+                            emb_deadline_ms = self._emb_ramp_deadline_ms
+                        if emb_deadline_ms is not None and now_ms > emb_deadline_ms:
+                            self.request_stop(
+                                "embedding_stale",
+                                f"Embedding window expired during ramp "
+                                f"({now_ms - emb_deadline_ms:.1f} ms past deadline)",
+                            )
+                            break
+                        try:
+                            self.embedding_publisher.ring_buffer.assemble(
+                                now_ms=now_ms,
+                                max_staleness_ms=self._emb_max_staleness_ms,
+                                max_window_span_ms=self._emb_max_window_span_ms,
+                            )
+                        except EmbeddingError as exc:
+                            self.request_stop("embedding_stale", str(exc))
+                            break
                     s.servo(frame.tolist())
                 self.result.frames += 1
                 next_t += period
@@ -3290,6 +3333,12 @@ class PolicyRunner:
             self._segment = seg
             self._last_sent = here.copy()  # reference for the first segment: the measured position
             self._last_target_t = stream_t0
+        if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+            try:
+                self._update_emb_ramp_deadline()
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return
         self._ramp_t0 = stream_t0
         self._sender = threading.Thread(target=self._send_loop, name="policy-servo", daemon=True)
         # absolute end of the stream, enforced by the sender whatever the policy's inference time
@@ -3308,7 +3357,16 @@ class PolicyRunner:
                 return
             if self.policy.image_key and self._camera_stale(now):
                 return
-            self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
+            if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+                try:
+                    self._feed_embedding_camera_frame()
+                    self._update_emb_ramp_deadline()
+                except EmbeddingError as exc:
+                    self.request_stop("embedding_stale", str(exc))
+                    return
+                self._ramp_done.wait(min(0.01, max(0.002, self._deadline - now)))
+            else:
+                self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
         if self._stop.is_set():
             return
         if self.max_steps is not None and 1 >= self.max_steps:
