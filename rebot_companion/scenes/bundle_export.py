@@ -136,6 +136,13 @@ def compose_mjcf_fallback(
         if scene_wb is not None:
             for child in list(scene_wb):
                 worldbody.append(child)
+        scene_asset = scene_root.find("asset")
+        if scene_asset is not None:
+            base_asset = root.find("asset")
+            if base_asset is None:
+                base_asset = ET.SubElement(root, "asset")
+            for child in list(scene_asset):
+                base_asset.append(child)
 
     # 2. Tool composition
     tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
