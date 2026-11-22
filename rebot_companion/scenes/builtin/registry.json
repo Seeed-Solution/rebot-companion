@@ -70,6 +70,13 @@
       "kind": "screwdriver",
       "description": "Rotating electric screwdriver spindle controlled via /sim/io {spindle_rpm: ...}.",
       "robots": ["b601dm"]
+    },
+    {
+      "id": "soft_finray_gripper",
+      "name": "Soft FinRay Parallel Gripper (Plan A)",
+      "kind": "gripper",
+      "description": "FinRay compliant fingers (332000195) on rigid mounts (332000196) bolted to stock B601-DM 2-SLIDER-FIX (10x15mm M3). +28.8mm tip extension, 3.6mm closed gap.",
+      "robots": ["b601dm"]
     }
   ]
 }

@@ -15,9 +15,9 @@
   "coupled_joint": "cup_jaw_right",
   "actuator": "m7_cup",
   "motor_to_joint_scale": -0.007456140350877194,
-  "finger_geoms": ["cup_pad_left", "cup_pad_right"],
-  "tcp_site": "tcp",
-  "tcp_offset": [0.0, 0.0, 0.0],
+  "finger_geoms": ["cup_pad_left", "cup_chord_lf", "cup_chord_lr", "cup_nose_left", "cup_pad_right", "cup_chord_rf", "cup_chord_rr", "cup_nose_right"],
+  "tcp_site": "cup_tcp",
+  "tcp_offset": [0.022, 0.0, 0.0],
   "io": [],
   "assets": []
 }
