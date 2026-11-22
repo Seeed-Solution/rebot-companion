@@ -2983,7 +2983,7 @@ def build_server(
             "'x' (default for orbit) or 'xy' (default for translate, 3..5 views, default 5; better for plain "
             "objects). pose_refine 'auto' (default: correct each view's camera rotation from the table texture "
             "and visible ArUco markers), 'aruco' (markers only, MARKERS_UNAVAILABLE without them) or 'off'. "
-            "settle_min_s (0.5..3.0, armd default 2.0): wait at each view pose before the stillness check; shorter "
+            "settle_min_s (0.5..3.0, armd default 1.0): wait at each view pose before the stillness check; shorter "
             "saves time and can end in more retries or MOVED. Uses "
             "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
             "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "

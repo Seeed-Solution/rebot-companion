@@ -1169,7 +1169,7 @@ class Arm:
         ``MARKERS_UNAVAILABLE`` without enough markers) or ``"off"`` (the arm's kinematic poses).
 
         ``settle_min_s``: the wait (s) at each view pose after the motion before armd checks that the joints are
-        still (0.5..3.0; armd default 2.0). A shorter wait saves time per view and can make more captures retry or
+        still (0.5..3.0; armd default 1.0). A shorter wait saves time per view and can make more captures retry or
         fail with ``MOVED``. None leaves it to armd (an armd without the field keeps working).
 
         Returns :class:`rebot.measure.MultiViewResult`: ``objects`` (``centroid_m``, ``top_z_m``,

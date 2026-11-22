@@ -25,7 +25,7 @@ MULTIVIEW_AXES = ("x", "xy")
 MULTIVIEW_POSE_REFINE = ("auto", "aruco", "off")
 MULTIVIEW_BASELINE_M = (0.03, 0.12)
 MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
-MULTIVIEW_SETTLE_MIN_S = (0.5, 3.0)  # armd default 2.0
+MULTIVIEW_SETTLE_MIN_S = (0.5, 3.0)  # armd default 1.0
 
 
 def _num(v: Any) -> Optional[float]:
@@ -329,7 +329,7 @@ def multiview_body(
     correct each view's camera rotation from the table texture, plus ArUco marker corners when the camera sees
     markers), ``"aruco"`` (from marker corners only; fails ``MARKERS_UNAVAILABLE`` without enough markers) or
     ``"off"`` (the kinematic poses); None leaves it to armd (newer armd). ``settle_min_s``: the wait (s) at
-    each view pose after the motion, before armd checks that the joints are still (0.5..3.0; armd default 2.0;
+    each view pose after the motion, before armd checks that the joints are still (0.5..3.0; armd default 1.0;
     a shorter wait can make more captures retry or end ``MOVED``); None leaves it out of the body, so an armd
     without the field keeps working.
     """
