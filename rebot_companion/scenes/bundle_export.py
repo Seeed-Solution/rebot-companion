@@ -662,18 +662,11 @@ def _read_pack_snapshot(
     """Resolve and read a local or built-in pack under ``pack_lock`` before checking manifest existence."""
     manifest_name = "scene.json" if kind == "scene" else "tool.json"
     validate_fn = validate_scene_dir if kind == "scene" else validate_tool_dir
-    candidates: list[Path] = []
-    local_dir = Path(pack_ref).expanduser()
-    if local_dir.is_dir():
-        candidates.append(local_dir)
-    builtin_dir = resolve_builtin_path(kind, pack_ref)
-    if builtin_dir is not None:
-        candidates.append(builtin_dir)
 
-    for pack_dir in candidates:
+    def _read_from(pack_dir: Path) -> tuple[SceneManifest, str] | tuple[ToolManifest, str | None] | None:
         with pack_lock(pack_dir, exclusive=False):
             if not (pack_dir / manifest_name).is_file():
-                continue
+                return None
             manifest = validate_fn(pack_dir)
             if kind == "scene":
                 assert isinstance(manifest, SceneManifest)
@@ -690,7 +683,14 @@ def _read_pack_snapshot(
                 else None
             )
             return manifest, tool_xml
-    return None
+
+    local_dir = Path(pack_ref).expanduser()
+    if local_dir.is_dir():
+        loaded = _read_from(local_dir)
+        if loaded is not None:
+            return loaded
+    builtin_dir = resolve_builtin_path(kind, pack_ref)
+    return _read_from(builtin_dir) if builtin_dir is not None else None
 
 
 def export_static_bundle(

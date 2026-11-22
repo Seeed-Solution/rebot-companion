@@ -768,11 +768,10 @@ def validate_tool_top_fields(raw: Mapping[str, Any], tool_id: str) -> None:
 
 
 def _as_manifest_mapping(manifest: Mapping[str, Any] | Any, *, expected: str) -> Mapping[str, Any]:
-    if hasattr(manifest, "to_dict") and callable(manifest.to_dict):
-        return manifest.to_dict()
-    if isinstance(manifest, Mapping):
-        return manifest
-    raise ValueError(f"{expected}, got {type(manifest).__name__}")
+    raw = manifest.to_dict() if hasattr(manifest, "to_dict") and callable(manifest.to_dict) else manifest
+    if isinstance(raw, Mapping):
+        return raw
+    raise ValueError(f"{expected}, got {type(raw).__name__}")
 
 
 def _require_robot_id(robot_id: str) -> str:
@@ -1059,11 +1058,8 @@ def resolve_tool_config_via_armd(
                 pass
 
 
-def _reject_default_custom_tool_xml(manifest: Mapping[str, Any] | Any, tool_xml: str | None) -> None:
-    if tool_xml is None or not str(tool_xml).strip():
-        return
-    raw = manifest.to_dict() if hasattr(manifest, "to_dict") and callable(manifest.to_dict) else manifest
-    if isinstance(raw, Mapping) and raw.get("id") == "default":
+def _reject_default_custom_tool_xml(raw: Mapping[str, Any], tool_xml: str | None) -> None:
+    if tool_xml is not None and str(tool_xml).strip() and raw.get("id") == "default":
         raise ValueError("Reserved tool id 'default' cannot specify custom tool_xml")
 
 
@@ -1076,18 +1072,24 @@ def _resolve_canonical_json_and_digest(
 ) -> tuple[str, str]:
     """Resolve ``(canonical_json, config_digest)`` via Rust ``armd --tool-info`` when available."""
     _require_robot_id(robot_id)
-    _reject_default_custom_tool_xml(manifest, tool_xml)
+    validated_manifest = (
+        manifest
+        if isinstance(manifest, (str, Path))
+        else _as_manifest_mapping(manifest, expected="manifest must be a mapping or ToolManifest")
+    )
+    if isinstance(validated_manifest, Mapping):
+        _reject_default_custom_tool_xml(validated_manifest, tool_xml)
     if resolved_gripper_policy is not None and not isinstance(resolved_gripper_policy, Mapping):
         raise ValueError(
             f"resolved_gripper_policy must be a mapping or None, got {type(resolved_gripper_policy).__name__}"
         )
     if _find_armd_bin() is not None:
-        armd_info = resolve_tool_config_via_armd(manifest, robot_id)
+        armd_info = resolve_tool_config_via_armd(validated_manifest, robot_id)
         armd_json = str(armd_info["canonical_json"])
         armd_digest = str(armd_info["config_digest"])
         if resolved_gripper_policy is not None:
             payload = canonical_tool_config_payload(
-                manifest,
+                validated_manifest,
                 robot_id,
                 resolved_gripper_policy,
                 tool_xml=tool_xml,
@@ -1100,7 +1102,7 @@ def _resolve_canonical_json_and_digest(
         return armd_json, armd_digest
 
     payload = canonical_tool_config_payload(
-        manifest,
+        validated_manifest,
         robot_id,
         resolved_gripper_policy,
         tool_xml=tool_xml,
