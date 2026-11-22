@@ -105,22 +105,10 @@ class HandEyeResult:
         return gripper_pose(joints, sign, offset, joint_map, schema=schema, tcp_offset=eff_tcp) @ self.transform
 
 
-B601_COMPATIBLE_PROFILES = frozenset(
-    {
-        "b601",
-        "b601-dm",
-        "b601-rs",
-        "b601dm",
-        "b601rs",
-        "rebot-b601",
-        "rebot-b601dm",
-        "rebot-b601-dm",
-        "rebot-b601rs",
-        "rebot-b601-rs",
-        "rebot-dm",
-        "rebot-rs",
-        "rebot-devarm",
-    }
+B601_RS_PROFILES = frozenset({"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"})
+B601_DM_PROFILES = frozenset({"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"})
+B601_COMPATIBLE_PROFILES = B601_RS_PROFILES | B601_DM_PROFILES | frozenset(
+    {"b601", "rebot-b601", "rebot-devarm"}
 )
 
 
@@ -140,15 +128,18 @@ def check_b601_compatibility(
     ``require_dof=True`` (enforced by :func:`_require_joint_map` and :func:`gripper_pose`)
     requires full schema validation including non-null ``dof`` matching the profile.
     """
-    profile_id = getattr(schema_or_profile, "profile_id", None)
-    arm_dof = getattr(schema_or_profile, "arm_dof", None)
-    has_dof_field = hasattr(schema_or_profile, "dof")
-    dof = getattr(schema_or_profile, "dof", None)
     if isinstance(schema_or_profile, dict):
         profile_id = schema_or_profile.get("profile_id")
         arm_dof = schema_or_profile.get("arm_dof")
         has_dof_field = "dof" in schema_or_profile
         dof = schema_or_profile.get("dof")
+    else:
+        profile_id = getattr(schema_or_profile, "profile_id", None)
+        arm_dof = getattr(schema_or_profile, "arm_dof", None)
+        has_dof_field = hasattr(schema_or_profile, "dof")
+        dof = getattr(schema_or_profile, "dof", None)
+
+    norm = ""
     if profile_id is not None:
         norm = str(profile_id).strip().lower().replace("_", "-")
         if norm not in B601_COMPATIBLE_PROFILES:
@@ -161,9 +152,9 @@ def check_b601_compatibility(
         if isinstance(dof, bool) or not isinstance(dof, int) or dof not in (6, 7):
             raise ValueError(f"Local B601 kinematics requires dof in (6, 7), got {dof!r}")
         if profile_id is not None:
-            if norm in {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"} and dof != 6:
+            if norm in B601_RS_PROFILES and dof != 6:
                 raise ValueError(f"B601-RS profile '{profile_id}' requires dof=6, got {dof}")
-            if norm in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and dof != 7:
+            if norm in B601_DM_PROFILES and dof != 7:
                 raise ValueError(f"B601-DM profile '{profile_id}' requires dof=7, got {dof}")
     elif require_dof or has_dof_field:
         raise ValueError("Local B601 kinematics requires non-null dof")
@@ -183,11 +174,7 @@ def _require_joint_map(
             resolved = kinematics.JointMap.from_schema(schema)
             if resolved is not None:
                 return resolved
-            raise CalibrationError(
-                "joint_map is required (observation schema has no valid model_joint_map; "
-                "pass kinematics.B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
-            )
-        if joint_map is _JOINT_MAP_UNSET:
+        elif joint_map is _JOINT_MAP_UNSET:
             return kinematics.B601DM_JOINT_MAP
         raise CalibrationError(
             "joint_map is required (observation schema has no valid model_joint_map; "
@@ -200,18 +187,16 @@ def _extract_tool_tcp_offset(raw_tool: Any) -> tuple[float, float, float]:
     from rebot.client import ActiveTool
 
     if isinstance(raw_tool, ActiveTool):
-        try:
-            validated = ActiveTool.from_dict(raw_tool.to_dict())
-        except ValueError as exc:
-            raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
-        return _normalize_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
-    if isinstance(raw_tool, dict):
-        try:
-            validated = ActiveTool.from_dict(raw_tool)
-        except ValueError as exc:
-            raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
-        return _normalize_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
-    raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
+        raw_dict: Any = raw_tool.to_dict()
+    elif isinstance(raw_tool, dict):
+        raw_dict = raw_tool
+    else:
+        raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
+    try:
+        validated = ActiveTool.from_dict(raw_dict)
+    except ValueError as exc:
+        raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
+    return _normalize_tcp_offset(validated.tcp_offset_m, "active_tool.tcp_offset_m")
 
 
 def _resolve_tcp_offset(
@@ -625,27 +610,23 @@ class HandEyeCalibration:
     @staticmethod
     def _read_persisted_tcp_offset(data: Mapping[str, Any], filepath: str | Path) -> tuple[float, float, float]:
         res = data.get("result")
-        top_tcp: tuple[float, float, float] | None = None
-        if "tcp_offset_m" in data:
-            if data["tcp_offset_m"] is None:
-                raise CalibrationError(f"{filepath}: invalid tcp_offset_m=None")
-            top_tcp = _normalize_tcp_offset(data["tcp_offset_m"], "tcp_offset_m")
-        res_tcp: tuple[float, float, float] | None = None
-        if isinstance(res, dict) and "tcp_offset_m" in res:
-            if res["tcp_offset_m"] is None:
-                raise CalibrationError(f"{filepath}: invalid result.tcp_offset_m=None")
-            res_tcp = _normalize_tcp_offset(res["tcp_offset_m"], "result.tcp_offset_m")
+        extracted: list[tuple[float, float, float] | None] = []
+        for container, label in ((data, "tcp_offset_m"), (res, "result.tcp_offset_m")):
+            if isinstance(container, Mapping) and "tcp_offset_m" in container:
+                raw_val = container["tcp_offset_m"]
+                if raw_val is None:
+                    raise CalibrationError(f"{filepath}: invalid {label}=None")
+                extracted.append(_normalize_tcp_offset(raw_val, label))
+            else:
+                extracted.append(None)
+        top_tcp, res_tcp = extracted
         if top_tcp is not None and res_tcp is not None:
             if not np.allclose(top_tcp, res_tcp, rtol=0.0, atol=1e-12):
                 raise CalibrationError(
                     f"{filepath}: conflicting tcp_offset_m {top_tcp} vs result.tcp_offset_m {res_tcp}"
                 )
             return res_tcp
-        if res_tcp is not None:
-            return res_tcp
-        if top_tcp is not None:
-            return top_tcp
-        return (0.0, 0.0, 0.0)
+        return res_tcp if res_tcp is not None else (top_tcp if top_tcp is not None else (0.0, 0.0, 0.0))
 
     @classmethod
     def load_result(cls, filepath: str | Path) -> HandEyeResult:

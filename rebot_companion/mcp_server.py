@@ -516,6 +516,21 @@ class Controller:
         self._cached_fallback_schema = None
         self._joint_map = None
 
+    def _reset_device_identity(self, *, clear_device_key: bool = True) -> None:
+        self._identity_verified = False
+        if clear_device_key:
+            self._last_device_key = None
+        self._describe_joint_map_sig = None
+        self._invalidate_device_caches()
+
+    @staticmethod
+    def _consensus_or_invalid(vals: list[Any]) -> Any:
+        if not vals:
+            return None
+        if any(val == ("invalid",) for val in vals) or len(set(vals)) > 1:
+            return ("invalid",)
+        return vals[0]
+
     @staticmethod
     def _exact_nonempty_str(raw: Any) -> Any:
         if not isinstance(raw, str) or not raw or raw != raw.strip():
@@ -544,25 +559,7 @@ class Controller:
             if "tool_config_digest" in container:
                 digests.append(Controller._exact_nonempty_str(container["tool_config_digest"]))
 
-        if any(val == ("invalid",) for val in ids):
-            final_id: Any = ("invalid",)
-        elif len(set(ids)) > 1:
-            final_id = ("invalid",)
-        elif ids:
-            final_id = ids[0]
-        else:
-            final_id = None
-
-        if any(val == ("invalid",) for val in digests):
-            final_digest: Any = ("invalid",)
-        elif len(set(digests)) > 1:
-            final_digest = ("invalid",)
-        elif digests:
-            final_digest = digests[0]
-        else:
-            final_digest = None
-
-        return final_id, final_digest
+        return Controller._consensus_or_invalid(ids), Controller._consensus_or_invalid(digests)
 
     @staticmethod
     def _joint_map_signature(schema_or_map: Any) -> tuple[tuple[float, float], ...] | None:
@@ -609,34 +606,25 @@ class Controller:
         try:
             describe = self.client.get_safety_describe()
         except (RebotError, OSError, ValueError, RuntimeError) as exc:
-            self._identity_verified = False
-            self._last_device_key = None
-            self._describe_joint_map_sig = None
-            self._invalidate_device_caches()
+            self._reset_device_identity()
             return None, str(exc), None
         if not isinstance(describe, dict):
-            self._identity_verified = False
-            self._last_device_key = None
-            self._describe_joint_map_sig = None
-            self._invalidate_device_caches()
+            self._reset_device_identity()
             return None, "safety_describe returned non-object payload", None
         dev = describe.get("device")
         if not isinstance(dev, dict):
-            self._identity_verified = False
-            self._last_device_key = None
-            self._describe_joint_map_sig = None
-            self._invalidate_device_caches()
+            self._reset_device_identity()
             return None, "safety_describe.device is missing", describe
         follower = _normalize_follower(dev.get("follower"))
-        if "profile_id" in dev:
-            describe_profile_id: Any = _normalize_follower(dev.get("profile_id")) or ("invalid",)
-        else:
-            describe_profile_id = None
-        if "dof" in dev:
-            raw_dof = dev.get("dof")
-            dof: Any = raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else ("invalid",)
-        else:
-            dof = None
+        describe_profile_id: Any = (
+            (_normalize_follower(dev.get("profile_id")) or ("invalid",)) if "profile_id" in dev else None
+        )
+        raw_dof = dev.get("dof")
+        dof: Any = (
+            (raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else ("invalid",))
+            if "dof" in dev
+            else None
+        )
         tool_id, tool_config_digest = self._extract_describe_tool_signature(describe, dev)
         jm_sigs: list[Any] = []
         for container in (dev, describe):
@@ -644,17 +632,10 @@ class Controller:
                 continue
             raw_jm = container["model_joint_map"]
             sig_item: Any = (
-                self._joint_map_signature({"model_joint_map": raw_jm})
-                if raw_jm is not None
-                else None
+                self._joint_map_signature({"model_joint_map": raw_jm}) if raw_jm is not None else None
             ) or ("invalid",)
             jm_sigs.append(sig_item)
-        if not jm_sigs:
-            describe_jm_sig: Any = None
-        elif any(s == ("invalid",) for s in jm_sigs) or len(set(jm_sigs)) > 1:
-            describe_jm_sig = ("invalid",)
-        else:
-            describe_jm_sig = jm_sigs[0]
+        describe_jm_sig = self._consensus_or_invalid(jm_sigs)
         self._describe_joint_map_sig = describe_jm_sig
         self._record_device_signature(
             follower,
@@ -665,9 +646,7 @@ class Controller:
             describe_jm_sig,
         )
         if follower is None:
-            self._identity_verified = False
-            self._describe_joint_map_sig = None
-            self._invalidate_device_caches()
+            self._reset_device_identity(clear_device_key=False)
             return None, "safety_describe.device.follower is missing", describe
         self._identity_verified = True
         return follower, None, describe
@@ -841,20 +820,10 @@ class Controller:
         if not self._identity_verified or self._last_device_key is None:
             return None
         sch = self._refresh_schema_for_fk()
-        if sch is None or self._schema_is_fallback:
+        if sch is None or self._schema_is_fallback or getattr(sch, "arm_dof", None) != 6:
             return None
-        if getattr(sch, "arm_dof", None) != 6:
-            return None
-        desc_follower = self._last_device_key[0]
-        desc_profile = self._last_device_key[1]
-        desc_dof = self._last_device_key[2]
-        desc_tool_id = self._last_device_key[3]
-        desc_tool_digest = self._last_device_key[4]
-        desc_jm_sig = self._last_device_key[5]
-        if any(
-            val == ("invalid",)
-            for val in (desc_profile, desc_dof, desc_tool_id, desc_tool_digest, desc_jm_sig)
-        ):
+        desc_follower, desc_profile, desc_dof, desc_tool_id, desc_tool_digest, desc_jm_sig = self._last_device_key
+        if any(val == ("invalid",) for val in (desc_profile, desc_dof, desc_tool_id, desc_tool_digest, desc_jm_sig)):
             return None
         if desc_follower is not None and desc_follower.lower().replace("_", "-") in (
             "so-arm101",
@@ -868,30 +837,18 @@ class Controller:
         if desc_profile is not None and sch.profile_id != desc_profile:
             return None
         try:
-            calibration.check_b601_compatibility(sch, require_profile=True)
+            calibration.check_b601_compatibility(sch, require_profile=True, require_dof=True)
             if desc_profile is not None:
-                calibration.check_b601_compatibility(
-                    {"profile_id": desc_profile},
-                    require_profile=True,
-                )
+                calibration.check_b601_compatibility({"profile_id": desc_profile}, require_profile=True)
         except ValueError:
             return None
         sch_dof = getattr(sch, "dof", None)
-        if isinstance(sch_dof, bool) or not isinstance(sch_dof, int) or sch_dof not in (6, 7):
-            return None
-        sch_profile_norm = str(sch.profile_id).strip().lower().replace("_", "-")
-        rs_profiles = {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"}
-        dm_profiles = {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"}
-        if sch_profile_norm in rs_profiles and sch_dof != 6:
-            return None
-        if sch_profile_norm in dm_profiles and sch_dof != 7:
-            return None
         if desc_follower is not None:
+            sch_profile_norm = str(sch.profile_id).strip().lower().replace("_", "-")
             follower_norm = desc_follower.lower().replace("_", "-")
-            if follower_norm in rs_profiles and (sch_profile_norm not in rs_profiles or sch_dof != 6):
-                return None
-            if follower_norm in dm_profiles and (sch_profile_norm not in dm_profiles or sch_dof != 7):
-                return None
+            for family in (calibration.B601_RS_PROFILES, calibration.B601_DM_PROFILES):
+                if follower_norm in family and sch_profile_norm not in family:
+                    return None
         active_tool = getattr(sch, "active_tool", None)
         if active_tool is None:
             return None
@@ -900,25 +857,18 @@ class Controller:
         if desc_tool_digest is not None and active_tool.config_digest != desc_tool_digest:
             return None
         tcp_offset = getattr(active_tool, "tcp_offset_m", None)
-        if (
-            not isinstance(tcp_offset, (tuple, list))
-            or len(tcp_offset) != 3
-            or not all(
-                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
-                for v in tcp_offset
-            )
-        ):
+        if not isinstance(tcp_offset, (tuple, list)):
             return None
-        tx, ty, tz = float(tcp_offset[0]), float(tcp_offset[1]), float(tcp_offset[2])
-        norm = math.sqrt(tx * tx + ty * ty + tz * tz)
-        if norm > 0.30:
+        try:
+            validated_tcp = kinematics.validate_tcp_offset(tcp_offset)
+        except ValueError:
             return None
         if len(positions) != sch_dof:
             return None
         jm = self.joint_map()
         if jm is None:
             return None
-        return tcp_dict(list(positions), jm, tcp_offset=tcp_offset)
+        return tcp_dict(list(positions), jm, tcp_offset=validated_tcp)
 
     def format_tcp(self, obs_tcp: Any, positions: list[float], *, probe: bool = True) -> dict | None:
         if obs_tcp is not None:

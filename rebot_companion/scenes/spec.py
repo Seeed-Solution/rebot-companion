@@ -230,27 +230,20 @@ class ToolManifest:
         pack_id = raw_id
         validate_tool_top_fields(raw, pack_id)
 
-        if "kind" not in raw:
-            kind = "gripper"
-        else:
-            raw_kind = raw["kind"]
-            if not isinstance(raw_kind, str) or raw_kind not in VALID_TOOL_KINDS:
-                raise ValueError(f"Invalid tool kind {raw_kind!r}; expected one of {sorted(VALID_TOOL_KINDS)}")
-            kind = raw_kind
+        kind = raw.get("kind", "gripper")
+        if not isinstance(kind, str) or kind not in VALID_TOOL_KINDS:
+            raise ValueError(f"Invalid tool kind {kind!r}; expected one of {sorted(VALID_TOOL_KINDS)}")
 
-        if "attach_body" not in raw:
-            attach_body = "end_link"
-        else:
-            raw_attach = raw["attach_body"]
-            if raw_attach != "end_link":
-                raise ValueError(f"Invalid attach_body {raw_attach!r}; only 'end_link' is supported")
-            attach_body = "end_link"
+        attach_body = raw.get("attach_body", "end_link")
+        if attach_body != "end_link":
+            raise ValueError(f"Invalid attach_body {attach_body!r}; only 'end_link' is supported")
 
         raw_tcp = raw.get("tcp_offset")
-        if "tcp_offset" in raw and raw_tcp is not None:
-            tcp_offset: list[float] | None = _check_vec3(raw_tcp, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M)
-        else:
-            tcp_offset = None
+        tcp_offset: list[float] | None = (
+            _check_vec3(raw_tcp, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M)
+            if raw_tcp is not None
+            else None
+        )
 
         robots_declared = "robots" in raw
         robots = list(raw.get("robots", []))
@@ -605,23 +598,6 @@ def _stage_temp_bytes(target: Path, data: bytes, mode: int | None = None) -> Pat
         raise
 
 
-def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
-    """Write ``data`` to a same-directory temp regular file and atomically replace ``target``."""
-    tmp_path = _stage_temp_bytes(target, data, mode)
-    try:
-        os.replace(tmp_path, target)
-    except BaseException as exc:
-        try:
-            tmp_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as cu_exc:
-            raise RuntimeError(
-                f"Replacing {target} failed ({exc!r}) and temp cleanup failed: {cu_exc}"
-            ) from exc
-        raise
-
-
 @contextlib.contextmanager
 def pack_lock(pack_dir: Path, *, exclusive: bool = False):
     """Acquire shared (reader) or exclusive (writer) ``flock`` for ``pack_dir`` in temp dir."""
@@ -639,6 +615,15 @@ def pack_lock(pack_dir: Path, *, exclusive: bool = False):
             os.close(lock_fd)
 
 
+def _try_unlink(path: Path, label: str, errors: list[str]) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        errors.append(f"{label} {path}: {exc}")
+
+
 def _write_scaffold_files_atomically(
     dest: Path,
     files: dict[Path, str],
@@ -651,13 +636,6 @@ def _write_scaffold_files_atomically(
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(f"Target path {dest} exists and is not a directory")
     with pack_lock(dest, exclusive=True):
-        if not overwrite:
-            for p in files:
-                try:
-                    os.lstat(p)
-                except FileNotFoundError:
-                    continue
-                raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
         orig_modes: dict[Path, int | None] = {}
         for p in files:
             try:
@@ -665,6 +643,8 @@ def _write_scaffold_files_atomically(
             except FileNotFoundError:
                 orig_modes[p] = None
                 continue
+            if not overwrite:
+                raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
             if stat.S_ISLNK(st.st_mode):
                 raise ValueError(f"Refusing to scaffold over symlink target {p}")
             if stat.S_ISDIR(st.st_mode):
@@ -690,9 +670,7 @@ def _write_scaffold_files_atomically(
             for orig_path, bak_path, staged_path, existed_before in plan:
                 if existed_before:
                     os.replace(orig_path, bak_path)
-                    os.replace(staged_path, orig_path)
-                else:
-                    os.replace(staged_path, orig_path)
+                os.replace(staged_path, orig_path)
             out_dir = validate_fn(dest).source_dir or dest
         except BaseException as exc:
             cleanup_errors: list[str] = []
@@ -703,30 +681,11 @@ def _write_scaffold_files_atomically(
                             os.replace(bak_path, orig_path)
                         except OSError as rb_exc:
                             cleanup_errors.append(f"restore {orig_path}: {rb_exc}")
-                else:
-                    if orig_path.exists() and not staged_path.exists():
-                        try:
-                            orig_path.unlink()
-                        except FileNotFoundError:
-                            pass
-                        except OSError as rb_exc:
-                            cleanup_errors.append(f"unlink {orig_path}: {rb_exc}")
-                if staged_path.exists():
-                    try:
-                        staged_path.unlink()
-                    except FileNotFoundError:
-                        pass
-                    except OSError as cu_exc:
-                        cleanup_errors.append(f"unlink staged {staged_path}: {cu_exc}")
-            planned_staged = {staged_path for _, _, staged_path, _ in plan}
+                elif orig_path.exists() and not staged_path.exists():
+                    _try_unlink(orig_path, "unlink", cleanup_errors)
             for tmp_path in staged.values():
-                if tmp_path not in planned_staged and tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except FileNotFoundError:
-                        pass
-                    except OSError as cu_exc:
-                        cleanup_errors.append(f"unlink staged {tmp_path}: {cu_exc}")
+                if tmp_path.exists():
+                    _try_unlink(tmp_path, "unlink staged", cleanup_errors)
             if dest_created and not cleanup_errors:
                 try:
                     dest.rmdir()
@@ -741,14 +700,8 @@ def _write_scaffold_files_atomically(
             raise
         post_cleanup_errors: list[str] = []
         for _, bak_path, _, existed_before in plan:
-            if not existed_before:
-                continue
-            try:
-                bak_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as cu_exc:
-                post_cleanup_errors.append(f"unlink backup {bak_path}: {cu_exc}")
+            if existed_before:
+                _try_unlink(bak_path, "unlink backup", post_cleanup_errors)
         if post_cleanup_errors:
             raise RuntimeError(f"Scaffold post-commit cleanup failed: {'; '.join(post_cleanup_errors)}")
         return out_dir
@@ -774,23 +727,16 @@ def scaffold_pack(
     dest = raw_dest.resolve()
     if pack_id is None:
         resolved_id = dest.name or f"custom_{kind}"
-    else:
-        if not isinstance(pack_id, str):
-            raise ValueError(f"Invalid pack id {pack_id!r}")
+    elif isinstance(pack_id, str):
         resolved_id = pack_id
+    else:
+        raise ValueError(f"Invalid pack id {pack_id!r}")
+
     if kind == "scene":
         if not VALID_ID_RE.fullmatch(resolved_id):
             raise ValueError(f"Invalid pack id {resolved_id!r}")
-    else:
-        if resolved_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(resolved_id):
-            raise ValueError(f"Invalid pack id {resolved_id!r}")
-        if resolved_id == "default":
-            raise ValueError("Reserved tool id 'default' cannot be scaffolded")
-
-    if kind == "scene":
-        manifest_path = dest / "scene.json"
-        xml_path = dest / "world.xml"
-        manifest = {
+        manifest_path, xml_path = dest / "scene.json", dest / "world.xml"
+        manifest: dict[str, Any] = {
             "id": resolved_id,
             "name": resolved_id.replace("_", " ").title(),
             "version": "1.0.0",
@@ -829,66 +775,62 @@ def scaffold_pack(
             "assets": [],
         }
         xml_text = _STARTER_WORLD_XML.format(pack_id=resolved_id)
-        SceneManifest.from_dict(manifest, source_dir=dest)
-        validate_xml_security(xml_text, required_elem="worldbody", source_name="world.xml")
-        def _validate_staged_scene(staged_map: dict[Path, Path]) -> None:
-            raw_m = json.loads(staged_map[manifest_path].read_text(encoding="utf-8"))
+        required_elem: str | None = "worldbody"
+        kind_label = "Scene"
+        validate_fn: Any = validate_scene_dir
+    else:
+        if resolved_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(resolved_id):
+            raise ValueError(f"Invalid pack id {resolved_id!r}")
+        if resolved_id == "default":
+            raise ValueError("Reserved tool id 'default' cannot be scaffolded")
+        manifest_path, xml_path = dest / "tool.json", dest / "tool.xml"
+        manifest = {
+            "id": resolved_id,
+            "name": resolved_id.replace("_", " ").title(),
+            "kind": "gripper",
+            "version": "1.0.0",
+            "description": "Custom local gripper attachment for B601-DM end_link.",
+            "tool_xml": "tool.xml",
+            "robots": ["b601dm"],
+            "attach_body": "end_link",
+            "replace_bodies": ["finger_left", "finger_right"],
+            "replace_geoms": ["palm", "motor_housing"],
+            "replace_equalities": ["jaw_coupling"],
+            "replace_actuators": ["m7"],
+            "driven_joint": "custom_jaw_left",
+            "coupled_joint": "custom_jaw_right",
+            "actuator": "m7_custom",
+            "motor_to_joint_scale": -0.007456140350877194,
+            "finger_geoms": ["custom_pad_left", "custom_pad_right"],
+            "tcp_site": "tcp",
+            "tcp_offset": [0.0, 0.0, 0.0],
+            "io": [],
+            "assets": [],
+        }
+        xml_text = _STARTER_TOOL_XML.format(pack_id=resolved_id)
+        required_elem = None
+        kind_label = "Tool"
+        validate_fn = validate_tool_dir
+
+    def _validate_inputs(raw_m: dict[str, Any], xml_str: str) -> None:
+        validate_xml_security(xml_str, required_elem=required_elem, source_name=xml_path.name)
+        if kind == "scene":
             SceneManifest.from_dict(raw_m, source_dir=dest)
-            validate_xml_security(
-                staged_map[xml_path].read_text(encoding="utf-8"),
-                required_elem="worldbody",
-                source_name="world.xml",
-            )
+        else:
+            m_obj = ToolManifest.from_dict(raw_m, source_dir=dest)
+            resolve_effective_tcp_offset(m_obj, tool_xml=xml_str)
 
-        return _write_scaffold_files_atomically(
-            dest,
-            {manifest_path: json.dumps(manifest, indent=2) + "\n", xml_path: xml_text},
-            overwrite=overwrite,
-            kind_label="Scene",
-            validate_fn=validate_scene_dir,
-            validate_staged_fn=_validate_staged_scene,
-        )
+    _validate_inputs(manifest, xml_text)
 
-    manifest_path = dest / "tool.json"
-    xml_path = dest / "tool.xml"
-    manifest = {
-        "id": resolved_id,
-        "name": resolved_id.replace("_", " ").title(),
-        "kind": "gripper",
-        "version": "1.0.0",
-        "description": "Custom local gripper attachment for B601-DM end_link.",
-        "tool_xml": "tool.xml",
-        "robots": ["b601dm"],
-        "attach_body": "end_link",
-        "replace_bodies": ["finger_left", "finger_right"],
-        "replace_geoms": ["palm", "motor_housing"],
-        "replace_equalities": ["jaw_coupling"],
-        "replace_actuators": ["m7"],
-        "driven_joint": "custom_jaw_left",
-        "coupled_joint": "custom_jaw_right",
-        "actuator": "m7_custom",
-        "motor_to_joint_scale": -0.007456140350877194,
-        "finger_geoms": ["custom_pad_left", "custom_pad_right"],
-        "tcp_site": "tcp",
-        "tcp_offset": [0.0, 0.0, 0.0],
-        "io": [],
-        "assets": [],
-    }
-    xml_text = _STARTER_TOOL_XML.format(pack_id=resolved_id)
-    ToolManifest.from_dict(manifest, source_dir=dest)
-    validate_xml_security(xml_text, required_elem=None, source_name="tool.xml")
-    def _validate_staged_tool(staged_map: dict[Path, Path]) -> None:
+    def _validate_staged(staged_map: dict[Path, Path]) -> None:
         raw_m = json.loads(staged_map[manifest_path].read_text(encoding="utf-8"))
-        m_obj = ToolManifest.from_dict(raw_m, source_dir=dest)
-        tx = staged_map[xml_path].read_text(encoding="utf-8")
-        validate_xml_security(tx, required_elem=None, source_name="tool.xml")
-        resolve_effective_tcp_offset(m_obj, tool_xml=tx)
+        _validate_inputs(raw_m, staged_map[xml_path].read_text(encoding="utf-8"))
 
     return _write_scaffold_files_atomically(
         dest,
         {manifest_path: json.dumps(manifest, indent=2) + "\n", xml_path: xml_text},
         overwrite=overwrite,
-        kind_label="Tool",
-        validate_fn=validate_tool_dir,
-        validate_staged_fn=_validate_staged_tool,
+        kind_label=kind_label,
+        validate_fn=validate_fn,
+        validate_staged_fn=_validate_staged,
     )

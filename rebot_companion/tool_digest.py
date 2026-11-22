@@ -267,8 +267,6 @@ def validate_jaw_opening_points(
 
     dj0 = _to_f32(f32_pts[1][0] - f32_pts[0][0])
     dw0 = _to_f32(f32_pts[1][1] - f32_pts[0][1])
-    if abs(dj0) < _to_f32(1e-6) or abs(dw0) < _to_f32(1e-6):
-        raise ValueError(f"{name} points must be strictly monotonic")
     for idx in range(1, len(f32_pts)):
         dj = _to_f32(f32_pts[idx][0] - f32_pts[idx - 1][0])
         dw = _to_f32(f32_pts[idx][1] - f32_pts[idx - 1][1])
@@ -289,10 +287,8 @@ def validate_jaw_opening_points(
                 f"{name} is inverted relative to closed_rad={c_rad} -> open_rad={o_rad} (must widen toward open_rad)"
             )
         rads = [p[0] for p in f32_pts]
-        jo_min = min(rads)
-        jo_max = max(rads)
-        pol_min = min(c_rad, o_rad)
-        pol_max = max(c_rad, o_rad)
+        jo_min, jo_max = min(rads), max(rads)
+        pol_min, pol_max = min(c_rad, o_rad), max(c_rad, o_rad)
         if jo_min > _to_f32(pol_min + _to_f32(1e-4)) or jo_max < _to_f32(pol_max - _to_f32(1e-4)):
             raise ValueError(
                 f"{name} angular span [{jo_min:.4f}, {jo_max:.4f}] does not cover "
@@ -306,12 +302,11 @@ def validate_jaw_opening_points(
             )
         if max_grasp_width_m is not None:
             max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
-            if max_w > 0.0:
-                if float(w_open) + 1e-6 < max_w:
-                    raise ValueError(
-                        f"{name} reachable open width {w_open:.4f} m at open_rad={o_rad:.4f} "
-                        f"is below max_grasp_width_m={max_w:.4f} m"
-                    )
+            if max_w > 0.0 and float(w_open) + 1e-6 < max_w:
+                raise ValueError(
+                    f"{name} reachable open width {w_open:.4f} m at open_rad={o_rad:.4f} "
+                    f"is below max_grasp_width_m={max_w:.4f} m"
+                )
     elif max_grasp_width_m is not None:
         max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
         if max_w > 0.0:
@@ -322,6 +317,23 @@ def validate_jaw_opening_points(
                 )
 
     return parsed
+
+
+def _check_mapping_keys(obj: Any, allowed_keys: frozenset[str], label: str) -> Mapping[str, Any]:
+    if not isinstance(obj, Mapping):
+        raise ValueError(f"{label} must be a JSON object")
+    unknown = sorted(set(obj.keys()) - allowed_keys)
+    if unknown:
+        raise ValueError(f"Unknown key(s) in {label}: {', '.join(unknown)}")
+    return obj
+
+
+def _check_gp_f32(gp: Mapping[str, Any], key: str) -> float | None:
+    val = _opt_finite_float(gp.get(key), f"armd.gripper_policy.{key}")
+    if val is None:
+        return None
+    _to_micro(val, f"armd.gripper_policy.{key}")
+    return _to_f32(val)
 
 
 def validate_armd_overlay(
@@ -338,24 +350,18 @@ def validate_armd_overlay(
     if tcp_offset is not None:
         _check_vec3(tcp_offset, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M)
 
+    norm_kind: str | None = None
     if kind is not None:
         norm_kind = str(kind).strip().lower()
         if norm_kind not in VALID_TOOL_KINDS:
             raise ValueError(f"Invalid tool kind {kind!r}; expected one of {sorted(VALID_TOOL_KINDS)}")
-    else:
-        norm_kind = None
 
     if attach_body is not None:
         ab = str(attach_body).strip()
         if ab and ab != "end_link":
             raise ValueError(f"Unsupported attach_body {attach_body!r}; only 'end_link' is supported")
 
-    if not isinstance(armd, Mapping):
-        raise ValueError("armd overlay must be a JSON object")
-
-    unknown = sorted(set(armd.keys()) - _ARMD_TOP_KEYS)
-    if unknown:
-        raise ValueError(f"Unknown key(s) in armd overlay: {', '.join(unknown)}")
+    _check_mapping_keys(armd, _ARMD_TOP_KEYS, "armd overlay")
 
     if norm_kind is not None and norm_kind != "gripper":
         if armd.get("gripper_policy") is not None or armd.get("grasp") is not None:
@@ -382,22 +388,14 @@ def validate_armd_overlay(
 
     dyn = armd.get("dynamics")
     if dyn is not None:
-        if not isinstance(dyn, Mapping):
-            raise ValueError("armd.dynamics must be a JSON object")
-        unknown_dyn = sorted(set(dyn.keys()) - _DYNAMICS_KEYS)
-        if unknown_dyn:
-            raise ValueError(f"Unknown key(s) in armd.dynamics: {', '.join(unknown_dyn)}")
+        _check_mapping_keys(dyn, _DYNAMICS_KEYS, "armd.dynamics")
         _opt_finite_float(dyn.get("mass_delta_kg"), "armd.dynamics.mass_delta_kg")
         _opt_finite_float(dyn.get("com_moment_delta_nm"), "armd.dynamics.com_moment_delta_nm")
 
     grasp = armd.get("grasp")
     eff_max_w = max_grasp_width_m
     if grasp is not None:
-        if not isinstance(grasp, Mapping):
-            raise ValueError("armd.grasp must be a JSON object")
-        unknown_grasp = sorted(set(grasp.keys()) - _GRASP_KEYS)
-        if unknown_grasp:
-            raise ValueError(f"Unknown key(s) in armd.grasp: {', '.join(unknown_grasp)}")
+        _check_mapping_keys(grasp, _GRASP_KEYS, "armd.grasp")
         max_w = _opt_finite_float(grasp.get("max_grasp_width_m"), "armd.grasp.max_grasp_width_m")
         if max_w is not None:
             if not (0.0 <= max_w <= MAX_JAW_OPENING_M):
@@ -414,54 +412,36 @@ def validate_armd_overlay(
 
     gp = armd.get("gripper_policy")
     if gp is not None:
-        if not isinstance(gp, Mapping):
-            raise ValueError("armd.gripper_policy must be a JSON object")
-        unknown_gp = sorted(set(gp.keys()) - _GRIPPER_POLICY_KEYS)
-        if unknown_gp:
-            raise ValueError(f"Unknown key(s) in armd.gripper_policy: {', '.join(unknown_gp)}")
+        _check_mapping_keys(gp, _GRIPPER_POLICY_KEYS, "armd.gripper_policy")
 
-        eff_closed = _opt_finite_float(gp.get("closed_rad"), "armd.gripper_policy.closed_rad")
-        eff_open = _opt_finite_float(gp.get("open_rad"), "armd.gripper_policy.open_rad")
-        if eff_closed is not None:
-            _to_micro(eff_closed, "armd.gripper_policy.closed_rad")
-        else:
+        eff_closed = _check_gp_f32(gp, "closed_rad")
+        eff_open = _check_gp_f32(gp, "open_rad")
+        if eff_closed is None:
             eff_closed = closed_rad
-        if eff_open is not None:
-            _to_micro(eff_open, "armd.gripper_policy.open_rad")
-        else:
+        if eff_open is None:
             eff_open = open_rad
 
-        holding_gap = _opt_finite_float(gp.get("holding_gap_rad"), "armd.gripper_policy.holding_gap_rad")
-        if holding_gap is not None:
-            _to_micro(holding_gap, "armd.gripper_policy.holding_gap_rad")
-            if _to_f32(holding_gap) < 0.0:
-                raise ValueError("armd.gripper_policy.holding_gap_rad must be >= 0")
+        holding_gap = _check_gp_f32(gp, "holding_gap_rad")
+        if holding_gap is not None and holding_gap < 0.0:
+            raise ValueError("armd.gripper_policy.holding_gap_rad must be >= 0")
 
-        holding_torque = _opt_finite_float(gp.get("holding_torque_nm"), "armd.gripper_policy.holding_torque_nm")
-        if holding_torque is not None:
-            _to_micro(holding_torque, "armd.gripper_policy.holding_torque_nm")
-            if _to_f32(holding_torque) < 0.0:
-                raise ValueError("armd.gripper_policy.holding_torque_nm must be >= 0")
+        holding_torque = _check_gp_f32(gp, "holding_torque_nm")
+        if holding_torque is not None and holding_torque < 0.0:
+            raise ValueError("armd.gripper_policy.holding_torque_nm must be >= 0")
 
-        squeeze = _opt_finite_float(gp.get("squeeze_rad"), "armd.gripper_policy.squeeze_rad")
-        if squeeze is not None:
-            _to_micro(squeeze, "armd.gripper_policy.squeeze_rad")
-            if not (0.0 <= _to_f32(squeeze) <= 0.5):
-                raise ValueError("armd.gripper_policy.squeeze_rad must be in [0.0, 0.5]")
+        squeeze = _check_gp_f32(gp, "squeeze_rad")
+        if squeeze is not None and not (0.0 <= squeeze <= 0.5):
+            raise ValueError("armd.gripper_policy.squeeze_rad must be in [0.0, 0.5]")
 
-        contact_torque = _opt_finite_float(gp.get("contact_torque_nm"), "armd.gripper_policy.contact_torque_nm")
-        if contact_torque is not None:
-            _to_micro(contact_torque, "armd.gripper_policy.contact_torque_nm")
-            if _to_f32(contact_torque) <= 0.0:
-                raise ValueError("armd.gripper_policy.contact_torque_nm must be > 0")
+        contact_torque = _check_gp_f32(gp, "contact_torque_nm")
+        if contact_torque is not None and contact_torque <= 0.0:
+            raise ValueError("armd.gripper_policy.contact_torque_nm must be > 0")
 
-        max_close_torque = _opt_finite_float(gp.get("max_close_torque_nm"), "armd.gripper_policy.max_close_torque_nm")
-        if max_close_torque is not None:
-            _to_micro(max_close_torque, "armd.gripper_policy.max_close_torque_nm")
-            if _to_f32(max_close_torque) <= 0.0:
-                raise ValueError("armd.gripper_policy.max_close_torque_nm must be > 0")
+        max_close_torque = _check_gp_f32(gp, "max_close_torque_nm")
+        if max_close_torque is not None and max_close_torque <= 0.0:
+            raise ValueError("armd.gripper_policy.max_close_torque_nm must be > 0")
 
-        if contact_torque is not None and max_close_torque is not None and _to_f32(contact_torque) >= _to_f32(max_close_torque):
+        if contact_torque is not None and max_close_torque is not None and contact_torque >= max_close_torque:
             raise ValueError("armd.gripper_policy.contact_torque_nm must be < max_close_torque_nm")
 
         if gp.get("jaw_opening_nominal") is not None:
@@ -551,6 +531,30 @@ def _merge_gripper_policy(
     return merged
 
 
+def _extract_jaw_opening_raw(src: Mapping[str, Any]) -> Any:
+    raw_jaw = src.get("jaw_opening_nominal")
+    if raw_jaw is None and "jaw_opening" in src:
+        jo = src["jaw_opening"]
+        return jo.get("points") if isinstance(jo, Mapping) else jo
+    return raw_jaw
+
+
+def _parse_holding_mode(raw_hm: Any) -> str:
+    if raw_hm is None:
+        return "torque_and_gap"
+    if isinstance(raw_hm, str) and raw_hm in VALID_HOLDING_MODES:
+        return raw_hm
+    raise ValueError(
+        f"Invalid gripper_policy.holding_mode {raw_hm!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
+    )
+
+
+def _parse_settle_ms(raw_settle: Any) -> int:
+    if isinstance(raw_settle, bool) or not isinstance(raw_settle, int) or not (1 <= raw_settle <= 5000):
+        raise ValueError(f"Invalid gripper policy: settle_ms={raw_settle!r} must be an integer in 1..=5000")
+    return raw_settle
+
+
 def _validate_merged_gripper_policy(
     merged: Mapping[str, Any],
     *,
@@ -591,25 +595,21 @@ def _validate_merged_gripper_policy(
     if not (0.0 <= squeeze_rad <= 0.5):
         raise ValueError("Invalid gripper policy: squeeze_rad must be in [0.0, 0.5]")
 
-    raw_settle = merged.get("settle_ms")
-    if isinstance(raw_settle, bool) or not isinstance(raw_settle, int) or not (1 <= raw_settle <= 5000):
-        raise ValueError(f"Invalid gripper policy: settle_ms={raw_settle!r} must be an integer in 1..=5000")
+    _parse_settle_ms(merged.get("settle_ms"))
 
     load_frac_f64 = _opt_finite_float(merged.get("holding_load_fraction"), "gripper_policy.holding_load_fraction")
     load_frac = _to_f32(load_frac_f64) if load_frac_f64 is not None else None
     if load_frac is not None and not (0.0 <= load_frac <= 1.0):
         raise ValueError("Invalid gripper policy: holding_load_fraction must be in [0.0, 1.0]")
 
-    max_close_f64 = _opt_finite_float(merged.get("max_close_torque_nm"), "gripper_policy.max_close_torque_nm")
-    contact_f64 = _opt_finite_float(merged.get("contact_torque_nm"), "gripper_policy.contact_torque_nm")
-    max_lead_f64 = _opt_finite_float(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad")
-    stream_speed_f64 = _opt_finite_float(
-        merged.get("stream_contact_speed_rad_s"), "gripper_policy.stream_contact_speed_rad_s"
-    )
-    max_close_torque = _to_f32(max_close_f64) if max_close_f64 is not None else None
-    contact_torque = _to_f32(contact_f64) if contact_f64 is not None else None
-    max_lead_rad = _to_f32(max_lead_f64) if max_lead_f64 is not None else None
-    stream_contact_speed = _to_f32(stream_speed_f64) if stream_speed_f64 is not None else None
+    def _opt_f32(key: str) -> float | None:
+        v = _opt_finite_float(merged.get(key), f"gripper_policy.{key}")
+        return _to_f32(v) if v is not None else None
+
+    max_close_torque = _opt_f32("max_close_torque_nm")
+    contact_torque = _opt_f32("contact_torque_nm")
+    max_lead_rad = _opt_f32("max_lead_rad")
+    stream_contact_speed = _opt_f32("stream_contact_speed_rad_s")
     for label, val in (
         ("max_close_torque_nm", max_close_torque),
         ("contact_torque_nm", contact_torque),
@@ -621,22 +621,11 @@ def _validate_merged_gripper_policy(
     if contact_torque is not None and max_close_torque is not None and contact_torque >= max_close_torque:
         raise ValueError("Invalid gripper policy: contact_torque_nm must be below max_close_torque_nm")
 
-    raw_hm = merged.get("holding_mode")
-    if raw_hm is None:
-        holding_mode = "torque_and_gap"
-    elif isinstance(raw_hm, str) and raw_hm in VALID_HOLDING_MODES:
-        holding_mode = raw_hm
-    else:
-        raise ValueError(
-            f"Invalid gripper_policy.holding_mode {raw_hm!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
-        )
+    holding_mode = _parse_holding_mode(merged.get("holding_mode"))
     if holding_mode == "load_and_gap" and (load_frac is None or load_frac <= 0.0):
         raise ValueError("Invalid gripper policy: load_and_gap holding mode requires holding_load_fraction > 0.0")
 
-    raw_jaw = merged.get("jaw_opening_nominal")
-    if raw_jaw is None and "jaw_opening" in merged:
-        jo = merged["jaw_opening"]
-        raw_jaw = jo.get("points") if isinstance(jo, Mapping) else jo
+    raw_jaw = _extract_jaw_opening_raw(merged)
     if raw_jaw is not None:
         parsed_jaw = validate_jaw_opening_points(
             raw_jaw,
@@ -664,14 +653,7 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
     if merged is None:
         return None
 
-    raw_jaw = merged.get("jaw_opening_nominal")
-    if raw_jaw is None and "jaw_opening" in merged:
-        jo = merged["jaw_opening"]
-        if isinstance(jo, Mapping):
-            raw_jaw = jo.get("points")
-        else:
-            raw_jaw = jo
-
+    raw_jaw = _extract_jaw_opening_raw(merged)
     jaw_pairs: list[list[int]] | None = None
     if raw_jaw is not None:
         jaw_pairs = sorted(
@@ -682,19 +664,8 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
             key=lambda item: (item[0], item[1]),
         )
 
-    raw_holding_mode = merged.get("holding_mode")
-    if raw_holding_mode is None:
-        holding_mode = "torque_and_gap"
-    elif isinstance(raw_holding_mode, str) and raw_holding_mode in VALID_HOLDING_MODES:
-        holding_mode = raw_holding_mode
-    else:
-        raise ValueError(
-            f"Invalid gripper_policy.holding_mode {raw_holding_mode!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
-        )
-
-    raw_settle = merged.get("settle_ms")
-    if isinstance(raw_settle, bool) or not isinstance(raw_settle, int) or not (1 <= raw_settle <= 5000):
-        raise ValueError(f"Invalid gripper policy: settle_ms={raw_settle!r} must be an integer in 1..=5000")
+    holding_mode = _parse_holding_mode(merged.get("holding_mode"))
+    raw_settle = _parse_settle_ms(merged.get("settle_ms"))
 
     return {
         "closed_urad": _to_micro_opt(merged.get("closed_rad"), "gripper_policy.closed_rad"),
@@ -796,6 +767,20 @@ def validate_tool_top_fields(raw: Mapping[str, Any], tool_id: str) -> None:
         raise ValueError(f"tool '{tool_id}': armd overlay must be a JSON object")
 
 
+def _as_manifest_mapping(manifest: Mapping[str, Any] | Any, *, expected: str) -> Mapping[str, Any]:
+    if hasattr(manifest, "to_dict") and callable(manifest.to_dict):
+        return manifest.to_dict()
+    if isinstance(manifest, Mapping):
+        return manifest
+    raise ValueError(f"{expected}, got {type(manifest).__name__}")
+
+
+def _require_robot_id(robot_id: str) -> str:
+    if not isinstance(robot_id, str) or not robot_id.strip():
+        raise ValueError("robot_id must be a non-empty string")
+    return normalize_robot_id(robot_id)
+
+
 def canonical_tool_config_payload(
     manifest: Mapping[str, Any] | Any,
     robot_id: str,
@@ -804,21 +789,13 @@ def canonical_tool_config_payload(
     tool_xml: str | None = None,
 ) -> dict[str, Any]:
     """Build the canonical micro-unit payload dict for ``tool_config_digest``."""
-    raw: Mapping[str, Any]
-    if hasattr(manifest, "to_dict") and callable(manifest.to_dict):
-        raw = manifest.to_dict()
-    elif isinstance(manifest, Mapping):
-        raw = manifest
-    else:
-        raise ValueError(f"manifest must be a mapping or ToolManifest, got {type(manifest).__name__}")
+    raw = _as_manifest_mapping(manifest, expected="manifest must be a mapping or ToolManifest")
 
     unknown_top = sorted(set(raw.keys()) - _TOOL_TOP_KEYS)
     if unknown_top:
         raise ValueError(f"Unknown key(s) in tool manifest: {', '.join(unknown_top)}")
 
-    if not isinstance(robot_id, str) or not robot_id.strip():
-        raise ValueError("robot_id must be a non-empty string")
-    robot = normalize_robot_id(robot_id)
+    robot = _require_robot_id(robot_id)
     if robot not in KNOWN_ROBOT_PROFILES:
         raise ValueError(f"unknown robot profile {robot_id!r}")
 
@@ -1040,15 +1017,10 @@ def resolve_tool_config_via_armd(
                 raise FileNotFoundError(f"Tool manifest not found: {target_path}")
             json_arg = str(target_path)
         else:
-            if hasattr(tool_json_path_or_manifest, "to_dict") and callable(tool_json_path_or_manifest.to_dict):
-                raw = tool_json_path_or_manifest.to_dict()
-            elif isinstance(tool_json_path_or_manifest, Mapping):
-                raw = dict(tool_json_path_or_manifest)
-            else:
-                raise ValueError(
-                    f"tool_json_path_or_manifest must be a path, mapping, or ToolManifest, "
-                    f"got {type(tool_json_path_or_manifest).__name__}"
-                )
+            raw = _as_manifest_mapping(
+                tool_json_path_or_manifest,
+                expected="tool_json_path_or_manifest must be a path, mapping, or ToolManifest",
+            )
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 suffix=".json",
@@ -1056,14 +1028,12 @@ def resolve_tool_config_via_armd(
                 delete=False,
             ) as tmp:
                 tmp_path = tmp.name
-                json.dump(raw, tmp, ensure_ascii=False)
+                json.dump(dict(raw), tmp, ensure_ascii=False)
             json_arg = tmp_path
 
         cmd = [str(armd_bin), "--tool-info", json_arg]
         if robot_id is not None:
-            if not isinstance(robot_id, str) or not robot_id.strip():
-                raise ValueError("robot_id must be a non-empty string")
-            norm_robot = normalize_robot_id(robot_id)
+            norm_robot = _require_robot_id(robot_id)
             cmd.extend(["--robot", norm_robot or robot_id.strip()])
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -1105,8 +1075,7 @@ def _resolve_canonical_json_and_digest(
     tool_xml: str | None = None,
 ) -> tuple[str, str]:
     """Resolve ``(canonical_json, config_digest)`` via Rust ``armd --tool-info`` when available."""
-    if not isinstance(robot_id, str) or not robot_id.strip():
-        raise ValueError("robot_id must be a non-empty string")
+    _require_robot_id(robot_id)
     _reject_default_custom_tool_xml(manifest, tool_xml)
     if resolved_gripper_policy is not None and not isinstance(resolved_gripper_policy, Mapping):
         raise ValueError(
