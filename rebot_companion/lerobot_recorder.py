@@ -238,17 +238,38 @@ class CameraStream(_Stream):
         self._decoder = _PyAvDecoder()
         self._seq = 0
 
+    def handle(self, msg: Any, rx: float) -> None:
+        from .snapshot import split_message
+
+        parsed = split_message(msg)
+        if parsed is None:
+            return
+        au, device_ts_ms = parsed
+        decoded = self._decoder.feed_frames(au, (device_ts_ms, rx))
+        if not decoded:
+            return
+        with self._cond:
+            for frame, meta in decoded:
+                orig_ts, orig_rx = meta if meta is not None else (device_ts_ms, rx)
+                self._seq += 1
+                item = CameraFrame(frame, orig_ts, self._seq)
+                self._latest = (orig_rx, item)
+                self._history.append(self._latest)
+                self.count += 1
+            self._cond.notify_all()
+
     def parse(self, msg: Any) -> CameraFrame | None:
         from .snapshot import split_message
 
         parsed = split_message(msg)
         if parsed is None:
             return None
-        frame = self._decoder.feed(parsed[0])
-        if frame is None:
+        res = self._decoder.feed_with_meta(parsed[0], parsed[1])
+        if res is None:
             return None
+        frame, orig_ts = res
         self._seq += 1
-        return CameraFrame(frame, parsed[1], self._seq)
+        return CameraFrame(frame, parsed[1] if orig_ts is None else orig_ts, self._seq)
 
 
 def _sample_at(src: Any, due: float, prev: tuple[float, Any] | None) -> tuple[float, Any] | None:

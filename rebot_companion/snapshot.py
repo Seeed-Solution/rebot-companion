@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -70,6 +71,9 @@ class Snapshot:
     height: int
     device_ts_ms: int  # 8-byte LE tail of the access unit (device clock, may be unsynced)
     host_rx_ms: int  # host time.time() at receipt
+    host_rx_monotonic_ms: float | None = None
+    capture_age_ms: float | None = None  # None = unknown unless mapped via measured clock offset
+    clock_uncertainty_ms: float | None = None
 
 
 # --------------------------------------------------------------------------- framing
@@ -127,25 +131,65 @@ def resolve_backend(backend: str = "auto") -> str:
 
 
 class _PyAvDecoder:
+    _MAX_PENDING_META = 256
+
     def __init__(self) -> None:
         import av
 
         self._ctx = av.CodecContext.create("h264", "r")
+        self._next_token = 1
+        self._pending_meta: OrderedDict[int, Any] = OrderedDict()
+
+    def _alloc_token(self, meta: Any) -> int:
+        token = self._next_token
+        self._next_token += 1
+        self._pending_meta[token] = meta
+        while len(self._pending_meta) > self._MAX_PENDING_META:
+            self._pending_meta.popitem(last=False)
+        return token
+
+    def feed_frames(self, au: bytes | None, meta: Any = None) -> list[tuple[Any, Any]]:
+        """Decode one AU (None flushes). Returns ``[(av.VideoFrame, meta), ...]``."""
+        import av
+
+        if au is not None and len(au) == 0:
+            return []
+        token = self._alloc_token(meta) if au is not None else None
+        try:
+            if au is None:
+                frames = self._ctx.decode(None)
+            else:
+                pkt = av.Packet(au)
+                pkt.pts = token
+                frames = self._ctx.decode(pkt)
+        except Exception as exc:  # av.error.* (invalid data, EOF)
+            log.debug("pyav decode: %s", exc)
+            if token is not None:
+                self._pending_meta.pop(token, None)
+            return []
+        out: list[tuple[Any, Any]] = []
+        consumed: list[int] = []
+        for frame in frames:
+            pts = getattr(frame, "pts", None)
+            if pts is not None and pts in self._pending_meta:
+                frame_meta = self._pending_meta[pts]
+                consumed.append(pts)
+            else:
+                frame_meta = meta
+            out.append((frame, frame_meta))
+        for pts in consumed:
+            self._pending_meta.pop(pts, None)
+        return out
+
+    def feed_with_meta(self, au: bytes | None, meta: Any = None) -> tuple[Any, Any] | None:
+        """Decode one AU (None flushes). Returns the last ``(av.VideoFrame, meta)`` or None."""
+        decoded = self.feed_frames(au, meta)
+        return decoded[-1] if decoded else None
 
     def feed(self, au: bytes | None):
         """Decode one AU (None flushes). Returns the last decoded ``av.VideoFrame`` or None."""
-        frames = []
-        try:
-            if au is None:
-                for pkt in self._ctx.parse(b""):
-                    frames += self._ctx.decode(pkt)
-                frames += self._ctx.decode(None)
-            else:
-                for pkt in self._ctx.parse(au):
-                    frames += self._ctx.decode(pkt)
-        except Exception as exc:  # av.error.* (invalid data, EOF)
-            log.debug("pyav decode: %s", exc)
-        return frames[-1] if frames else None
+        res = self.feed_with_meta(au)
+        return res[0] if res is not None else None
 
 
 def _encode_jpeg(image, quality: int, max_width: int | None) -> tuple[bytes, int, int]:
@@ -208,25 +252,30 @@ def decode_snapshot(
     else:
         raise SnapshotTimeout("no IDR access unit in the stream")
     rx = int(time.time() * 1000)
+    rx_mono = time.monotonic() * 1000.0
     if backend == "ffmpeg":
         jpeg = _ffmpeg_decode([au], jpeg_quality, max_width)
         w, h = _jpeg_size(jpeg)
-        return Snapshot(jpeg, w, h, ts, rx)
+        return Snapshot(jpeg, w, h, ts, rx, host_rx_monotonic_ms=rx_mono)
     dec = _PyAvDecoder()
-    frame = dec.feed(au)
+    res = dec.feed_with_meta(au, (ts, rx, rx_mono))
     extra = 0
-    while frame is None and extra < PYAV_EXTRA_AUS:
+    while res is None and extra < PYAV_EXTRA_AUS:
         nxt = next(it, None)
         if nxt is None:
             break
-        frame = dec.feed(nxt[0])
+        nxt_rx = int(time.time() * 1000)
+        nxt_rx_mono = time.monotonic() * 1000.0
+        res = dec.feed_with_meta(nxt[0], (nxt[1], nxt_rx, nxt_rx_mono))
         extra += 1
-    if frame is None:
-        frame = dec.feed(None)
-    if frame is None:
+    if res is None:
+        res = dec.feed_with_meta(None)
+    if res is None:
         raise SnapshotError("decoder produced no frame from the IDR access unit")
+    frame, meta = res
+    orig_ts, orig_rx, orig_rx_mono = meta if meta is not None else (ts, rx, rx_mono)
     jpeg, w, h = _encode_jpeg(frame.to_image(), jpeg_quality, max_width)
-    return Snapshot(jpeg, w, h, ts, rx)
+    return Snapshot(jpeg, w, h, orig_ts, orig_rx, host_rx_monotonic_ms=orig_rx_mono)
 
 
 # --------------------------------------------------------------------------- grabbing
@@ -307,7 +356,9 @@ class VideoGrabber:
         self.backend = backend
         self.jpeg_quality = jpeg_quality
         self.max_width = max_width
-        self._latest: tuple[Any, int, int] | None = None  # (PIL image, device_ts_ms, host_rx_ms)
+        self._latest: tuple[Any, int, int, float] | None = (
+            None  # (PIL image, device_ts_ms, host_rx_ms, host_rx_monotonic_ms)
+        )
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -324,9 +375,9 @@ class VideoGrabber:
         width = self.max_width if max_width is None else max_width
         with self._lock:
             latest = self._latest
-        if latest is not None and int(time.time() * 1000) - latest[2] <= max_age_ms:
+        if latest is not None and (time.monotonic() * 1000.0) - latest[3] <= max_age_ms:
             jpeg, w, h = _encode_jpeg(latest[0], quality, width)
-            return Snapshot(jpeg, w, h, latest[1], latest[2])
+            return Snapshot(jpeg, w, h, latest[1], latest[2], host_rx_monotonic_ms=latest[3])
         return snapshot_once(self.url, timeout, self.backend, quality, width)
 
     def start(self) -> None:
@@ -364,10 +415,19 @@ class VideoGrabber:
                         started = started or is_idr(au)
                         if not started:
                             continue
-                        frame = dec.feed(au)
-                        if frame is not None:
+                        rx_ms = int(time.time() * 1000)
+                        rx_mono = time.monotonic() * 1000.0
+                        for frame, meta in dec.feed_frames(au, (ts, rx_ms, rx_mono)):
+                            orig_ts, orig_rx_ms, orig_rx_mono = (
+                                meta if meta is not None else (ts, rx_ms, rx_mono)
+                            )
                             with self._lock:
-                                self._latest = (frame.to_image(), ts, int(time.time() * 1000))
+                                self._latest = (
+                                    frame.to_image(),
+                                    orig_ts,
+                                    orig_rx_ms,
+                                    orig_rx_mono,
+                                )
             except Exception as exc:
                 self.last_error = str(exc)
                 log.debug("video grabber: %s", exc)

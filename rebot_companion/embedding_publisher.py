@@ -31,6 +31,21 @@ class EmbeddingError(RuntimeError):
     """Base error for frozen embedding encoding, transport, or window assembly."""
 
 
+class EmbeddingHttpError(EmbeddingError):
+    """HTTP transport error carrying status code and structured server error code."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+
+
 class EmbeddingConfigError(EmbeddingError, ValueError):
     """Raised when encoder/preprocess configuration or manifest bindings are invalid."""
 
@@ -526,6 +541,9 @@ class EmbeddingRingBuffer:
 
         oldest_ms = min(e.window_start_ms if e.window_start_ms is not None else e.captured_at_ms for e in entries)
         newest_ms = max(e.window_end_ms if e.window_end_ms is not None else e.captured_at_ms for e in entries)
+        newest_clip_oldest_ms = float(
+            entries[-1].window_start_ms if entries[-1].window_start_ms is not None else entries[-1].captured_at_ms
+        )
 
         age_ms = now - newest_ms
         if age_ms > eff_staleness:
@@ -565,6 +583,7 @@ class EmbeddingRingBuffer:
             "frame_ids": [e.frame_id for e in entries],
             "oldest_ms": oldest_ms,
             "newest_ms": newest_ms,
+            "newest_clip_oldest_ms": newest_clip_oldest_ms,
             "age_ms": age_ms,
             "oldest_age_ms": oldest_age_ms,
             "span_ms": span_ms,
@@ -620,8 +639,9 @@ class EmbeddingPublisher:
         armd_url: str | None = None,
         transport: Any = None,
         producer_epoch: int | None = None,
-        producer_uncertainty_ms: int = 0,
+        producer_uncertainty_ms: int = 1,
         handshake_ttl_margin_ms: float = 500.0,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         if (encoder_path is not None or encoder_bytes is not None) and encoder_fn is not None:
             raise EmbeddingConfigError(
@@ -752,12 +772,22 @@ class EmbeddingPublisher:
                 f"handshake_ttl_margin_ms must be finite >= 0, got {handshake_ttl_margin_ms!r}"
             )
 
+        self._has_custom_clock = clock_fn is not None
+        if clock_fn is not None:
+            if not callable(clock_fn):
+                raise EmbeddingConfigError("clock_fn must be callable")
+            self._clock_fn: Callable[[], float] = clock_fn
+        else:
+            self._clock_fn = lambda: time.monotonic() * 1000.0
+
         self._lock = threading.RLock()
         self._frame_id = 0
         self._last_http_captured_at_ms = -math.inf
         self._handshake_generation: int | None = None
         self._handshake_expires_at_ms: float | None = None
         self._handshake_ttl_ms: float | None = None
+        self._handshake_effective_uncertainty_ms: float | None = None
+        self._last_handshake_rtt_ms: float = 0.0
         self._clip_frames: collections.deque[tuple[np.ndarray, float]] = collections.deque(
             maxlen=self.preprocess_config.temporal_frames
         )
@@ -789,6 +819,12 @@ class EmbeddingPublisher:
         if self.client is None:
             raise EmbeddingConfigError("HTTP delivery requires client or armd_url")
 
+    def _clock_ms(self) -> float:
+        val = float(self._clock_fn())
+        if not math.isfinite(val) or val < 0.0:
+            raise EmbeddingConfigError(f"clock_fn must return a finite number >= 0, got {val!r}")
+        return val
+
     def preprocess(self, frame: Any) -> np.ndarray:
         """Deterministically preprocess an RGB frame using ``self.preprocess_config``."""
         return preprocess_rgb_frame(frame, self.preprocess_config)
@@ -804,7 +840,7 @@ class EmbeddingPublisher:
         """Preprocess and encode ``frame``, validating temporal clip bounds atomically."""
         tensor = self.preprocess(frame)
         t_frames = self.preprocess_config.temporal_frames
-        pre_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        pre_now = self._clock_ms() if now_ms is None else float(now_ms)
         if t_frames <= 1:
             cap_ms = pre_now if captured_at_ms is None else float(captured_at_ms)
             return self._run_model_input(tensor), cap_ms, cap_ms, None
@@ -894,16 +930,45 @@ class EmbeddingPublisher:
         )
         return arr
 
+    @staticmethod
+    def _extract_http_error_fields(res: Any) -> tuple[int | None, str | None, str | None]:
+        status_raw = getattr(res, "status_code", getattr(res, "status", None))
+        status_code = int(status_raw) if isinstance(status_raw, int) and not isinstance(status_raw, bool) else None
+        error_code: str | None = None
+        err_msg: str | None = None
+        if hasattr(res, "json") and callable(res.json):
+            try:
+                body = res.json()
+            except Exception:
+                body = None
+            if isinstance(body, dict):
+                raw_code = body.get("code", body.get("error_code"))
+                if isinstance(raw_code, str) and raw_code.strip():
+                    error_code = raw_code.strip()
+                raw_err = body.get("error", body.get("message", body.get("detail")))
+                if isinstance(raw_err, dict):
+                    if error_code is None and isinstance(raw_err.get("code"), str):
+                        error_code = raw_err["code"].strip() or None
+                    if isinstance(raw_err.get("message"), str):
+                        err_msg = raw_err["message"]
+                elif isinstance(raw_err, str) and raw_err.strip():
+                    err_msg = raw_err.strip()
+        return status_code, error_code, err_msg
+
     def _post_json(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         self._require_http_allowed()
         try:
             res = self.client.request("POST", path, json=body)
+            status_code, error_code, err_msg = self._extract_http_error_fields(res)
+            if status_code is not None and status_code >= 400:
+                detail = f": {err_msg}" if err_msg else ""
+                raise EmbeddingHttpError(
+                    f"POST {path} failed with HTTP {status_code}{detail}",
+                    status_code=status_code,
+                    error_code=error_code,
+                )
             if hasattr(res, "raise_for_status") and callable(res.raise_for_status):
                 res.raise_for_status()
-            elif hasattr(res, "status_code") and int(res.status_code) >= 400:
-                raise EmbeddingError(f"POST {path} failed with HTTP {res.status_code}")
-            elif hasattr(res, "status") and int(res.status) >= 400:
-                raise EmbeddingError(f"POST {path} failed with HTTP {res.status}")
             if hasattr(res, "json") and callable(res.json):
                 data = res.json()
                 return dict(data) if isinstance(data, dict) else {}
@@ -911,22 +976,67 @@ class EmbeddingPublisher:
         except EmbeddingError:
             raise
         except Exception as exc:
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                status_code, error_code, err_msg = self._extract_http_error_fields(resp)
+                if status_code is not None:
+                    detail = f": {err_msg}" if err_msg else f": {exc}"
+                    raise EmbeddingHttpError(
+                        f"POST {path} failed with HTTP {status_code}{detail}",
+                        status_code=status_code,
+                        error_code=error_code,
+                    ) from exc
             raise EmbeddingError(f"POST {path} failed: {exc}") from exc
 
     def clock_handshake(self, *, now_ms: float | None = None) -> int:
-        """Perform ``POST /api/v1/vision/clock-handshake`` and update generation + TTL."""
+        """Perform 2-step timed ``POST /api/v1/vision/clock-handshake`` and update generation + TTL."""
         self._require_http_allowed()
         with self._lock:
-            now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
-            payload = {
+            wall_t0 = self._clock_ms()
+            t0 = wall_t0 if now_ms is None else float(now_ms)
+            if not math.isfinite(t0) or t0 < 0.0:
+                raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
+
+            init_payload = {
+                "phase": "init",
                 "producer_epoch": self.producer_epoch,
-                "producer_monotonic_ms": int(round(now)),
+                "producer_monotonic_ms": int(round(t0)),
                 "producer_uncertainty_ms": self.producer_uncertainty_ms,
                 "encoder_artifact_sha256": self.encoder_artifact_sha256,
                 "preprocess_config_sha256": self.preprocess_config_sha256,
                 "embedding_dim": self.embedding_dim,
             }
-            reply = self._post_json("/api/v1/vision/clock-handshake", payload)
+            reply = self._post_json("/api/v1/vision/clock-handshake", init_payload)
+            wall_t1 = self._clock_ms()
+
+            challenge_id = reply.get("challenge_id")
+            if (
+                reply.get("phase") != "challenge"
+                or not isinstance(challenge_id, str)
+                or not challenge_id.strip()
+            ):
+                raise EmbeddingError(f"Clock handshake server did not issue a timed challenge: {reply!r}")
+
+            if now_ms is None:
+                t1 = wall_t1
+            elif self._has_custom_clock:
+                t1 = max(t0, wall_t1)
+            else:
+                t1 = t0 + max(0.0, wall_t1 - wall_t0)
+            rtt_ms = max(0, int(math.ceil(t1 - t0)))
+            confirm_payload = {
+                "phase": "confirm",
+                "challenge_id": challenge_id,
+                "producer_epoch": self.producer_epoch,
+                "producer_monotonic_ms": int(round(t1)),
+                "producer_uncertainty_ms": self.producer_uncertainty_ms,
+                "rtt_ms": rtt_ms,
+                "encoder_artifact_sha256": self.encoder_artifact_sha256,
+                "preprocess_config_sha256": self.preprocess_config_sha256,
+                "embedding_dim": self.embedding_dim,
+            }
+            reply = self._post_json("/api/v1/vision/clock-handshake", confirm_payload)
+
             gen = reply.get("handshake_generation")
             if isinstance(gen, bool) or not isinstance(gen, int) or gen < 1:
                 raise EmbeddingError(f"Invalid handshake_generation in clock-handshake reply: {reply!r}")
@@ -936,56 +1046,140 @@ class EmbeddingPublisher:
             if ttl_ms is None and reply.get("ttl_s") is not None:
                 ttl_ms = float(reply["ttl_s"]) * 1000.0
             ttl_val = 5000.0 if ttl_ms is None else _require_pos_finite(ttl_ms, "handshake ttl_ms")
+
+            raw_eff_unc = reply.get("effective_uncertainty_ms")
+            if isinstance(raw_eff_unc, bool) or not isinstance(raw_eff_unc, (int, float)):
+                raise EmbeddingError(
+                    f"Invalid or missing effective_uncertainty_ms in clock-handshake reply: {reply!r}"
+                )
+            eff_unc = float(raw_eff_unc)
+            if not math.isfinite(eff_unc) or eff_unc < 1.0:
+                raise EmbeddingError(f"Invalid effective_uncertainty_ms in clock-handshake reply: {reply!r}")
+
             self._handshake_generation = int(gen)
             self._handshake_ttl_ms = ttl_val
-            self._handshake_expires_at_ms = now + ttl_val
+            self._handshake_expires_at_ms = t0 + ttl_val
+            self._handshake_effective_uncertainty_ms = eff_unc
+            self._last_handshake_rtt_ms = float(rtt_ms)
             return int(gen)
 
     def ensure_handshake(self, *, force: bool = False, now_ms: float | None = None) -> int:
         """Ensure an active clock handshake exists and refresh proactively before TTL expiry."""
         self._require_http_allowed()
         with self._lock:
-            now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+            now = self._clock_ms() if now_ms is None else float(now_ms)
+            hs_now = None if now_ms is None else now
             if (
                 force
                 or self._handshake_generation is None
                 or self._handshake_expires_at_ms is None
                 or self._handshake_ttl_ms is None
             ):
-                return self.clock_handshake(now_ms=now)
-            margin = min(self.handshake_ttl_margin_ms, self._handshake_ttl_ms * 0.25)
+                return self.clock_handshake(now_ms=hs_now)
+            margin = min(
+                max(self.handshake_ttl_margin_ms, 2.0 * self._last_handshake_rtt_ms),
+                self._handshake_ttl_ms * 0.25,
+            )
             if now >= self._handshake_expires_at_ms - margin:
-                return self.clock_handshake(now_ms=now)
+                return self.clock_handshake(now_ms=hs_now)
             return self._handshake_generation
+
+    def _effective_uncertainty_ms(self) -> float:
+        unc = float(self.producer_uncertainty_ms)
+        if self._handshake_effective_uncertainty_ms is not None:
+            unc = max(unc, float(self._handshake_effective_uncertainty_ms))
+        return unc
 
     def _validate_http_candidate(
         self,
         embedding: np.ndarray | Sequence[float],
         *,
         captured_at_ms: float | None,
+        oldest_captured_at_ms: float | None = None,
         now_ms: float | None,
-    ) -> tuple[np.ndarray, int, float]:
+    ) -> tuple[np.ndarray, int, int, float]:
         self._require_http_allowed()
         vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
         if vec.shape[0] != self.embedding_dim or not np.all(np.isfinite(vec)):
             raise EmbeddingConfigError(f"Expected finite embedding of length {self.embedding_dim}, got {vec.shape}")
 
-        now = _resolve_nonneg_finite_ms(now_ms, time.monotonic() * 1000.0, "now_ms")
+        now = self._clock_ms() if now_ms is None else float(now_ms)
+        if not math.isfinite(now) or now < 0.0:
+            raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
 
-        cap_ms = int(round(now if captured_at_ms is None else float(captured_at_ms)))
-        if cap_ms < 0:
-            raise EmbeddingConfigError(f"captured_at_ms must be >= 0, got {captured_at_ms!r}")
-        _check_capture_freshness(
-            cap_ms,
-            now,
-            self.ring_buffer.max_staleness_ms,
-            self.ring_buffer.max_future_skew_ms,
-        )
+        raw_cap = now if captured_at_ms is None else float(captured_at_ms)
+        if not math.isfinite(raw_cap) or raw_cap < 0.0:
+            raise EmbeddingConfigError(f"captured_at_ms must be finite >= 0, got {captured_at_ms!r}")
+        cap_ms = int(round(raw_cap))
+
+        if oldest_captured_at_ms is None:
+            if self.preprocess_config.temporal_frames > 1:
+                raise EmbeddingConfigError(
+                    "oldest_captured_at_ms is required for temporal clip encoders (temporal_frames > 1)"
+                )
+            raw_oldest = raw_cap
+        else:
+            raw_oldest = float(oldest_captured_at_ms)
+        if not math.isfinite(raw_oldest) or raw_oldest < 0.0:
+            raise EmbeddingConfigError(
+                f"oldest_captured_at_ms must be finite >= 0, got {oldest_captured_at_ms!r}"
+            )
+        oldest_cap_ms = int(round(raw_oldest))
+        if oldest_cap_ms > cap_ms:
+            raise EmbeddingConfigError(
+                f"oldest_captured_at_ms ({oldest_cap_ms}) must be <= captured_at_ms ({cap_ms})"
+            )
+
+        self._check_http_freshness(cap_ms, oldest_cap_ms, now)
         if cap_ms < self._last_http_captured_at_ms:
             raise EmbeddingStaleError(
                 f"Non-monotonic captured_at_ms {cap_ms} < previous {self._last_http_captured_at_ms}"
             )
-        return vec, cap_ms, now
+        return vec, cap_ms, oldest_cap_ms, now
+
+    @staticmethod
+    def _is_retryable_handshake_409(exc: EmbeddingHttpError) -> bool:
+        if exc.status_code != 409:
+            return False
+        if exc.error_code is not None:
+            return exc.error_code in ("HANDSHAKE_MISMATCH", "HANDSHAKE_EXPIRED")
+        msg = str(exc).lower()
+        return (
+            "handshake_generation" in msg
+            or "handshake expired" in msg
+            or "handshake mismatch" in msg
+            or "handshake missing" in msg
+        )
+
+    def _clear_handshake_cache(self) -> None:
+        self._handshake_generation = None
+        self._handshake_expires_at_ms = None
+        self._handshake_ttl_ms = None
+        self._handshake_effective_uncertainty_ms = None
+
+    def _check_http_freshness(self, cap_ms: int, oldest_ms: int, now: float) -> None:
+        if cap_ms > now + self.ring_buffer.max_future_skew_ms:
+            raise EmbeddingStaleError(
+                f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
+                f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
+            )
+        unc = self._effective_uncertainty_ms()
+        oldest_age_ms = now - oldest_ms
+        if oldest_age_ms + unc > self.ring_buffer.max_staleness_ms:
+            raise EmbeddingStaleError(
+                f"Embedding oldest plausible age {oldest_age_ms + unc:.1f} ms "
+                f"(age {oldest_age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
+                f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
+            )
+        if (
+            oldest_age_ms + unc > self.ring_buffer.max_window_span_ms
+            or (cap_ms - oldest_ms) > self.ring_buffer.max_window_span_ms
+        ):
+            raise EmbeddingWindowError(
+                f"Embedding clip span ({cap_ms - oldest_ms:.1f} ms) or oldest plausible age "
+                f"({oldest_age_ms + unc:.1f} ms) exceeds max_window_span_ms "
+                f"{self.ring_buffer.max_window_span_ms:g}"
+            )
 
     def _transmit_http_embedding(
         self,
@@ -993,11 +1187,26 @@ class EmbeddingPublisher:
         fid: int,
         cap_ms: int,
         now: float,
+        *,
+        oldest_cap_ms: int | None = None,
+        use_live_clock_on_renew: bool = True,
+        tx_wall_t0: float | None = None,
     ) -> dict[str, Any]:
-        gen = self.ensure_handshake(now_ms=now)
+        if tx_wall_t0 is None:
+            tx_wall_t0 = self._clock_ms()
+        oldest_ms = cap_ms if oldest_cap_ms is None else int(oldest_cap_ms)
+        if use_live_clock_on_renew:
+            gen = self.ensure_handshake(now_ms=None)
+            post_hs_now = self._clock_ms()
+        else:
+            effective_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
+            gen = self.ensure_handshake(now_ms=effective_now)
+            post_hs_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
+        self._check_http_freshness(cap_ms, oldest_ms, post_hs_now)
         payload = {
             "frame_id": fid,
             "captured_at_ms": cap_ms,
+            "oldest_captured_at_ms": oldest_ms,
             "producer_epoch": self.producer_epoch,
             "handshake_generation": gen,
             "encoder_artifact_sha256": self.encoder_artifact_sha256,
@@ -1006,22 +1215,54 @@ class EmbeddingPublisher:
         }
         # Reserve frame_id once transmitted over HTTP so timeouts/lost ACKs never reuse an accepted id.
         self._frame_id = fid
-        return self._post_json("/api/v1/vision/embedding", payload)
+        try:
+            return self._post_json("/api/v1/vision/embedding", payload)
+        except EmbeddingHttpError as exc:
+            if not self._is_retryable_handshake_409(exc):
+                raise
+            self._clear_handshake_cache()
+            if use_live_clock_on_renew:
+                new_gen = self.clock_handshake()
+                post_renew_now = self._clock_ms()
+            else:
+                renew_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
+                new_gen = self.clock_handshake(now_ms=renew_now)
+                post_renew_now = now + max(0.0, self._clock_ms() - tx_wall_t0)
+            self._check_http_freshness(cap_ms, oldest_ms, post_renew_now)
+            retry_fid = self._frame_id + 1
+            self._frame_id = retry_fid
+            payload["frame_id"] = retry_fid
+            payload["handshake_generation"] = new_gen
+            return self._post_json("/api/v1/vision/embedding", payload)
 
     def push_http(
         self,
         embedding: np.ndarray | Sequence[float],
         *,
         captured_at_ms: float | None = None,
+        oldest_captured_at_ms: float | None = None,
         now_ms: float | None = None,
     ) -> dict[str, Any]:
         """Push a single embedding frame to ``armd`` via ``POST /api/v1/vision/embedding``."""
         with self._lock:
-            vec, cap_ms, now = self._validate_http_candidate(
-                embedding, captured_at_ms=captured_at_ms, now_ms=now_ms
+            tx_wall_t0 = self._clock_ms()
+            vec, cap_ms, oldest_cap_ms, now = self._validate_http_candidate(
+                embedding,
+                captured_at_ms=captured_at_ms,
+                oldest_captured_at_ms=oldest_captured_at_ms,
+                now_ms=now_ms,
             )
             fid = self._frame_id + 1
-            resp = self._transmit_http_embedding(vec, fid, cap_ms, now)
+            use_live = self._has_custom_clock or now_ms is None
+            resp = self._transmit_http_embedding(
+                vec,
+                fid,
+                cap_ms,
+                now,
+                oldest_cap_ms=oldest_cap_ms,
+                use_live_clock_on_renew=use_live,
+                tx_wall_t0=tx_wall_t0,
+            )
             self._last_http_captured_at_ms = cap_ms
             return resp
 
@@ -1067,12 +1308,19 @@ class EmbeddingPublisher:
         if mode in ("http", "both"):
             self._require_http_allowed()
 
-        pre_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        pre_now = self._clock_ms() if now_ms is None else float(now_ms)
         cap_ms = pre_now if captured_at_ms is None else float(captured_at_ms)
+        enc_wall_t0 = self._clock_ms()
         vec, clip_start_ms, clip_end_ms, pending_clip = self._encode_frame_with_bounds(
             frame, captured_at_ms=cap_ms, now_ms=pre_now, commit_clip=False
         )
-        post_now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        enc_wall_t1 = self._clock_ms()
+        if now_ms is None:
+            post_now = enc_wall_t1
+        elif self._has_custom_clock:
+            post_now = max(float(now_ms), enc_wall_t1)
+        else:
+            post_now = float(now_ms) + max(0.0, enc_wall_t1 - enc_wall_t0)
 
         if mode == "inprocess":
             te = self.push_inprocess(
@@ -1085,14 +1333,22 @@ class EmbeddingPublisher:
             self._commit_clip_state(pending_clip)
             return te
         if mode == "http":
-            resp = self.push_http(vec, captured_at_ms=clip_end_ms, now_ms=post_now)
+            resp = self.push_http(
+                vec,
+                captured_at_ms=clip_end_ms,
+                oldest_captured_at_ms=clip_start_ms,
+                now_ms=None if now_ms is None else post_now,
+            )
             self._commit_clip_state(pending_clip)
             return resp
 
         with self._lock:
             fid = self._frame_id + 1
-            vec_http, cap_int_ms, now_checked = self._validate_http_candidate(
-                vec, captured_at_ms=clip_end_ms, now_ms=post_now
+            vec_http, cap_int_ms, oldest_int_ms, now_checked = self._validate_http_candidate(
+                vec,
+                captured_at_ms=clip_end_ms,
+                oldest_captured_at_ms=clip_start_ms,
+                now_ms=post_now,
             )
             self.ring_buffer.validate_push(
                 vec,
@@ -1102,10 +1358,18 @@ class EmbeddingPublisher:
                 window_start_ms=clip_start_ms,
                 window_end_ms=clip_end_ms,
             )
-            resp = self._transmit_http_embedding(vec_http, fid, cap_int_ms, now_checked)
+            resp = self._transmit_http_embedding(
+                vec_http,
+                fid,
+                cap_int_ms,
+                now_checked,
+                oldest_cap_ms=oldest_int_ms,
+                use_live_clock_on_renew=self._has_custom_clock or now_ms is None,
+                tx_wall_t0=enc_wall_t1,
+            )
             te = self.ring_buffer.push(
                 vec,
-                frame_id=fid,
+                frame_id=self._frame_id,
                 captured_at_ms=clip_end_ms,
                 now_ms=post_now,
                 window_start_ms=clip_start_ms,
@@ -1154,6 +1418,7 @@ __all__ = [
     "EmbeddingConfigError",
     "EmbeddingDigestMismatchError",
     "EmbeddingError",
+    "EmbeddingHttpError",
     "EmbeddingPublisher",
     "EmbeddingRingBuffer",
     "EmbeddingStaleError",

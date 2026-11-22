@@ -662,3 +662,46 @@ def test_coffee_kiosk_evaluation_continues_on_not_holding(monkeypatch: pytest.Mo
     assert ret == 1
     assert reset_calls == [0, 1, 2]  # All seeds ran because NOT_HOLDING is expected
     assert len(episode_calls) == 3
+
+
+def test_collect_pack_raw_bytes_stops_at_entry_513_in_single_wide_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os as _os
+
+    from rebot_companion.scenes.client import _SANDBOX_MAX_VISITED_ENTRIES, _collect_pack_raw_bytes
+
+    pack_dir = tmp_path / "wide_pack"
+    pack_dir.mkdir()
+    for i in range(600):
+        (pack_dir / f"file_{i:04d}.txt").write_text("x", encoding="utf-8")
+
+    yielded_count = 0
+    real_scandir = _os.scandir
+
+    class _CountingScandir:
+        def __init__(self, ctx: Any) -> None:
+            self._ctx = ctx
+            self._inner: Any = None
+
+        def __enter__(self) -> _CountingScandir:
+            self._inner = self._ctx.__enter__()
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+            return self._ctx.__exit__(exc_type, exc_val, exc_tb)
+
+        def __iter__(self) -> _CountingScandir:
+            return self
+
+        def __next__(self) -> Any:
+            nonlocal yielded_count
+            entry = next(self._inner)
+            yielded_count += 1
+            return entry
+
+    monkeypatch.setattr(_os, "scandir", lambda path: _CountingScandir(real_scandir(path)))
+    with pytest.raises(ValueError, match=f"exceeds {_SANDBOX_MAX_VISITED_ENTRIES} scanned entries"):
+        _collect_pack_raw_bytes(pack_dir)
+    assert yielded_count == _SANDBOX_MAX_VISITED_ENTRIES + 1
+    assert yielded_count <= 513

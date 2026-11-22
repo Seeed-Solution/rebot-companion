@@ -153,52 +153,64 @@ def _collect_pack_raw_bytes(
     out: dict[str, bytes] = {}
     total_bytes = 0
     visited_entries = 0
-    for p in sorted(root.rglob("*")):
-        visited_entries += 1
-        if visited_entries > _SANDBOX_MAX_VISITED_ENTRIES:
-            raise ValueError(f"Pack directory exceeds {_SANDBOX_MAX_VISITED_ENTRIES} scanned entries")
-        if p.is_symlink():
+    dir_stack: list[Path] = [root]
+    while dir_stack:
+        cur_dir = dir_stack.pop()
+        dir_entries: list[os.DirEntry[str]] = []
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                visited_entries += 1
+                if visited_entries > _SANDBOX_MAX_VISITED_ENTRIES:
+                    raise ValueError(f"Pack directory exceeds {_SANDBOX_MAX_VISITED_ENTRIES} scanned entries")
+                dir_entries.append(entry)
+        dir_entries.sort(key=lambda e: e.name)
+
+        subdirs: list[Path] = []
+        for entry in dir_entries:
+            p = Path(entry.path)
             try:
                 p.resolve().relative_to(root)
             except ValueError:
                 raise ValueError(f"Symlink {p} resolves outside pack directory {root}") from None
-        if not p.is_file():
-            continue
-        try:
-            p.resolve().relative_to(root)
-        except ValueError:
-            raise ValueError(f"Symlink {p} resolves outside pack directory {root}") from None
-        rel_path = p.relative_to(root)
-        if any(part.startswith(".") or part == "__pycache__" for part in rel_path.parts):
-            continue
-        if max_files is not None and len(out) >= max_files:
-            raise ValueError(f"Pack directory exceeds {max_files} file limit")
-        rel_posix = rel_path.as_posix()
-        file_size = os.path.getsize(p)
-        if enforce_scene_tool_budgets:
-            ext = p.suffix.lower()
-            if ext == ".urdf":
-                raise ValueError(URDF_UNSUPPORTED_MESSAGE)
-            if ext == ".xml" and file_size > SCENE_TOOL_MAX_XML_BYTES:
-                raise ValueError(
-                    f"{rel_posix}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit"
-                )
-            if ext in MESH_EXTENSIONS and file_size > SCENE_TOOL_MAX_MESH_BYTES:
-                raise ValueError(
-                    f"{rel_posix}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit"
-                )
-        if max_total_bytes is not None:
-            remaining = max_total_bytes - total_bytes
-            if file_size > remaining:
-                raise ValueError(f"Pack directory exceeds {max_total_bytes} byte limit")
-            with p.open("rb") as fh:
-                raw = fh.read(remaining + 1)
-            if len(raw) > remaining:
-                raise ValueError(f"Pack directory exceeds {max_total_bytes} byte limit")
-        else:
-            raw = p.read_bytes()
-        total_bytes += len(raw)
-        out[rel_posix] = raw
+            rel_path = p.relative_to(root)
+            is_hidden_or_cache = any(part.startswith(".") or part == "__pycache__" for part in rel_path.parts)
+            if entry.is_dir(follow_symlinks=False):
+                if not is_hidden_or_cache:
+                    subdirs.append(p)
+                continue
+            if not p.is_file() or is_hidden_or_cache:
+                continue
+            if max_files is not None and len(out) >= max_files:
+                raise ValueError(f"Pack directory exceeds {max_files} file limit")
+            rel_posix = rel_path.as_posix()
+            file_size = os.path.getsize(p)
+            if enforce_scene_tool_budgets:
+                ext = p.suffix.lower()
+                if ext == ".urdf":
+                    raise ValueError(URDF_UNSUPPORTED_MESSAGE)
+                if ext == ".xml" and file_size > SCENE_TOOL_MAX_XML_BYTES:
+                    raise ValueError(
+                        f"{rel_posix}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit"
+                    )
+                if ext in MESH_EXTENSIONS and file_size > SCENE_TOOL_MAX_MESH_BYTES:
+                    raise ValueError(
+                        f"{rel_posix}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit"
+                    )
+            if max_total_bytes is not None:
+                remaining = max_total_bytes - total_bytes
+                if file_size > remaining:
+                    raise ValueError(f"Pack directory exceeds {max_total_bytes} byte limit")
+                with p.open("rb") as fh:
+                    raw = fh.read(remaining + 1)
+                if len(raw) > remaining:
+                    raise ValueError(f"Pack directory exceeds {max_total_bytes} byte limit")
+            else:
+                raw = p.read_bytes()
+            total_bytes += len(raw)
+            out[rel_posix] = raw
+
+        for sd in reversed(subdirs):
+            dir_stack.append(sd)
     return out
 
 
