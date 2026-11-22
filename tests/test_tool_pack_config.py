@@ -3091,7 +3091,7 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     g_explicit = calibration.gripper_pose(q, schema={**ext_schema.__dict__, "active_tool": None} if False else None, tcp_offset=(0.05, 0.0, 0.0))
     assert np.allclose(g_schema.matrix, g_explicit.matrix, atol=1e-12)
     X_eih = Transform.from_rot_trans(np.eye(3), np.array([0.02, -0.01, 0.03]))
-    he_eih = HandEyeResult(setup="eye_in_hand", transform=X_eih)
+    he_eih = HandEyeResult(setup="eye_in_hand", transform=X_eih, tcp_offset_m=(0.05, 0.0, 0.0))
     assert np.allclose(
         he_eih.cam_to_base(q, schema=ext_schema).matrix,
         (g_explicit @ X_eih).matrix,
@@ -3159,3 +3159,229 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for rob in ("so101", "so100"):
         with pytest.raises(ValueError):
             resolve_tool_config_via_armd(so101_missing_jaw, rob)
+
+
+def test_r9_review_fixes(tmp_path: Path, monkeypatch) -> None:
+    """Regression coverage for R9 code review fixes (M1..M4, m1)."""
+    import importlib.util
+    import os
+    import stat
+    import xml.etree.ElementTree as ET
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from rebot.client import ObservationSchema
+    from rebot_companion import calibration, kinematics
+    from rebot_companion.calibration import HandEyeCalibration, HandEyeResult, Transform
+    from rebot_companion.scenes import spec as scene_spec
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
+    from rebot_companion.scenes.spec import scaffold_pack
+
+    # M1: _collect_default_site_chains retains full inherited default chain for nested classes & childclass
+    nested_pos_mjcf = (
+        '<mujoco model="nested_def"><default><default class="parent">'
+        '<site pos="0.10 0 0"/>'
+        '<default class="child"><site size="0.01"/></default>'
+        '</default></default><worldbody><body name="end_link">'
+        '<site name="tcp" class="child"/>'
+        "</body></worldbody></mujoco>"
+    )
+    comp_nested = compose_mjcf_fallback(
+        nested_pos_mjcf, tool_manifest={"id": "ext", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]}
+    )
+    site_nested = next(s for s in ET.fromstring(comp_nested).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in site_nested.get("pos", "").split()], [0.12, 0.0, 0.0], atol=1e-9)
+
+    nested_childcls_mjcf = (
+        '<mujoco model="nested_cc"><default><default class="parent">'
+        '<site pos="0.10 0 0"/>'
+        '<default class="child"><site size="0.01"/></default>'
+        '</default></default><worldbody><body name="end_link" childclass="child">'
+        '<site name="tcp"/>'
+        "</body></worldbody></mujoco>"
+    )
+    comp_cc = compose_mjcf_fallback(
+        nested_childcls_mjcf, tool_manifest={"id": "ext", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]}
+    )
+    site_cc = next(s for s in ET.fromstring(comp_cc).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in site_cc.get("pos", "").split()], [0.12, 0.0, 0.0], atol=1e-9)
+
+    for use_childclass in (False, True):
+        site_tag = '<site name="tcp"/>' if use_childclass else '<site name="tcp" class="child"/>'
+        body_open = '<body name="end_link" childclass="child">' if use_childclass else '<body name="end_link">'
+        nested_fromto_mjcf = (
+            '<mujoco model="nested_fromto"><default><default class="parent">'
+            '<site fromto="0 0 0 0 0.1 0"/>'
+            '<default class="child"><site size="0.01"/></default>'
+            f"</default></default><worldbody>{body_open}{site_tag}</body></worldbody></mujoco>"
+        )
+        with pytest.raises(ValueError, match="fromto"):
+            compose_mjcf_fallback(
+                nested_fromto_mjcf, tool_manifest={"id": "ext", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]}
+            )
+
+    # M2: _merge_gripper_policy normalizes jaw_opening alias so it overrides baseline in validation & digest
+    so101_nonstock = {
+        "id": "so101_custom_jaw",
+        "kind": "gripper",
+        "robots": ["so101"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+    }
+    alias_gp = {"jaw_opening": {"points": [[0.0, 0.0], [1.5, 0.01]]}}
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        with pytest.raises(ValueError, match="max_grasp_width_m"):
+            compute_tool_config_digest(so101_nonstock, "so101", resolved_gripper_policy=alias_gp)
+        so101_narrow = {**so101_nonstock, "armd": {"grasp": {"max_grasp_width_m": 0.01}}}
+        canon = json.loads(canonical_tool_config_json(so101_narrow, "so101", resolved_gripper_policy=alias_gp))
+        assert canon["gripper_policy"]["jaw_opening_nominal"] == [[0, 0], [1500000, 10000]]
+
+    # M3: eye_in_hand calibration result stores calibration tcp_offset_m and stays invariant across tool swaps
+    schema_50mm = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": {
+                "schema_version": 1,
+                "id": "ext_50mm",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.05, 0.0, 0.0],
+                "config_digest": "v1:" + "a" * 64,
+                "commissioning_required": True,
+            },
+        }
+    )
+    schema_120mm = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": {
+                "schema_version": 1,
+                "id": "ext_120mm",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.12, -0.02, 0.01],
+                "config_digest": "v1:" + "b" * 64,
+                "commissioning_required": True,
+            },
+        }
+    )
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("test_r9_hand_eye_calib", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    true_cam_in_tcp50 = Transform.from_translation_euler([0.02, -0.03, 0.04], 5.0, -10.0, 15.0)
+    true_marker_in_base = Transform.from_translation_euler([0.35, 0.05, 0.02], 0.0, 0.0, 20.0)
+    calib_poses_q = [
+        [0.0, 0.3, -0.2, 0.1, 0.2, float(np.pi / 2), 0.0],
+        [0.4, 0.2, -0.3, 0.2, 0.5, float(np.pi / 2) + 0.3, 0.0],
+        [-0.3, 0.4, -0.1, -0.2, -0.3, float(np.pi / 2) - 0.2, 0.0],
+        [0.2, 0.5, -0.4, 0.3, 0.1, float(np.pi / 2) + 0.5, 0.0],
+        [-0.2, 0.1, -0.5, -0.3, 0.4, float(np.pi / 2) - 0.4, 0.0],
+    ]
+    samples_file = tmp_path / "eih_samples.json"
+    calib = HandEyeCalibration(mode="eye_in_hand", method="axxb")
+    args = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=samples_file)
+    for idx, q in enumerate(calib_poses_q):
+        G_50 = calibration.gripper_pose(q, schema=schema_50mm)
+        M_cam = (G_50 @ true_cam_in_tcp50).inverse() @ true_marker_in_base
+        arm_mock = MagicMock()
+        arm_mock.get_schema.return_value = schema_50mm
+        arm_mock.get_observation.return_value = MagicMock(joint_positions=q, velocities=[0.0] * 7)
+        cam_mock = MagicMock()
+        cam_mock.trigger.return_value = [MagicMock(id=7, pose=M_cam, reprojection_error=0.0, corners=[])]
+        msg = ex_mod.capture(args, arm_mock, cam_mock, calib, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+        assert msg.startswith(f"captured #{idx + 1}:")
+
+    # Switching tools mid-calibration must be rejected by capture()
+    arm_swap = MagicMock()
+    arm_swap.get_schema.return_value = schema_120mm
+    msg_swap = ex_mod.capture(args, arm_swap, MagicMock(), calib, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_swap.startswith("rejected:") and "tcp_offset_m" in msg_swap
+
+    calib.solve()
+    out_file = tmp_path / "eih_calib.json"
+    calib.save_to_file(out_file)
+    loaded_res = HandEyeCalibration.load_result(out_file)
+    assert loaded_res.tcp_offset_m == (0.05, 0.0, 0.0)
+    resumed_calib = HandEyeCalibration.load_samples(samples_file, method="axxb", mode="eye_in_hand")
+    assert resumed_calib.tcp_offset_m == (0.05, 0.0, 0.0)
+
+    q_query = [0.25, 0.35, -0.25, 0.15, 0.3, float(np.pi / 2) - 0.1, 0.0]
+    expected_cam_in_base = calibration.gripper_pose(q_query, schema=schema_50mm) @ true_cam_in_tcp50
+    # After swapping to 120mm tool or passing schema=None, cam_to_base still recovers exact camera pose
+    assert np.allclose(loaded_res.cam_to_base(q_query, schema=schema_120mm).matrix, expected_cam_in_base.matrix, atol=1e-10)
+    assert np.allclose(loaded_res.cam_to_base(q_query).matrix, expected_cam_in_base.matrix, atol=1e-10)
+
+    # M4: _resolve_tcp_offset / gripper_pose still reject invalid schema.active_tool when explicit tcp_offset=(0,0,0) is passed
+    bad_sch_obj = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": {"schema_version": 2, "id": "future_tool"},
+        }
+    )
+    bad_sch_null_dict = {
+        "dof": 7,
+        "arm_dof": 6,
+        "profile_id": "b601dm",
+        "model_joint_map": _b601dm_joint_map(),
+        "active_tool": None,
+    }
+    for bad_sch in (bad_sch_obj, bad_sch_null_dict):
+        with pytest.raises(calibration.CalibrationError, match="active_tool"):
+            calibration.gripper_pose(q_query, schema=bad_sch, tcp_offset=(0.0, 0.0, 0.0))
+        with pytest.raises(calibration.CalibrationError, match="active_tool"):
+            loaded_res.cam_to_base(q_query, schema=bad_sch)
+
+    # m1: _write_scaffold_files_atomically preserves original file mode and rolls back ONLY written files
+    perm_dir = tmp_path / "perm_pack"
+    perm_dir.mkdir()
+    p1 = perm_dir / "tool.json"
+    p2 = perm_dir / "tool.xml"
+    p1.write_text('{"old": 1}', encoding="utf-8")
+    p2.write_text("<mujoco/>", encoding="utf-8")
+    os.chmod(p1, 0o640)
+    os.chmod(p2, 0o644)
+    scaffold_pack(perm_dir, kind="tool", pack_id="perm_ok", overwrite=True)
+    assert stat.S_IMODE(p1.stat().st_mode) == 0o640
+    assert stat.S_IMODE(p2.stat().st_mode) == 0o644
+
+    # Partial write failure: only already-written first file is rolled back; untouched second file keeps exact inode
+    p1_orig_content = p1.read_bytes()
+    p2_orig_inode = p2.stat().st_ino
+    orig_atomic = scene_spec._atomic_write_bytes
+    calls = {"n": 0}
+
+    def _fail_on_second(target: Path, data: bytes, mode: int | None = None) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated disk full on second file")
+        orig_atomic(target, data, mode=mode)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(scene_spec, "_atomic_write_bytes", _fail_on_second)
+        with pytest.raises(OSError, match="simulated disk full"):
+            scene_spec._write_scaffold_files_atomically(
+                perm_dir,
+                {p1: '{"new": 1}', p2: "<new/>"},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=lambda d: MagicMock(source_dir=d),
+            )
+    assert p1.read_bytes() == p1_orig_content
+    assert stat.S_IMODE(p1.stat().st_mode) == 0o640
+    assert p2.stat().st_ino == p2_orig_inode

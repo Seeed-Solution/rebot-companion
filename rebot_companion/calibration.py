@@ -57,21 +57,31 @@ ASSUMPTIONS = {
 _JOINT_MAP_UNSET: Any = object()
 
 
+def _normalize_tcp_offset(raw: Any, label: str = "tcp_offset_m") -> tuple[float, float, float]:
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise CalibrationError(f"{label} must be a finite 3-element sequence, got {raw!r}")
+    return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+
 @dataclass(frozen=True)
 class HandEyeResult:
     """A solved hand-eye transform together with the setup it belongs to.
 
     * ``eye_to_hand``: ``transform`` is ``T_cam_to_base`` (camera fixed in the scene).
-    * ``eye_in_hand``: ``transform`` is ``T_cam_to_gripper`` (camera on the gripper); the camera
-      pose in the base frame depends on the arm pose, ``T_base_gripper(q) @ transform``.
+    * ``eye_in_hand``: ``transform`` is ``T_cam_to_gripper`` (camera on the gripper) relative to the
+      calibrated TCP frame (at ``tcp_offset_m`` from the wrist flange); the camera pose in the base
+      frame is ``T_base_gripper(q, tcp_offset=self.tcp_offset_m) @ transform``.
     """
 
     setup: str
     transform: Transform
+    tcp_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
         if self.setup not in MODES:
             raise ValueError(f"setup must be one of {MODES}, got {self.setup!r}")
+        object.__setattr__(self, "tcp_offset_m", _normalize_tcp_offset(self.tcp_offset_m, "tcp_offset_m"))
 
     @property
     def needs_joints(self) -> bool:
@@ -91,7 +101,8 @@ class HandEyeResult:
             return self.transform
         if joints is None:
             raise ValueError("eye_in_hand calibration needs the arm joints at detection time")
-        return gripper_pose(joints, sign, offset, joint_map, schema=schema, tcp_offset=tcp_offset) @ self.transform
+        eff_tcp = self.tcp_offset_m if tcp_offset is None else tcp_offset
+        return gripper_pose(joints, sign, offset, joint_map, schema=schema, tcp_offset=eff_tcp) @ self.transform
 
 
 B601_COMPATIBLE_PROFILES = frozenset(
@@ -185,30 +196,7 @@ def _require_joint_map(
     return joint_map
 
 
-def _resolve_tcp_offset(
-    tcp_offset: Sequence[float] | None,
-    schema: Any = None,
-) -> tuple[float, float, float]:
-    """Resolve explicit ``tcp_offset`` or ``schema.active_tool.tcp_offset_m`` (rejecting invalid tools)."""
-    if tcp_offset is not None:
-        arr = np.asarray(tcp_offset, dtype=np.float64)
-        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
-            raise CalibrationError(f"tcp_offset must be a finite 3-element sequence, got {tcp_offset!r}")
-        return (float(arr[0]), float(arr[1]), float(arr[2]))
-    if schema is None:
-        return (0.0, 0.0, 0.0)
-    if getattr(schema, "_active_tool_invalid", False):
-        raise CalibrationError("observation schema has invalid active_tool")
-    if isinstance(schema, dict):
-        if "active_tool" not in schema:
-            return (0.0, 0.0, 0.0)
-        raw_tool = schema["active_tool"]
-        if raw_tool is None:
-            raise CalibrationError("observation schema has invalid active_tool=None")
-    else:
-        raw_tool = getattr(schema, "active_tool", None)
-        if raw_tool is None:
-            return (0.0, 0.0, 0.0)
+def _extract_tool_tcp_offset(raw_tool: Any) -> tuple[float, float, float]:
     if isinstance(raw_tool, dict):
         from rebot.client import ActiveTool
 
@@ -219,10 +207,31 @@ def _resolve_tcp_offset(
     tool_off = getattr(raw_tool, "tcp_offset_m", None)
     if tool_off is None:
         raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
-    arr = np.asarray(tool_off, dtype=np.float64)
-    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
-        raise CalibrationError(f"invalid active_tool.tcp_offset_m: {tool_off!r}")
-    return (float(arr[0]), float(arr[1]), float(arr[2]))
+    return _normalize_tcp_offset(tool_off, "active_tool.tcp_offset_m")
+
+
+def _resolve_tcp_offset(
+    tcp_offset: Sequence[float] | None,
+    schema: Any = None,
+) -> tuple[float, float, float]:
+    """Resolve explicit ``tcp_offset`` or ``schema.active_tool.tcp_offset_m`` (rejecting invalid tools)."""
+    schema_tcp: tuple[float, float, float] | None = None
+    if schema is not None:
+        if getattr(schema, "_active_tool_invalid", False):
+            raise CalibrationError("observation schema has invalid active_tool")
+        if isinstance(schema, dict):
+            if "active_tool" in schema:
+                raw_tool = schema["active_tool"]
+                if raw_tool is None:
+                    raise CalibrationError("observation schema has invalid active_tool=None")
+                schema_tcp = _extract_tool_tcp_offset(raw_tool)
+        else:
+            raw_tool = getattr(schema, "active_tool", None)
+            if raw_tool is not None:
+                schema_tcp = _extract_tool_tcp_offset(raw_tool)
+    if tcp_offset is not None:
+        return _normalize_tcp_offset(tcp_offset, "tcp_offset")
+    return schema_tcp if schema_tcp is not None else (0.0, 0.0, 0.0)
 
 
 def gripper_pose(
@@ -344,6 +353,7 @@ class CalibrationResult:
     marker_offset: Transform | None = None  # axxb only, see module docstring
     n: int = 0
     solved_at: str = ""
+    tcp_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def _hom(R: np.ndarray, t: Sequence[float]) -> np.ndarray:
@@ -441,7 +451,13 @@ def _mean_transform(Ts: Sequence[Transform]) -> Transform:
 class HandEyeCalibration:
     """Collects samples and solves the hand-eye transform. See the module docstring for conventions."""
 
-    def __init__(self, mode: str = "eye_to_hand", method: str = "point", min_rotation_deg: float = 5.0) -> None:
+    def __init__(
+        self,
+        mode: str = "eye_to_hand",
+        method: str = "point",
+        min_rotation_deg: float = 5.0,
+        tcp_offset_m: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> None:
         if mode not in MODES:
             raise ValueError(f"Unknown calibration mode: {mode}")
         if method not in METHODS:
@@ -451,6 +467,7 @@ class HandEyeCalibration:
         self.mode = mode
         self.method = method
         self.min_rotation_deg = min_rotation_deg
+        self.tcp_offset_m = _normalize_tcp_offset(tcp_offset_m, "tcp_offset_m")
         self.samples: list[CalibrationSample] = []
         self.result: CalibrationResult | None = None
         self.marker_id: int | None = None
@@ -501,6 +518,7 @@ class HandEyeCalibration:
             self.result = self._solve_axxb()
         self.result.n = len(self.samples)
         self.result.solved_at = datetime.now(timezone.utc).isoformat()
+        self.result.tcp_offset_m = self.tcp_offset_m
         return self.result.transform
 
     def _solve_axxb(self) -> CalibrationResult:
@@ -551,6 +569,7 @@ class HandEyeCalibration:
             "units": {"length": "m", "angle": "deg"},
             "created": datetime.now(timezone.utc).isoformat(),
             "marker_id": self.marker_id,
+            "tcp_offset_m": list(self.tcp_offset_m),
             "result": None,
             "samples": [s.to_dict() for s in self.samples],
         }
@@ -567,6 +586,7 @@ class HandEyeCalibration:
                 "residuals_m": r.residuals,
                 "samples": r.n,
                 "solved_at": r.solved_at,
+                "tcp_offset_m": list(r.tcp_offset_m),
             }
             if r.rot_residuals_deg is not None:
                 res["rot_residuals_deg"] = r.rot_residuals_deg
@@ -605,19 +625,21 @@ class HandEyeCalibration:
         if declared is not None and declared not in MODES:
             raise ValueError(f"{filepath}: unknown setup {declared!r}, expected one of {MODES}")
         res = data.get("result")
+        raw_tcp = res.get("tcp_offset_m") if isinstance(res, dict) and "tcp_offset_m" in res else data.get("tcp_offset_m")
+        tcp_off = _normalize_tcp_offset(raw_tcp, "tcp_offset_m") if raw_tcp is not None else (0.0, 0.0, 0.0)
         if isinstance(res, dict):
             for setup, key in TRANSFORM_KEYS.items():
                 if res.get(key) is None:
                     continue
                 if declared is not None and declared != setup:
                     raise ValueError(f"{filepath}: setup {declared!r} does not match result key {key!r}")
-                return HandEyeResult(setup=setup, transform=Transform.from_matrix(res[key]))
+                return HandEyeResult(setup=setup, transform=Transform.from_matrix(res[key]), tcp_offset_m=tcp_off)
         if isinstance(data.get("transform"), dict):
             if declared is None:
                 raise ValueError(
                     f"{filepath}: legacy file has no 'mode'/'setup'; cannot tell eye_to_hand from eye_in_hand"
                 )
-            return HandEyeResult(setup=declared, transform=Transform.from_dict(data["transform"]))
+            return HandEyeResult(setup=declared, transform=Transform.from_dict(data["transform"]), tcp_offset_m=tcp_off)
         if data.get("kind") == "hand_eye_calibration":
             raise ValueError(
                 f"{filepath}: file has no solved result; use HandEyeCalibration.load_samples() and solve()"
@@ -653,7 +675,12 @@ class HandEyeCalibration:
         """Create a calibration populated with the samples of an SDK file or Web export (not solved)."""
         data = cls._read(filepath)
         mode = mode or data.get("setup") or data.get("mode") or "eye_to_hand"
-        calib = cls(mode=mode, method=method)
+        res = data.get("result")
+        raw_tcp = data.get("tcp_offset_m")
+        if raw_tcp is None and isinstance(res, dict):
+            raw_tcp = res.get("tcp_offset_m")
+        tcp_off = _normalize_tcp_offset(raw_tcp, "tcp_offset_m") if raw_tcp is not None else (0.0, 0.0, 0.0)
+        calib = cls(mode=mode, method=method, tcp_offset_m=tcp_off)
         calib.marker_id = data.get("marker_id")
         calib.samples = [CalibrationSample.from_dict(s, sign, offset, joint_map) for s in data.get("samples", [])]
         return calib

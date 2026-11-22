@@ -503,6 +503,23 @@ def _robot_baseline_grasp(robot: str, *, is_stock: bool) -> dict[str, float | No
     }
 
 
+def _normalize_jaw_opening_alias(src: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if src is None:
+        return None
+    out = dict(src)
+    if "jaw_opening" in out:
+        jo = out.pop("jaw_opening")
+        if out.get("jaw_opening_nominal") is None:
+            if isinstance(jo, Mapping):
+                if "points" in jo:
+                    out["jaw_opening_nominal"] = jo.get("points")
+            elif jo is not None:
+                out["jaw_opening_nominal"] = jo
+            elif "jaw_opening_nominal" not in out:
+                out["jaw_opening_nominal"] = None
+    return out
+
+
 def _merge_gripper_policy(
     robot: str,
     armd_gp: Mapping[str, Any] | None,
@@ -513,20 +530,16 @@ def _merge_gripper_policy(
     baseline = _robot_baseline_gripper_policy(robot)
     if baseline is None and armd_gp is None and resolved_gripper_policy is None:
         return None
+    norm_resolved = _normalize_jaw_opening_alias(resolved_gripper_policy)
+    norm_armd = _normalize_jaw_opening_alias(armd_gp)
     merged: dict[str, Any] = dict(baseline) if baseline is not None else {}
     has_override_jaw = (
-        (
-            resolved_gripper_policy is not None
-            and (
-                resolved_gripper_policy.get("jaw_opening_nominal") is not None
-                or resolved_gripper_policy.get("jaw_opening") is not None
-            )
-        )
-        or (armd_gp is not None and armd_gp.get("jaw_opening_nominal") is not None)
+        (norm_resolved is not None and norm_resolved.get("jaw_opening_nominal") is not None)
+        or (norm_armd is not None and norm_armd.get("jaw_opening_nominal") is not None)
     )
     if not is_stock and not has_override_jaw:
         merged.pop("jaw_opening_nominal", None)
-    for src in (resolved_gripper_policy, armd_gp):
+    for src in (norm_resolved, norm_armd):
         if src is None:
             continue
         for k, v in src.items():

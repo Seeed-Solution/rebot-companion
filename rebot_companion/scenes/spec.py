@@ -575,13 +575,15 @@ _STARTER_TOOL_XML = """<mujoco model="{pack_id}_tool">
 """
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
+def _atomic_write_bytes(target: Path, data: bytes, mode: int | None = None) -> None:
     """Write ``data`` to a same-directory temp regular file and atomically replace ``target``."""
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+        if mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -608,12 +610,12 @@ def _write_scaffold_files_atomically(
             except FileNotFoundError:
                 continue
             raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
-    backups: dict[Path, bytes | None] = {}
+    backups: dict[Path, tuple[bytes | None, int | None]] = {}
     for p in files:
         try:
             st = os.lstat(p)
         except FileNotFoundError:
-            backups[p] = None
+            backups[p] = (None, None)
             continue
         if stat.S_ISLNK(st.st_mode):
             raise ValueError(f"Refusing to scaffold over symlink target {p}")
@@ -621,21 +623,25 @@ def _write_scaffold_files_atomically(
             raise IsADirectoryError(f"Target file path {p} is a directory")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Target path {p} is not a regular file")
-        backups[p] = p.read_bytes()
+        backups[p] = (p.read_bytes(), stat.S_IMODE(st.st_mode))
     dest_created = not dest.exists()
     dest.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
     try:
         for p, content in files.items():
-            _atomic_write_bytes(p, content.encode("utf-8"))
+            _, orig_mode = backups[p]
+            _atomic_write_bytes(p, content.encode("utf-8"), mode=orig_mode)
+            written.append(p)
         return validate_fn(dest).source_dir or dest
     except Exception:
-        for p, orig in backups.items():
+        for p in written:
+            orig, orig_mode = backups[p]
             try:
                 if orig is None:
                     if p.is_file():
                         p.unlink()
                 else:
-                    _atomic_write_bytes(p, orig)
+                    _atomic_write_bytes(p, orig, mode=orig_mode)
             except OSError:
                 pass
         if dest_created:

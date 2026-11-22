@@ -162,6 +162,15 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         else:
             return f"rejected: invalid observation schema active_tool={raw_active_tool!r}"
 
+    if calib.samples:
+        if not np.allclose(calib.tcp_offset_m, tcp_offset, atol=1e-9):
+            return (
+                f"rejected: active_tool tcp_offset_m {tcp_offset} does not match "
+                f"existing samples {calib.tcp_offset_m}; restart or finish calibration"
+            )
+    else:
+        calib.tcp_offset_m = tcp_offset
+
     obs = arm.get_observation()
     pos = list(obs.joint_positions)
     if len(pos) < 6:
