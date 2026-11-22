@@ -1209,3 +1209,175 @@ def test_m3_proactive_rtt_margin_renewal_and_structured_409_handling(tmp_path: P
     assert len(client.handshakes) == hs_before + 1
     assert len(client.embeddings) == emb_count_before
     assert pub._frame_id == 6
+
+
+def test_r1_b01_default_clock_measures_handshake_rtt_and_post_handshake_staleness(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    class _SleepStep1Client:
+        def __init__(self, step1_sleep_s: float, max_eff_unc_ms: float = 50.0) -> None:
+            self.step1_sleep_s = step1_sleep_s
+            self.max_eff_unc_ms = max_eff_unc_ms
+            self.handshake_requests: list[dict[str, Any]] = []
+            self.embeddings: list[dict[str, Any]] = []
+            self.generation = 0
+
+        def request(self, method: str, path: str, json: Any = None, **kwargs: Any) -> Any:
+            assert method == "POST"
+            if path == "/api/v1/vision/clock-handshake":
+                self.handshake_requests.append(dict(json))
+                if json["phase"] == "init":
+                    time.sleep(self.step1_sleep_s)
+                    return _StrictMockArmdVisionClient._make_resp(
+                        200,
+                        {"phase": "challenge", "challenge_id": "ch-sleep", "server_monotonic_ms": 10000},
+                    )
+                if json["phase"] == "confirm":
+                    rtt_ms = int(json["rtt_ms"])
+                    eff_unc = max(1, math.ceil(rtt_ms / 2.0)) + int(json["producer_uncertainty_ms"])
+                    if eff_unc > self.max_eff_unc_ms:
+                        return _StrictMockArmdVisionClient._make_resp(
+                            422,
+                            {
+                                "error": f"effective uncertainty {eff_unc} ms exceeds limit",
+                                "code": "HANDSHAKE_UNCERTAINTY_EXCEEDED",
+                            },
+                        )
+                    self.generation += 1
+                    return _StrictMockArmdVisionClient._make_resp(
+                        200,
+                        {
+                            "phase": "confirmed",
+                            "handshake_generation": self.generation,
+                            "ttl_ms": 5000.0,
+                            "effective_uncertainty_ms": eff_unc,
+                        },
+                    )
+            if path == "/api/v1/vision/embedding":
+                self.embeddings.append(dict(json))
+                return _StrictMockArmdVisionClient._make_resp(200, {"ok": True, "frame_id": json["frame_id"]})
+            raise AssertionError(f"Unexpected path {path}")
+
+    # 1) Normal default-clock publish_frame with Step 1 sleep measures t1 > t0, rtt_ms > 0
+    client_ok = _SleepStep1Client(step1_sleep_s=0.025, max_eff_unc_ms=200.0)
+    pub_ok = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=500.0,
+        client=client_ok,
+        allow_test_encoder_http=True,
+    )
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    pub_ok.publish_frame(frame, mode="http")
+    init_req, confirm_req = client_ok.handshake_requests
+    assert confirm_req["producer_monotonic_ms"] > init_req["producer_monotonic_ms"]
+    assert confirm_req["rtt_ms"] >= 20
+    assert len(client_ok.embeddings) == 1
+
+    # 2) Default-clock push_http with synthetic now_ms still measures Step 1 wall elapsed RTT (t1 > t0, rtt_ms > 0)
+    #    and excessive Step 1 delay triggers HANDSHAKE_UNCERTAINTY_EXCEEDED
+    client_unc = _SleepStep1Client(step1_sleep_s=0.06, max_eff_unc_ms=10.0)
+    pub_unc = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=500.0,
+        client=client_unc,
+        allow_test_encoder_http=True,
+    )
+    with pytest.raises(EmbeddingHttpError) as exc_info:
+        pub_unc.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1000.0, now_ms=1000.0)
+    assert exc_info.value.error_code == "HANDSHAKE_UNCERTAINTY_EXCEEDED"
+    init_u, confirm_u = client_unc.handshake_requests
+    assert confirm_u["producer_monotonic_ms"] > init_u["producer_monotonic_ms"]
+    assert confirm_u["rtt_ms"] >= 50
+    assert pub_unc.handshake_generation is None
+    assert len(client_unc.embeddings) == 0
+
+    # 3) Default-clock normal push_http resamples post_hs_now after handshake so stale frames cannot slip through
+    client_stale = _SleepStep1Client(step1_sleep_s=0.04, max_eff_unc_ms=200.0)
+    pub_stale = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=35.0,
+        client=client_stale,
+        allow_test_encoder_http=True,
+    )
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_stale.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=time.monotonic() * 1000.0)
+    assert len(client_stale.embeddings) == 0
+
+
+def test_r1_m01_rejects_legacy_one_step_handshake_and_missing_effective_uncertainty(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    class _LegacyOneStepClient:
+        def __init__(self, reply_body: dict[str, Any], confirm_body: dict[str, Any] | None = None) -> None:
+            self.reply_body = reply_body
+            self.confirm_body = confirm_body
+            self.calls: list[dict[str, Any]] = []
+
+        def request(self, method: str, path: str, json: Any = None, **kwargs: Any) -> Any:
+            self.calls.append(dict(json))
+            if json.get("phase") == "confirm" and self.confirm_body is not None:
+                return _StrictMockArmdVisionClient._make_resp(200, self.confirm_body)
+            return _StrictMockArmdVisionClient._make_resp(200, self.reply_body)
+
+    legacy_client = _LegacyOneStepClient({"handshake_generation": 1, "ttl_ms": 5000})
+    pub_legacy = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        client=legacy_client,
+        allow_test_encoder_http=True,
+    )
+    with pytest.raises(EmbeddingError, match="timed challenge"):
+        pub_legacy.clock_handshake()
+    assert pub_legacy._handshake_generation is None
+    assert pub_legacy._handshake_expires_at_ms is None
+    assert len(legacy_client.calls) == 1
+
+    # Missing or < 1 effective_uncertainty_ms in Step 2 confirm reply is also rejected
+    for bad_confirm in (
+        {"phase": "confirmed", "handshake_generation": 1, "ttl_ms": 5000},
+        {"phase": "confirmed", "handshake_generation": 1, "ttl_ms": 5000, "effective_uncertainty_ms": 0},
+    ):
+        bad_client = _LegacyOneStepClient(
+            {"phase": "challenge", "challenge_id": "ch-1"},
+            confirm_body=bad_confirm,
+        )
+        pub_bad = EmbeddingPublisher(
+            preprocess_path=prep_path,
+            encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+            embedding_dim=4,
+            client=bad_client,
+            allow_test_encoder_http=True,
+        )
+        with pytest.raises(EmbeddingError, match="effective_uncertainty_ms"):
+            pub_bad.clock_handshake()
+        assert pub_bad._handshake_generation is None
+
+
+def test_r1_b02_push_http_requires_explicit_oldest_captured_at_ms_for_temporal_clips(tmp_path: Path) -> None:
+    prep_t3 = tmp_path / "preprocess_t3.json"
+    prep_t3.write_bytes(
+        json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8")
+    )
+    client = _StrictMockArmdVisionClient(ttl_ms=5000.0, max_staleness_ms=300.0)
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_t3,
+        encoder_fn=lambda _clip: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=300.0,
+        max_window_span_ms=500.0,
+        client=client,
+        allow_test_encoder_http=True,
+    )
+    with pytest.raises(EmbeddingConfigError, match="oldest_captured_at_ms is required"):
+        pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1000.0, now_ms=1000.0)
+    assert len(client.handshake_requests) == 0
+    assert len(client.embeddings) == 0
