@@ -979,3 +979,195 @@ def test_c5_c6_c7_c9_runner_binding_cli_warmup_and_capture_timestamps(
         max_seconds=2.0,
     ).run()
     assert res_c9.reason == "embedding_stale"
+
+
+def test_m8_device_ts_requires_measured_clock_mapping_and_enforces_uncertainty(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "mock"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.zeros((7,), dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "m8_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m8_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 200,
+            "max_window_span_ms": 600,
+            "fps_staleness_budget_ms": 200,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _DeviceTsFrame:
+        frame: np.ndarray
+        seq: int
+        device_ts_ms: float
+
+    # 1. Camera yielding only device_ts_ms (even within 100ms of time.monotonic()*1000) is NOT guessed
+    # and does NOT substitute receipt time; publish_frame is skipped and shadow evidence reports unknown.
+    class _UnmappedDeviceTsCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _DeviceTsFrame]:
+            self.seq += 1
+            now = time.monotonic()
+            return (now, _DeviceTsFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, now * 1000.0 - 50.0))
+
+    pub_unmapped = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=200,
+        max_window_span_ms=600,
+    )
+    publish_calls: list[Any] = []
+    orig_pub = pub_unmapped.publish_frame
+
+    def _spy_publish(*args: Any, **kwargs: Any) -> Any:
+        publish_calls.append((args, kwargs))
+        return orig_pub(*args, **kwargs)
+
+    monkeypatch.setattr(pub_unmapped, "publish_frame", _spy_publish)
+    ev_path = tmp_path / "shadow_unmapped.json"
+    res_unmapped = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _UnmappedDeviceTsCamera(),
+        dry_run=True,
+        write_shadow_evidence=ev_path,
+        embedding_publisher=pub_unmapped,
+        max_steps=1,
+        max_seconds=2.0,
+    ).run()
+    assert res_unmapped.reason == "embedding_stale"
+    assert publish_calls == []
+    ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert ev_data["capture_age_ms"] is None
+    assert ev_data["capture_age_known"] is False
+    assert ev_data["capture_age_source"] == "unknown"
+    assert res_unmapped.capture_age_known is False
+    assert res_unmapped.capture_age_source == "unknown"
+
+    # 2. Measured CameraClockMapping maps device_ts_ms accurately, enforces age + uncertainty <= budget,
+    # and invalidates on camera clock reset (backwards device_ts_ms).
+    ticks = iter([1000.0, 1008.0])  # RTT = 8ms -> unc = max(1.0, 4.0) = 4.0ms, offset = 1004 - 5000 = -3996ms
+    measured = policy_runner.measure_camera_clock_mapping(
+        lambda: 5000.0,
+        ttl_ms=5000.0,
+        clock_fn=lambda: next(ticks),
+    )
+    assert measured.offset_ms == pytest.approx(-3996.0)
+    assert measured.uncertainty_ms == pytest.approx(4.0)
+    assert measured.expires_at_ms == pytest.approx(6008.0)
+
+    # Fresh mapped frames succeed in shadow run and record measured capture age + uncertainty.
+    dev_offset_ms = 50_000.0
+
+    class _MappedCamera:
+        def __init__(self, age_ms: float = 20.0) -> None:
+            self.seq = 0
+            self.age_ms = age_ms
+            self.reset_on_seq: int | None = None
+
+        def latest(self) -> tuple[float, _DeviceTsFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            dev_ts = (now_s * 1000.0 - self.age_ms) - dev_offset_ms
+            if self.reset_on_seq is not None and self.seq >= self.reset_on_seq:
+                dev_ts = 10.0  # backwards jump simulating camera reboot / clock reset
+            return (now_s, _DeviceTsFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, dev_ts))
+
+    ev_mapped_path = tmp_path / "shadow_mapped.json"
+    res_mapped = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _MappedCamera(age_ms=20.0),
+        dry_run=True,
+        write_shadow_evidence=ev_mapped_path,
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=200,
+            max_window_span_ms=600,
+        ),
+        camera_clock_mapping=policy_runner.CameraClockMapping(offset_ms=dev_offset_ms, uncertainty_ms=10.0),
+        max_steps=1,
+        max_seconds=2.0,
+    ).run()
+    assert res_mapped.reason == "max_steps" and res_mapped.ok
+    ev_mapped = json.loads(ev_mapped_path.read_text(encoding="utf-8"))
+    assert ev_mapped["capture_age_known"] is True
+    assert ev_mapped["capture_age_source"] == "measured_clock_mapping"
+    assert ev_mapped["clock_uncertainty_ms"] == pytest.approx(10.0)
+    assert ev_mapped["capture_age_ms"] >= 30.0
+
+    # age (170ms) <= budget (200ms), but age + uncertainty (170 + 50 = 220ms) > budget (200ms) -> stale!
+    res_unc_stale = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _MappedCamera(age_ms=170.0),
+        dry_run=True,
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=200,
+            max_window_span_ms=600,
+        ),
+        camera_clock_mapping=policy_runner.CameraClockMapping(offset_ms=dev_offset_ms, uncertainty_ms=50.0),
+        max_steps=1,
+        max_seconds=2.0,
+    ).run()
+    assert res_unc_stale.reason == "embedding_stale"
+
+    # Camera clock reset (backwards device_ts_ms) invalidates mapping immediately.
+    reset_cam = _MappedCamera(age_ms=15.0)
+    reset_cam.reset_on_seq = 2
+    res_reset = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        reset_cam,
+        dry_run=True,
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=200,
+            max_window_span_ms=600,
+        ),
+        camera_clock_mapping=policy_runner.CameraClockMapping(offset_ms=dev_offset_ms, uncertainty_ms=5.0),
+        max_steps=1,
+        max_seconds=2.0,
+    ).run()
+    assert res_reset.reason == "embedding_stale"
+    assert res_reset.capture_age_known is False
+    assert res_reset.capture_age_source == "unknown"

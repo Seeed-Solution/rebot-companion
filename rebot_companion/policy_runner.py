@@ -67,7 +67,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -88,6 +88,7 @@ from . import units
 from .embedding_publisher import (
     EmbeddingError,
     EmbeddingPublisher,
+    EmbeddingStaleError,
     assemble_embedding_input,
 )
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
@@ -1160,6 +1161,81 @@ def _stats_ms(values: Sequence[float]) -> dict | None:
 
 
 @dataclass
+class CameraClockMapping:
+    """Measured affine mapping from camera ``device_ts_ms`` to host monotonic ms."""
+
+    offset_ms: float
+    uncertainty_ms: float
+    expires_at_ms: float | None = None
+    source: str = "measured"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.offset_ms, bool) or not isinstance(self.offset_ms, (int, float)):
+            raise ValueError(f"offset_ms must be a finite number, got {self.offset_ms!r}")
+        self.offset_ms = float(self.offset_ms)
+        if not math.isfinite(self.offset_ms):
+            raise ValueError(f"offset_ms must be finite, got {self.offset_ms!r}")
+        self.uncertainty_ms = _non_negative("uncertainty_ms", self.uncertainty_ms)
+        if self.expires_at_ms is not None:
+            if isinstance(self.expires_at_ms, bool) or not isinstance(self.expires_at_ms, (int, float)):
+                raise ValueError(f"expires_at_ms must be a finite number, got {self.expires_at_ms!r}")
+            self.expires_at_ms = float(self.expires_at_ms)
+            if not math.isfinite(self.expires_at_ms):
+                raise ValueError(f"expires_at_ms must be finite, got {self.expires_at_ms!r}")
+
+    def map_device_ts_ms(
+        self,
+        device_ts_ms: float,
+        *,
+        now_ms: float | None = None,
+    ) -> tuple[float, float] | None:
+        if isinstance(device_ts_ms, bool) or not isinstance(device_ts_ms, (int, float)):
+            return None
+        dev = float(device_ts_ms)
+        if not math.isfinite(dev):
+            return None
+        now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        if not math.isfinite(now):
+            return None
+        if self.expires_at_ms is not None and now >= self.expires_at_ms:
+            return None
+        mapped = dev + self.offset_ms
+        if not math.isfinite(mapped) or mapped < 0.0:
+            return None
+        return (mapped, self.uncertainty_ms)
+
+
+def measure_camera_clock_mapping(
+    sample_device_ts_ms: Callable[[], float],
+    *,
+    ttl_ms: float | None = None,
+    clock_fn: Callable[[], float] | None = None,
+) -> CameraClockMapping:
+    """Measure a bounded-uncertainty mapping from camera ``device_ts_ms`` to host monotonic ms."""
+    if not callable(sample_device_ts_ms):
+        raise ValueError("sample_device_ts_ms must be callable")
+    clk = (lambda: time.monotonic() * 1000.0) if clock_fn is None else clock_fn
+    if not callable(clk):
+        raise ValueError("clock_fn must be callable")
+    ttl_val = _positive("ttl_ms", ttl_ms) if ttl_ms is not None else None
+    t0 = float(clk())
+    dev_ts = float(sample_device_ts_ms())
+    t1 = float(clk())
+    if not (math.isfinite(t0) and math.isfinite(dev_ts) and math.isfinite(t1)):
+        raise ValueError("clock_fn and sample_device_ts_ms must return finite numbers")
+    rtt = max(0.0, t1 - t0)
+    offset_ms = (t0 + t1) / 2.0 - dev_ts
+    uncertainty_ms = max(1.0, rtt / 2.0)
+    expires_at_ms = (t1 + ttl_val) if ttl_val is not None else None
+    return CameraClockMapping(
+        offset_ms=offset_ms,
+        uncertainty_ms=uncertainty_ms,
+        expires_at_ms=expires_at_ms,
+        source="measured",
+    )
+
+
+@dataclass
 class RunResult:
     reason: str  # max_seconds | max_steps | policy_done | interrupted | estop | fault | collision_hold | blocked | ...
     detail: str = ""
@@ -1181,6 +1257,10 @@ class RunResult:
     parked: bool = False
     park_detail: str = ""
     latency_ms: dict[str, dict | None] = field(default_factory=dict)
+    capture_age_ms: float | None = None
+    capture_age_known: bool | None = None
+    capture_age_source: str | None = None
+    clock_uncertainty_ms: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -1434,6 +1514,7 @@ class PolicyRunner:
         tool_id: str | None = None,
         calibration_digest: str | None = None,
         embedding_publisher: EmbeddingPublisher | None = None,
+        camera_clock_mapping: CameraClockMapping | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -1476,10 +1557,21 @@ class PolicyRunner:
         self.policy = policy
         self.camera = camera
         self.embedding_publisher = embedding_publisher
+        self._camera_clock_mapping: CameraClockMapping | None = camera_clock_mapping
+        self._last_mapped_device_ts_ms: float | None = None
+        self._last_camera_reconnect_count: Any = (
+            getattr(camera, "reconnect_count", None) if camera is not None else None
+        )
         self._last_emb_cam_seq: Any = None
         self._last_emb_cam_rx: float | None = None
+        self._last_emb_cam_cap_ms: float | None = None
+        self._last_emb_cam_unc_ms: float = 0.0
         self._emb_max_staleness_ms: float | None = None
         self._emb_max_window_span_ms: float | None = None
+        self._emb_capture_age_known: bool | None = None
+        self._emb_capture_age_ms: float | None = None
+        self._emb_capture_age_source: str | None = None
+        self._emb_clock_uncertainty_ms: float | None = None
         self.park = park
         self.operator_present = operator_present
         self.log_path = Path(log_path) if log_path else None
@@ -2198,9 +2290,23 @@ class PolicyRunner:
         self._last_seq = seq
         return to_image(frame, self.policy.image_size)
 
-    @staticmethod
-    def _resolve_frame_captured_at_ms(frame: Any, fallback_rx_s: float) -> float:
-        """Resolve frame capture timestamp (monotonic ms) from frame metadata, falling back to receive time."""
+    def _resolve_frame_capture_time(
+        self,
+        frame: Any,
+        *,
+        now_ms: float | None = None,
+    ) -> tuple[float | None, float, str]:
+        """Resolve ``(captured_at_monotonic_ms, uncertainty_ms, source)`` without guessing clock domains."""
+        raw_unc = getattr(frame, "capture_uncertainty_ms", None)
+        unc = 0.0
+        if raw_unc is not None:
+            if isinstance(raw_unc, bool) or not isinstance(raw_unc, (int, float)):
+                return (None, 0.0, "unknown")
+            f_unc = float(raw_unc)
+            if not math.isfinite(f_unc) or f_unc < 0.0:
+                return (None, 0.0, "unknown")
+            unc = f_unc
+
         for attr, scale in (
             ("captured_at_ms", 1.0),
             ("captured_at_s", 1000.0),
@@ -2211,14 +2317,32 @@ class PolicyRunner:
             if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
                 fval = float(val) * scale
                 if math.isfinite(fval) and fval >= 0.0:
-                    return fval
-        fallback_ms = float(fallback_rx_s) * 1000.0
+                    return (fval, unc, "monotonic_capture")
+
         dev_ts = getattr(frame, "device_ts_ms", None)
-        if dev_ts is not None and not isinstance(dev_ts, bool) and isinstance(dev_ts, (int, float)):
+        if (
+            dev_ts is not None
+            and not isinstance(dev_ts, bool)
+            and isinstance(dev_ts, (int, float))
+            and self._camera_clock_mapping is not None
+        ):
             fdev = float(dev_ts)
-            if math.isfinite(fdev) and fdev > 0.0 and abs(fdev - fallback_ms) <= 10_000.0:
-                return fdev
-        return fallback_ms
+            if math.isfinite(fdev):
+                cur_reconnect = getattr(self.camera, "reconnect_count", None) if self.camera is not None else None
+                if (
+                    self._last_mapped_device_ts_ms is not None and fdev < self._last_mapped_device_ts_ms
+                ) or cur_reconnect != self._last_camera_reconnect_count:
+                    self._camera_clock_mapping = None
+                    return (None, 0.0, "unknown")
+                mapped = self._camera_clock_mapping.map_device_ts_ms(fdev, now_ms=now_ms)
+                if mapped is None:
+                    return (None, 0.0, "unknown")
+                mapped_ms, unc_ms = mapped
+                self._last_mapped_device_ts_ms = fdev
+                self._last_camera_reconnect_count = cur_reconnect
+                return (mapped_ms, unc_ms, "measured_clock_mapping")
+
+        return (None, 0.0, "unknown")
 
     def _feed_embedding_camera_frame(self) -> None:
         if self.camera is None or self.embedding_publisher is None:
@@ -2229,10 +2353,51 @@ class PolicyRunner:
         cam_rx, frame = item
         seq = getattr(frame, "seq", None)
         if (seq is not None and seq != self._last_emb_cam_seq) or (seq is None and cam_rx != self._last_emb_cam_rx):
-            cap_ms = self._resolve_frame_captured_at_ms(frame, cam_rx)
-            self.embedding_publisher.publish_frame(frame, captured_at_ms=cap_ms, mode="inprocess")
+            now_ms = time.monotonic() * 1000.0
+            cap_ms, unc_ms, source = self._resolve_frame_capture_time(frame, now_ms=now_ms)
+            if cap_ms is None:
+                self._emb_capture_age_known = False
+                self._emb_capture_age_ms = None
+                self._emb_capture_age_source = "unknown"
+                self._emb_clock_uncertainty_ms = None
+                raise EmbeddingStaleError(
+                    "Camera capture timestamp unknown: measured clock mapping required "
+                    "(never substituting receipt time)"
+                )
+
+            plausible_age_ms = max(0.0, now_ms - cap_ms) + unc_ms
+            self._emb_capture_age_known = True
+            self._emb_capture_age_ms = plausible_age_ms
+            self._emb_capture_age_source = source
+            self._emb_clock_uncertainty_ms = unc_ms
+
+            max_future_skew = float(self.embedding_publisher.ring_buffer.max_future_skew_ms)
+            if cap_ms > now_ms + max_future_skew + unc_ms:
+                raise EmbeddingStaleError(
+                    f"Mapped capture timestamp is {cap_ms - now_ms:.1f} ms in the future "
+                    f"(> tolerance {max_future_skew + unc_ms:g} ms)"
+                )
+            max_stale = float(
+                self._emb_max_staleness_ms
+                if self._emb_max_staleness_ms is not None
+                else self.embedding_publisher.ring_buffer.max_staleness_ms
+            )
+            if plausible_age_ms > max_stale:
+                raise EmbeddingStaleError(
+                    f"Camera capture age+uncertainty ({plausible_age_ms:.1f} ms) "
+                    f"exceeds max_staleness_ms ({max_stale:g} ms)"
+                )
+
+            effective_cap_ms = max(0.0, cap_ms - unc_ms)
+            self.embedding_publisher.publish_frame(frame, captured_at_ms=effective_cap_ms, mode="inprocess")
             self._last_emb_cam_seq = seq
             self._last_emb_cam_rx = cam_rx
+            self._last_emb_cam_cap_ms = cap_ms
+            self._last_emb_cam_unc_ms = unc_ms
+        elif self._emb_capture_age_known and self._last_emb_cam_cap_ms is not None:
+            self._emb_capture_age_ms = (
+                max(0.0, (time.monotonic() * 1000.0) - self._last_emb_cam_cap_ms) + self._last_emb_cam_unc_ms
+            )
 
     def _wait_for_embedding_window(self) -> bool:
         """Hold cleanly during T > 1 startup warm-up until the ring buffer fills, without emitting zero-padding."""
@@ -2731,6 +2896,7 @@ class PolicyRunner:
             if cam_started and hasattr(self.camera, "close"):
                 self.camera.close()
             self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
+            self._sync_capture_age_result()
             if self._log_file is not None:
                 self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
                 self._log_file.close()
@@ -2807,6 +2973,7 @@ class PolicyRunner:
             if cam_started and hasattr(self.camera, "close"):
                 self.camera.close()
             self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
+            self._sync_capture_age_result()
             if self._log_file is not None:
                 self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
                 self._log_file.close()
@@ -2814,6 +2981,12 @@ class PolicyRunner:
             if self.write_shadow_evidence is not None:
                 self._write_shadow_evidence_file()
         return self.result
+
+    def _sync_capture_age_result(self) -> None:
+        self.result.capture_age_ms = self._emb_capture_age_ms
+        self.result.capture_age_known = self._emb_capture_age_known
+        self.result.capture_age_source = self._emb_capture_age_source
+        self.result.clock_uncertainty_ms = self._emb_clock_uncertainty_ms
 
     def _build_shadow_evidence(self) -> dict[str, Any]:
         policy_sha256: str | None = getattr(self.policy, "policy_sha256", None)
@@ -2850,6 +3023,10 @@ class PolicyRunner:
             "frames": int(self.result.frames),
             "reason": self.result.reason,
             "detail": self.result.detail,
+            "capture_age_ms": self._emb_capture_age_ms,
+            "capture_age_known": self._emb_capture_age_known,
+            "capture_age_source": self._emb_capture_age_source,
+            "clock_uncertainty_ms": self._emb_clock_uncertainty_ms,
             "violations": violations,
             "shadow_run_passed": shadow_run_passed,
             "dry_run": True,

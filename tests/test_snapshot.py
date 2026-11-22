@@ -103,6 +103,10 @@ def _assert_jpeg(snap, w=320, h=240):
     assert (snap.width, snap.height) == (w, h)
     assert snap.device_ts_ms == IDR_TS  # P frame before the IDR is skipped
     assert abs(snap.host_rx_ms - time.time() * 1000) < 5000
+    assert snap.host_rx_monotonic_ms is not None
+    assert abs(snap.host_rx_monotonic_ms - time.monotonic() * 1000.0) < 5000
+    assert snap.capture_age_ms is None
+    assert snap.clock_uncertainty_ms is None
 
 
 def test_snapshot_pyav(camera):
@@ -147,6 +151,37 @@ def test_persistent_grabber_returns_latest_frame(camera):
         clients = cam.clients
         snap = g.snapshot(max_age_ms=1000)
         assert snap.jpeg[:2] == b"\xff\xd8" and snap.width == 320
+        assert snap.host_rx_monotonic_ms is not None
+        assert snap.capture_age_ms is None
         assert cam.clients == clients  # served from the background decoder, no new connection
     finally:
         g.stop()
+
+
+def test_persistent_grabber_snapshot_uses_monotonic_clock(monkeypatch: pytest.MonkeyPatch):
+    PIL = pytest.importorskip("PIL")
+    Image = PIL.Image
+    import rebot_companion.snapshot as snap_mod
+
+    g = VideoGrabber("ws://127.0.0.1:9/", backend="pyav")
+    mono_now = 5000.0  # seconds
+    monkeypatch.setattr(snap_mod.time, "monotonic", lambda: mono_now)
+    # Wall-clock jumps far backward / forward would break time.time()-based age checks.
+    monkeypatch.setattr(snap_mod.time, "time", lambda: 100.0)
+    img = Image.new("RGB", (16, 12), color=(10, 20, 30))
+    with g._lock:
+        g._latest = (img, 123456, 100_000, mono_now * 1000.0 - 100.0)
+
+    # Wall clock suddenly jumps +10_000s forward, yet monotonic age is only 100 ms <= 500 ms.
+    monkeypatch.setattr(snap_mod.time, "time", lambda: 10_100.0)
+    snap = g.snapshot(max_age_ms=500)
+    assert snap.device_ts_ms == 123456
+    assert snap.host_rx_monotonic_ms == pytest.approx(mono_now * 1000.0 - 100.0)
+    assert snap.capture_age_ms is None
+
+    # Advance monotonic clock past max_age_ms -> cache expires and falls through to snapshot_once.
+    mono_now = 5001.0
+    called: list[str] = []
+    monkeypatch.setattr(snap_mod, "snapshot_once", lambda *a, **kw: called.append("once") or snap)
+    g.snapshot(max_age_ms=500)
+    assert called == ["once"]

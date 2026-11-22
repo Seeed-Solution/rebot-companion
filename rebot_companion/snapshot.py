@@ -70,6 +70,9 @@ class Snapshot:
     height: int
     device_ts_ms: int  # 8-byte LE tail of the access unit (device clock, may be unsynced)
     host_rx_ms: int  # host time.time() at receipt
+    host_rx_monotonic_ms: float | None = None
+    capture_age_ms: float | None = None  # None = unknown unless mapped via measured clock offset
+    clock_uncertainty_ms: float | None = None
 
 
 # --------------------------------------------------------------------------- framing
@@ -208,10 +211,11 @@ def decode_snapshot(
     else:
         raise SnapshotTimeout("no IDR access unit in the stream")
     rx = int(time.time() * 1000)
+    rx_mono = time.monotonic() * 1000.0
     if backend == "ffmpeg":
         jpeg = _ffmpeg_decode([au], jpeg_quality, max_width)
         w, h = _jpeg_size(jpeg)
-        return Snapshot(jpeg, w, h, ts, rx)
+        return Snapshot(jpeg, w, h, ts, rx, host_rx_monotonic_ms=rx_mono)
     dec = _PyAvDecoder()
     frame = dec.feed(au)
     extra = 0
@@ -226,7 +230,7 @@ def decode_snapshot(
     if frame is None:
         raise SnapshotError("decoder produced no frame from the IDR access unit")
     jpeg, w, h = _encode_jpeg(frame.to_image(), jpeg_quality, max_width)
-    return Snapshot(jpeg, w, h, ts, rx)
+    return Snapshot(jpeg, w, h, ts, rx, host_rx_monotonic_ms=rx_mono)
 
 
 # --------------------------------------------------------------------------- grabbing
@@ -307,7 +311,9 @@ class VideoGrabber:
         self.backend = backend
         self.jpeg_quality = jpeg_quality
         self.max_width = max_width
-        self._latest: tuple[Any, int, int] | None = None  # (PIL image, device_ts_ms, host_rx_ms)
+        self._latest: tuple[Any, int, int, float] | None = (
+            None  # (PIL image, device_ts_ms, host_rx_ms, host_rx_monotonic_ms)
+        )
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -324,9 +330,9 @@ class VideoGrabber:
         width = self.max_width if max_width is None else max_width
         with self._lock:
             latest = self._latest
-        if latest is not None and int(time.time() * 1000) - latest[2] <= max_age_ms:
+        if latest is not None and (time.monotonic() * 1000.0) - latest[3] <= max_age_ms:
             jpeg, w, h = _encode_jpeg(latest[0], quality, width)
-            return Snapshot(jpeg, w, h, latest[1], latest[2])
+            return Snapshot(jpeg, w, h, latest[1], latest[2], host_rx_monotonic_ms=latest[3])
         return snapshot_once(self.url, timeout, self.backend, quality, width)
 
     def start(self) -> None:
@@ -367,7 +373,12 @@ class VideoGrabber:
                         frame = dec.feed(au)
                         if frame is not None:
                             with self._lock:
-                                self._latest = (frame.to_image(), ts, int(time.time() * 1000))
+                                self._latest = (
+                                    frame.to_image(),
+                                    ts,
+                                    int(time.time() * 1000),
+                                    time.monotonic() * 1000.0,
+                                )
             except Exception as exc:
                 self.last_error = str(exc)
                 log.debug("video grabber: %s", exc)
