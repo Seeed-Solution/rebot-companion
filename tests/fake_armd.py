@@ -787,6 +787,9 @@ class FakeArmd:
         """Contract §2 body: known keys and ranges."""
         known = {"label", "min_score", "target", "motion", "axes", "views"}
         known |= {"baseline_m", "speed_scale", "return_to_start", "debug"}
+        known |= {"pose_refine"}
+        if body.get("pose_refine", "auto") not in ("auto", "aruco", "off"):
+            return False
         if set(body) - known:
             return False
         if body.get("motion", "orbit") not in ("orbit", "translate") or body.get("axes", "x") not in ("x", "xy"):
