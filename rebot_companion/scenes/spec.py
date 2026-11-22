@@ -18,15 +18,17 @@ from pathlib import Path
 from typing import Any
 
 from ..tool_digest import (
-    MAX_TCP_OFFSET_NORM_M,
-    VALID_TOOL_KINDS as _DIGEST_VALID_TOOL_KINDS,
     _TOOL_TOP_KEYS,
     _VALID_TOOL_ID_RE,
+    MAX_TCP_OFFSET_NORM_M,
     _check_vec3,
     _finite_float,
     validate_armd_overlay,
     validate_reserved_default_tool,
     validate_tool_top_fields,
+)
+from ..tool_digest import (
+    VALID_TOOL_KINDS as _DIGEST_VALID_TOOL_KINDS,
 )
 
 VALID_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")

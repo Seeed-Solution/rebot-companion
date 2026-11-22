@@ -1540,7 +1540,13 @@ def test_m1_safety_describe_dof_conflict_blocks_host_fk():
 
 
 def test_m2_calibration_handles_missing_model_joint_map_without_attribute_error(tmp_path: Path):
-    from rebot_companion.calibration import CalibrationError, CalibrationSample, HandEyeCalibration, HandEyeResult, gripper_pose
+    from rebot_companion.calibration import (
+        CalibrationError,
+        CalibrationSample,
+        HandEyeCalibration,
+        HandEyeResult,
+        gripper_pose,
+    )
     from rebot_companion.transforms import Transform
 
     legacy_schema = ObservationSchema.from_dict({"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "limits": []})
@@ -1574,6 +1580,7 @@ def test_m4_m5_m6_m7_m1_m3_tool_digest_fallback_and_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import tempfile
+
     from rebot_companion.tool_digest import _find_armd_bin
 
     # M4, M5, M6, m1 in pure-Python fallback
@@ -1772,6 +1779,7 @@ def test_r2_final_6_majors_and_1_minor(tmp_path: Path, monkeypatch: pytest.Monke
     import importlib.util
     import types
     import xml.etree.ElementTree as ET
+
     from rebot_companion.calibration import HandEyeCalibration
     from rebot_companion.transforms import Transform
 
@@ -3005,7 +3013,6 @@ def test_r7_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import importlib.util
-    import math
     import os
     import xml.etree.ElementTree as ET
 
@@ -3176,7 +3183,6 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_r9_review_fixes(tmp_path: Path, monkeypatch) -> None:
     """Regression coverage for R9 code review fixes (M1..M4, m1)."""
     import importlib.util
-    import math
     import os
     import stat
     import xml.etree.ElementTree as ET
@@ -3186,7 +3192,7 @@ def test_r9_review_fixes(tmp_path: Path, monkeypatch) -> None:
 
     from rebot.client import ObservationSchema
     from rebot_companion import calibration, kinematics
-    from rebot_companion.calibration import HandEyeCalibration, HandEyeResult, Transform
+    from rebot_companion.calibration import HandEyeCalibration, Transform
     from rebot_companion.scenes import spec as scene_spec
     from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
     from rebot_companion.scenes.spec import scaffold_pack
@@ -3654,7 +3660,6 @@ def test_r10_review_fixes(tmp_path: Path, monkeypatch) -> None:
 def test_r11_review_fixes(tmp_path: Path, monkeypatch) -> None:
     """Regression coverage for R11 code review fixes (M1..M5, m1..m6)."""
     import importlib.util
-    import math
     import os
     import stat
     import threading
@@ -3664,7 +3669,8 @@ def test_r11_review_fixes(tmp_path: Path, monkeypatch) -> None:
     import numpy as np
 
     from rebot.client import ObservationSchema
-    from rebot_companion import calibration, kinematics, mcp_server as mcp_mod
+    from rebot_companion import calibration, kinematics
+    from rebot_companion import mcp_server as mcp_mod
     from rebot_companion.calibration import CalibrationError, HandEyeCalibration, Transform
     from rebot_companion.scenes import spec as scene_spec
 
