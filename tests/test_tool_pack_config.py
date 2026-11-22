@@ -4235,3 +4235,175 @@ def test_r12_review_fixes(tmp_path: Path, monkeypatch) -> None:
     assert len(calib_rb.samples) == 1
     assert calib_rb.marker_id == 2
     assert calib_rb.tcp_offset_m == (0.05, 0.0, 0.0)
+
+
+def test_r13_review_fixes(tmp_path: Path, monkeypatch) -> None:
+    """Regression coverage for final 3 Majors and 2 Minors (R13)."""
+    import threading
+    import time
+    import xml.etree.ElementTree as ET
+    from unittest.mock import MagicMock
+
+    from rebot.client import ObservationSchema
+    from rebot_companion import calibration
+    from rebot_companion.calibration import CalibrationError, HandEyeResult, Transform
+    from rebot_companion.scenes import spec as scene_spec
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback, export_static_bundle
+
+    # M1: export_static_bundle reads candidate tool_packs atomically under pack_lock(exclusive=False)
+    cand_dir = tmp_path / "cand_tool"
+    cand_dir.mkdir()
+    c_json = cand_dir / "tool.json"
+    c_xml = cand_dir / "tool.xml"
+    v1_j = json.dumps(
+        {
+            "id": "cand_v1",
+            "name": "cand_v1",
+            "kind": "gripper",
+            "version": "1.0.0",
+            "tool_xml": "tool.xml",
+            "robots": ["b601dm"],
+            "tcp_offset": [0.01, 0.0, 0.0],
+        }
+    )
+    v1_x = '<mujoco model="cand_v1"><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>'
+    v2_j = v1_j.replace("cand_v1", "cand_v2")
+    v2_x = v1_x.replace("cand_v1", "cand_v2")
+    c_json.write_text(v1_j, encoding="utf-8")
+    c_xml.write_text(v1_x, encoding="utf-8")
+
+    sc_dir = tmp_path / "cand_scene"
+    sc_dir.mkdir()
+    (sc_dir / "scene.json").write_text(
+        json.dumps(
+            {
+                "id": "cand_scene",
+                "name": "Cand Scene",
+                "version": "1.0.0",
+                "world_xml": "world.xml",
+                "robots": ["b601dm"],
+                "default_tool": "default",
+                "recommended_tools": [str(cand_dir)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sc_dir / "world.xml").write_text(
+        '<mujoco model="w"><worldbody><geom name="floor" type="plane" size="1 1 0.1"/></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+
+    writer_in_val = threading.Event()
+
+    def _failing_tool_writer() -> None:
+        def _val(d: Path):
+            writer_in_val.set()
+            time.sleep(0.15)
+            raise ValueError("abort v2")
+
+        with pytest.raises(ValueError, match="abort v2"):
+            scene_spec._write_scaffold_files_atomically(
+                cand_dir,
+                {c_json: v2_j, c_xml: v2_x},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=_val,
+            )
+
+    out_bundle_dir = tmp_path / "bundle_out"
+    wt = threading.Thread(target=_failing_tool_writer)
+    wt.start()
+    assert writer_in_val.wait(timeout=2.0)
+    export_static_bundle(
+        out_bundle_dir,
+        scene_id=str(sc_dir),
+        tool_id="default",
+        robot="b601dm",
+        allow_fallback=True,
+    )
+    wt.join(timeout=5.0)
+    bundle_obj = json.loads((out_bundle_dir / "bundle.json").read_text(encoding="utf-8"))
+    tp_entry = bundle_obj["tool_packs"][str(cand_dir)]
+    assert tp_entry["tool_manifest"]["id"] == "cand_v1"
+    assert ET.fromstring(tp_entry["tool_xml"]).get("model") == "cand_v1"
+
+    # M2: <site name="tcp"> directly under <worldbody> (no host <body>) fails closed
+    worldbody_tcp_base = (
+        '<mujoco model="wb_tcp"><worldbody>'
+        '<site name="tcp" pos="0 0 0"/>'
+        '<body name="end_link" pos="0 0 0.2"/>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="no host <body>"):
+        compose_mjcf_fallback(
+            worldbody_tcp_base,
+            tool_manifest={"id": "ext", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]},
+        )
+
+    # M3: gripper_pose and cam_to_base enforce len(joints) == schema_dof
+    dm_sch = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+        }
+    )
+    he_dm = HandEyeResult(setup="eye_in_hand", transform=Transform())
+    for wrong_len in ([0.0] * 6, [0.0] * 8):
+        with pytest.raises(CalibrationError, match="requires 7 joint positions"):
+            calibration.gripper_pose(wrong_len, schema=dm_sch)
+        with pytest.raises(CalibrationError, match="requires 7 joint positions"):
+            he_dm.cam_to_base(wrong_len, schema=dm_sch)
+
+    # m1: interruption partway through building `plan` cleans up ALL created .staged.tmp files
+    m1_dir = tmp_path / "partial_plan_pack"
+    m1_dir.mkdir()
+    mp1 = m1_dir / "tool.json"
+    mp2 = m1_dir / "tool.xml"
+    mp1.write_text('{"id": "orig_1"}', encoding="utf-8")
+    mp2.write_text('<mujoco model="orig_2"/>', encoding="utf-8")
+
+    real_uuid4 = scene_spec.uuid.uuid4
+    uuid_calls = {"n": 0}
+
+    def _interrupt_second_plan_uuid():
+        uuid_calls["n"] += 1
+        # First 2 uuid4 calls come from _stage_temp_bytes (if no mode), actually mode!=None calls uuid4 once per file (2),
+        # then plan construction calls uuid4 once per file -> interrupt on the 4th call (midway through plan!).
+        if uuid_calls["n"] == 4:
+            raise KeyboardInterrupt("mid-plan interrupt")
+        return real_uuid4()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(scene_spec.uuid, "uuid4", _interrupt_second_plan_uuid)
+        with pytest.raises(KeyboardInterrupt, match="mid-plan interrupt"):
+            scene_spec._write_scaffold_files_atomically(
+                m1_dir,
+                {mp1: '{"id": "new_1"}', mp2: '<mujoco model="new_2"/>'},
+                overwrite=True,
+                kind_label="tool",
+                validate_fn=lambda d: MagicMock(source_dir=d),
+            )
+    assert [x.name for x in m1_dir.iterdir() if x.name.endswith(".tmp")] == []
+    assert mp1.read_text(encoding="utf-8") == '{"id": "orig_1"}'
+    assert mp2.read_text(encoding="utf-8") == '<mujoco model="orig_2"/>'
+
+    # m2: colliding __tool_mount_frame in tool_xml gets unique mount body name (__tool_mount_frame_1)
+    base_offset = '<mujoco model="off"><worldbody><body name="end_link"><site name="tcp" pos="0 0 0.05"/></body></worldbody></mujoco>'
+    colliding_tool_xml = (
+        '<mujoco model="coll"><worldbody>'
+        '<body name="__tool_mount_frame"><geom name="inner_g" type="box" size="0.01 0.01 0.01"/></body>'
+        "</worldbody></mujoco>"
+    )
+    composed_coll = compose_mjcf_fallback(
+        base_offset,
+        tool_manifest={"id": "coll_tool", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]},
+        tool_xml=colliding_tool_xml,
+    )
+    coll_root = ET.fromstring(composed_coll)
+    body_names = [b.get("name") for b in coll_root.iter("body") if b.get("name")]
+    assert len(body_names) == len(set(body_names)), f"duplicate body names: {body_names}"
+    assert "__tool_mount_frame" in body_names
+    assert "__tool_mount_frame_1" in body_names

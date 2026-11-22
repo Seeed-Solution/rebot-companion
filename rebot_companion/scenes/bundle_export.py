@@ -307,13 +307,16 @@ def _resolve_attach_body_name(
             cur = parent_map.get(site)
             while cur is not None and cur.tag != "body":
                 cur = parent_map.get(cur)
-            if cur is not None:
-                bname = (cur.get("name") or "").strip()
-                if not bname:
-                    raise ValueError(
-                        'base MJCF <site name="tcp"> is directly inside an unnamed <body>; give its host <body> a non-empty name'
-                    )
-                return bname
+            if cur is None:
+                raise ValueError(
+                    'base MJCF <site name="tcp"> has no host <body>; place it directly under an attach <body>'
+                )
+            bname = (cur.get("name") or "").strip()
+            if not bname:
+                raise ValueError(
+                    'base MJCF <site name="tcp"> is directly inside an unnamed <body>; give its host <body> a non-empty name'
+                )
+            return bname
         if any(elem.get("name") == "end_link" for elem in root.iter("body")):
             return "end_link"
     else:
@@ -478,11 +481,22 @@ def compose_mjcf_fallback(
                     if has_pos or has_rot:
                         q = _mat3_to_quat_wxyz(r_site)
                         fmt = lambda v: 0.0 if v == 0.0 else v
+                        existing_body_names = {
+                            b.get("name") for b in root.iter("body") if b.get("name")
+                        } | {
+                            b.get("name") for b in tool_wb.iter("body") if b.get("name")
+                        }
+                        mount_name = "__tool_mount_frame"
+                        if mount_name in existing_body_names:
+                            idx = 1
+                            while f"__tool_mount_frame_{idx}" in existing_body_names:
+                                idx += 1
+                            mount_name = f"__tool_mount_frame_{idx}"
                         mount_parent = ET.SubElement(
                             attach_node,
                             "body",
                             {
-                                "name": "__tool_mount_frame",
+                                "name": mount_name,
                                 "pos": f"{fmt(base_pos[0])} {fmt(base_pos[1])} {fmt(base_pos[2])}",
                                 "quat": f"{fmt(q[0])} {fmt(q[1])} {fmt(q[2])} {fmt(q[3])}",
                             },
@@ -767,21 +781,28 @@ def export_static_bundle(
     candidate_tools.discard("none")
 
     for t_name in sorted(candidate_tools):
-        t_manifest: ToolManifest | None = None
-        p = Path(t_name).expanduser()
-        if p.is_dir() and (p / "tool.json").is_file():
-            t_manifest = validate_tool_dir(p)
-        else:
-            bp = resolve_builtin_path("tool", t_name)
-            if bp is not None:
-                t_manifest = validate_tool_dir(bp)
-
-        if t_manifest is not None and t_manifest.source_dir and t_manifest.tool_xml:
-            t_xml_text = (t_manifest.source_dir / t_manifest.tool_xml).read_text(encoding="utf-8")
+        if tool_manifest is not None and tool_xml is not None and t_name == eff_tool_id:
             tool_packs[t_name] = {
-                "tool_manifest": t_manifest.to_dict(),
-                "tool_xml": t_xml_text,
+                "tool_manifest": tool_manifest.to_dict(),
+                "tool_xml": tool_xml,
             }
+            continue
+        p = Path(t_name).expanduser()
+        cand_dir: Path | None = None
+        if p.is_dir() and (p / "tool.json").is_file():
+            cand_dir = p
+        else:
+            cand_dir = resolve_builtin_path("tool", t_name)
+        if cand_dir is None:
+            continue
+        with pack_lock(cand_dir, exclusive=False):
+            t_manifest = validate_tool_dir(cand_dir)
+            if t_manifest.source_dir and t_manifest.tool_xml:
+                t_xml_text = (t_manifest.source_dir / t_manifest.tool_xml).read_text(encoding="utf-8")
+                tool_packs[t_name] = {
+                    "tool_manifest": t_manifest.to_dict(),
+                    "tool_xml": t_xml_text,
+                }
 
     # 6. Handle optional policy
     policy_manifest_dict: dict[str, Any] | None = None

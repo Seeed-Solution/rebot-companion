@@ -718,8 +718,9 @@ def _write_scaffold_files_atomically(
                         pass
                     except OSError as cu_exc:
                         cleanup_errors.append(f"unlink staged {staged_path}: {cu_exc}")
-            if not plan:
-                for tmp_path in staged.values():
+            planned_staged = {staged_path for _, _, staged_path, _ in plan}
+            for tmp_path in staged.values():
+                if tmp_path not in planned_staged and tmp_path.exists():
                     try:
                         tmp_path.unlink()
                     except FileNotFoundError:

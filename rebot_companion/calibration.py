@@ -254,6 +254,11 @@ def gripper_pose(
     """
     if schema is not None:
         check_b601_compatibility(schema, require_profile=True, require_dof=True)
+        sch_dof = schema.get("dof") if isinstance(schema, dict) else getattr(schema, "dof", None)
+        if len(joints) != sch_dof:
+            raise CalibrationError(
+                f"gripper_pose requires {sch_dof} joint positions for schema dof={sch_dof}, got {len(joints)}"
+            )
     jm = _require_joint_map(joint_map, schema)
     eff_tcp = _resolve_tcp_offset(tcp_offset, schema)
     return kinematics.tcp_pose_from_joints(joints, sign, offset, jm, tcp_offset=eff_tcp)
