@@ -532,6 +532,9 @@ class EmbeddingRingBuffer:
 
         oldest_ms = min(e.window_start_ms if e.window_start_ms is not None else e.captured_at_ms for e in entries)
         newest_ms = max(e.window_end_ms if e.window_end_ms is not None else e.captured_at_ms for e in entries)
+        newest_clip_oldest_ms = float(
+            entries[-1].window_start_ms if entries[-1].window_start_ms is not None else entries[-1].captured_at_ms
+        )
 
         age_ms = now - newest_ms
         if age_ms > eff_staleness:
@@ -571,6 +574,7 @@ class EmbeddingRingBuffer:
             "frame_ids": [e.frame_id for e in entries],
             "oldest_ms": oldest_ms,
             "newest_ms": newest_ms,
+            "newest_clip_oldest_ms": newest_clip_oldest_ms,
             "age_ms": age_ms,
             "oldest_age_ms": oldest_age_ms,
             "span_ms": span_ms,

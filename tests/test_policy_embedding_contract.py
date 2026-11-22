@@ -1580,3 +1580,197 @@ def test_r1_m13_shadow_cli_camera_clock_mapping_flags_and_probe(
     ev3 = json.loads(ev_none.read_text(encoding="utf-8"))
     assert ev3["capture_age_known"] is False
     assert ev3["capture_age_source"] == "unknown"
+
+
+def test_r1_m14_ramp_enforces_newest_clip_oldest_capture_staleness(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    # Build temporal_frames=3 encoder: input shape (1, 3, 3, 4, 4)
+    from rebot_companion.onnx_policy import (
+        _encode_int,
+        _encode_message,
+        _encode_string,
+        _make_node,
+        _make_tensor,
+        _make_value_info,
+    )
+
+    graph = b"".join(
+        [
+            _encode_message(1, _make_node("Flatten", ["clip"], ["flat"], "n_flat")),
+            _encode_message(1, _make_node("MatMul", ["flat", "W"], ["mm"], "n_mm")),
+            _encode_message(1, _make_node("Add", ["mm", "B"], ["embedding"], "n_add")),
+            _encode_string(2, "clip_enc"),
+            _encode_message(5, _make_tensor("W", enc_w)),
+            _encode_message(5, _make_tensor("B", enc_b)),
+            _encode_message(11, _make_value_info("clip", 1, [1, 3, 3, 4, 4])),
+            _encode_message(12, _make_value_info("embedding", 1, [1, 8])),
+        ]
+    )
+    clip_enc_bytes = (
+        _encode_int(1, 8)
+        + _encode_string(2, "test")
+        + _encode_message(7, graph)
+        + _encode_message(8, _encode_string(1, "") + _encode_int(2, 13))
+    )
+    enc_path = tmp_path / "clip_encoder.onnx"
+    enc_path.write_bytes(clip_enc_bytes)
+    prep_path = tmp_path / "clip_preprocess.json"
+    prep_path.write_text(
+        json.dumps({"height": 4, "width": 4, "layout": "NCHW", "temporal_frames": 3}),
+        encoding="utf-8",
+    )
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((15, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "m14_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m14_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 1,
+            "max_staleness_ms": 100,
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": 100,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _ClipFrame:
+        frame: np.ndarray
+        seq: int
+        captured_at_ms: float
+
+    # Sequence of 3 frames spanning 75ms: seq 1 at t0-75ms, seq 2 at t0-10ms, seq 3 at t0 (then holds seq 3).
+    # By t0+35ms, oldest clip frame is 110ms old (> 100ms), while newest is 35ms (< 100ms) and span is 110ms (< 500ms).
+    class _ClipFreezeCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+            self.t0_ms: float | None = None
+            self.ts_list: list[float] = []
+
+        def latest(self) -> tuple[float, _ClipFrame]:
+            now_s = time.monotonic()
+            if self.t0_ms is None:
+                self.t0_ms = now_s * 1000.0
+                self.ts_list = [self.t0_ms - 75.0, self.t0_ms - 10.0, self.t0_ms]
+            if self.seq < 3:
+                self.seq += 1
+            cap_ms = self.ts_list[self.seq - 1]
+            return (cap_ms / 1000.0, _ClipFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, cap_ms))
+
+    pub = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=1,
+        max_staleness_ms=100,
+        max_window_span_ms=500,
+    )
+    runner = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _ClipFreezeCamera(),
+        embedding_publisher=pub,
+        ramp_seconds=0.8,
+        max_steps=5,
+        max_seconds=3.0,
+    )
+    res = runner.run()
+    assert res.reason == "embedding_stale"
+    # Stopped as soon as oldest clip endpoint exceeded 100ms, well before newest exceeded 100ms
+    assert res.duration_s < 0.095
+
+
+def test_r1_m15_long_ramp_stops_when_step0_target_embedding_expires_despite_fresh_frames(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    b7 = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, b7)
+
+    pkg_dir = tmp_path / "m15_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m15_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 100,
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": 100,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _FreshCamFrame:
+        frame: np.ndarray
+        seq: int
+        captured_at_ms: float
+
+    # Camera continuously emits fresh frames at current monotonic time throughout the ramp.
+    class _ContinuousFreshCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _FreshCamFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            return (now_s, _FreshCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, now_s * 1000.0))
+
+    armd.servo_log.clear()
+    res = PolicyRunner(
+        armd.client,
+        parse_policy(f"onnx:{pkg_dir}"),
+        _ContinuousFreshCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=100,
+            max_window_span_ms=500,
+        ),
+        ramp_seconds=0.8,
+        max_steps=5,
+        max_seconds=3.0,
+    ).run()
+    assert res.reason == "embedding_stale"
+    assert res.steps == 1
+    assert res.duration_s < 0.5
