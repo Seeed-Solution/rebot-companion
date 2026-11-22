@@ -880,11 +880,13 @@ rebot-companion 安装到已装有 lerobot 的 Python 环境（例如训练环�
 
 | 选项 | 含义 |
 |---|---|
-| `--policy` | LeRobot 预训练目录或 Hub repo id；`replay:<数据集根目录>:<episode>`（该 episode 的 `action` 列）；`sine:<关节>:<振幅 rad>:<周期 s>`（关节 1..7 或关节名，振幅 <= 0.5 rad）；可加 `scripted:` 前缀；其他 `<词>:` 前缀会被拒绝（不当作 Hub repo id 查找）。运行时输出学习策略来自本地目录还是 Hub |
+| `--policy` | LeRobot 预训练目录或 Hub repo id；`onnx:<policy_dir>`（或包含 `policy.json` + `model.onnx` 的目录，格式 `rebot-onnx-policy/v1`，需要 `--extra onnx`；在 SO-ARM101 上 `policy.json` 必须写明 `"unit_mode"`（浏览器 WASM 缺省时按 `"rad"`），或显式传 `--action-units`/`--state-units` 并加 `--override-unit-mode`）；`replay:<数据集根目录>:<episode>`（该 episode 的 `action` 列）；`sine:<关节>:<振幅 rad>:<周期 s>`（关节 1..7 或关节名，振幅 <= 0.5 rad）；可加 `scripted:` 前缀；其他 `<词>:` 前缀会被拒绝（不当作 Hub repo id 查找）。运行时输出学习策略来自本地目录还是 Hub |
 | `--fps` | 每秒策略步数。默认：`replay` 取数据集 fps；学习策略取其 `train_config.json` 中的 fps（`env.fps`、`dataset.fps`，否则读训练数据集的 `meta/info.json`，路径为 `dataset.root` 或 `$HF_LEROBOT_HOME/<dataset.repo_id>`），都找不到时必须传 `--fps`；`sine` 为 30。传入的 `--fps` 与其不同时输出警告 |
 | `--servo-hz` | servo 帧率（默认 50，即 armd 控制频率） |
 | `--max-seconds` | 运行时长（默认 60） |
 | `--max-steps` | 运行这么多个策略步后停止（默认不限） |
+| `--action-units`、`--state-units` | 策略动作 / 观测的单位：`auto`（默认，从数据集/策略的 `meta/info.json` 或 `policy.json` 读取 `unit_mode`，读不到时用 `rad`；在 SO-ARM101 上，没有 `unit_mode` 的 `policy.json` 直接拒绝，除非用 `--override-unit-mode` 显式给出单位）、`rad`、`so101_norm` 或 `deg` |
+| `--override-unit-mode` | 允许显式的 `--action-units` 或 `--state-units` 覆盖与之冲突的策略元数据 `unit_mode` |
 | `--task` | 传给策略的任务文本（语言条件策略） |
 | `--device` | torch 设备（默认有 CUDA 时用 `cuda`，否则 `cpu`） |
 | `--no-park` | 结束时保持位置，不停靠 |
@@ -892,12 +894,13 @@ rebot-companion 安装到已装有 lerobot 的 Python 环境（例如训练环�
 | `--log` | 每步一行 JSON（观测延迟、相机延迟、推理 ms、步延迟、动作、状态），最后一行为汇总 |
 | `--i-am-at-the-arm` | armd 的 follower（`GET /api/v1/safety/describe` 的 `device.follower`）不是 `mock` 或 `sim`、或无法读取时必须加 |
 
-schema 没有给出 7 个有限且 min < max 的关节限位时，运行器在获取租约前拒绝运行。
+schema 没有给出有限且 min < max 的关节限位，或策略动作维度与机械臂自由度不符（B601-DM 为 7，SO-ARM101 为 6）时，
+运行器在获取租约前拒绝运行。动态夹爪关节（`schema.gripper_joint`）自动不受领先量裁剪限制。
 
-观测与 `rebot-record` 写入的一行相同：`observation.state` = armd `positions`（7，float32）；策略有
+观测与 `rebot-record` 写入的一行相同：`observation.state` = armd `positions`（换算为 `--state-units`，float32）；策略有
 `observation.velocity` / `observation.effort` 输入时取 `velocities` / `torques`；策略唯一的图像输入
 （例如 `observation.images.recamera`）= 最新解码的 reCamera 帧，RGB uint8，用 PyAV 缩放到策略输入的
-高和宽（录制器编码前用同一个 PyAV 调用缩放）。动作（7）是关节目标，即录制时的 `commanded_positions`。
+高和宽（录制器编码前用同一个 PyAV 调用缩放）。动作是关节目标，即录制时的 `commanded_positions`（从 `--action-units` 换算回 armd 弧度）。
 学习策略用 lerobot 的 `PreTrainedConfig.from_pretrained`、`get_policy_class(type).from_pretrained`
 和保存的前/后处理器（`make_pre_post_processors`）加载，每步调用 `predict_action`（每步一个动作；ACT
 类策略返回其动作块中的下一个动作）。有多个相机或其他输入的策略会被拒绝。
