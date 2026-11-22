@@ -93,6 +93,7 @@ from .embedding_publisher import (
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
 from .onnx_policy import (
     TOP1_BOX_NORM_V1_LAYOUT,
+    VIDEO_EMBEDDING_SOURCE,
     OnnxPolicyManifest,
     canonical_robot_id,
     validate_execution_contract,
@@ -427,6 +428,39 @@ class LeRobotPolicy(Policy):
             obs, self.policy, self.device, self.pre, self.post, use_amp=False, task=self.task, robot_type=ROBOT_TYPE
         )
         return action.squeeze(0).to("cpu").numpy().astype(np.float64)
+
+
+def _is_video_embedding_policy(policy: Any) -> bool:
+    """Return True iff ``policy`` explicitly declares a ``video_embedding`` string vision source."""
+    manifest = getattr(policy, "manifest", None)
+    if isinstance(manifest, OnnxPolicyManifest):
+        return (
+            isinstance(manifest.vision, dict)
+            and isinstance(manifest.vision.get("source"), str)
+            and manifest.vision["source"] == VIDEO_EMBEDDING_SOURCE
+        )
+    m_vis = getattr(manifest, "vision", None)
+    if isinstance(m_vis, dict) and isinstance(m_vis.get("source"), str):
+        return m_vis["source"] == VIDEO_EMBEDDING_SOURCE
+
+    vis = getattr(policy, "vision", None)
+    if isinstance(vis, dict) and isinstance(vis.get("source"), str):
+        return vis["source"] == VIDEO_EMBEDDING_SOURCE
+    vis_src = getattr(vis, "source", None)
+    if isinstance(vis_src, str):
+        return vis_src == VIDEO_EMBEDDING_SOURCE
+
+    info = getattr(policy, "info", None)
+    if isinstance(info, dict):
+        info_vis = info.get("vision")
+        if isinstance(info_vis, dict) and isinstance(info_vis.get("source"), str):
+            return info_vis["source"] == VIDEO_EMBEDDING_SOURCE
+
+    vs = getattr(policy, "vision_source", None)
+    if isinstance(vs, str):
+        return vs == VIDEO_EMBEDDING_SOURCE
+
+    return False
 
 
 def _extract_embedding_from_obs(
@@ -1493,7 +1527,7 @@ class PolicyRunner:
             )
         if policy.image_key and camera is None:
             raise RunnerError(f"policy reads {policy.image_key}: a camera is required")
-        if getattr(policy, "is_video_embedding", False):
+        if _is_video_embedding_policy(policy):
             if embedding_publisher is None:
                 raise RunnerError(f"policy {policy.name} uses video_embedding: an EmbeddingPublisher is required")
             p_enc_sha = getattr(policy, "encoder_artifact_sha256", None)
@@ -1694,9 +1728,7 @@ class PolicyRunner:
                 isinstance(policy_manifest, OnnxPolicyManifest)
                 and str(policy_manifest.model_file).lower().endswith(".rmlp")
             )
-            is_video_emb = bool(getattr(self.policy, "is_video_embedding", False)) or (
-                isinstance(policy_manifest, OnnxPolicyManifest) and policy_manifest.is_video_embedding
-            )
+            is_video_emb = _is_video_embedding_policy(self.policy)
             if is_video_emb:
                 extra = " (and RMLP_PC_LIVE_FORBIDDEN)" if is_rmlp else ""
                 raise PolicyGateError(
@@ -2204,7 +2236,7 @@ class PolicyRunner:
 
     def _wait_for_embedding_window(self) -> bool:
         """Hold cleanly during T > 1 startup warm-up until the ring buffer fills, without emitting zero-padding."""
-        if not (getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None):
+        if not (_is_video_embedding_policy(self.policy) and self.embedding_publisher is not None):
             return True
         pub = self.embedding_publisher
         needed = pub.history_len
@@ -2241,7 +2273,7 @@ class PolicyRunner:
             if image is None:
                 return False
             o[self.policy.image_key] = image
-        if getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None:
+        if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
             emb_key = getattr(self.policy, "embedding_key", EMBEDDING_KEY)
             try:
                 self._feed_embedding_camera_frame()
@@ -2640,7 +2672,7 @@ class PolicyRunner:
         cam_started = False
         t_start = time.monotonic()
         try:
-            if self.camera is not None and (self.policy.image_key or getattr(self.policy, "is_video_embedding", False)):
+            if self.camera is not None and (self.policy.image_key or _is_video_embedding_policy(self.policy)):
                 if hasattr(self.camera, "start"):
                     self.camera.start()
                 cam_started = True
@@ -2721,7 +2753,7 @@ class PolicyRunner:
             if self.log_path:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 self._log_file = open(self.log_path, "w", encoding="utf-8")
-            if self.camera is not None and (self.policy.image_key or getattr(self.policy, "is_video_embedding", False)):
+            if self.camera is not None and (self.policy.image_key or _is_video_embedding_policy(self.policy)):
                 if hasattr(self.camera, "start"):
                     self.camera.start()
                 cam_started = True
@@ -3473,7 +3505,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
     try:
         policy = parse_policy(args.policy, device=args.device, task=args.task)
         embedding_publisher: EmbeddingPublisher | None = None
-        if getattr(policy, "is_video_embedding", False):
+        if _is_video_embedding_policy(policy):
             pol_dir = Path(getattr(policy, "policy_dir", "."))
             enc_path = Path(args.encoder).expanduser() if args.encoder else (pol_dir / "encoder.onnx")
             prep_path = Path(args.preprocess).expanduser() if args.preprocess else (pol_dir / "preprocess.json")
