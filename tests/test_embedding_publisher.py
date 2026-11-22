@@ -298,6 +298,7 @@ class _StrictMockArmdVisionClient:
             required = (
                 "frame_id",
                 "captured_at_ms",
+                "oldest_captured_at_ms",
                 "producer_epoch",
                 "handshake_generation",
                 "encoder_artifact_sha256",
@@ -320,17 +321,23 @@ class _StrictMockArmdVisionClient:
 
             fid = json["frame_id"]
             cap_ms = json["captured_at_ms"]
+            oldest_cap_ms = json["oldest_captured_at_ms"]
             emb = json["embedding"]
             if isinstance(fid, bool) or not isinstance(fid, int) or fid <= self.last_frame_id:
                 return self._make_resp(409, {"error": f"non-monotonic frame_id {fid}"})
             if isinstance(cap_ms, bool) or not isinstance(cap_ms, int) or cap_ms < self.last_captured_at_ms:
                 return self._make_resp(409, {"error": f"non-monotonic captured_at_ms {cap_ms}"})
+            if isinstance(oldest_cap_ms, bool) or not isinstance(oldest_cap_ms, int) or oldest_cap_ms < 0:
+                return self._make_resp(400, {"error": f"invalid oldest_captured_at_ms {oldest_cap_ms!r}"})
+            if oldest_cap_ms > cap_ms:
+                return self._make_resp(400, {"error": "oldest_captured_at_ms > captured_at_ms"})
 
             est_server_cap_ms = float(cap_ms) + self.clock_offset_ms
+            est_server_oldest_ms = float(oldest_cap_ms) + self.clock_offset_ms
             if est_server_cap_ms > server_now_ms + self.max_future_skew_ms:
                 return self._make_resp(422, {"error": "captured_at_ms in future"})
-            if (server_now_ms - est_server_cap_ms) + float(self.effective_uncertainty_ms) > self.max_staleness_ms:
-                return self._make_resp(422, {"error": "captured_at_ms stale (age + uncertainty)"})
+            if (server_now_ms - est_server_oldest_ms) + float(self.effective_uncertainty_ms) > self.max_staleness_ms:
+                return self._make_resp(422, {"error": "oldest_captured_at_ms stale (age + uncertainty)"})
 
             if not isinstance(emb, list) or len(emb) != self.active_dim or not all(
                 isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in emb
@@ -1034,3 +1041,82 @@ def test_b1_http_push_enforces_oldest_plausible_age_plus_uncertainty(tmp_path: P
     with pytest.raises(EmbeddingError, match="422"):
         pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1213.0, now_ms=1300.0)
     assert len(client.embeddings) == 1
+
+
+def test_b2_temporal_clip_sends_oldest_and_newest_timestamps_and_rejects_stale_oldest(tmp_path: Path) -> None:
+    prep_t3 = tmp_path / "preprocess_t3.json"
+    prep_t3.write_bytes(
+        json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8")
+    )
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    # 1) mode="http" transmits both oldest_captured_at_ms (clip_start_ms) and captured_at_ms (clip_end_ms)
+    client_http = _StrictMockArmdVisionClient(ttl_ms=5000.0, max_staleness_ms=300.0)
+    pub_http = EmbeddingPublisher(
+        preprocess_path=prep_t3,
+        encoder_fn=lambda _clip: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        history_len=2,
+        max_staleness_ms=300.0,
+        max_window_span_ms=500.0,
+        client=client_http,
+        allow_test_encoder_http=True,
+    )
+    client_http.sim_producer_now_ms = 1000.0
+    pub_http.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="http")
+    client_http.sim_producer_now_ms = 1150.0
+    pub_http.publish_frame(frame, captured_at_ms=1150.0, now_ms=1150.0, mode="http")
+    assert client_http.embeddings[-1]["oldest_captured_at_ms"] == 1000
+    assert client_http.embeddings[-1]["captured_at_ms"] == 1150
+
+    # Clip [1000, 1150, 1295] at now=1295: newest age=0, oldest age=295, unc=2 -> 297 <= 300 -> ok
+    client_http.sim_producer_now_ms = 1295.0
+    pub_http.publish_frame(frame, captured_at_ms=1295.0, now_ms=1295.0, mode="http")
+    assert client_http.embeddings[-1]["oldest_captured_at_ms"] == 1000
+    assert client_http.embeddings[-1]["captured_at_ms"] == 1295
+
+    # At t=1460: cand=[1150, 1295, 1460] -> oldest=1150 -> age=310 > 300 (though newest=1460 has age=0)
+    client_http.sim_producer_now_ms = 1460.0
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_http.publish_frame(frame, captured_at_ms=1460.0, now_ms=1460.0, mode="http")
+    # _clip_frames was NOT mutated on rejection
+    assert [ts for _, ts in pub_http._clip_frames] == [1000.0, 1150.0, 1295.0]
+    assert len(client_http.embeddings) == 3
+
+    # 2) mode="both" also transmits oldest_captured_at_ms and rejects stale oldest atomically
+    client_both = _StrictMockArmdVisionClient(ttl_ms=5000.0, max_staleness_ms=300.0)
+    pub_both = EmbeddingPublisher(
+        preprocess_path=prep_t3,
+        encoder_fn=lambda _clip: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        history_len=2,
+        max_staleness_ms=300.0,
+        max_window_span_ms=500.0,
+        client=client_both,
+        allow_test_encoder_http=True,
+    )
+    client_both.sim_producer_now_ms = 1000.0
+    pub_both.publish_frame(frame, captured_at_ms=1000.0, now_ms=1000.0, mode="both")
+    client_both.sim_producer_now_ms = 1150.0
+    out_both = pub_both.publish_frame(frame, captured_at_ms=1150.0, now_ms=1150.0, mode="both")
+    assert out_both["timed_embedding"].window_start_ms == pytest.approx(1000.0)
+    assert out_both["timed_embedding"].window_end_ms == pytest.approx(1150.0)
+    assert client_both.embeddings[-1]["oldest_captured_at_ms"] == 1000
+    assert client_both.embeddings[-1]["captured_at_ms"] == 1150
+
+    client_both.sim_producer_now_ms = 1320.0
+    # cand = [1000, 1150, 1320]: oldest=1000 -> age=320 > 300 (even though newest=1320 has age=0!)
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub_both.publish_frame(frame, captured_at_ms=1320.0, now_ms=1320.0, mode="both")
+    assert [ts for _, ts in pub_both._clip_frames] == [1000.0, 1150.0]
+    assert len(pub_both.ring_buffer) == 2
+    assert len(client_both.embeddings) == 2
+
+    # Explicit oldest_captured_at_ms > captured_at_ms is rejected
+    with pytest.raises(EmbeddingConfigError, match="oldest_captured_at_ms"):
+        pub_both.push_http(
+            np.ones((4,), dtype=np.float32),
+            captured_at_ms=1320.0,
+            oldest_captured_at_ms=1330.0,
+            now_ms=1320.0,
+        )

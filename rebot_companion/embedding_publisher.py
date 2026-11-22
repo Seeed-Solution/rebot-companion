@@ -1046,8 +1046,9 @@ class EmbeddingPublisher:
         embedding: np.ndarray | Sequence[float],
         *,
         captured_at_ms: float | None,
+        oldest_captured_at_ms: float | None = None,
         now_ms: float | None,
-    ) -> tuple[np.ndarray, int, float]:
+    ) -> tuple[np.ndarray, int, int, float]:
         self._require_http_allowed()
         vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
         if vec.shape[0] != self.embedding_dim or not np.all(np.isfinite(vec)):
@@ -1057,27 +1058,49 @@ class EmbeddingPublisher:
         if not math.isfinite(now) or now < 0.0:
             raise EmbeddingConfigError(f"now_ms must be finite >= 0, got {now_ms!r}")
 
-        cap_ms = int(round(now if captured_at_ms is None else float(captured_at_ms)))
-        if cap_ms < 0:
-            raise EmbeddingConfigError(f"captured_at_ms must be >= 0, got {captured_at_ms!r}")
+        raw_cap = now if captured_at_ms is None else float(captured_at_ms)
+        if not math.isfinite(raw_cap) or raw_cap < 0.0:
+            raise EmbeddingConfigError(f"captured_at_ms must be finite >= 0, got {captured_at_ms!r}")
+        cap_ms = int(round(raw_cap))
+
+        raw_oldest = raw_cap if oldest_captured_at_ms is None else float(oldest_captured_at_ms)
+        if not math.isfinite(raw_oldest) or raw_oldest < 0.0:
+            raise EmbeddingConfigError(
+                f"oldest_captured_at_ms must be finite >= 0, got {oldest_captured_at_ms!r}"
+            )
+        oldest_cap_ms = int(round(raw_oldest))
+        if oldest_cap_ms > cap_ms:
+            raise EmbeddingConfigError(
+                f"oldest_captured_at_ms ({oldest_cap_ms}) must be <= captured_at_ms ({cap_ms})"
+            )
+
         if cap_ms > now + self.ring_buffer.max_future_skew_ms:
             raise EmbeddingStaleError(
                 f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
                 f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
             )
         unc = self._effective_uncertainty_ms()
-        age_ms = now - cap_ms
-        if age_ms + unc > self.ring_buffer.max_staleness_ms:
+        oldest_age_ms = now - oldest_cap_ms
+        if oldest_age_ms + unc > self.ring_buffer.max_staleness_ms:
             raise EmbeddingStaleError(
-                f"Embedding oldest plausible age {age_ms + unc:.1f} ms "
-                f"(age {age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
+                f"Embedding oldest plausible age {oldest_age_ms + unc:.1f} ms "
+                f"(age {oldest_age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
                 f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
+            )
+        if (
+            oldest_age_ms + unc > self.ring_buffer.max_window_span_ms
+            or (cap_ms - oldest_cap_ms) > self.ring_buffer.max_window_span_ms
+        ):
+            raise EmbeddingWindowError(
+                f"Embedding clip span ({cap_ms - oldest_cap_ms:.1f} ms) or oldest plausible age "
+                f"({oldest_age_ms + unc:.1f} ms) exceeds max_window_span_ms "
+                f"{self.ring_buffer.max_window_span_ms:g}"
             )
         if cap_ms < self._last_http_captured_at_ms:
             raise EmbeddingStaleError(
                 f"Non-monotonic captured_at_ms {cap_ms} < previous {self._last_http_captured_at_ms}"
             )
-        return vec, cap_ms, now
+        return vec, cap_ms, oldest_cap_ms, now
 
     def _transmit_http_embedding(
         self,
@@ -1085,19 +1108,32 @@ class EmbeddingPublisher:
         fid: int,
         cap_ms: int,
         now: float,
+        *,
+        oldest_cap_ms: int | None = None,
     ) -> dict[str, Any]:
+        oldest_ms = cap_ms if oldest_cap_ms is None else int(oldest_cap_ms)
         gen = self.ensure_handshake(now_ms=now)
         unc = self._effective_uncertainty_ms()
-        age_ms = now - cap_ms
-        if age_ms + unc > self.ring_buffer.max_staleness_ms:
+        oldest_age_ms = now - oldest_ms
+        if oldest_age_ms + unc > self.ring_buffer.max_staleness_ms:
             raise EmbeddingStaleError(
-                f"Embedding oldest plausible age {age_ms + unc:.1f} ms "
-                f"(age {age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
+                f"Embedding oldest plausible age {oldest_age_ms + unc:.1f} ms "
+                f"(age {oldest_age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
                 f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
+            )
+        if (
+            oldest_age_ms + unc > self.ring_buffer.max_window_span_ms
+            or (cap_ms - oldest_ms) > self.ring_buffer.max_window_span_ms
+        ):
+            raise EmbeddingWindowError(
+                f"Embedding clip span ({cap_ms - oldest_ms:.1f} ms) or oldest plausible age "
+                f"({oldest_age_ms + unc:.1f} ms) exceeds max_window_span_ms "
+                f"{self.ring_buffer.max_window_span_ms:g}"
             )
         payload = {
             "frame_id": fid,
             "captured_at_ms": cap_ms,
+            "oldest_captured_at_ms": oldest_ms,
             "producer_epoch": self.producer_epoch,
             "handshake_generation": gen,
             "encoder_artifact_sha256": self.encoder_artifact_sha256,
@@ -1113,15 +1149,19 @@ class EmbeddingPublisher:
         embedding: np.ndarray | Sequence[float],
         *,
         captured_at_ms: float | None = None,
+        oldest_captured_at_ms: float | None = None,
         now_ms: float | None = None,
     ) -> dict[str, Any]:
         """Push a single embedding frame to ``armd`` via ``POST /api/v1/vision/embedding``."""
         with self._lock:
-            vec, cap_ms, now = self._validate_http_candidate(
-                embedding, captured_at_ms=captured_at_ms, now_ms=now_ms
+            vec, cap_ms, oldest_cap_ms, now = self._validate_http_candidate(
+                embedding,
+                captured_at_ms=captured_at_ms,
+                oldest_captured_at_ms=oldest_captured_at_ms,
+                now_ms=now_ms,
             )
             fid = self._frame_id + 1
-            resp = self._transmit_http_embedding(vec, fid, cap_ms, now)
+            resp = self._transmit_http_embedding(vec, fid, cap_ms, now, oldest_cap_ms=oldest_cap_ms)
             self._last_http_captured_at_ms = cap_ms
             return resp
 
@@ -1185,14 +1225,22 @@ class EmbeddingPublisher:
             self._commit_clip_state(pending_clip)
             return te
         if mode == "http":
-            resp = self.push_http(vec, captured_at_ms=clip_end_ms, now_ms=post_now)
+            resp = self.push_http(
+                vec,
+                captured_at_ms=clip_end_ms,
+                oldest_captured_at_ms=clip_start_ms,
+                now_ms=post_now,
+            )
             self._commit_clip_state(pending_clip)
             return resp
 
         with self._lock:
             fid = self._frame_id + 1
-            vec_http, cap_int_ms, now_checked = self._validate_http_candidate(
-                vec, captured_at_ms=clip_end_ms, now_ms=post_now
+            vec_http, cap_int_ms, oldest_int_ms, now_checked = self._validate_http_candidate(
+                vec,
+                captured_at_ms=clip_end_ms,
+                oldest_captured_at_ms=clip_start_ms,
+                now_ms=post_now,
             )
             self.ring_buffer.validate_push(
                 vec,
@@ -1202,7 +1250,13 @@ class EmbeddingPublisher:
                 window_start_ms=clip_start_ms,
                 window_end_ms=clip_end_ms,
             )
-            resp = self._transmit_http_embedding(vec_http, fid, cap_int_ms, now_checked)
+            resp = self._transmit_http_embedding(
+                vec_http,
+                fid,
+                cap_int_ms,
+                now_checked,
+                oldest_cap_ms=oldest_int_ms,
+            )
             te = self.ring_buffer.push(
                 vec,
                 frame_id=fid,
