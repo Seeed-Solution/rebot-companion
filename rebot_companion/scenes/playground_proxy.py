@@ -39,6 +39,18 @@ MIME_TYPES: dict[str, str] = {
 
 ALLOWED_WS_PATHS = ("/api/v1/ws", "/api/v1/detection/ws", "/results")
 
+_FORWARDED_HEADER_NAMES = frozenset(
+    {
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "forwarded",
+    }
+)
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
 _FORBIDDEN_ORIGIN_BODY = json.dumps(
     {
         "error": "FORBIDDEN_ORIGIN",
@@ -130,6 +142,31 @@ def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _extract_sock_ip(info: Any) -> str | None:
+    if not isinstance(info, (tuple, list)) or not info:
+        return None
+    raw = str(info[0]).strip().split("%", 1)[0]
+    if not raw:
+        return None
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def _is_non_loopback_ip(ip_str: str | None) -> bool:
+    if not ip_str:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return False
+    return not addr.is_loopback
+
+
 def _send_response(
     writer: asyncio.StreamWriter,
     status: int,
@@ -177,6 +214,7 @@ class PlaygroundProxyServer:
         scheme: str = "http",
         public_origin: str | None = None,
         trust_forwarded_proto: bool | None = None,
+        trusted_proxy_peers: Iterable[str] | None = None,
         allowed_origins: Iterable[str] | None = None,
     ) -> None:
         self.static_dir = Path(static_dir).resolve()
@@ -192,6 +230,19 @@ class PlaygroundProxyServer:
             _env_truthy("REBOT_PROXY_TRUST_FORWARDED_PROTO")
             if trust_forwarded_proto is None
             else bool(trust_forwarded_proto)
+        )
+        raw_peers: list[str] | None
+        if trusted_proxy_peers is not None:
+            if isinstance(trusted_proxy_peers, (str, bytes)):
+                raise ValueError("trusted_proxy_peers must be an iterable of IP/CIDR strings")
+            raw_peers = [str(item).strip() for item in trusted_proxy_peers]
+        else:
+            env_peers = os.environ.get("REBOT_PROXY_TRUSTED_PEERS", "").strip()
+            raw_peers = [part.strip() for part in env_peers.split(",")] if env_peers else None
+        if raw_peers is None:
+            raw_peers = ["127.0.0.1/32", "::1/128"] if self.trust_forwarded_proto else []
+        self._trusted_proxy_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = tuple(
+            ipaddress.ip_network(entry, strict=False) for entry in raw_peers
         )
         self._public_origin_tuple: tuple[str, str, int] | None = None
         if public_origin is not None:
@@ -246,36 +297,132 @@ class PlaygroundProxyServer:
         host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         return f"{self._scheme}://{host_fmt}:{self.port}"
 
-    def _is_host_allowed_for_listener(self, req_host: str) -> bool:
+    def _is_trusted_proxy_peer(self, peer_ip: str | None) -> bool:
+        if not self.trust_forwarded_proto or not peer_ip:
+            return False
+        raw = str(peer_ip).strip().split("%", 1)[0]
+        if not raw:
+            return False
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            return False
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            candidates.append(addr.ipv4_mapped)
+        return any(cand in net for cand in candidates for net in self._trusted_proxy_networks)
+
+    def _is_host_allowed_for_listener(self, req_host: str, *, local_ip: str | None = None) -> bool:
         if self._configured_host in ("0.0.0.0", "::", ""):
-            return True
+            if req_host in _LOOPBACK_HOSTS:
+                return True
+            if local_ip:
+                norm_local = _normalize_host(local_ip)
+                if norm_local not in ("0.0.0.0", "::", "") and req_host == norm_local:
+                    return True
+            if self._public_origin_tuple is not None and req_host == self._public_origin_tuple[1]:
+                return True
+            return any(req_host == o_host for _, o_host, _ in self._allowed_origins)
         norm_cfg = _normalize_host(self._configured_host)
-        if norm_cfg in ("127.0.0.1", "localhost", "::1"):
-            return req_host in ("127.0.0.1", "localhost", "::1")
+        if norm_cfg in _LOOPBACK_HOSTS:
+            return req_host in _LOOPBACK_HOSTS
         return req_host == norm_cfg
+
+    def _is_untrusted_host_port_allowed(
+        self,
+        req_host: str,
+        req_port: int | None,
+        *,
+        local_ip: str | None = None,
+        include_allowed_origins: bool = True,
+    ) -> bool:
+        effective_port = req_port if req_port is not None else _default_port(self._scheme)
+        if self._is_host_allowed_for_listener(req_host, local_ip=local_ip) and effective_port == self.port:
+            return True
+        if self._public_origin_tuple is not None and req_host == self._public_origin_tuple[1]:
+            pub_scheme, _, pub_port = self._public_origin_tuple
+            if effective_port == self.port or req_port == pub_port or (
+                req_port is None and pub_port == _default_port(pub_scheme)
+            ):
+                return True
+        if include_allowed_origins:
+            for o_scheme, o_host, o_port in self._allowed_origins:
+                if req_host == o_host and (
+                    effective_port == self.port
+                    or req_port == o_port
+                    or (req_port is None and o_port == _default_port(o_scheme))
+                ):
+                    return True
+        return False
+
+    def _is_request_authority_valid(
+        self,
+        headers: dict[str, str],
+        duplicate_headers: set[str] | None = None,
+        *,
+        peer_ip: str | None = None,
+        local_ip: str | None = None,
+    ) -> bool:
+        if duplicate_headers and "host" in duplicate_headers:
+            return False
+        if self._is_trusted_proxy_peer(peer_ip):
+            return self._trusted_origin(
+                headers,
+                duplicate_headers=duplicate_headers,
+                peer_ip=peer_ip,
+                local_ip=local_ip,
+            ) is not None
+        raw_host = headers.get("host")
+        if raw_host is None:
+            return False
+        parsed_host = _parse_host_header(raw_host)
+        if parsed_host is None:
+            return False
+        req_host, req_port = parsed_host
+        return self._is_untrusted_host_port_allowed(
+            req_host, req_port, local_ip=local_ip, include_allowed_origins=True
+        )
 
     def _trusted_origin(
         self,
         headers: dict[str, str],
         duplicate_headers: set[str] | None = None,
+        *,
+        peer_ip: str | None = None,
+        local_ip: str | None = None,
     ) -> tuple[str, str, int] | None:
         if duplicate_headers and "host" in duplicate_headers:
             return None
-        if self._public_origin_tuple is not None:
-            return self._public_origin_tuple
+
+        trusted_peer = self._is_trusted_proxy_peer(peer_ip)
+        if not trusted_peer:
+            raw_host = headers.get("host")
+            if raw_host is None:
+                return None
+            parsed_host = _parse_host_header(raw_host)
+            if parsed_host is None:
+                return None
+            req_host, req_port = parsed_host
+            if not self._is_untrusted_host_port_allowed(
+                req_host, req_port, local_ip=local_ip, include_allowed_origins=False
+            ):
+                return None
+            if self._public_origin_tuple is not None:
+                return self._public_origin_tuple
+            effective_port = req_port if req_port is not None else _default_port(self._scheme)
+            return (self._scheme, req_host, effective_port)
 
         scheme = self._scheme
-        if self.trust_forwarded_proto:
-            if duplicate_headers and "x-forwarded-proto" in duplicate_headers:
+        if duplicate_headers and "x-forwarded-proto" in duplicate_headers:
+            return None
+        xfp_raw = headers.get("x-forwarded-proto")
+        if xfp_raw is not None:
+            xfp = xfp_raw.split(",")[0].strip().lower()
+            if xfp not in ("http", "https"):
                 return None
-            xfp_raw = headers.get("x-forwarded-proto")
-            if xfp_raw is not None:
-                xfp = xfp_raw.split(",")[0].strip().lower()
-                if xfp not in ("http", "https"):
-                    return None
-                scheme = xfp
+            scheme = xfp
 
-        if self.trust_forwarded_proto and "x-forwarded-host" in headers:
+        if "x-forwarded-host" in headers:
             if duplicate_headers and "x-forwarded-host" in duplicate_headers:
                 return None
             xfh = headers["x-forwarded-host"].split(",")[0].strip()
@@ -285,19 +432,11 @@ class PlaygroundProxyServer:
         else:
             if self._configured_host in ("0.0.0.0", "::", ""):
                 return None
-            return (scheme, _normalize_host(self._configured_host), self.port)
+            parsed_host = (_normalize_host(self._configured_host), self.port)
 
         if parsed_host is None:
             return None
         req_host, req_port = parsed_host
-
-        if not self.trust_forwarded_proto:
-            if not self._is_host_allowed_for_listener(req_host):
-                return None
-            effective_port = req_port if req_port is not None else _default_port(scheme)
-            if effective_port != self.port:
-                return None
-            return (scheme, req_host, effective_port)
 
         if req_port is not None:
             effective_port = req_port
@@ -313,12 +452,17 @@ class PlaygroundProxyServer:
         else:
             effective_port = _default_port(scheme)
 
+        if self._public_origin_tuple is not None:
+            return self._public_origin_tuple
         return (scheme, req_host, effective_port)
 
     def is_origin_valid(
         self,
         headers: dict[str, str],
         duplicate_headers: set[str] | None = None,
+        *,
+        peer_ip: str | None = None,
+        local_ip: str | None = None,
     ) -> bool:
         """Validate client Origin against the proxy's trusted (scheme, host, effective_port).
 
@@ -333,7 +477,12 @@ class PlaygroundProxyServer:
         parsed_origin = parse_origin(origin)
         if parsed_origin is None:
             return False
-        trusted = self._trusted_origin(headers, duplicate_headers=duplicate_headers)
+        trusted = self._trusted_origin(
+            headers,
+            duplicate_headers=duplicate_headers,
+            peer_ip=peer_ip,
+            local_ip=local_ip,
+        )
         if trusted is None:
             return False
         if parsed_origin == trusted:
@@ -346,10 +495,10 @@ class PlaygroundProxyServer:
             return False
         if (
             self._public_origin_tuple is None
-            and not self.trust_forwarded_proto
+            and not self._is_trusted_proxy_peer(peer_ip)
             and self._configured_host not in ("0.0.0.0", "::", "")
             and o_port == self.port
-            and self._is_host_allowed_for_listener(o_host)
+            and self._is_host_allowed_for_listener(o_host, local_ip=local_ip)
             and o_scheme != self._scheme
         ):
             return False
@@ -380,8 +529,45 @@ class PlaygroundProxyServer:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.stop()
 
+    def _write_upstream_headers(
+        self,
+        u_writer: asyncio.StreamWriter,
+        initial_line: bytes,
+        header_list: list[tuple[str, str]],
+        *,
+        peer_ip: str | None,
+        force_close: bool,
+        include_referer: bool,
+    ) -> None:
+        trusted_peer = self._is_trusted_proxy_peer(peer_ip)
+        u_writer.write(initial_line)
+        has_conn = False
+        for k, v in header_list:
+            k_low = k.lower()
+            if k_low == "host":
+                u_writer.write(f"Host: {self._u_netloc}\r\n".encode("latin1"))
+            elif k_low in ("origin", "referer"):
+                continue
+            elif not trusted_peer and k_low in _FORWARDED_HEADER_NAMES:
+                continue
+            elif force_close and k_low == "connection":
+                u_writer.write(b"Connection: close\r\n")
+                has_conn = True
+            else:
+                u_writer.write(f"{k}: {v}\r\n".encode("latin1"))
+        if force_close and not has_conn:
+            u_writer.write(b"Connection: close\r\n")
+        u_writer.write(f"Origin: {self._target_origin}\r\n".encode("latin1"))
+        if include_referer:
+            u_writer.write(f"Referer: {self._target_origin}/\r\n".encode("latin1"))
+        if not trusted_peer and _is_non_loopback_ip(peer_ip):
+            u_writer.write(f"X-Forwarded-For: {peer_ip}\r\n".encode("latin1"))
+        u_writer.write(b"\r\n")
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
+            peer_ip = _extract_sock_ip(writer.get_extra_info("peername"))
+            local_ip = _extract_sock_ip(writer.get_extra_info("sockname"))
             line = await reader.readline()
             if not line:
                 writer.close()
@@ -415,6 +601,17 @@ class PlaygroundProxyServer:
                 headers[key_low] = val
                 header_list.append((key, val))
 
+            # Validate Host authority independently of Origin before routing static/HTTP/WS.
+            if not self._is_request_authority_valid(
+                headers,
+                duplicate_headers=duplicate_headers,
+                peer_ip=peer_ip,
+                local_ip=local_ip,
+            ):
+                _send_forbidden_origin(writer)
+                writer.close()
+                return
+
             # 1. WebSocket upgrade check
             upgrade_tokens = [tok.strip().lower() for tok in headers.get("upgrade", "").split(",") if tok.strip()]
             is_ws = "websocket" in upgrade_tokens
@@ -426,7 +623,12 @@ class PlaygroundProxyServer:
 
             # Origin validation on all WebSocket upgrades and all non-GET/HEAD HTTP requests
             if is_ws or (method not in ("GET", "HEAD")):
-                if not self.is_origin_valid(headers, duplicate_headers=duplicate_headers):
+                if not self.is_origin_valid(
+                    headers,
+                    duplicate_headers=duplicate_headers,
+                    peer_ip=peer_ip,
+                    local_ip=local_ip,
+                ):
                     _send_forbidden_origin(writer)
                     writer.close()
                     return
@@ -439,6 +641,8 @@ class PlaygroundProxyServer:
                     header_list,
                     headers=headers,
                     duplicate_headers=duplicate_headers,
+                    peer_ip=peer_ip,
+                    local_ip=local_ip,
                 )
                 return
 
@@ -452,6 +656,8 @@ class PlaygroundProxyServer:
                     headers,
                     header_list,
                     duplicate_headers=duplicate_headers,
+                    peer_ip=peer_ip,
+                    local_ip=local_ip,
                 )
                 return
 
@@ -470,8 +676,17 @@ class PlaygroundProxyServer:
         header_list: list[tuple[str, str]],
         headers: dict[str, str] | None = None,
         duplicate_headers: set[str] | None = None,
+        peer_ip: str | None = None,
+        local_ip: str | None = None,
     ) -> None:
-        if headers is not None and not self.is_origin_valid(headers, duplicate_headers=duplicate_headers):
+        if headers is not None and (
+            not self._is_request_authority_valid(
+                headers, duplicate_headers=duplicate_headers, peer_ip=peer_ip, local_ip=local_ip
+            )
+            or not self.is_origin_valid(
+                headers, duplicate_headers=duplicate_headers, peer_ip=peer_ip, local_ip=local_ip
+            )
+        ):
             _send_forbidden_origin(writer)
             writer.close()
             return
@@ -483,17 +698,14 @@ class PlaygroundProxyServer:
             writer.close()
             return
 
-        u_writer.write(initial_line)
-        for k, v in header_list:
-            k_low = k.lower()
-            if k_low == "host":
-                u_writer.write(f"Host: {self._u_netloc}\r\n".encode("latin1"))
-            elif k_low in ("origin", "referer"):
-                continue
-            else:
-                u_writer.write(f"{k}: {v}\r\n".encode("latin1"))
-        u_writer.write(f"Origin: {self._target_origin}\r\n".encode("latin1"))
-        u_writer.write(b"\r\n")
+        self._write_upstream_headers(
+            u_writer,
+            initial_line,
+            header_list,
+            peer_ip=peer_ip,
+            force_close=False,
+            include_referer=False,
+        )
         await u_writer.drain()
 
         async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
@@ -523,8 +735,17 @@ class PlaygroundProxyServer:
         headers: dict[str, str],
         header_list: list[tuple[str, str]],
         duplicate_headers: set[str] | None = None,
+        peer_ip: str | None = None,
+        local_ip: str | None = None,
     ) -> None:
-        if method not in ("GET", "HEAD") and not self.is_origin_valid(headers, duplicate_headers=duplicate_headers):
+        if not self._is_request_authority_valid(
+            headers, duplicate_headers=duplicate_headers, peer_ip=peer_ip, local_ip=local_ip
+        ) or (
+            method not in ("GET", "HEAD")
+            and not self.is_origin_valid(
+                headers, duplicate_headers=duplicate_headers, peer_ip=peer_ip, local_ip=local_ip
+            )
+        ):
             _send_forbidden_origin(writer)
             writer.close()
             return
@@ -541,24 +762,14 @@ class PlaygroundProxyServer:
             writer.close()
             return
 
-        u_writer.write(initial_line)
-        has_conn = False
-        for k, v in header_list:
-            k_low = k.lower()
-            if k_low == "host":
-                u_writer.write(f"Host: {self._u_netloc}\r\n".encode("latin1"))
-            elif k_low in ("origin", "referer"):
-                continue
-            elif k_low == "connection":
-                u_writer.write(b"Connection: close\r\n")
-                has_conn = True
-            else:
-                u_writer.write(f"{k}: {v}\r\n".encode("latin1"))
-        if not has_conn:
-            u_writer.write(b"Connection: close\r\n")
-        u_writer.write(f"Origin: {self._target_origin}\r\n".encode("latin1"))
-        u_writer.write(f"Referer: {self._target_origin}/\r\n".encode("latin1"))
-        u_writer.write(b"\r\n")
+        self._write_upstream_headers(
+            u_writer,
+            initial_line,
+            header_list,
+            peer_ip=peer_ip,
+            force_close=True,
+            include_referer=True,
+        )
         if body:
             u_writer.write(body)
         await u_writer.drain()

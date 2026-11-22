@@ -784,3 +784,217 @@ async def test_allowed_origins_cannot_bypass_same_host_port_wrong_scheme(tmp_pat
                 assert len(upstream.http_requests) == 1
     finally:
         await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_wildcard_listener_rejects_arbitrary_host_and_allows_local_ips(tmp_path: Path):
+    (tmp_path / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            host="0.0.0.0",
+            port=0,
+            trust_forwarded_proto=False,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            host="0.0.0.0",
+            port=0,
+            trust_forwarded_proto=False,
+        )
+        async with http_proxy, ws_proxy:
+            # 1. Arbitrary Host rejected on GET (static & API), POST (with & without Origin), and WS upgrade
+            for method, path, extra_headers in (
+                ("GET", "/", []),
+                ("GET", "/api/v1/sandbox/state", []),
+                ("HEAD", "/api/v1/sandbox/state", []),
+                ("POST", "/api/v1/action/move_to", []),
+                ("POST", "/api/v1/action/move_to", [("Origin", f"http://evil.example:{http_proxy.port}")]),
+            ):
+                status, _, body = await _raw_http_request(
+                    "127.0.0.1",
+                    http_proxy.port,
+                    method,
+                    path,
+                    [("Host", f"evil.example:{http_proxy.port}"), *extra_headers],
+                    b"{}" if method == "POST" else b"",
+                )
+                _assert_forbidden_origin(status, body)
+
+            # Raw WS upgrade with spoofed Host rejected before reaching upstream
+            status_ws, _, body_ws = await _raw_http_request(
+                "127.0.0.1",
+                ws_proxy.port,
+                "GET",
+                "/api/v1/ws",
+                [
+                    ("Host", f"evil.example:{ws_proxy.port}"),
+                    ("Upgrade", "websocket"),
+                    ("Connection", "Upgrade"),
+                    ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                    ("Sec-WebSocket-Version", "13"),
+                    ("Origin", f"http://evil.example:{ws_proxy.port}"),
+                ],
+            )
+            _assert_forbidden_origin(status_ws, body_ws)
+            assert upstream.http_requests == []
+            assert upstream.ws_connections == []
+
+            # 2. Accepts 127.0.0.1 and direct local/device IP (127.0.0.2 or interface IP) on HTTP and WS
+            local_candidates = ["127.0.0.1", "127.0.0.2"]
+            for local_ip in local_candidates:
+                get_st, _, _ = await _raw_http_request(
+                    local_ip,
+                    http_proxy.port,
+                    "GET",
+                    "/api/v1/sandbox/state",
+                    [("Host", f"{local_ip}:{http_proxy.port}")],
+                )
+                assert get_st == 200
+                post_st, _, _ = await _raw_http_request(
+                    local_ip,
+                    http_proxy.port,
+                    "POST",
+                    "/api/v1/sandbox/io",
+                    [
+                        ("Host", f"{local_ip}:{http_proxy.port}"),
+                        ("Origin", f"http://{local_ip}:{http_proxy.port}"),
+                    ],
+                    b"{}",
+                )
+                assert post_st == 200
+                async with websockets.asyncio.client.connect(
+                    f"ws://{local_ip}:{ws_proxy.port}/api/v1/ws",
+                    origin=f"http://{local_ip}:{ws_proxy.port}",
+                ) as client_ws:
+                    await client_ws.send(f"hi-{local_ip}")
+                    assert await client_ws.recv() == f"echo:hi-{local_ip}"
+
+            assert http_proxy._is_host_allowed_for_listener("192.168.10.55", local_ip="192.168.10.55") is True
+            assert http_proxy._is_host_allowed_for_listener("evil.example", local_ip="192.168.10.55") is False
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_trusted_proxy_peers_required_for_forwarded_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        with pytest.raises(ValueError):
+            PlaygroundProxyServer(static_dir=tmp_path, trusted_proxy_peers=["not-a-cidr"])
+
+        # 1. Untrusted peer (127.0.0.1 when trusted_proxy_peers=["10.0.0.5"]) cannot spoof X-Forwarded-*
+        restricted_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=["10.0.0.5"],
+        )
+        restricted_ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            port=0,
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=["10.0.0.5"],
+        )
+        async with restricted_proxy, restricted_ws_proxy:
+            spoof_st, _, spoof_body = await _raw_http_request(
+                "127.0.0.1",
+                restricted_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{restricted_proxy.port}"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Host", "evil.example"),
+                    ("Origin", f"https://127.0.0.1:{restricted_proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(spoof_st, spoof_body)
+            assert upstream.http_requests == []
+
+            # Valid direct HTTP request strips client-supplied X-Forwarded-* / Forwarded headers
+            ok_st, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                restricted_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", f"127.0.0.1:{restricted_proxy.port}"),
+                    ("Origin", f"http://127.0.0.1:{restricted_proxy.port}"),
+                    ("X-Forwarded-For", "1.2.3.4"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Host", "spoof.example"),
+                    ("X-Forwarded-Port", "8443"),
+                    ("Forwarded", "for=1.2.3.4;proto=https"),
+                ],
+                b"{}",
+            )
+            assert ok_st == 200
+            assert len(upstream.http_requests) == 1
+            fwd_headers = upstream.http_requests[0]["headers"]
+            for h_name in ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "forwarded"):
+                assert h_name not in fwd_headers
+
+            # Valid direct WS upgrade also strips client-supplied forwarding headers
+            async with websockets.asyncio.client.connect(
+                f"ws://127.0.0.1:{restricted_ws_proxy.port}/api/v1/ws",
+                origin=f"http://127.0.0.1:{restricted_ws_proxy.port}",
+                additional_headers={
+                    "X-Forwarded-For": "1.2.3.4",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-Host": "spoof.example",
+                    "X-Forwarded-Port": "8443",
+                    "Forwarded": "for=1.2.3.4",
+                },
+            ) as client_ws:
+                await client_ws.send("strip-check")
+                assert await client_ws.recv() == "echo:strip-check"
+            assert len(upstream.ws_connections) == 1
+            ws_headers = upstream.ws_connections[0]["headers"]
+            for h_name in ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "forwarded"):
+                assert h_name not in ws_headers
+
+        # 2. Trusted peer 127.0.0.1 accepted when trusted_proxy_peers=["127.0.0.1"] (and via env var)
+        trusted_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=["127.0.0.1"],
+        )
+        async with trusted_proxy:
+            tr_st, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                trusted_proxy.port,
+                "POST",
+                "/api/v1/sandbox/reset",
+                [
+                    ("Host", "robot.example.com"),
+                    ("X-Forwarded-Proto", "https"),
+                    ("Origin", "https://robot.example.com"),
+                ],
+                b"{}",
+            )
+            assert tr_st == 200
+            assert len(upstream.http_requests) == 2
+
+        monkeypatch.setenv("REBOT_PROXY_TRUSTED_PEERS", "127.0.0.1/32, 10.0.0.0/8")
+        env_peer_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            port=0,
+            trust_forwarded_proto=True,
+        )
+        assert env_peer_proxy._is_trusted_proxy_peer("127.0.0.1") is True
+        assert env_peer_proxy._is_trusted_proxy_peer("10.1.2.3") is True
+        assert env_peer_proxy._is_trusted_proxy_peer("192.168.1.10") is False
+    finally:
+        await upstream.stop()
