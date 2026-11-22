@@ -14,6 +14,7 @@ from ..tool_digest import (
     MAX_TCP_OFFSET_NORM_M,
     VALID_TOOL_KINDS as _DIGEST_VALID_TOOL_KINDS,
     _TOOL_TOP_KEYS,
+    _VALID_TOOL_ID_RE,
     _check_vec3,
     _finite_float,
     validate_armd_overlay,
@@ -171,7 +172,7 @@ class ToolManifest:
     version: str = "1.0.0"
     description: str = ""
     tool_xml: str = "tool.xml"
-    robots: list[str] = field(default_factory=lambda: ["b601dm"])
+    robots: list[str] = field(default_factory=list)
     attach_body: str = "end_link"
     replace_bodies: list[str] = field(default_factory=lambda: ["finger_left", "finger_right"])
     replace_geoms: list[str] = field(default_factory=lambda: ["palm", "motor_housing"])
@@ -191,6 +192,7 @@ class ToolManifest:
     source_dir: Path | None = None
     _tcp_site_declared: bool = field(default=False, repr=False, compare=False)
     _tool_xml_declared: bool = field(default=False, repr=False, compare=False)
+    _robots_declared: bool = field(default=False, repr=False, compare=False)
 
     @staticmethod
     def _infer_gripper_polarity(robots: list[str]) -> tuple[float | None, float | None]:
@@ -216,8 +218,8 @@ class ToolManifest:
         if unknown_top:
             raise ValueError(f"Unknown key(s) in tool manifest: {', '.join(unknown_top)}")
         raw_id = raw.get("id")
-        if not isinstance(raw_id, str) or not VALID_ID_RE.fullmatch(raw_id):
-            raise ValueError(f"Invalid tool id {raw_id!r}; expected match for {VALID_ID_RE.pattern}")
+        if not isinstance(raw_id, str) or raw_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(raw_id):
+            raise ValueError(f"Invalid tool id {raw_id!r}; expected match for {_VALID_TOOL_ID_RE.pattern} (not '.' or '..')")
         pack_id = raw_id
         validate_tool_top_fields(raw, pack_id)
 
@@ -233,7 +235,7 @@ class ToolManifest:
             attach_body = "end_link"
         else:
             raw_attach = raw["attach_body"]
-            if raw_attach.strip() and raw_attach != "end_link":
+            if raw_attach != "end_link":
                 raise ValueError(f"Invalid attach_body {raw_attach!r}; only 'end_link' is supported")
             attach_body = "end_link"
 
@@ -243,7 +245,8 @@ class ToolManifest:
         else:
             tcp_offset = None
 
-        robots = list(raw.get("robots", ["b601dm"]))
+        robots_declared = "robots" in raw
+        robots = list(raw.get("robots", []))
         raw_armd = raw.get("armd")
         if pack_id == "default":
             validate_reserved_default_tool(raw)
@@ -301,6 +304,7 @@ class ToolManifest:
             source_dir=source_dir,
             _tcp_site_declared=tcp_site_declared,
             _tool_xml_declared=tool_xml_declared,
+            _robots_declared=robots_declared,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -310,7 +314,6 @@ class ToolManifest:
             "kind": self.kind,
             "version": self.version,
             "description": self.description,
-            "robots": list(self.robots),
             "attach_body": self.attach_body,
             "replace_bodies": list(self.replace_bodies),
             "replace_geoms": list(self.replace_geoms),
@@ -324,6 +327,8 @@ class ToolManifest:
             "io": list(self.io),
             "assets": [a.to_dict() for a in self.assets],
         }
+        if self._robots_declared or self.robots:
+            data["robots"] = list(self.robots)
         if self._tool_xml_declared or (self.tool_xml and self.tool_xml != "tool.xml"):
             data["tool_xml"] = self.tool_xml
         if self._tcp_site_declared or (self.tcp_site and self.tcp_site != "tcp"):
@@ -437,10 +442,18 @@ def load_registry() -> dict[str, Any]:
 
 def resolve_builtin_path(kind: str, pack_id: str) -> Path | None:
     """Return built-in pack directory if one exists for `kind` ('scene'|'tool') and `pack_id`."""
-    if not VALID_ID_RE.fullmatch(pack_id):
+    if kind in {"scene", "scenes"}:
+        if not VALID_ID_RE.fullmatch(pack_id):
+            return None
+        sub = "scenes"
+    else:
+        if pack_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(pack_id):
+            return None
+        sub = "tools"
+    sub_root = (builtin_root() / sub).resolve()
+    candidate = (sub_root / pack_id).resolve()
+    if candidate.parent != sub_root:
         return None
-    sub = "scenes" if kind in {"scene", "scenes"} else "tools"
-    candidate = builtin_root() / sub / pack_id
     return candidate if candidate.is_dir() else None
 
 

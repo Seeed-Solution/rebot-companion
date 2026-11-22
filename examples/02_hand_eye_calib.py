@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from rebot_companion import ArmdClient, CalibrationError, HandEyeCalibration, ReCameraClient, kinematics
-from rebot_companion.calibration import rotation_spread_deg
+from rebot_companion.calibration import check_b601_compatibility, rotation_spread_deg
 from rebot_companion.ik import pitch_from_rotation
 
 GUIDE = """
@@ -125,6 +125,29 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
 
     # armd's motor -> URDF map (B601-DM: URDF joint6 = motor - pi/2)
     schema = arm.get_schema()
+    raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
+    if not isinstance(raw_profile, str) or not raw_profile.strip():
+        return f"rejected: observation schema has missing/invalid profile_id={raw_profile!r}"
+    try:
+        check_b601_compatibility(schema, require_profile=True)
+    except ValueError as exc:
+        return f"rejected: {exc}"
+
+    dof = schema.get("dof") if isinstance(schema, dict) else getattr(schema, "dof", None)
+    arm_dof = schema.get("arm_dof") if isinstance(schema, dict) else getattr(schema, "arm_dof", None)
+    if isinstance(dof, bool) or not isinstance(dof, int) or dof not in (6, 7):
+        return f"rejected: unsupported observation schema dof={dof!r}"
+    if arm_dof is not None and (isinstance(arm_dof, bool) or not isinstance(arm_dof, int) or arm_dof != 6):
+        return f"rejected: unsupported observation schema arm_dof={arm_dof!r}"
+
+    profile_id = raw_profile.strip().lower().replace("_", "-")
+    b601_dm_profiles = {"b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
+    b601_rs_profiles = {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"}
+    if profile_id in b601_rs_profiles and dof != 6:
+        return f"rejected: B601-RS profile {raw_profile!r} requires dof=6, got {dof!r}"
+    if profile_id in {"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"} and dof != 7:
+        return f"rejected: B601-DM profile {raw_profile!r} requires dof=7, got {dof!r}"
+
     joint_map = kinematics.JointMap.from_schema(schema)
     if joint_map is None:
         has_map_key = (
@@ -132,11 +155,7 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
             if isinstance(schema, dict)
             else getattr(schema, "_has_model_joint_map", bool(getattr(schema, "model_joint_map", None)))
         )
-        raw_profile = schema.get("profile_id") if isinstance(schema, dict) else getattr(schema, "profile_id", None)
-        dof = schema.get("dof") if isinstance(schema, dict) else getattr(schema, "dof", None)
-        profile_id = raw_profile.strip().lower().replace("_", "-") if isinstance(raw_profile, str) else ""
-        b601_profiles = {"b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
-        if not has_map_key and profile_id in b601_profiles and dof == 7:
+        if not has_map_key and profile_id in b601_dm_profiles and dof == 7:
             joint_map = kinematics.B601DM_JOINT_MAP
         else:
             return f"rejected: observation schema (profile={raw_profile!r}) has no valid model_joint_map"

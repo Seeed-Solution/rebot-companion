@@ -803,7 +803,10 @@ class ActiveTool:
             raise ValueError(f"active_tool must be a dict, got {type(d).__name__}")
         if "schema_version" not in d:
             raise ValueError("active_tool.schema_version is required")
-        schema_version = _req_int(d.get("schema_version"), "active_tool.schema_version")
+        raw_sv = d.get("schema_version")
+        if _is_bool(raw_sv) or not isinstance(raw_sv, numbers.Integral):
+            raise ValueError(f"active_tool.schema_version must be an integer, got {raw_sv!r}")
+        schema_version = int(raw_sv)
         if schema_version != 1:
             raise ValueError(f"unsupported active_tool.schema_version: {schema_version!r} (expected 1)")
 
@@ -836,11 +839,12 @@ class ActiveTool:
         raw_offset = d.get("tcp_offset_m")
         if not isinstance(raw_offset, (list, tuple)) or len(raw_offset) != 3:
             raise ValueError(f"active_tool.tcp_offset_m must have 3 floats, got {raw_offset!r}")
-        tcp_offset_m = (
-            _req_float(raw_offset[0], "active_tool.tcp_offset_m[0]"),
-            _req_float(raw_offset[1], "active_tool.tcp_offset_m[1]"),
-            _req_float(raw_offset[2], "active_tool.tcp_offset_m[2]"),
-        )
+        parsed_offset: list[float] = []
+        for idx, comp in enumerate(raw_offset):
+            if _is_bool(comp) or not isinstance(comp, numbers.Real):
+                raise ValueError(f"active_tool.tcp_offset_m[{idx}] must be numeric, got {comp!r}")
+            parsed_offset.append(_req_float(comp, f"active_tool.tcp_offset_m[{idx}]"))
+        tcp_offset_m = (parsed_offset[0], parsed_offset[1], parsed_offset[2])
         norm = math.sqrt(
             tcp_offset_m[0] * tcp_offset_m[0]
             + tcp_offset_m[1] * tcp_offset_m[1]

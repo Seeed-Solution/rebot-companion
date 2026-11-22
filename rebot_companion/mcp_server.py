@@ -517,16 +517,35 @@ class Controller:
         self._joint_map = None
 
     @staticmethod
-    def _extract_describe_tool_signature(describe: dict, dev: dict) -> tuple[str | None, str | None]:
-        active = describe.get("active_tool")
-        if not isinstance(active, dict):
-            active = dev.get("active_tool")
-        if isinstance(active, dict):
-            return _normalize_follower(active.get("id")), _normalize_follower(active.get("config_digest"))
-        tool_id = _normalize_follower(dev.get("tool_id")) or _normalize_follower(describe.get("tool_id"))
-        tool_digest = _normalize_follower(dev.get("tool_config_digest")) or _normalize_follower(
-            describe.get("tool_config_digest")
-        )
+    def _extract_describe_tool_signature(describe: dict, dev: dict) -> tuple[Any, Any]:
+        if "active_tool" in describe or "active_tool" in dev:
+            active = describe["active_tool"] if "active_tool" in describe else dev["active_tool"]
+            if not isinstance(active, dict):
+                return ("invalid",), ("invalid",)
+            if "id" in active:
+                tid: Any = _normalize_follower(active["id"]) or ("invalid",)
+            else:
+                tid = None
+            if "config_digest" in active:
+                tdig: Any = _normalize_follower(active["config_digest"]) or ("invalid",)
+            else:
+                tdig = None
+            return tid, tdig
+
+        if "tool_id" in dev or "tool_id" in describe:
+            raw_tid = dev["tool_id"] if "tool_id" in dev else describe["tool_id"]
+            tool_id: Any = _normalize_follower(raw_tid) or ("invalid",)
+        else:
+            tool_id = None
+
+        if "tool_config_digest" in dev or "tool_config_digest" in describe:
+            raw_tdig = (
+                dev["tool_config_digest"] if "tool_config_digest" in dev else describe["tool_config_digest"]
+            )
+            tool_digest: Any = _normalize_follower(raw_tdig) or ("invalid",)
+        else:
+            tool_digest = None
+
         return tool_id, tool_digest
 
     @staticmethod
@@ -593,16 +612,24 @@ class Controller:
             self._invalidate_device_caches()
             return None, "safety_describe.device is missing", describe
         follower = _normalize_follower(dev.get("follower"))
-        describe_profile_id = _normalize_follower(dev.get("profile_id"))
-        if "dof" in dev and dev.get("dof") is not None:
+        if "profile_id" in dev:
+            describe_profile_id: Any = _normalize_follower(dev.get("profile_id")) or ("invalid",)
+        else:
+            describe_profile_id = None
+        if "dof" in dev:
             raw_dof = dev.get("dof")
             dof: Any = raw_dof if isinstance(raw_dof, int) and not isinstance(raw_dof, bool) else ("invalid",)
         else:
             dof = None
         tool_id, tool_config_digest = self._extract_describe_tool_signature(describe, dev)
-        raw_describe_jm = dev.get("model_joint_map") if "model_joint_map" in dev else describe.get("model_joint_map")
-        if raw_describe_jm is not None:
-            describe_jm_sig: Any = self._joint_map_signature({"model_joint_map": raw_describe_jm}) or ("invalid",)
+        has_describe_jm = "model_joint_map" in dev or "model_joint_map" in describe
+        raw_describe_jm = dev["model_joint_map"] if "model_joint_map" in dev else describe.get("model_joint_map")
+        if has_describe_jm:
+            describe_jm_sig: Any = (
+                self._joint_map_signature({"model_joint_map": raw_describe_jm})
+                if raw_describe_jm is not None
+                else None
+            ) or ("invalid",)
         else:
             describe_jm_sig = None
         self._describe_joint_map_sig = describe_jm_sig
@@ -800,6 +827,12 @@ class Controller:
         desc_dof = self._last_device_key[2]
         desc_tool_id = self._last_device_key[3]
         desc_tool_digest = self._last_device_key[4]
+        desc_jm_sig = self._last_device_key[5]
+        if any(
+            val == ("invalid",)
+            for val in (desc_profile, desc_dof, desc_tool_id, desc_tool_digest, desc_jm_sig)
+        ):
+            return None
         if desc_follower is not None and desc_follower.lower().replace("_", "-") in (
             "so-arm101",
             "so101",
@@ -837,7 +870,8 @@ class Controller:
             )
         ):
             return None
-        norm = math.sqrt(sum(float(v) * float(v) for v in tcp_offset))
+        tx, ty, tz = float(tcp_offset[0]), float(tcp_offset[1]), float(tcp_offset[2])
+        norm = math.sqrt(tx * tx + ty * ty + tz * tz)
         if norm > 0.30:
             return None
         if len(positions) < 6:

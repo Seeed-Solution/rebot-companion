@@ -41,9 +41,7 @@ _B601DM_SIM_DEFAULT_JAW_OPENING: list[list[float]] = [[-5.7, 0.085], [0.0, 0.0]]
 
 _ROBOT_ALIASES: dict[str, str] = {
     "rebot_b601dm": "b601dm",
-    "rebot_b601_dm": "b601dm",
     "b601dm": "b601dm",
-    "b601_dm": "b601dm",
     "rebot_dm": "b601dm",
     "rebot_b601_rs": "b601rs",
     "rebot_b601rs": "b601rs",
@@ -65,6 +63,7 @@ _B601DM_BASELINE_GRIPPER_POLICY: dict[str, Any] = {
     "holding_torque_nm": 0.0667,
     "contact_torque_nm": 0.6,
     "squeeze_rad": 0.15,
+    "settle_ms": 300,
     "max_close_torque_nm": 1.0,
     "max_lead_rad": 0.35,
     "stream_contact_speed_rad_s": 0.3,
@@ -83,6 +82,7 @@ _SO101_BASELINE_GRIPPER_POLICY: dict[str, Any] = {
     "holding_torque_nm": 0.0,
     "contact_torque_nm": None,
     "squeeze_rad": 0.05,
+    "settle_ms": 300,
     "max_close_torque_nm": None,
     "max_lead_rad": None,
     "stream_contact_speed_rad_s": None,
@@ -191,7 +191,7 @@ def _check_vec3(val: Any, name: str, *, max_norm: float | None = None) -> list[f
         raise ValueError(f"{name} must be a 3-element list, got {val!r}")
     coords = [_finite_float(v, f"{name}[{i}]") for i, v in enumerate(val)]
     if max_norm is not None:
-        norm = math.sqrt(sum(c * c for c in coords))
+        norm = math.sqrt(coords[0] * coords[0] + coords[1] * coords[1] + coords[2] * coords[2])
         if norm > max_norm:
             raise ValueError(f"|{name}|={norm:.4f} m exceeds maximum {max_norm:.2f} m")
     return coords
@@ -509,6 +509,10 @@ def _validate_merged_gripper_policy(
     if not (0.0 <= squeeze_rad <= 0.5):
         raise ValueError("Invalid gripper policy: squeeze_rad must be in [0.0, 0.5]")
 
+    raw_settle = merged.get("settle_ms")
+    if isinstance(raw_settle, bool) or not isinstance(raw_settle, int) or not (1 <= raw_settle <= 5000):
+        raise ValueError(f"Invalid gripper policy: settle_ms={raw_settle!r} must be an integer in 1..=5000")
+
     load_frac = _opt_finite_float(merged.get("holding_load_fraction"), "gripper_policy.holding_load_fraction")
     if load_frac is not None and not (0.0 <= load_frac <= 1.0):
         raise ValueError("Invalid gripper policy: holding_load_fraction must be in [0.0, 1.0]")
@@ -600,6 +604,10 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
             f"Invalid gripper_policy.holding_mode {raw_holding_mode!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
         )
 
+    raw_settle = merged.get("settle_ms")
+    if isinstance(raw_settle, bool) or not isinstance(raw_settle, int) or not (1 <= raw_settle <= 5000):
+        raise ValueError(f"Invalid gripper policy: settle_ms={raw_settle!r} must be an integer in 1..=5000")
+
     return {
         "closed_urad": _to_micro_opt(merged.get("closed_rad"), "gripper_policy.closed_rad"),
         "contact_torque_unm": _to_micro_opt(merged.get("contact_torque_nm"), "gripper_policy.contact_torque_nm"),
@@ -613,6 +621,7 @@ def _canonical_gripper_policy(merged: Mapping[str, Any] | None) -> dict[str, Any
         "max_close_torque_unm": _to_micro_opt(merged.get("max_close_torque_nm"), "gripper_policy.max_close_torque_nm"),
         "max_lead_urad": _to_micro_opt(merged.get("max_lead_rad"), "gripper_policy.max_lead_rad"),
         "open_urad": _to_micro_opt(merged.get("open_rad"), "gripper_policy.open_rad"),
+        "settle_ms": raw_settle,
         "squeeze_urad": _to_micro_opt(merged.get("squeeze_rad"), "gripper_policy.squeeze_rad"),
         "stream_contact_speed_urad_s": _to_micro_opt(
             merged.get("stream_contact_speed_rad_s"), "gripper_policy.stream_contact_speed_rad_s"
@@ -690,11 +699,11 @@ def validate_tool_top_fields(raw: Mapping[str, Any], tool_id: str) -> None:
         if opt_float_key in raw and raw[opt_float_key] is not None:
             _finite_float(raw[opt_float_key], f"tool '{tool_id}'.{opt_float_key}")
 
-    for obj_list_key in ("io", "assets"):
-        if obj_list_key in raw:
-            val = raw[obj_list_key]
-            if not isinstance(val, list) or not all(isinstance(x, Mapping) for x in val):
-                raise ValueError(f"tool '{tool_id}': {obj_list_key} must be a list of objects, got {val!r}")
+    for vec_list_key in ("io", "assets"):
+        if vec_list_key in raw:
+            val = raw[vec_list_key]
+            if not isinstance(val, list):
+                raise ValueError(f"tool '{tool_id}': {vec_list_key} must be a list, got {val!r}")
 
     if "armd" in raw and raw["armd"] is not None and not isinstance(raw["armd"], Mapping):
         raise ValueError(f"tool '{tool_id}': armd overlay must be a JSON object")

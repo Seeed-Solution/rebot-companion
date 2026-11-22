@@ -8,6 +8,7 @@ embedded manifests, and zero hardcoded `/assets/wasm/` or `/api/v1/` URLs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -114,6 +115,57 @@ def resolve_armd_wasm(explicit_path: str | Path | None = None) -> Path | None:
     return None
 
 
+def _parse_mjcf_vec3(raw: str, attr: str) -> list[float]:
+    parts = raw.split()
+    if len(parts) != 3:
+        raise ValueError(f"base MJCF <site name=\"tcp\"> {attr} must have 3 floats, got {raw!r}")
+    vals = [float(p) for p in parts]
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"base MJCF <site name=\"tcp\"> {attr} contains non-finite float: {raw!r}")
+    return vals
+
+
+def _parse_mjcf_site_rotation(site_elem: ET.Element) -> list[list[float]]:
+    q_raw = site_elem.get("quat")
+    if q_raw is not None:
+        parts = q_raw.split()
+        if len(parts) != 4:
+            raise ValueError("base MJCF <site name=\"tcp\"> quat must have 4 finite numbers")
+        vals = [float(p) for p in parts]
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("base MJCF <site name=\"tcp\"> quat must have 4 finite numbers")
+        norm = math.sqrt(vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2] + vals[3] * vals[3])
+        if norm <= 1e-12:
+            raise ValueError("base MJCF <site name=\"tcp\"> quat has zero norm")
+        w, x, y, z = vals[0] / norm, vals[1] / norm, vals[2] / norm, vals[3] / norm
+        return [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ]
+    e_raw = site_elem.get("euler")
+    if e_raw is not None:
+        r, p, yaw = _parse_mjcf_vec3(e_raw, "euler")
+        cr, sr = math.cos(r), math.sin(r)
+        cp, sp = math.cos(p), math.sin(p)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        return [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ]
+    for unsupported in ("axisangle", "xyaxes", "zaxis"):
+        if site_elem.get(unsupported) is not None:
+            raise ValueError(
+                f"base MJCF <site name=\"tcp\"> uses unsupported orientation attribute {unsupported!r}"
+            )
+    return [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+
+
 def compose_mjcf_fallback(
     base_xml: str,
     scene_world_xml: str | None = None,
@@ -148,6 +200,7 @@ def compose_mjcf_fallback(
 
     # 2. Tool composition
     tm = tool_manifest.to_dict() if isinstance(tool_manifest, ToolManifest) else tool_manifest
+    parsed_tm: ToolManifest | None = None
     eff_tcp: list[float] | None = None
     if tm is not None:
         parsed_tm = tool_manifest if isinstance(tool_manifest, ToolManifest) else ToolManifest.from_dict(tm)
@@ -165,11 +218,7 @@ def compose_mjcf_fallback(
             raise ValueError(f"non-stock tool '{tool_id}' requires tool_manifest with explicit tcp_offset: [x, y, z]")
 
     has_tool_xml = bool(tool_xml and tool_xml.strip())
-    attach_body_name = (tm or {}).get("attach_body") or "end_link"
-    attach_node = next(
-        (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
-        None,
-    )
+    attach_body_name = parsed_tm.attach_body if parsed_tm is not None else "end_link"
 
     if tool_id != "default" and has_tool_xml:
         assert tool_xml is not None
@@ -181,13 +230,10 @@ def compose_mjcf_fallback(
         replace_equalities = set((tm or {}).get("replace_equalities", ["jaw_coupling"]))
         replace_actuators = set((tm or {}).get("replace_actuators", ["m7"]))
 
-        # Remove replaced elements from base
-        attach_node = None
-        for elem in root.iter():
-            if elem.tag == "body" and elem.get("name") == attach_body_name:
-                attach_node = elem
+        # Remove replaced elements from base (never remove attach_body itself)
+        for elem in list(root.iter()):
             for child in list(elem):
-                if child.tag == "body" and child.get("name") in replace_bodies:
+                if child.tag == "body" and child.get("name") in replace_bodies and child.get("name") != attach_body_name:
                     elem.remove(child)
                 elif child.tag == "geom" and child.get("name") in replace_geoms:
                     elem.remove(child)
@@ -196,9 +242,20 @@ def compose_mjcf_fallback(
                 elif elem.tag == "actuator" and child.get("name") in replace_actuators:
                     elem.remove(child)
 
+    attach_node = next(
+        (elem for elem in root.iter("body") if elem.get("name") == attach_body_name),
+        None,
+    )
+    if tool_id != "default" and attach_node is None:
+        raise ValueError(
+            f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
+        )
+
+    if tool_id != "default" and has_tool_xml:
+        assert attach_node is not None
         # Inject tool elements (always strip tool <site name="tcp"> so tcp sits directly under attach_body)
         tool_wb = tool_root.find("worldbody") if tool_root.tag != "worldbody" else tool_root
-        if tool_wb is not None and attach_node is not None:
+        if tool_wb is not None:
             for parent in list(tool_wb.iter()):
                 for site_elem in list(parent.findall("site")):
                     if site_elem.get("name") == "tcp":
@@ -230,23 +287,43 @@ def compose_mjcf_fallback(
             for child in list(tool_asset):
                 base_asset.append(child)
 
-    # Apply resolved effective TCP offset directly under attach_body (both with and without tool_xml)
-    if tool_id != "default" and eff_tcp is not None:
-        pos_str = f"{eff_tcp[0]} {eff_tcp[1]} {eff_tcp[2]}"
-        tcp_sites = [elem for elem in root.iter("site") if elem.get("name") == "tcp"]
-        if tcp_sites:
-            for elem in tcp_sites:
-                elem.set("pos", pos_str)
-        elif has_tool_xml:
-            if attach_node is None:
+    # Ensure single <site name="tcp"> directly under attach_body and accumulate p_base + R_site * eff_tcp
+    if tool_id != "default":
+        assert attach_node is not None
+        for parent in list(root.iter()):
+            if parent is attach_node:
+                continue
+            for site_elem in list(parent.findall("site")):
+                if site_elem.get("name") == "tcp":
+                    parent.remove(site_elem)
+
+        direct_tcp = [s for s in attach_node.findall("site") if s.get("name") == "tcp"]
+        for extra_site in direct_tcp[1:]:
+            attach_node.remove(extra_site)
+
+        if eff_tcp is not None:
+            if direct_tcp:
+                site_elem = direct_tcp[0]
+                raw_base_pos = site_elem.get("pos")
+                base_pos = _parse_mjcf_vec3(raw_base_pos, "pos") if raw_base_pos is not None else [0.0, 0.0, 0.0]
+                if any(c != 0.0 for c in eff_tcp):
+                    r_site = _parse_mjcf_site_rotation(site_elem)
+                    composed = [
+                        base_pos[i] + r_site[i][0] * eff_tcp[0] + r_site[i][1] * eff_tcp[1] + r_site[i][2] * eff_tcp[2]
+                        for i in range(3)
+                    ]
+                else:
+                    composed = list(base_pos)
+                composed = [0.0 if v == 0.0 else v for v in composed]
+                site_elem.set("pos", f"{composed[0]} {composed[1]} {composed[2]}")
+            elif has_tool_xml:
+                pos_vals = [0.0 if v == 0.0 else v for v in eff_tcp]
+                ET.SubElement(attach_node, "site", {"name": "tcp", "pos": f"{pos_vals[0]} {pos_vals[1]} {pos_vals[2]}"})
+            else:
                 raise ValueError(
-                    f"Base MJCF is missing <body name={attach_body_name!r}> required to attach <site name=\"tcp\">"
+                    f"Base MJCF is missing <site name=\"tcp\"> under <body name={attach_body_name!r}> "
+                    f"required to apply tcp_offset for tool '{tool_id}'"
                 )
-            ET.SubElement(attach_node, "site", {"name": "tcp", "pos": pos_str})
-        else:
-            raise ValueError(
-                f"Base MJCF is missing <site name=\"tcp\"> required to apply tcp_offset for tool '{tool_id}'"
-            )
 
     return ET.tostring(root, encoding="utf-8").decode("utf-8")
 

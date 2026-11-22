@@ -54,6 +54,9 @@ ASSUMPTIONS = {
 }
 
 
+_JOINT_MAP_UNSET: Any = object()
+
+
 @dataclass(frozen=True)
 class HandEyeResult:
     """A solved hand-eye transform together with the setup it belongs to.
@@ -79,7 +82,7 @@ class HandEyeResult:
         joints: Sequence[float] | None = None,
         sign: Sequence[float] = kinematics.DEFAULT_SIGN,
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-        joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
+        joint_map: Any = _JOINT_MAP_UNSET,
         schema: Any = None,
     ) -> Transform:
         """``T_cam_to_base``. For eye_in_hand, ``joints`` are the raw armd positions when the image was taken."""
@@ -137,27 +140,33 @@ def check_b601_compatibility(schema_or_profile: Any, *, require_profile: bool = 
 
 
 def _require_joint_map(
-    joint_map: kinematics.JointMap | None,
+    joint_map: Any,
     schema: Any = None,
 ) -> kinematics.JointMap:
     """Resolve an explicit/schema JointMap or raise CalibrationError instead of AttributeError."""
-    if joint_map is not None:
-        return joint_map
-    if schema is not None:
-        resolved = kinematics.JointMap.from_schema(schema)
-        if resolved is not None:
-            return resolved
-    raise CalibrationError(
-        "joint_map is required (observation schema has no valid model_joint_map; "
-        "pass kinematics.B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
-    )
+    if joint_map is _JOINT_MAP_UNSET or joint_map is None:
+        if schema is not None:
+            resolved = kinematics.JointMap.from_schema(schema)
+            if resolved is not None:
+                return resolved
+            raise CalibrationError(
+                "joint_map is required (observation schema has no valid model_joint_map; "
+                "pass kinematics.B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
+            )
+        if joint_map is _JOINT_MAP_UNSET:
+            return kinematics.B601DM_JOINT_MAP
+        raise CalibrationError(
+            "joint_map is required (observation schema has no valid model_joint_map; "
+            "pass kinematics.B601DM_JOINT_MAP explicitly for legacy B601-DM daemons)"
+        )
+    return joint_map
 
 
 def gripper_pose(
     joints: Sequence[float],
     sign: Sequence[float] = kinematics.DEFAULT_SIGN,
     offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
-    joint_map: kinematics.JointMap | None = kinematics.B601DM_JOINT_MAP,
+    joint_map: Any = _JOINT_MAP_UNSET,
     schema: Any = None,
 ) -> Transform:
     """``T_base_gripper`` from raw armd joint positions (J1..J6 via the URDF chain; gripper ignored).
