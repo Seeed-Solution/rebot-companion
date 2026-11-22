@@ -1235,28 +1235,28 @@ def measure_camera_clock_mapping(
     )
 
 
-def _extract_device_ts_from_payload(payload: Any) -> float | None:
-    if not isinstance(payload, dict):
-        return None
-    for key in ("device_ts_ms", "device_time_ms", "camera_device_ts_ms"):
-        val = payload.get(key)
-        if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
-            fval = float(val)
-            if math.isfinite(fval):
-                return fval
-    return None
-
-
 def _probe_camera_clock_mapping(
-    client: Any,
+    _client: Any = None,
     *,
     camera: Any = None,
     ttl_ms: float | None = 30_000.0,
     clock_fn: Callable[[], float] | None = None,
 ) -> CameraClockMapping | None:
-    """Best-effort timed probe for a camera device clock mapping; returns None when unavailable."""
-    for target in (camera, client):
-        dev_fn = getattr(target, "device_time_ms", None) if target is not None else None
+    """Measure a stream-tied camera clock mapping from ``camera`` itself; returns None when unavailable."""
+    if camera is None:
+        return None
+
+    measure_fn = getattr(camera, "measure_clock_mapping", None)
+    if callable(measure_fn):
+        try:
+            mapping = measure_fn()
+            if isinstance(mapping, CameraClockMapping):
+                return mapping
+        except Exception:
+            pass
+
+    for attr in ("sample_device_clock_ms", "device_time_ms"):
+        dev_fn = getattr(camera, attr, None)
         if callable(dev_fn):
             try:
                 return measure_camera_clock_mapping(
@@ -1264,46 +1264,6 @@ def _probe_camera_clock_mapping(
                 )
             except Exception:
                 pass
-
-    get_state_fn = getattr(client, "get_state", None) if client is not None else None
-    if callable(get_state_fn):
-        def _sample_state() -> float:
-            val = _extract_device_ts_from_payload(get_state_fn())
-            if val is None:
-                raise ValueError("device timestamp unavailable in get_state")
-            return val
-
-        try:
-            return measure_camera_clock_mapping(_sample_state, ttl_ms=ttl_ms, clock_fn=clock_fn)
-        except Exception:
-            pass
-
-    req_fn = getattr(client, "request", None) if client is not None else None
-    if callable(req_fn):
-        for method, path in (("GET", "/api/v1/camera/clock"), ("GET", "/api/v1/state")):
-            try:
-                probe_res = req_fn(method, path)
-                status = getattr(probe_res, "status_code", 200)
-                if isinstance(status, int) and status >= 400:
-                    continue
-                probe_json = probe_res.json() if callable(getattr(probe_res, "json", None)) else probe_res
-                if _extract_device_ts_from_payload(probe_json) is None:
-                    continue
-
-                def _sample_req(m: str = method, p: str = path) -> float:
-                    res = req_fn(m, p)
-                    st = getattr(res, "status_code", 200)
-                    if isinstance(st, int) and st >= 400:
-                        raise ValueError(f"HTTP {st}")
-                    data = res.json() if callable(getattr(res, "json", None)) else res
-                    val = _extract_device_ts_from_payload(data)
-                    if val is None:
-                        raise ValueError("device timestamp unavailable")
-                    return val
-
-                return measure_camera_clock_mapping(_sample_req, ttl_ms=ttl_ms, clock_fn=clock_fn)
-            except Exception:
-                continue
     return None
 
 

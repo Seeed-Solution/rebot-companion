@@ -1517,15 +1517,51 @@ def test_r1_m13_shadow_cli_camera_clock_mapping_flags_and_probe(
     assert ev1["capture_age_source"] == "measured_clock_mapping"
     assert ev1["clock_uncertainty_ms"] == pytest.approx(3.5)
 
-    # 2) Automatic timed probe via client endpoint when CLI flags are omitted
-    ev_probe = tmp_path / "m13_probe_ev.json"
+    # 2) Generic armd.get_state() / armd.client timestamps are NOT used as camera clock mapping
+    ev_armd_ignored = tmp_path / "m13_armd_ignored_ev.json"
     with monkeypatch.context() as mp:
+        mp.setattr(
+            armd.client,
+            "get_state",
+            lambda: {"device_ts_ms": time.monotonic() * 1000.0 - dev_offset_ms},
+            raising=False,
+        )
         mp.setattr(
             armd.client,
             "device_time_ms",
             lambda: time.monotonic() * 1000.0 - dev_offset_ms,
             raising=False,
         )
+        mp.setattr(policy_runner, "ArmdClient", lambda _url: armd.client)
+        rc_ignored = policy_runner.main(
+            [
+                "--armd",
+                armd.url,
+                "--policy",
+                str(pkg_dir),
+                "--camera",
+                "ws://fake",
+                "--dry-run",
+                "--max-steps",
+                "1",
+                "--write-shadow-evidence",
+                str(ev_armd_ignored),
+            ]
+        )
+    assert rc_ignored == 1
+    ev2_ignored = json.loads(ev_armd_ignored.read_text(encoding="utf-8"))
+    assert ev2_ignored["capture_age_ms"] is None
+    assert ev2_ignored["capture_age_known"] is False
+    assert ev2_ignored["capture_age_source"] == "unknown"
+
+    # 2b) Stream-bound camera.sample_device_clock_ms() probe produces a measured CameraClockMapping
+    class _StreamProbeCamera(_DevCamera):
+        def sample_device_clock_ms(self) -> float:
+            return time.monotonic() * 1000.0 - dev_offset_ms
+
+    ev_probe = tmp_path / "m13_probe_ev.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(lr_mod, "CameraStream", _StreamProbeCamera)
         mp.setattr(policy_runner, "ArmdClient", lambda _url: armd.client)
         rc_probe = policy_runner.main(
             [
