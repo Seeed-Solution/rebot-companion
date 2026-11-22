@@ -2990,3 +2990,172 @@ def test_r7_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError):
         resolve_tool_config_via_armd(m6_min_travel, "b601dm")
     assert py_m7_dig == resolve_tool_config_via_armd(m7_limit_tol, "b601dm")["config_digest"]
+
+
+def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import importlib.util
+    import os
+    import xml.etree.ElementTree as ET
+
+    from rebot_companion import calibration, kinematics
+    from rebot_companion.calibration import HandEyeCalibration, HandEyeResult, Transform
+    from rebot_companion.scenes.bundle_export import compose_mjcf_fallback
+    from rebot_companion.scenes.spec import scaffold_pack
+    from rebot_companion.tool_digest import _find_armd_bin
+
+    # M1: merge ALL top-level anonymous <default> blocks so second <default>'s site attrs/fromto are enforced
+    base_two_defaults_pos = (
+        '<mujoco model="d2">'
+        '<default><site size="0.004"/></default>'
+        '<default><site pos="0.10 0 0"/></default>'
+        '<worldbody><body name="end_link"><site name="tcp"/></body></worldbody>'
+        "</mujoco>"
+    )
+    comp_d2 = compose_mjcf_fallback(
+        base_two_defaults_pos,
+        tool_manifest={"id": "d2_tip", "kind": "suction", "tcp_offset": [0.02, 0.0, 0.0]},
+    )
+    d2_site = next(s for s in ET.fromstring(comp_d2).iter("site") if s.get("name") == "tcp")
+    assert np.allclose([float(v) for v in d2_site.get("pos", "").split()], [0.12, 0.0, 0.0], atol=1e-9)
+
+    base_two_defaults_fromto = (
+        '<mujoco model="d2ft">'
+        '<default><site size="0.004"/></default>'
+        '<default><site fromto="0 0 0 0.05 0 0"/></default>'
+        '<worldbody><body name="end_link"><site name="tcp"/></body></worldbody>'
+        "</mujoco>"
+    )
+    with pytest.raises(ValueError, match="fromto"):
+        compose_mjcf_fallback(
+            base_two_defaults_fromto,
+            tool_manifest={"id": "d2ft_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]},
+        )
+
+    # M2: ObservationSchema preserves _active_tool_invalid so capture() rejects invalid active_tool (e.g. schema_version=2)
+    bad_sch = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": {
+                "schema_version": 2,
+                "id": "ext_50mm",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.05, 0.0, 0.0],
+                "config_digest": "v1:" + "a" * 64,
+                "commissioning_required": True,
+            },
+        }
+    )
+    assert bad_sch._has_active_tool is True
+    assert bad_sch._active_tool_invalid is True
+
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
+    spec = importlib.util.spec_from_file_location("ex_hand_eye_calib_r8", ex_path)
+    assert spec is not None and spec.loader is not None
+    ex_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ex_mod)
+
+    args = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "r8_samples.json")
+    arm_bad_tool = MagicMock()
+    arm_bad_tool.get_schema.return_value = bad_sch
+    cam_bad_tool = MagicMock()
+    msg_bad = ex_mod.capture(args, arm_bad_tool, cam_bad_tool, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    assert msg_bad.startswith("rejected:") and "active_tool" in msg_bad
+    cam_bad_tool.trigger.assert_not_called()
+
+    # M3: HandEyeResult.cam_to_base & gripper_pose apply schema.active_tool.tcp_offset_m / tcp_offset matching capture()
+    ext_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": _b601dm_joint_map(),
+            "limits": [],
+            "active_tool": {
+                "schema_version": 1,
+                "id": "ext_50mm",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.05, 0.0, 0.0],
+                "config_digest": "v1:" + "a" * 64,
+                "commissioning_required": True,
+            },
+        }
+    )
+    q = [0.1, 0.2, -0.3, 0.4, 0.15, float(np.pi / 2), 0.0]
+    g_schema = calibration.gripper_pose(q, schema=ext_schema)
+    g_explicit = calibration.gripper_pose(q, schema={**ext_schema.__dict__, "active_tool": None} if False else None, tcp_offset=(0.05, 0.0, 0.0))
+    assert np.allclose(g_schema.matrix, g_explicit.matrix, atol=1e-12)
+    X_eih = Transform.from_rot_trans(np.eye(3), np.array([0.02, -0.01, 0.03]))
+    he_eih = HandEyeResult(setup="eye_in_hand", transform=X_eih)
+    assert np.allclose(
+        he_eih.cam_to_base(q, schema=ext_schema).matrix,
+        (g_explicit @ X_eih).matrix,
+        atol=1e-12,
+    )
+    with pytest.raises(calibration.CalibrationError, match="active_tool"):
+        calibration.gripper_pose(q, schema=bad_sch)
+
+    # M5: empty resolved_gripper_policy={} does not keep stock jaw_opening_nominal for non-stock so101 gripper
+    so101_empty_gp_tool = {
+        "id": "so101_no_jaw_ov",
+        "kind": "gripper",
+        "robots": ["so101"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+        "armd": {"gripper_policy": {"holding_gap_rad": 0.09}, "grasp": {"max_grasp_width_m": 0.0}},
+    }
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        d_none = compute_tool_config_digest(so101_empty_gp_tool, "so101", resolved_gripper_policy=None)
+        d_empty = compute_tool_config_digest(so101_empty_gp_tool, "so101", resolved_gripper_policy={})
+    assert d_none == d_empty
+    assert json.loads(canonical_tool_config_json(so101_empty_gp_tool, "so101"))["gripper_policy"]["jaw_opening_nominal"] is None
+
+    # M4: non-stock so100/so101 gripper without jaw_opening_nominal fails reachable width check against default 0.065 m
+    so101_missing_jaw = {
+        "id": "so101_missing_jaw",
+        "kind": "gripper",
+        "robots": ["so101", "so100"],
+        "tcp_offset": [0.01, 0.0, 0.0],
+    }
+    with monkeypatch.context() as mp:
+        mp.setenv("ARMD_BIN", "")
+        for rob in ("so101", "so100"):
+            with pytest.raises(ValueError, match="max_grasp_width_m"):
+                compute_tool_config_digest(so101_missing_jaw, rob)
+
+    # M6 + m1: scaffold_pack rejects non-regular files (FIFO) and preserves hard-linked external files via os.replace
+    hl_dir = tmp_path / "hardlink_pack"
+    hl_dir.mkdir()
+    outside_hard = tmp_path / "outside_hard.json"
+    outside_hard.write_text('{"external_hardlink": true}', encoding="utf-8")
+    os.link(outside_hard, hl_dir / "tool.json")
+    scaffold_pack(hl_dir, kind="tool", pack_id="hl_ok", overwrite=True)
+    assert outside_hard.read_text(encoding="utf-8") == '{"external_hardlink": true}'
+    assert json.loads((hl_dir / "tool.json").read_text(encoding="utf-8"))["id"] == "hl_ok"
+
+    fifo_dir = tmp_path / "fifo_pack"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "tool.xml")
+    with pytest.raises(ValueError, match="not a regular file"):
+        scaffold_pack(fifo_dir, kind="tool", pack_id="fifo_bad", overwrite=True)
+
+    # m2: blank robot_id fails identically regardless of armd binary presence
+    for blank_rob in ("", "   "):
+        with pytest.raises(ValueError, match="robot_id"):
+            compute_tool_config_digest({"id": "default", "kind": "gripper"}, blank_rob)
+        with monkeypatch.context() as mp:
+            mp.setenv("ARMD_BIN", "")
+            with pytest.raises(ValueError, match="robot_id"):
+                compute_tool_config_digest({"id": "default", "kind": "gripper"}, blank_rob)
+
+    if _find_armd_bin() is None:
+        pytest.skip("armd binary not available for Rust --tool-info M4/M5 parity")
+    assert d_none == resolve_tool_config_via_armd(so101_empty_gp_tool, "so101")["config_digest"]
+    for rob in ("so101", "so100"):
+        with pytest.raises(ValueError):
+            resolve_tool_config_via_armd(so101_missing_jaw, rob)

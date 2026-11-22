@@ -514,9 +514,17 @@ def _merge_gripper_policy(
     if baseline is None and armd_gp is None and resolved_gripper_policy is None:
         return None
     merged: dict[str, Any] = dict(baseline) if baseline is not None else {}
-    if not is_stock and resolved_gripper_policy is None and (
-        armd_gp is None or armd_gp.get("jaw_opening_nominal") is None
-    ):
+    has_override_jaw = (
+        (
+            resolved_gripper_policy is not None
+            and (
+                resolved_gripper_policy.get("jaw_opening_nominal") is not None
+                or resolved_gripper_policy.get("jaw_opening") is not None
+            )
+        )
+        or (armd_gp is not None and armd_gp.get("jaw_opening_nominal") is not None)
+    )
+    if not is_stock and not has_override_jaw:
         merged.pop("jaw_opening_nominal", None)
     for src in (resolved_gripper_policy, armd_gp):
         if src is None:
@@ -628,9 +636,9 @@ def _validate_merged_gripper_policy(
                     raise ValueError(
                         f"Invalid gripper policy: jaw_opening_nominal[{idx}][0]={pt[0]} outside {robot} limits {lim}"
                     )
-    elif max_grasp_width_m is not None and max_grasp_width_m > 0.0 and robot == "b601dm":
+    elif max_grasp_width_m is not None and max_grasp_width_m > 0.0:
         w_open = _interp_jaw_opening(_B601DM_SIM_DEFAULT_JAW_OPENING, open_rad)
-        if w_open + 1e-6 < max_grasp_width_m:
+        if float(w_open) + 1e-6 < max_grasp_width_m:
             raise ValueError(
                 f"Invalid gripper policy: reachable open width {w_open:.4f} m is below max_grasp_width_m {max_grasp_width_m:.4f} m"
             )
@@ -1036,9 +1044,11 @@ def resolve_tool_config_via_armd(
             json_arg = tmp_path
 
         cmd = [str(armd_bin), "--tool-info", json_arg]
-        if robot_id is not None and str(robot_id).strip():
-            norm_robot = normalize_robot_id(str(robot_id))
-            cmd.extend(["--robot", norm_robot or str(robot_id).strip()])
+        if robot_id is not None:
+            if not isinstance(robot_id, str) or not robot_id.strip():
+                raise ValueError("robot_id must be a non-empty string")
+            norm_robot = normalize_robot_id(robot_id)
+            cmd.extend(["--robot", norm_robot or robot_id.strip()])
 
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -1079,6 +1089,8 @@ def _resolve_canonical_json_and_digest(
     tool_xml: str | None = None,
 ) -> tuple[str, str]:
     """Resolve ``(canonical_json, config_digest)`` via Rust ``armd --tool-info`` when available."""
+    if not isinstance(robot_id, str) or not robot_id.strip():
+        raise ValueError("robot_id must be a non-empty string")
     _reject_default_custom_tool_xml(manifest, tool_xml)
     if resolved_gripper_policy is not None and not isinstance(resolved_gripper_policy, Mapping):
         raise ValueError(

@@ -920,10 +920,14 @@ class ObservationSchema:
     servo_max_lead_rad: float | None = None
     active_tool: ActiveTool | None = None
     _has_model_joint_map: bool = field(default=False, repr=False, compare=False)
+    _has_active_tool: bool = field(default=False, repr=False, compare=False)
+    _active_tool_invalid: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.model_joint_map:
             self._has_model_joint_map = True
+        if self.active_tool is not None:
+            self._has_active_tool = True
 
     @property
     def capabilities_version(self) -> int:
@@ -999,14 +1003,20 @@ class ObservationSchema:
         feetech_joints = list(d["feetech_joints"]) if isinstance(d.get("feetech_joints"), list) else None
         raw_lead = d.get("servo_max_lead_rad")
         servo_max_lead_rad = float(raw_lead) if raw_lead is not None else None
+        has_active_tool = "active_tool" in d
         raw_active_tool = d.get("active_tool")
         active_tool = None
-        if raw_active_tool is not None:
-            try:
-                active_tool = ActiveTool.from_dict(raw_active_tool)
-            except ValueError as exc:
-                log.warning("ignoring invalid active_tool in observation schema: %s", exc)
-                active_tool = None
+        active_tool_invalid = False
+        if has_active_tool:
+            if raw_active_tool is None:
+                active_tool_invalid = True
+            else:
+                try:
+                    active_tool = ActiveTool.from_dict(raw_active_tool)
+                except ValueError as exc:
+                    log.warning("ignoring invalid active_tool in observation schema: %s", exc)
+                    active_tool = None
+                    active_tool_invalid = True
 
         return cls(
             dof=dof,
@@ -1027,6 +1037,8 @@ class ObservationSchema:
             servo_max_lead_rad=servo_max_lead_rad,
             active_tool=active_tool,
             _has_model_joint_map="model_joint_map" in d,
+            _has_active_tool=has_active_tool,
+            _active_tool_invalid=active_tool_invalid,
         )
 
 

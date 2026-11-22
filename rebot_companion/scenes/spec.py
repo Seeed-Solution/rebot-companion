@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import stat
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -572,6 +575,22 @@ _STARTER_TOOL_XML = """<mujoco model="{pack_id}_tool">
 """
 
 
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write ``data`` to a same-directory temp regular file and atomically replace ``target``."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _write_scaffold_files_atomically(
     dest: Path,
     files: dict[Path, str],
@@ -582,19 +601,32 @@ def _write_scaffold_files_atomically(
 ) -> Path:
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(f"Target path {dest} exists and is not a directory")
-    if not overwrite and any(p.exists() or p.is_symlink() for p in files):
-        raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
+    if not overwrite:
+        for p in files:
+            try:
+                os.lstat(p)
+            except FileNotFoundError:
+                continue
+            raise FileExistsError(f"{kind_label} files already exist in {dest}; pass overwrite=True/--force")
+    backups: dict[Path, bytes | None] = {}
     for p in files:
-        if p.is_symlink():
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            backups[p] = None
+            continue
+        if stat.S_ISLNK(st.st_mode):
             raise ValueError(f"Refusing to scaffold over symlink target {p}")
-        if p.exists() and p.is_dir():
+        if stat.S_ISDIR(st.st_mode):
             raise IsADirectoryError(f"Target file path {p} is a directory")
-    backups: dict[Path, bytes | None] = {p: p.read_bytes() if p.is_file() else None for p in files}
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Target path {p} is not a regular file")
+        backups[p] = p.read_bytes()
     dest_created = not dest.exists()
     dest.mkdir(parents=True, exist_ok=True)
     try:
         for p, content in files.items():
-            p.write_text(content, encoding="utf-8")
+            _atomic_write_bytes(p, content.encode("utf-8"))
         return validate_fn(dest).source_dir or dest
     except Exception:
         for p, orig in backups.items():
@@ -603,7 +635,7 @@ def _write_scaffold_files_atomically(
                     if p.is_file():
                         p.unlink()
                 else:
-                    p.write_bytes(orig)
+                    _atomic_write_bytes(p, orig)
             except OSError:
                 pass
         if dest_created:

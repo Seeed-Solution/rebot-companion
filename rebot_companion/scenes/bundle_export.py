@@ -160,11 +160,13 @@ def _collect_default_site_chains(root: ET.Element) -> dict[str, list[ET.Element]
     def _walk(elem: ET.Element, inherited: list[ET.Element]) -> None:
         cls_name = elem.get("class")
         site_defaults = elem.findall("site")
-        cur_chain = inherited + site_defaults
-        if cls_name:
-            chains[cls_name] = cur_chain
-        elif "main" not in chains:
-            chains["main"] = cur_chain
+        if not cls_name or cls_name == "main":
+            main_chain = chains.get("main", []) + site_defaults
+            chains["main"] = main_chain
+            cur_chain = main_chain
+        else:
+            cur_chain = inherited + site_defaults
+            chains[cls_name] = chains.get(cls_name, []) + site_defaults
         for sub in elem.findall("default"):
             _walk(sub, cur_chain)
 

@@ -137,18 +137,30 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         else:
             return f"rejected: observation schema (profile={raw_profile!r}) has no valid model_joint_map"
 
-    raw_active_tool = schema.get("active_tool") if isinstance(schema, dict) else getattr(schema, "active_tool", None)
-    if raw_active_tool is None:
-        tcp_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    elif isinstance(raw_active_tool, ActiveTool):
-        tcp_offset = raw_active_tool.tcp_offset_m
-    elif isinstance(raw_active_tool, dict):
-        try:
-            tcp_offset = ActiveTool.from_dict(raw_active_tool).tcp_offset_m
-        except ValueError as exc:
-            return f"rejected: invalid observation schema active_tool: {exc}"
+    if isinstance(schema, dict):
+        if "active_tool" not in schema:
+            tcp_offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        else:
+            raw_active_tool = schema["active_tool"]
+            if isinstance(raw_active_tool, ActiveTool):
+                tcp_offset = raw_active_tool.tcp_offset_m
+            elif isinstance(raw_active_tool, dict):
+                try:
+                    tcp_offset = ActiveTool.from_dict(raw_active_tool).tcp_offset_m
+                except ValueError as exc:
+                    return f"rejected: invalid observation schema active_tool: {exc}"
+            else:
+                return f"rejected: invalid observation schema active_tool={raw_active_tool!r}"
     else:
-        return f"rejected: invalid observation schema active_tool={raw_active_tool!r}"
+        if getattr(schema, "_active_tool_invalid", False):
+            return "rejected: observation schema has invalid active_tool"
+        raw_active_tool = getattr(schema, "active_tool", None)
+        if raw_active_tool is None:
+            tcp_offset = (0.0, 0.0, 0.0)
+        elif isinstance(raw_active_tool, ActiveTool):
+            tcp_offset = raw_active_tool.tcp_offset_m
+        else:
+            return f"rejected: invalid observation schema active_tool={raw_active_tool!r}"
 
     obs = arm.get_observation()
     pos = list(obs.joint_positions)

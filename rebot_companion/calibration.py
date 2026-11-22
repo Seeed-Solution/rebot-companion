@@ -84,13 +84,14 @@ class HandEyeResult:
         offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
         joint_map: Any = _JOINT_MAP_UNSET,
         schema: Any = None,
+        tcp_offset: Sequence[float] | None = None,
     ) -> Transform:
         """``T_cam_to_base``. For eye_in_hand, ``joints`` are the raw armd positions when the image was taken."""
         if self.setup == "eye_to_hand":
             return self.transform
         if joints is None:
             raise ValueError("eye_in_hand calibration needs the arm joints at detection time")
-        return gripper_pose(joints, sign, offset, joint_map, schema=schema) @ self.transform
+        return gripper_pose(joints, sign, offset, joint_map, schema=schema, tcp_offset=tcp_offset) @ self.transform
 
 
 B601_COMPATIBLE_PROFILES = frozenset(
@@ -184,12 +185,53 @@ def _require_joint_map(
     return joint_map
 
 
+def _resolve_tcp_offset(
+    tcp_offset: Sequence[float] | None,
+    schema: Any = None,
+) -> tuple[float, float, float]:
+    """Resolve explicit ``tcp_offset`` or ``schema.active_tool.tcp_offset_m`` (rejecting invalid tools)."""
+    if tcp_offset is not None:
+        arr = np.asarray(tcp_offset, dtype=np.float64)
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+            raise CalibrationError(f"tcp_offset must be a finite 3-element sequence, got {tcp_offset!r}")
+        return (float(arr[0]), float(arr[1]), float(arr[2]))
+    if schema is None:
+        return (0.0, 0.0, 0.0)
+    if getattr(schema, "_active_tool_invalid", False):
+        raise CalibrationError("observation schema has invalid active_tool")
+    if isinstance(schema, dict):
+        if "active_tool" not in schema:
+            return (0.0, 0.0, 0.0)
+        raw_tool = schema["active_tool"]
+        if raw_tool is None:
+            raise CalibrationError("observation schema has invalid active_tool=None")
+    else:
+        raw_tool = getattr(schema, "active_tool", None)
+        if raw_tool is None:
+            return (0.0, 0.0, 0.0)
+    if isinstance(raw_tool, dict):
+        from rebot.client import ActiveTool
+
+        try:
+            return ActiveTool.from_dict(raw_tool).tcp_offset_m
+        except ValueError as exc:
+            raise CalibrationError(f"observation schema has invalid active_tool: {exc}") from exc
+    tool_off = getattr(raw_tool, "tcp_offset_m", None)
+    if tool_off is None:
+        raise CalibrationError(f"observation schema has invalid active_tool={raw_tool!r}")
+    arr = np.asarray(tool_off, dtype=np.float64)
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise CalibrationError(f"invalid active_tool.tcp_offset_m: {tool_off!r}")
+    return (float(arr[0]), float(arr[1]), float(arr[2]))
+
+
 def gripper_pose(
     joints: Sequence[float],
     sign: Sequence[float] = kinematics.DEFAULT_SIGN,
     offset: Sequence[float] = kinematics.DEFAULT_OFFSET,
     joint_map: Any = _JOINT_MAP_UNSET,
     schema: Any = None,
+    tcp_offset: Sequence[float] | None = None,
 ) -> Transform:
     """``T_base_gripper`` from raw armd joint positions (J1..J6 via the URDF chain; gripper ignored).
 
@@ -200,7 +242,8 @@ def gripper_pose(
     if schema is not None:
         check_b601_compatibility(schema, require_dof=True)
     jm = _require_joint_map(joint_map, schema)
-    return kinematics.tcp_pose_from_joints(joints, sign, offset, jm)
+    eff_tcp = _resolve_tcp_offset(tcp_offset, schema)
+    return kinematics.tcp_pose_from_joints(joints, sign, offset, jm, tcp_offset=eff_tcp)
 
 
 class CalibrationError(ValueError):
