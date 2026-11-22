@@ -1,0 +1,1309 @@
+"""Tests for Phase 2 unified tool pack config, canonical digest, schema, FK, and MCP cache/fallback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from rebot.client import ActiveTool, ObservationSchema
+from rebot_companion import kinematics
+from rebot_companion.scenes import (
+    ToolManifest,
+    list_builtin_packs,
+    resolve_builtin_path,
+    resolve_effective_tcp_offset,
+    validate_tool_dir,
+)
+from rebot_companion.scenes.bundle_export import compose_mjcf_fallback, compose_mjcf_via_wasm, export_static_bundle
+from rebot_companion.tool_digest import (
+    _to_micro,
+    canonical_tool_config_json,
+    compute_tool_config_digest,
+    normalize_robot_id,
+    resolve_tool_config_via_armd,
+    validate_armd_overlay,
+    validate_jaw_opening_points,
+)
+
+
+def _b601dm_baseline_gripper_policy() -> dict:
+    return {
+        "closed_rad": 0.0,
+        "open_rad": -5.7,
+        "holding_gap_rad": 0.30,
+        "holding_load_fraction": None,
+        "holding_mode": "torque_and_gap",
+        "holding_torque_nm": 0.0667,
+        "contact_torque_nm": 0.6,
+        "squeeze_rad": 0.15,
+        "max_close_torque_nm": 1.0,
+        "max_lead_rad": 0.35,
+    }
+
+
+def _b601dm_joint_map() -> list[dict]:
+    return [{"sign": 1.0, "offset_rad": o} for o in kinematics.B601DM_MODEL_OFFSETS_RAD]
+
+
+def test_canonical_tool_config_digest_exact_bytes_and_sha256():
+    finray_dir = resolve_builtin_path("tool", "soft_finray_gripper")
+    assert finray_dir is not None
+    finray_raw = json.loads((finray_dir / "tool.json").read_text(encoding="utf-8"))
+
+    # Match canonical_tool_spec.md §1 exact JSON byte string with immutable b601dm baseline
+    # (incl. holding_load_fraction_um, holding_mode & max_lead_urad)
+    finray_json = canonical_tool_config_json(finray_raw, "b601dm")
+    expected_finray_json = (
+        '{"contact_opening_um":3600,'
+        '"dynamics":{"com_moment_delta_unm":18000,"mass_delta_mg":35000},'
+        '"edge_to_low_um":null,'
+        '"extra_points_um":['
+        "[0,-82000,-22000],[0,-82000,22000],[0,82000,-22000],[0,82000,22000],"
+        "[32000,-82000,-22000],[32000,-82000,22000],[32000,0,-22000],[32000,0,22000],"
+        "[32000,82000,-22000],[32000,82000,22000]"
+        "],"
+        '"grasp_height_um":15000,'
+        '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,'
+        '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,'
+        '"jaw_opening_nominal":[[-5700000,88600],[0,3600]],'
+        '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000},'
+        '"kind":"gripper",'
+        '"max_grasp_width_um":75000,'
+        '"physical_contact_um":[28800,0,0],'
+        '"robot_id":"b601dm",'
+        '"tcp_offset_um":[28800,0,0],'
+        '"tool_id":"soft_finray_gripper",'
+        '"v":1}'
+    )
+    assert finray_json == expected_finray_json
+
+    finray_digest = compute_tool_config_digest(finray_raw, "b601dm")
+    expected_finray_digest = "v1:f9c8d5027b44c3a8083d8975e3e2bedd7e17cf06fb31f6dd887fc31931797289"
+    assert finray_digest == expected_finray_digest
+    assert finray_digest == f"v1:{hashlib.sha256(expected_finray_json.encode('utf-8')).hexdigest()}"
+    # Robot aliases normalize identically and explicit baseline matches omitted baseline
+    for alias in ("rebot_b601dm", "rebot-b601dm", "rebot_dm", "rebot-dm", "rebot_b601_dm"):
+        assert normalize_robot_id(alias) == "b601dm"
+        assert compute_tool_config_digest(finray_raw, alias) == finray_digest
+    assert (
+        compute_tool_config_digest(
+            finray_raw,
+            "rebot-b601dm",
+            resolved_gripper_policy=_b601dm_baseline_gripper_policy(),
+        )
+        == finray_digest
+    )
+
+    # Stock default tool fills immutable b601dm baseline (including edge_to_low_m=0.0023, grasp_height_m=0.015)
+    stock_manifest = {"id": "default", "kind": "gripper"}
+    default_json = canonical_tool_config_json(stock_manifest, "b601dm")
+    expected_default_json = (
+        '{"contact_opening_um":0,'
+        '"dynamics":null,'
+        '"edge_to_low_um":2300,'
+        '"extra_points_um":[],'
+        '"grasp_height_um":15000,'
+        '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,'
+        '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,'
+        '"jaw_opening_nominal":null,'
+        '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000},'
+        '"kind":"gripper",'
+        '"max_grasp_width_um":75000,'
+        '"physical_contact_um":[0,0,0],'
+        '"robot_id":"b601dm",'
+        '"tcp_offset_um":[0,0,0],'
+        '"tool_id":"default",'
+        '"v":1}'
+    )
+    assert default_json == expected_default_json
+    default_digest = compute_tool_config_digest(stock_manifest, "b601dm")
+    expected_default_digest = "v1:97ff8001c17e21a10f0c931edc1eebfdb436e80287cb4e87694cb31469febe73"
+    assert default_digest == expected_default_digest
+    assert default_digest == f"v1:{hashlib.sha256(expected_default_json.encode('utf-8')).hexdigest()}"
+    assert (
+        compute_tool_config_digest(
+            stock_manifest,
+            "rebot_b601dm",
+            resolved_gripper_policy=_b601dm_baseline_gripper_policy(),
+        )
+        == default_digest
+    )
+
+    # Stock default tool fills immutable so101 baseline (from profiles/so_arm101.json, holding_load_fraction=0.18)
+    so101_json = canonical_tool_config_json(stock_manifest, "so101")
+    expected_so101_json = (
+        '{"contact_opening_um":0,'
+        '"dynamics":null,'
+        '"edge_to_low_um":null,'
+        '"extra_points_um":[],'
+        '"grasp_height_um":15000,'
+        '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,'
+        '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,'
+        '"jaw_opening_nominal":[[0,0],[1500000,65000]],'
+        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},'
+        '"kind":"gripper",'
+        '"max_grasp_width_um":65000,'
+        '"physical_contact_um":[0,0,0],'
+        '"robot_id":"so101",'
+        '"tcp_offset_um":[0,0,0],'
+        '"tool_id":"default",'
+        '"v":1}'
+    )
+    assert so101_json == expected_so101_json
+    so101_digest = compute_tool_config_digest(stock_manifest, "so101")
+    expected_so101_digest = "v1:84a3e85c85c3fcd06a3a279eaf37607054832fec3be46bc1bdf010dbe5fe4abd"
+    assert so101_digest == expected_so101_digest
+    assert so101_digest == f"v1:{hashlib.sha256(expected_so101_json.encode('utf-8')).hexdigest()}"
+    assert compute_tool_config_digest(stock_manifest, "so_arm101") == so101_digest
+    assert compute_tool_config_digest(stock_manifest, "so-arm101") == so101_digest
+
+    # Stock default tool fills immutable so100 baseline (from profiles/so_arm100.json, holding_load_fraction=0.18)
+    so100_json = canonical_tool_config_json(stock_manifest, "so100")
+    expected_so100_json = (
+        '{"contact_opening_um":0,'
+        '"dynamics":null,'
+        '"edge_to_low_um":null,'
+        '"extra_points_um":[],'
+        '"grasp_height_um":15000,'
+        '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,'
+        '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,'
+        '"jaw_opening_nominal":[[0,0],[1500000,65000]],'
+        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},'
+        '"kind":"gripper",'
+        '"max_grasp_width_um":65000,'
+        '"physical_contact_um":[0,0,0],'
+        '"robot_id":"so100",'
+        '"tcp_offset_um":[0,0,0],'
+        '"tool_id":"default",'
+        '"v":1}'
+    )
+    assert so100_json == expected_so100_json
+    so100_digest = compute_tool_config_digest(stock_manifest, "so100")
+    expected_so100_digest = "v1:1089ccb85e2418e52abf935a55a953542364deacf44d2cba2fbc57d2f226373b"
+    assert so100_digest == expected_so100_digest
+    assert so100_digest == f"v1:{hashlib.sha256(expected_so100_json.encode('utf-8')).hexdigest()}"
+    assert compute_tool_config_digest(stock_manifest, "so_arm100") == so100_digest
+    assert compute_tool_config_digest(stock_manifest, "so-arm100") == so100_digest
+
+    # M10: non-stock SO-101 gripper pack inheriting SO-101 baseline gripper_policy & grasp defaults
+    so101_inherited_manifest = {
+        "id": "so101_inherited_gripper",
+        "kind": "gripper",
+        "robots": ["so101"],
+        "tcp_offset": [0.02, 0.0, 0.0],
+        "armd": {
+            "gripper_policy": {
+                "jaw_opening_nominal": [[0.0, 0.0], [1.5, 0.070]],
+            },
+        },
+    }
+    so101_inh_json = canonical_tool_config_json(so101_inherited_manifest, "so101")
+    expected_so101_inh_json = (
+        '{"contact_opening_um":null,'
+        '"dynamics":null,'
+        '"edge_to_low_um":null,'
+        '"extra_points_um":[],'
+        '"grasp_height_um":15000,'
+        '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,'
+        '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,'
+        '"jaw_opening_nominal":[[0,0],[1500000,70000]],'
+        '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},'
+        '"kind":"gripper",'
+        '"max_grasp_width_um":65000,'
+        '"physical_contact_um":null,'
+        '"robot_id":"so101",'
+        '"tcp_offset_um":[20000,0,0],'
+        '"tool_id":"so101_inherited_gripper",'
+        '"v":1}'
+    )
+    assert so101_inh_json == expected_so101_inh_json
+    so101_inh_digest = compute_tool_config_digest(so101_inherited_manifest, "so101")
+    expected_so101_inh_digest = "v1:8ad2e63f9b81f691dcf2be4ba98594264c42ece4ec44046be4cb24bc3ff2f1a8"
+    assert so101_inh_digest == expected_so101_inh_digest
+    assert so101_inh_digest == f"v1:{hashlib.sha256(expected_so101_inh_json.encode('utf-8')).hexdigest()}"
+    assert compute_tool_config_digest(ToolManifest.from_dict(so101_inherited_manifest), "so-arm101") == so101_inh_digest
+
+    # M10: b601rs has no gripper policy or grasp setup (gripper_policy: null)
+    b601rs_json = canonical_tool_config_json(stock_manifest, "b601rs")
+    expected_b601rs_json = (
+        '{"contact_opening_um":0,'
+        '"dynamics":null,'
+        '"edge_to_low_um":null,'
+        '"extra_points_um":[],'
+        '"grasp_height_um":null,'
+        '"gripper_policy":null,'
+        '"kind":"gripper",'
+        '"max_grasp_width_um":null,'
+        '"physical_contact_um":[0,0,0],'
+        '"robot_id":"b601rs",'
+        '"tcp_offset_um":[0,0,0],'
+        '"tool_id":"default",'
+        '"v":1}'
+    )
+    assert b601rs_json == expected_b601rs_json
+    b601rs_digest = compute_tool_config_digest(stock_manifest, "b601rs")
+    expected_b601rs_digest = "v1:940a10d6d0dadaa2c6d2fdf7771cb8e226805c3300233dff9661fc5b8cf89636"
+    assert b601rs_digest == expected_b601rs_digest
+    assert b601rs_digest == f"v1:{hashlib.sha256(expected_b601rs_json.encode('utf-8')).hexdigest()}"
+    for rs_alias in ("rebot_b601rs", "rebot-b601-rs", "b601_rs", "rebot_rs"):
+        assert compute_tool_config_digest(stock_manifest, rs_alias) == b601rs_digest
+
+    # M13: changing holding_load_fraction MUST change the canonical digest
+    so101_mod_load = compute_tool_config_digest(
+        stock_manifest,
+        "so101",
+        resolved_gripper_policy={
+            "closed_rad": 0.0,
+            "open_rad": 1.5,
+            "jaw_opening_nominal": [[0.0, 0.0], [1.5, 0.065]],
+            "holding_gap_rad": 0.08,
+            "holding_load_fraction": 0.25,
+            "holding_mode": "load_and_gap",
+            "holding_torque_nm": 0.0,
+            "squeeze_rad": 0.05,
+        },
+    )
+    assert so101_mod_load != so101_digest
+
+    # Non-gripper tools keep gripper_policy and grasp fields as null
+    suction_json = canonical_tool_config_json(
+        {"id": "suction", "kind": "suction", "tcp_offset": [0.0, 0.0, 0.0]},
+        "b601dm",
+    )
+    suction_obj = json.loads(suction_json)
+    assert suction_obj["gripper_policy"] is None
+    assert suction_obj["max_grasp_width_um"] is None
+    assert suction_obj["grasp_height_um"] is None
+    assert suction_obj["edge_to_low_um"] is None
+
+    # M17: changing grasp_height_m or edge_to_low_m changes the canonical digest
+    mod_height = json.loads(json.dumps(finray_raw))
+    mod_height["armd"]["grasp"]["grasp_height_m"] = 0.025
+    assert compute_tool_config_digest(mod_height, "b601dm") != finray_digest
+
+    mod_edge = json.loads(json.dumps(finray_raw))
+    mod_edge["armd"]["grasp"]["edge_to_low_m"] = 0.005
+    assert compute_tool_config_digest(mod_edge, "b601dm") != finray_digest
+
+    print(f"\n[soft_finray_gripper] json={finray_json}")
+    print(f"[soft_finray_gripper] digest={finray_digest}")
+    print(f"[default(b601dm)] json={default_json}")
+    print(f"[default(b601dm)] digest={default_digest}")
+    print(f"[default(so101)] json={so101_json}")
+    print(f"[default(so101)] digest={so101_digest}")
+    print(f"[default(so100)] json={so100_json}")
+    print(f"[default(so100)] digest={so100_digest}")
+    print(f"[so101_inherited_gripper] json={so101_inh_json}")
+    print(f"[so101_inherited_gripper] digest={so101_inh_digest}")
+    print(f"[default(b601rs)] json={b601rs_json}")
+    print(f"[default(b601rs)] digest={b601rs_digest}")
+
+
+def test_to_micro_half_away_from_zero():
+    assert _to_micro(0.0000005, "pos_tie") == 1
+    assert _to_micro(-0.0000005, "neg_tie") == -1
+    assert _to_micro(-0.0, "neg_zero") == 0
+    assert _to_micro(0.0, "pos_zero") == 0
+    assert _to_micro(0.0000015, "pos_tie_2") == 2
+    assert _to_micro(-0.0000015, "neg_tie_2") == -2
+    assert _to_micro(1_000_000.0000005, "large_pos_tie") == 1_000_000_000_001
+    assert _to_micro(-1_000_000.0000005, "large_neg_tie") == -1_000_000_000_001
+    assert _to_micro(1_000_000_000.0, "max_pos") == 1_000_000_000_000_000
+    assert _to_micro(-1_000_000_000.0, "max_neg") == -1_000_000_000_000_000
+    for bad_val in (4503599627.370497, -4503599627.370497, 1_000_000_000.000001, -1_000_000_000.000001, 1e12):
+        with pytest.raises(ValueError, match="overflows"):
+            _to_micro(bad_val, "huge")
+
+
+def test_tool_manifest_armd_roundtrip_and_rejections(tmp_path: Path):
+    finray_dir = resolve_builtin_path("tool", "soft_finray_gripper")
+    assert finray_dir is not None
+    raw = json.loads((finray_dir / "tool.json").read_text(encoding="utf-8"))
+
+    manifest = validate_tool_dir(finray_dir)
+    assert manifest.armd is not None
+    assert manifest.tcp_site == "finray_tcp"
+    assert manifest.tcp_offset == [0.0288, 0.0, 0.0]
+
+    serialized = manifest.to_dict()
+    assert serialized["armd"] == raw["armd"]
+    reparsed = ToolManifest.from_dict(serialized)
+    assert reparsed.armd == raw["armd"]
+
+    # Reject unknown fields in armd and nested sub-blocks
+    bad_top = json.loads(json.dumps(raw))
+    bad_top["armd"]["unexpected_key"] = 123
+    with pytest.raises(ValueError, match="Unknown key"):
+        ToolManifest.from_dict(bad_top)
+
+    bad_gp = json.loads(json.dumps(raw))
+    bad_gp["armd"]["gripper_policy"]["bogus"] = 1
+    with pytest.raises(ValueError, match="Unknown key"):
+        ToolManifest.from_dict(bad_gp)
+
+    # Reject non-finite values
+    bad_nan = json.loads(json.dumps(raw))
+    bad_nan["armd"]["dynamics"]["mass_delta_kg"] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        validate_armd_overlay(bad_nan["armd"])
+
+    # Reject |tcp_offset| > 0.30 m
+    bad_offset = json.loads(json.dumps(raw))
+    bad_offset["tcp_offset"] = [0.31, 0.0, 0.0]
+    with pytest.raises(ValueError, match="0.30"):
+        ToolManifest.from_dict(bad_offset)
+    with pytest.raises(ValueError, match="0.30"):
+        validate_armd_overlay({}, tcp_offset=[0.20, 0.20, 0.20])
+
+    # Reject inverted jaw_opening_nominal (polarity inverted for b601dm and non-monotonic)
+    bad_inverted = json.loads(json.dumps(raw))
+    bad_inverted["armd"]["gripper_policy"]["jaw_opening_nominal"] = [[-5.7, 0.0036], [0.0, 0.0886]]
+    with pytest.raises(ValueError, match="inverted"):
+        ToolManifest.from_dict(bad_inverted)
+
+    with pytest.raises(ValueError, match="inverted"):
+        validate_armd_overlay(
+            {
+                "gripper_policy": {
+                    "closed_rad": 0.0,
+                    "open_rad": -5.7,
+                    "jaw_opening_nominal": [[-5.7, 0.0036], [0.0, 0.0886]],
+                }
+            }
+        )
+
+    with pytest.raises(ValueError, match="monotonic"):
+        validate_armd_overlay(
+            {
+                "gripper_policy": {
+                    "jaw_opening_nominal": [[-5.7, 0.0886], [-2.0, 0.0020], [0.0, 0.0500]],
+                }
+            }
+        )
+
+    # M2: underspan jaw_opening_nominal and insufficient reachable width
+    with pytest.raises(ValueError, match="cover"):
+        validate_jaw_opening_points(
+            [[-3.0, 0.0886], [0.0, 0.0036]],
+            closed_rad=0.0,
+            open_rad=-5.7,
+        )
+    with pytest.raises(ValueError, match="cover"):
+        validate_jaw_opening_points(
+            [[-5.7, 0.0886], [-0.5, 0.0036]],
+            closed_rad=0.0,
+            open_rad=-5.7,
+        )
+    # Within 1e-3 rad tolerance is accepted
+    validate_jaw_opening_points(
+        [[-5.6995, 0.0886], [-0.0005, 0.0036]],
+        closed_rad=0.0,
+        open_rad=-5.7,
+        max_grasp_width_m=0.075,
+    )
+    # Reachable width below max_grasp_width_m is rejected
+    with pytest.raises(ValueError, match="max_grasp_width_m"):
+        validate_jaw_opening_points(
+            [[-5.7, 0.060], [0.0, 0.0036]],
+            closed_rad=0.0,
+            open_rad=-5.7,
+            max_grasp_width_m=0.075,
+        )
+    bad_underspan_manifest = json.loads(json.dumps(raw))
+    bad_underspan_manifest["armd"]["gripper_policy"]["jaw_opening_nominal"] = [[-3.0, 0.0886], [0.0, 0.0036]]
+    with pytest.raises(ValueError, match="cover"):
+        ToolManifest.from_dict(bad_underspan_manifest)
+    with pytest.raises(ValueError, match="cover"):
+        compute_tool_config_digest(bad_underspan_manifest, "b601dm")
+
+    # M11: kind, attach_body, edge_to_low_m bounds, and non-gripper overlay restrictions
+    for bad_kind in ("custom", "welder", ""):
+        bad_k = {"id": "bad_kind", "kind": bad_kind}
+        if bad_kind != "":
+            with pytest.raises(ValueError, match="kind"):
+                ToolManifest.from_dict(bad_k)
+        with pytest.raises(ValueError, match="kind"):
+            compute_tool_config_digest(bad_k, "b601dm")
+
+    with pytest.raises(ValueError, match="attach_body"):
+        ToolManifest.from_dict({"id": "bad_attach", "kind": "gripper", "attach_body": "link4"})
+    with pytest.raises(ValueError, match="attach_body"):
+        compute_tool_config_digest({"id": "bad_attach", "kind": "gripper", "attach_body": "link4"}, "b601dm")
+
+    for bad_edge in (0.11, -0.11):
+        with pytest.raises(ValueError, match="edge_to_low_m"):
+            validate_armd_overlay({"grasp": {"edge_to_low_m": bad_edge}})
+    validate_armd_overlay({"grasp": {"edge_to_low_m": -0.05}})
+    validate_armd_overlay({"grasp": {"edge_to_low_m": 0.05}})
+
+    with pytest.raises(ValueError, match="gripper_policy"):
+        ToolManifest.from_dict(
+            {"id": "bad_suction", "kind": "suction", "armd": {"grasp": {"max_grasp_width_m": 0.05}}}
+        )
+
+    # M13: overlay still rejects holding_mode and max_lead_rad
+    for forbidden in ({"holding_mode": "position_gap"}, {"max_lead_rad": 0.2}):
+        with pytest.raises(ValueError, match="Unknown key"):
+            validate_armd_overlay({"gripper_policy": forbidden})
+
+    # M04: reserved 'default' identity rejects non-zero tcp_offset, armd overlay, non-gripper,
+    # custom tool_xml, custom tcp_site, replace_*, driven/coupled/actuator, finger_geoms, io, assets
+    bad_defaults = [
+        {"id": "default", "kind": "gripper", "tcp_offset": [0.1, 0.0, 0.0]},
+        {"id": "default", "kind": "gripper", "armd": {"dynamics": {"mass_delta_kg": 0.05}}},
+        {"id": "default", "kind": "gripper", "armd": {}},
+        {"id": "default", "kind": "suction"},
+        {"id": "default", "kind": "gripper", "attach_body": "link4"},
+        {"id": "default", "kind": "gripper", "tcp_site": "custom_tcp"},
+        {"id": "default", "kind": "gripper", "tool_xml": "tool.xml"},
+        {"id": "default", "kind": "gripper", "tool_xml": "custom.xml"},
+        {"id": "default", "kind": "gripper", "replace_bodies": ["finger_left"]},
+        {"id": "default", "kind": "gripper", "replace_geoms": ["palm"]},
+        {"id": "default", "kind": "gripper", "replace_equalities": ["jaw_coupling"]},
+        {"id": "default", "kind": "gripper", "replace_actuators": ["m7"]},
+        {"id": "default", "kind": "gripper", "driven_joint": "custom_jaw"},
+        {"id": "default", "kind": "gripper", "coupled_joint": "custom_jaw_r"},
+        {"id": "default", "kind": "gripper", "actuator": "m7_custom"},
+        {"id": "default", "kind": "gripper", "finger_geoms": ["pad_left"]},
+        {"id": "default", "kind": "gripper", "io": [{"name": "vac", "kind": "bool"}]},
+        {"id": "default", "kind": "gripper", "assets": [{"id": "mesh", "filename": "a.stl"}]},
+    ]
+    bare_base_xml = '<mujoco><worldbody><body name="end_link"/></worldbody></mujoco>'
+    for bad_def in bad_defaults:
+        with pytest.raises(ValueError, match="default|attach_body"):
+            ToolManifest.from_dict(bad_def)
+        with pytest.raises(ValueError, match="default|attach_body"):
+            compute_tool_config_digest(bad_def, "b601dm")
+        with pytest.raises(ValueError, match="default|attach_body"):
+            compose_mjcf_fallback(bare_base_xml, tool_manifest=bad_def)
+        with pytest.raises(ValueError, match="default|attach_body"):
+            compose_mjcf_via_wasm(base_xml=bare_base_xml, tool_manifest=bad_def, allow_fallback=True)
+
+    # M04: custom tool_xml string argument alongside id="default" also rejected at digest & exporter
+    with pytest.raises(ValueError, match="default"):
+        compute_tool_config_digest(
+            {"id": "default", "kind": "gripper"},
+            "b601dm",
+            tool_xml='<mujoco><worldbody><site name="tcp" pos="0 0 0"/></worldbody></mujoco>',
+        )
+    with pytest.raises(ValueError, match="default"):
+        compose_mjcf_fallback(
+            bare_base_xml,
+            tool_manifest={"id": "default", "kind": "gripper"},
+            tool_xml='<mujoco><worldbody><site name="tcp" pos="0 0 0"/></worldbody></mujoco>',
+        )
+    with pytest.raises(ValueError, match="default"):
+        compose_mjcf_via_wasm(
+            base_xml=bare_base_xml,
+            tool_manifest={"id": "default", "kind": "gripper"},
+            tool_xml='<mujoco><worldbody><site name="tcp" pos="0 0 0"/></worldbody></mujoco>',
+            allow_fallback=True,
+        )
+
+    def_xml_dir = tmp_path / "bad_default_xml"
+    def_xml_dir.mkdir()
+    (def_xml_dir / "tool.json").write_text(json.dumps({"id": "default", "kind": "gripper"}))
+    (def_xml_dir / "tool.xml").write_text('<mujoco><worldbody><site name="tcp" pos="0 0 0"/></worldbody></mujoco>')
+    with pytest.raises(ValueError, match="default"):
+        validate_tool_dir(def_xml_dir)
+
+    # Genuine bare stock default manifest round-trips and passes validate_tool_dir without tool.xml
+    clean_default_dir = tmp_path / "clean_default_dir"
+    clean_default_dir.mkdir()
+    (clean_default_dir / "tool.json").write_text(json.dumps({"id": "default", "kind": "gripper"}))
+    clean_default = validate_tool_dir(clean_default_dir)
+    assert clean_default.id == "default"
+    assert clean_default.replace_bodies == []
+    assert clean_default.to_dict()["id"] == "default"
+    assert "tool_xml" not in clean_default.to_dict()
+    assert ToolManifest.from_dict(clean_default.to_dict()).id == "default"
+    assert compute_tool_config_digest(clean_default, "b601dm") == compute_tool_config_digest(
+        ToolManifest.from_dict(clean_default.to_dict()), "b601dm"
+    )
+
+
+def test_builtin_tool_packs_drift_aligned_and_bundle_export(tmp_path: Path):
+    packs = list_builtin_packs()
+    assert "soft_finray_gripper" in {t["id"] for t in packs["tools"]}
+
+    cup_m = validate_tool_dir(resolve_builtin_path("tool", "wide_cup_gripper"))
+    assert cup_m.tcp_site == "cup_tcp"
+    assert cup_m.tcp_offset == [0.022, 0.0, 0.0]
+
+    drv_m = validate_tool_dir(resolve_builtin_path("tool", "screwdriver"))
+    assert drv_m.tcp_site == "driver_tcp"
+    assert drv_m.tcp_offset == [0.05061, -0.068, 0.0]
+
+    finray_dir = resolve_builtin_path("tool", "soft_finray_gripper")
+    assert finray_dir is not None
+    finray_m = validate_tool_dir(finray_dir)
+    finray_xml = (finray_dir / "tool.xml").read_text(encoding="utf-8")
+    assert 'name="finray_tcp"' in finray_xml
+    assert 'pos="0.0288 0 0"' in finray_xml
+    assert 'name="finray_jaw_left"' in finray_xml
+    assert 'name="finray_jaw_right"' in finray_xml
+    assert 'name="finray_jaw_coupling"' in finray_xml
+    assert 'name="m7_finray"' in finray_xml
+
+    base_xml = (
+        '<mujoco model="b601dm"><worldbody>'
+        '<body name="end_link" pos="0 0 0.2">'
+        '<geom name="palm" type="box" pos="-0.09 0 0" size="0.02 0.09 0.03"/>'
+        '<body name="finger_left"/><body name="finger_right"/>'
+        "</body>"
+        '<body name="cube" pos="0.25 0 0.02"><freejoint/><geom type="box" size="0.02 0.02 0.02"/></body>'
+        "</worldbody><equality><joint name=\"jaw_coupling\"/></equality>"
+        '<actuator><velocity name="m7" joint="finger_left"/></actuator></mujoco>'
+    )
+    composed = compose_mjcf_fallback(base_xml, tool_manifest=finray_m, tool_xml=finray_xml)
+    assert "finray_tcp" in composed
+    assert "finray_jaw_coupling" in composed
+    assert "m7_finray" in composed
+    assert 'name="palm"' in composed  # Plan A mounts on existing B601-DM palm
+
+    out_dir = export_static_bundle(
+        out_dir=tmp_path / "bundle_finray",
+        scene_id="default",
+        tool_id="soft_finray_gripper",
+        robot="b601dm",
+        base_xml=base_xml,
+        allow_fallback=True,
+    )
+    bundle = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
+    assert "soft_finray_gripper" in bundle["tool_packs"]
+    assert bundle["tool_manifest"]["armd"] == finray_m.armd
+    assert bundle["tool_packs"]["soft_finray_gripper"]["tool_manifest"]["armd"] == finray_m.armd
+
+
+def test_observation_schema_parses_active_tool_and_legacy():
+    stock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "profile_id": "b601dm",
+            "limits": [],
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "0" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+    assert isinstance(stock_schema.active_tool, ActiveTool)
+    assert stock_schema.active_tool.id == "default"
+    assert stock_schema.active_tool.is_stock is True
+    assert stock_schema.active_tool.tcp_offset_m == (0.0, 0.0, 0.0)
+    assert stock_schema.active_tool.commissioning_required is False
+
+    finray_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "profile_id": "b601dm",
+            "limits": [],
+            "active_tool": {
+                "schema_version": 1,
+                "id": "soft_finray_gripper",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0288, 0.0, 0.0],
+                "config_digest": "v1:" + "a" * 64,
+                "pack_digest": "sha256:" + "b" * 64,
+                "commissioning_required": True,
+            },
+        }
+    )
+    assert finray_schema.active_tool is not None
+    assert finray_schema.active_tool.id == "soft_finray_gripper"
+    assert finray_schema.active_tool.is_stock is False
+    assert finray_schema.active_tool.tcp_offset_m == pytest.approx((0.0288, 0.0, 0.0))
+    assert finray_schema.active_tool.pack_digest == "sha256:" + "b" * 64
+    assert finray_schema.active_tool.commissioning_required is True
+
+    legacy_schema = ObservationSchema.from_dict({"dof": 7, "profile_id": "b601dm", "limits": []})
+    assert legacy_schema.active_tool is None
+
+    # M8: strict active_tool validation (id grammar, kind set, pack_digest grammar, bidirectional stock)
+    valid_base = {
+        "schema_version": 1,
+        "id": "soft_finray_gripper",
+        "is_stock": False,
+        "kind": "gripper",
+        "tcp_offset_m": [0.0288, 0.0, 0.0],
+        "config_digest": "v1:" + "a" * 64,
+        "pack_digest": None,
+        "commissioning_required": True,
+    }
+    for ok_kind in ("gripper", "suction", "screwdriver"):
+        parsed_ok = ActiveTool.from_dict({**valid_base, "kind": ok_kind, "tcp_offset_m": [0.0, 0.0, 0.0]})
+        assert parsed_ok.kind == ok_kind
+    bad_cases = [
+        {**{k: v for k, v in valid_base.items() if k != "schema_version"}},
+        {**valid_base, "schema_version": 2},
+        {**valid_base, "schema_version": True},
+        {**valid_base, "id": ""},
+        {**valid_base, "id": "-leading-dash"},
+        {**valid_base, "id": "bad id"},
+        {**valid_base, "id": "a" * 65},
+        {**valid_base, "id": "soft_finray_gripper\n"},
+        {**valid_base, "id": 123},
+        {**valid_base, "kind": "   "},
+        {**valid_base, "kind": "welder"},
+        {**valid_base, "kind": "GRIPPER"},
+        {**valid_base, "is_stock": 0},
+        {**valid_base, "commissioning_required": "false"},
+        {**valid_base, "config_digest": "not-a-digest"},
+        {**valid_base, "config_digest": "v1:" + "A" * 64},
+        {**valid_base, "config_digest": "v2:" + "a" * 64},
+        {**valid_base, "pack_digest": ""},
+        {**valid_base, "pack_digest": "   "},
+        {**valid_base, "pack_digest": "arbitrary-digest"},
+        {**valid_base, "pack_digest": "sha256:" + "A" * 64},
+        {**valid_base, "pack_digest": "sha256:" + "a" * 63},
+        {**valid_base, "tcp_offset_m": [0.31, 0.0, 0.0]},
+        {**valid_base, "tcp_offset_m": [float("nan"), 0.0, 0.0]},
+        {**valid_base, "is_stock": True, "id": "not_default", "tcp_offset_m": [0.0, 0.0, 0.0]},
+        {**valid_base, "is_stock": True, "id": "default", "kind": "suction", "tcp_offset_m": [0.0, 0.0, 0.0]},
+        {**valid_base, "is_stock": True, "id": "default", "tcp_offset_m": [0.01, 0.0, 0.0]},
+        {**valid_base, "is_stock": False, "id": "default", "tcp_offset_m": [0.0, 0.0, 0.0]},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError):
+            ActiveTool.from_dict(bad)
+        sch_invalid = ObservationSchema.from_dict({"dof": 7, "profile_id": "b601dm", "limits": [], "active_tool": bad})
+        assert sch_invalid.active_tool is None
+
+
+def test_kinematics_tcp_pose_from_joints_with_tcp_offset():
+    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, np.pi / 2, 0.0]
+    t_end = kinematics.tcp_pose_from_joints(home_joints)
+    t_finray = kinematics.tcp_pose_from_joints(home_joints, tcp_offset=(0.0288, 0.0, 0.0))
+    np.testing.assert_allclose(t_finray.rotation, t_end.rotation, atol=1e-12)
+    np.testing.assert_allclose(t_finray.translation - t_end.translation, [0.0288, 0.0, 0.0], atol=1e-4)
+
+    # Arbitrary non-zero joint pose: offset must rotate with end_link frame.
+    posed_joints = [0.4, -0.5, 0.8, -0.3, 0.25, 1.1, 0.0]
+    t_end_p = kinematics.tcp_pose_from_joints(posed_joints)
+    t_tcp_p = kinematics.tcp_pose_from_joints(posed_joints, tcp_offset=(0.0288, -0.01, 0.005))
+    expected_delta = t_end_p.rotation @ np.array([0.0288, -0.01, 0.005])
+    np.testing.assert_allclose(t_tcp_p.translation - t_end_p.translation, expected_delta, atol=1e-12)
+    np.testing.assert_allclose(t_tcp_p.rotation, t_end_p.rotation, atol=1e-12)
+
+
+def test_mcp_host_fk_fallback_unknown_without_active_tool_and_cache_invalidation():
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    Controller = mcp_mod.Controller
+
+    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
+
+    # 1. Schema unavailable -> host FK returns None (never guesses stock B601)
+    c_unavail = MagicMock()
+    c_unavail.get_schema.side_effect = RuntimeError("schema endpoint down")
+    ctrl_unavail = Controller(c_unavail, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_unavail.format_tcp(None, home_joints) is None
+    # Daemon-reported obs.tcp is still preserved verbatim even when schema is down
+    daemon_tcp = {"xyz_m": [0.3, 0.0, 0.2], "rpy_deg": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}
+    assert ctrl_unavail.format_tcp(daemon_tcp, home_joints) == daemon_tcp
+
+    # 2. Legacy schema without active_tool -> host FK returns None
+    c_legacy = MagicMock()
+    c_legacy.get_schema.return_value = ObservationSchema.from_dict(
+        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "limits": []}
+    )
+    ctrl_legacy = Controller(c_legacy, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_legacy.format_tcp(None, home_joints) is None
+
+    # 3. Same profile ("b601dm", dof=7) swaps tool in safety_describe -> schema cache invalidates
+    c_swap = MagicMock()
+    stock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "1" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+    finray_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": {
+                "schema_version": 1,
+                "id": "soft_finray_gripper",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0288, 0.0, 0.0],
+                "config_digest": "v1:" + "2" * 64,
+                "pack_digest": None,
+                "commissioning_required": True,
+            },
+        }
+    )
+
+    c_swap.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    c_swap.get_schema.return_value = stock_schema
+
+    ctrl_swap = Controller(c_swap, MagicMock(), MagicMock(), auto_lease=False)
+    ctrl_swap._probe_follower()
+    tcp_stock = ctrl_swap.format_tcp(None, home_joints)
+    assert tcp_stock is not None
+    assert ctrl_swap._schema is stock_schema
+    calls_before_swap = c_swap.get_schema.call_count
+
+    # Swap tool on the exact same profile and dof
+    c_swap.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "soft_finray_gripper", "config_digest": "v1:" + "2" * 64},
+    }
+    c_swap.get_schema.return_value = finray_schema
+    ctrl_swap._probe_follower()
+    assert ctrl_swap._schema is None  # invalidated on tool change!
+
+    tcp_finray = ctrl_swap.format_tcp(None, home_joints)
+    assert tcp_finray is not None
+    assert ctrl_swap._schema is finray_schema
+    assert tcp_finray["xyz_m"][0] == pytest.approx(tcp_stock["xyz_m"][0] + 0.0288, abs=2e-4)
+    assert c_swap.get_schema.call_count > calls_before_swap
+
+
+def test_non_stock_explicit_tcp_offset_required_and_armd_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Omitted tcp_offset stays None and is omitted in to_dict()
+    m_omit = ToolManifest.from_dict({"id": "xml_tool", "kind": "gripper", "tcp_site": "my_tcp"})
+    assert m_omit.tcp_offset is None
+    assert "tcp_offset" not in m_omit.to_dict()
+    assert ToolManifest.from_dict(m_omit.to_dict()).tcp_offset is None
+
+    # Explicit [0, 0, 0] is preserved distinct from None
+    m_zero = ToolManifest.from_dict({"id": "zero_tool", "kind": "gripper", "tcp_offset": [0.0, 0.0, 0.0]})
+    assert m_zero.tcp_offset == [0.0, 0.0, 0.0]
+    assert m_zero.to_dict()["tcp_offset"] == [0.0, 0.0, 0.0]
+    assert resolve_effective_tcp_offset(m_zero) == [0.0, 0.0, 0.0]
+
+    # Stock 'default' resolves [0, 0, 0] without explicit tcp_offset
+    m_default = ToolManifest.from_dict({"id": "default", "kind": "gripper"})
+    assert resolve_effective_tcp_offset(m_default) == [0.0, 0.0, 0.0]
+
+    # Non-stock tools omitting tcp_offset are rejected everywhere (spec, validate_tool_dir, armd, fallback)
+    expected_msg = "non-stock tool 'xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"
+    with pytest.raises(ValueError, match=expected_msg):
+        resolve_effective_tcp_offset(m_omit)
+    with pytest.raises(ValueError, match=expected_msg):
+        canonical_tool_config_json(m_omit, "b601dm")
+    with pytest.raises(ValueError, match=expected_msg):
+        compute_tool_config_digest(m_omit, "b601dm")
+
+    xml_dir = tmp_path / "omit_tcp_tool"
+    xml_dir.mkdir()
+    (xml_dir / "tool.json").write_text(json.dumps({"id": "xml_tool", "kind": "gripper", "tcp_site": "my_tcp"}))
+    (xml_dir / "tool.xml").write_text(
+        '<mujoco><worldbody><site name="my_tcp" pos="0.02 0 0"/></worldbody></mujoco>'
+    )
+    with pytest.raises(ValueError, match=expected_msg):
+        validate_tool_dir(xml_dir)
+
+    no_xml_manifest = ToolManifest.from_dict({"id": "no_xml_tool", "kind": "gripper"})
+    with pytest.raises(ValueError, match="non-stock tool 'no_xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"):
+        resolve_effective_tcp_offset(no_xml_manifest)
+    with pytest.raises(ValueError, match="non-stock tool 'no_xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"):
+        compute_tool_config_digest(no_xml_manifest, "b601dm")
+
+    # Pure-Python fallback also rejects omitted tcp_offset on non-stock tools
+    monkeypatch.setenv("ARMD_BIN", "")
+    with pytest.raises(ValueError, match=expected_msg):
+        compute_tool_config_digest(m_omit, "b601dm")
+    monkeypatch.delenv("ARMD_BIN", raising=False)
+
+    # 7-vector parity between Rust `armd --tool-info` (single source of truth) and Python fallback
+    finray_dir = resolve_builtin_path("tool", "soft_finray_gripper")
+    assert finray_dir is not None
+    finray_json_path = finray_dir / "tool.json"
+    finray_raw = json.loads(finray_json_path.read_text(encoding="utf-8"))
+    stock_manifest = {"id": "default", "kind": "gripper"}
+    so101_inherited = {
+        "id": "so101_inherited_gripper",
+        "kind": "gripper",
+        "robots": ["so101"],
+        "tcp_offset": [0.02, 0.0, 0.0],
+        "armd": {"gripper_policy": {"jaw_opening_nominal": [[0.0, 0.0], [1.5, 0.070]]}},
+    }
+    so100_inherited = {
+        "id": "so100_inherited_gripper",
+        "kind": "gripper",
+        "robots": ["so100"],
+        "tcp_offset": [0.02, 0.0, 0.0],
+        "armd": {"gripper_policy": {"jaw_opening_nominal": [[0.0, 0.0], [1.5, 0.070]]}},
+    }
+
+    vectors = [
+        ("soft_finray_gripper (b601dm)", finray_json_path, finray_raw, "b601dm"),
+        ("default (b601dm)", stock_manifest, stock_manifest, "b601dm"),
+        ("default (so101)", stock_manifest, stock_manifest, "so101"),
+        ("default (so100)", stock_manifest, stock_manifest, "so100"),
+        ("so101 inherited", so101_inherited, so101_inherited, "so101"),
+        ("so100 inherited", so100_inherited, so100_inherited, "so100"),
+        ("default (b601rs)", stock_manifest, stock_manifest, "b601rs"),
+    ]
+    for label, armd_input, py_input, robot in vectors:
+        armd_info = resolve_tool_config_via_armd(armd_input, robot)
+        assert armd_info["ok"] is True, label
+        # Default path uses armd --tool-info
+        assert canonical_tool_config_json(py_input, robot) == armd_info["canonical_json"], label
+        assert compute_tool_config_digest(py_input, robot) == armd_info["config_digest"], label
+
+        # Python fallback (when armd is absent) matches Rust armd --tool-info 100%
+        monkeypatch.setenv("ARMD_BIN", "")
+        py_json = canonical_tool_config_json(py_input, robot)
+        py_digest = compute_tool_config_digest(py_input, robot)
+        monkeypatch.delenv("ARMD_BIN", raising=False)
+        assert py_json == armd_info["canonical_json"], f"{label} canonical_json mismatch"
+        assert py_digest == armd_info["config_digest"], f"{label} digest mismatch"
+        tm = ToolManifest.from_dict(py_input if isinstance(py_input, dict) else finray_raw)
+        assert resolve_effective_tcp_offset(tm) == pytest.approx(armd_info["tcp_offset_m"], abs=1e-9), label
+
+
+def test_mcp_public_get_state_swap_cooldown_and_unidentified_host_fk(monkeypatch: pytest.MonkeyPatch):
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    Controller = mcp_mod.Controller
+    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
+
+    def _make_obs():
+        obs = MagicMock()
+        obs.safety_state = "Idle"
+        obs.fault_reason = None
+        obs.is_torqued = False
+        obs.positions = list(home_joints)
+        obs.commanded_positions = list(home_joints)
+        obs.velocities = [0.0] * 7
+        obs.torques = [0.0] * 7
+        obs.temperatures = [25.0] * 7
+        obs.fault = None
+        obs.tcp = None
+        obs.gripper = None
+        obs.action = None
+        obs.feedback_valid = True
+        obs.epoch_id = 1
+        obs.collision = None
+        return obs
+
+    # 1. Public get_state() refreshes after same-profile tool swap (without manual _probe_follower call)
+    stock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "1" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+    finray_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": _b601dm_joint_map(),
+            "active_tool": {
+                "schema_version": 1,
+                "id": "soft_finray_gripper",
+                "is_stock": False,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0288, 0.0, 0.0],
+                "config_digest": "v1:" + "2" * 64,
+                "pack_digest": None,
+                "commissioning_required": True,
+            },
+        }
+    )
+
+    c = MagicMock()
+    c.get_observation.return_value = _make_obs()
+    c.get_sandbox_state.return_value = {"mode": "none"}
+    c.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    c.get_schema.return_value = stock_schema
+    ctrl = Controller(c, MagicMock(), MagicMock(), auto_lease=False)
+
+    st_stock = ctrl.get_state()
+    assert st_stock["tcp"] is not None
+
+    # Swap tool on the same profile_id="b601dm" and call public get_state() directly
+    c.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "soft_finray_gripper", "config_digest": "v1:" + "2" * 64},
+    }
+    c.get_schema.return_value = finray_schema
+    st_finray = ctrl.get_state()
+    assert st_finray["tcp"] is not None
+    assert st_finray["tcp"]["xyz_m"][0] == pytest.approx(st_stock["tcp"]["xyz_m"][0] + 0.0288, abs=2e-4)
+
+    # 2. Missing schema -> unknown TCP, then recovers past retry cooldown (m1)
+    now = [100.0]
+    monkeypatch.setattr(mcp_mod.time, "monotonic", lambda: now[0])
+    c_retry = MagicMock()
+    c_retry.get_observation.return_value = _make_obs()
+    c_retry.get_sandbox_state.return_value = {"mode": "none"}
+    c_retry.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    c_retry.get_schema.side_effect = RuntimeError("down")
+    ctrl_retry = Controller(c_retry, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_retry.get_state()["tcp"] is None
+
+    now[0] = 106.0  # past 5s retry cooldown
+    c_retry.get_schema.side_effect = None
+    c_retry.get_schema.return_value = stock_schema
+    assert ctrl_retry.get_state()["tcp"] is not None
+
+    # 3. Unidentified or unrecognized 6-axis profile -> get_state() returns tcp=None
+    for bad_profile in (None, "unknown_6dof"):
+        c_bad = MagicMock()
+        c_bad.get_observation.return_value = _make_obs()
+        c_bad.get_sandbox_state.return_value = {"mode": "none"}
+        c_bad.get_safety_describe.return_value = {"device": {"follower": "sim", "dof": 7}}
+        c_bad.get_schema.return_value = ObservationSchema.from_dict(
+            {
+                "dof": 7,
+                "arm_dof": 6,
+                "profile_id": bad_profile,
+                "limits": [],
+                "model_joint_map": _b601dm_joint_map(),
+                "active_tool": {
+                    "schema_version": 1,
+                    "id": "default",
+                    "is_stock": True,
+                    "kind": "gripper",
+                    "tcp_offset_m": [0.0, 0.0, 0.0],
+                    "config_digest": "v1:" + "1" * 64,
+                    "pack_digest": None,
+                    "commissioning_required": False,
+                },
+            }
+        )
+        ctrl_bad = Controller(c_bad, MagicMock(), MagicMock(), auto_lease=False)
+        assert ctrl_bad.get_state()["tcp"] is None
+
+    # 4. move_to orientation completion rejects when active_tool is absent or profile unidentified
+    c_move = MagicMock()
+    c_move.get_safety_describe.return_value = {"device": {"follower": "sim", "profile_id": "b601dm", "dof": 7}}
+    c_move.get_schema.return_value = ObservationSchema.from_dict(
+        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "limits": [], "model_joint_map": _b601dm_joint_map()}
+    )
+    ctrl_move = Controller(c_move, MagicMock(), MagicMock(), auto_lease=False)
+    mock_session = MagicMock()
+    mock_session.has_lease = True
+    mock_session.lease_lost = None
+    mock_session.closed_reason = None
+    mock_session.latest_observation.return_value = _make_obs()
+    ctrl_move.session = mock_session
+    with pytest.raises(mcp_mod.ToolFail) as exc_info:
+        ctrl_move.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+    assert exc_info.value.code == "INVALID_ARGUMENT"
+
+    # 5. M07: same-profile daemon restart with changed model_joint_map invalidates cache for get_state & move_to
+    flipped_map = [{"sign": -1.0, "offset_rad": 0.2}] + _b601dm_joint_map()[1:]
+    flipped_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "limits": [],
+            "model_joint_map": flipped_map,
+            "active_tool": {
+                "schema_version": 1,
+                "id": "default",
+                "is_stock": True,
+                "kind": "gripper",
+                "tcp_offset_m": [0.0, 0.0, 0.0],
+                "config_digest": "v1:" + "1" * 64,
+                "pack_digest": None,
+                "commissioning_required": False,
+            },
+        }
+    )
+    c_restart = MagicMock()
+    c_restart.get_observation.return_value = _make_obs()
+    c_restart.get_sandbox_state.return_value = {"mode": "none"}
+    c_restart.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    c_restart.get_schema.return_value = stock_schema
+    ctrl_restart = Controller(c_restart, MagicMock(), MagicMock(), auto_lease=False)
+    obs_nonzero = _make_obs()
+    obs_nonzero.positions = [0.5, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
+    obs_nonzero.commanded_positions = list(obs_nonzero.positions)
+    c_restart.get_observation.return_value = obs_nonzero
+
+    st_before = ctrl_restart.get_state()
+    assert st_before["tcp"] is not None
+
+    # Daemon restarts with exact same profile_id & tool digest, but changed model_joint_map
+    c_restart.get_schema.return_value = flipped_schema
+    st_after = ctrl_restart.get_state()
+    assert st_after["tcp"] is not None
+    assert st_after["tcp"]["xyz_m"] != st_before["tcp"]["xyz_m"]
+
+    # move_to orientation completion also picks up the updated joint map
+    rs_sess = MagicMock()
+    rs_sess.has_lease = True
+    rs_sess.lease_lost = None
+    rs_sess.closed_reason = None
+    rs_sess.latest_observation.return_value = obs_nonzero
+    rs_sess.move_pose.return_value = MagicMock(
+        action=None, status=obs_nonzero, duration_s=0.1
+    )
+    ctrl_restart.session = rs_sess
+    ctrl_restart.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+    sent_rpy = rs_sess.move_pose.call_args[1]["rpy"]
+    expected_fk_yaw_deg = st_after["tcp"]["rpy_deg"][2]
+    assert np.degrees(sent_rpy[2]) == pytest.approx(expected_fk_yaw_deg, abs=0.05)
+
+    # 6. M07: consecutive safety_describe probe failures clear caches and block host FK in get_state & move_to
+    c_restart.get_safety_describe.side_effect = RuntimeError("probe timeout")
+    assert ctrl_restart.get_state()["tcp"] is None
+    assert ctrl_restart._identity_verified is False
+    assert ctrl_restart._joint_map is None
+    assert ctrl_restart.format_tcp(None, obs_nonzero.positions, probe=False) is None
+    assert ctrl_restart.get_state()["tcp"] is None  # second consecutive failure also returns None
+    ctrl_restart._probe_follower()
+    assert ctrl_restart._schema is None
+    with pytest.raises(mcp_mod.ToolFail) as probe_exc:
+        ctrl_restart.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+    assert probe_exc.value.code == "PERMISSION_DENIED"
+
+    # Even with allow_real_arm=True, move_to orientation completion rejects when probe fails (no stale FK reuse)
+    ctrl_real = Controller(c_restart, MagicMock(), MagicMock(), auto_lease=False, allow_real_arm=True)
+    c_restart.get_safety_describe.side_effect = None
+    assert ctrl_real.get_state()["tcp"] is not None
+    c_restart.get_safety_describe.side_effect = RuntimeError("probe timeout")
+    assert ctrl_real.get_state()["tcp"] is None
+    ctrl_real.session = rs_sess
+    with pytest.raises(mcp_mod.ToolFail) as real_probe_exc:
+        ctrl_real.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+    assert real_probe_exc.value.code == "INVALID_ARGUMENT"
+
+    # 7. M07: RS profile (or B601) with missing or malformed model_joint_map refuses silent B601-DM fallback
+    for bad_jm in ([], [{"sign": 2.0, "offset_rad": 0.0}] * 6):
+        c_rs = MagicMock()
+        c_rs.get_observation.return_value = _make_obs()
+        c_rs.get_sandbox_state.return_value = {"mode": "none"}
+        c_rs.get_safety_describe.return_value = {
+            "device": {"follower": "rebot-rs", "profile_id": "rebot-rs", "dof": 6},
+            "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+        }
+        c_rs.get_schema.return_value = ObservationSchema.from_dict(
+            {
+                "dof": 6,
+                "arm_dof": 6,
+                "profile_id": "rebot-rs",
+                "limits": [],
+                "model_joint_map": bad_jm,
+                "active_tool": {
+                    "schema_version": 1,
+                    "id": "default",
+                    "is_stock": True,
+                    "kind": "gripper",
+                    "tcp_offset_m": [0.0, 0.0, 0.0],
+                    "config_digest": "v1:" + "1" * 64,
+                    "pack_digest": None,
+                    "commissioning_required": False,
+                },
+            }
+        )
+        ctrl_rs = Controller(c_rs, MagicMock(), MagicMock(), auto_lease=False, allow_real_arm=True)
+        assert ctrl_rs.get_state()["tcp"] is None
+        rs_sess2 = MagicMock()
+        rs_sess2.has_lease = True
+        rs_sess2.lease_lost = None
+        rs_sess2.closed_reason = None
+        rs_sess2.latest_observation.return_value = _make_obs()
+        ctrl_rs.session = rs_sess2
+        with pytest.raises(mcp_mod.ToolFail) as rs_exc:
+            ctrl_rs.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+        assert rs_exc.value.code == "INVALID_ARGUMENT"
+
+
+def test_r3_regressions_roundtrip_and_joint_map_conflict(tmp_path: Path):
+    # 1. Manifest to_dict() round-trip preserves omitted tool_xml & tcp_site (and explicit zero)
+    m1 = ToolManifest.from_dict({"id": "no_xml_zero", "kind": "gripper", "tcp_offset": [0.0, 0.0, 0.0]})
+    d1 = m1.to_dict()
+    assert "tool_xml" not in d1
+    assert "tcp_site" not in d1
+    m2 = ToolManifest.from_dict(d1)
+    assert resolve_effective_tcp_offset(m1) == [0.0, 0.0, 0.0]
+    assert resolve_effective_tcp_offset(m2) == [0.0, 0.0, 0.0]
+    assert compute_tool_config_digest(m1, "b601dm") == compute_tool_config_digest(m2, "b601dm")
+
+    # Non-stock omitting tcp_offset cannot compute digest or resolve offset
+    m_omit = ToolManifest.from_dict({"id": "no_xml_omit", "kind": "gripper"})
+    assert "tcp_offset" not in m_omit.to_dict()
+    with pytest.raises(ValueError, match="non-stock tool 'no_xml_omit' must declare explicit tcp_offset"):
+        resolve_effective_tcp_offset(m_omit)
+    with pytest.raises(ValueError, match="non-stock tool 'no_xml_omit' must declare explicit tcp_offset"):
+        compute_tool_config_digest(m_omit, "b601dm")
+
+    # Bundle export round-trip with builtin soft_finray_gripper preserves TCP offset and digest identically
+    finray_dir = resolve_builtin_path("tool", "soft_finray_gripper")
+    assert finray_dir is not None
+    finray_m = validate_tool_dir(finray_dir)
+    finray_xml = (finray_dir / "tool.xml").read_text(encoding="utf-8")
+    base_xml = (
+        '<mujoco model="b601dm"><worldbody>'
+        '<body name="end_link" pos="0 0 0.2">'
+        '<geom name="palm" type="box" pos="-0.09 0 0" size="0.02 0.09 0.03"/>'
+        '<body name="finger_left"/><body name="finger_right"/>'
+        "</body>"
+        '<body name="cube" pos="0.25 0 0.02"><freejoint/><geom type="box" size="0.02 0.02 0.02"/></body>'
+        "</worldbody><equality><joint name=\"jaw_coupling\"/></equality>"
+        '<actuator><velocity name="m7" joint="finger_left"/></actuator></mujoco>'
+    )
+    bundle_dir = export_static_bundle(
+        out_dir=tmp_path / "bundle_roundtrip",
+        scene_id="default",
+        tool_id="soft_finray_gripper",
+        robot="b601dm",
+        base_xml=base_xml,
+        allow_fallback=True,
+    )
+    bundle_data = json.loads((bundle_dir / "bundle.json").read_text(encoding="utf-8"))
+    roundtripped_tm = ToolManifest.from_dict(bundle_data["tool_manifest"])
+    assert resolve_effective_tcp_offset(roundtripped_tm, finray_xml) == resolve_effective_tcp_offset(
+        finray_m, finray_xml
+    )
+    assert compute_tool_config_digest(roundtripped_tm, "b601dm", tool_xml=finray_xml) == compute_tool_config_digest(
+        finray_m, "b601dm", tool_xml=finray_xml
+    )
+
+    # 4. M07: Conflicting current model_joint_map between safety_describe and observation/schema
+    mcp_mod = pytest.importorskip("rebot_companion.mcp_server")
+    Controller = mcp_mod.Controller
+    home_joints = [0.0, 0.0, 0.0, 0.0, 0.0, float(np.pi / 2), 0.0]
+    map_a = _b601dm_joint_map()
+    map_b = [{"sign": -1.0, "offset_rad": 0.2}] + map_a[1:]
+
+    def _make_obs():
+        obs = MagicMock()
+        obs.safety_state = "Idle"
+        obs.fault_reason = None
+        obs.is_torqued = False
+        obs.positions = list(home_joints)
+        obs.commanded_positions = list(home_joints)
+        obs.velocities = [0.0] * 7
+        obs.torques = [0.0] * 7
+        obs.temperatures = [25.0] * 7
+        obs.fault = None
+        obs.tcp = None
+        obs.gripper = None
+        obs.action = None
+        obs.feedback_valid = True
+        obs.epoch_id = 1
+        obs.collision = None
+        return obs
+
+    def _schema_with_map(jm):
+        return ObservationSchema.from_dict(
+            {
+                "dof": 7,
+                "arm_dof": 6,
+                "profile_id": "b601dm",
+                "limits": [],
+                "model_joint_map": jm,
+                "active_tool": {
+                    "schema_version": 1,
+                    "id": "default",
+                    "is_stock": True,
+                    "kind": "gripper",
+                    "tcp_offset_m": [0.0, 0.0, 0.0],
+                    "config_digest": "v1:" + "1" * 64,
+                    "pack_digest": None,
+                    "commissioning_required": False,
+                },
+            }
+        )
+
+    c_conf = MagicMock()
+    c_conf.get_observation.return_value = _make_obs()
+    c_conf.get_sandbox_state.return_value = {"mode": "none"}
+    c_conf.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "model_joint_map": map_a},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    c_conf.get_schema.return_value = _schema_with_map(map_b)
+
+    ctrl_conf = Controller(c_conf, MagicMock(), MagicMock(), auto_lease=False)
+    assert ctrl_conf.get_state()["tcp"] is None
+    assert ctrl_conf._host_fk_tcp(home_joints, probe=True) is None
+    assert ctrl_conf.joint_map() is None
+    assert ctrl_conf._joint_map is None
+
+    sess_conf = MagicMock()
+    sess_conf.has_lease = True
+    sess_conf.lease_lost = None
+    sess_conf.closed_reason = None
+    sess_conf.latest_observation.return_value = _make_obs()
+    ctrl_conf.session = sess_conf
+    with pytest.raises(mcp_mod.ToolFail) as conf_exc:
+        ctrl_conf.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+    assert conf_exc.value.code == "INVALID_ARGUMENT"
+
+    # Invalid describe model_joint_map vs valid schema map also refuses host FK & orientation completion
+    c_conf.get_safety_describe.return_value = {
+        "device": {
+            "follower": "sim",
+            "profile_id": "b601dm",
+            "dof": 7,
+            "model_joint_map": [{"sign": 2.0, "offset_rad": 0.0}] * 6,
+        },
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    assert ctrl_conf.get_state()["tcp"] is None
+    assert ctrl_conf.joint_map() is None
+    with pytest.raises(mcp_mod.ToolFail) as inv_exc:
+        ctrl_conf.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
+    assert inv_exc.value.code == "INVALID_ARGUMENT"
+
+    # Recovery when both sources agree
+    c_conf.get_safety_describe.return_value = {
+        "device": {"follower": "sim", "profile_id": "b601dm", "dof": 7, "model_joint_map": map_b},
+        "active_tool": {"id": "default", "config_digest": "v1:" + "1" * 64},
+    }
+    assert ctrl_conf.get_state()["tcp"] is not None
+    assert ctrl_conf.joint_map() is not None

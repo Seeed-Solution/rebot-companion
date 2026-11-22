@@ -69,6 +69,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import pathlib
 import threading
@@ -1692,6 +1693,27 @@ class FakeArmd:
                         "joint_names": [f"joint_{i + 1}" for i in range(DOF)],
                         "fields": [],
                         "capabilities": self.capabilities(),
+                        **(
+                            {
+                                "profile_id": "b601dm",
+                                "model_joint_map": [
+                                    {"sign": 1.0, "offset_rad": o}
+                                    for o in (0.0, 0.0, 0.0, 0.0, 0.0, -math.pi / 2)
+                                ],
+                                "active_tool": {
+                                    "schema_version": 1,
+                                    "id": "default",
+                                    "is_stock": True,
+                                    "kind": "gripper",
+                                    "tcp_offset_m": [0.0, 0.0, 0.0],
+                                    "config_digest": "v1:97ff8001c17e21a10f0c931edc1eebfdb436e80287cb4e87694cb31469febe73",
+                                    "pack_digest": None,
+                                    "commissioning_required": False,
+                                },
+                            }
+                            if self.devplat
+                            else {}
+                        ),
                         **({"servo_max_lead_rad": self.servo_max_lead_rad} if self.servo_max_lead_rad else {}),
                         "limits": [
                             {

@@ -215,7 +215,7 @@ async def test_get_state_shape(make_ctrl):
         "follower": "mock",
         "is_sim": True,
         "sandbox_mode": "none",
-        "profile_id": None,
+        "profile_id": "b601dm",
     }
 
 
@@ -1742,7 +1742,7 @@ async def test_read_only_mode_precedence_zero_lease_and_estop(armd, camera_url, 
             "follower": "mock",
             "is_sim": True,
             "sandbox_mode": "none",
-            "profile_id": None,
+            "profile_id": "b601dm",
         }
         det = body(await c.call_tool("detect", {"wait_ms": 500, "min_score": 0.3}))
         assert det["count"] == 1
@@ -2698,6 +2698,7 @@ async def test_p1_2_custom_3d_pack_upload_mcp_and_scenes_client(armd, make_ctrl,
         "kind": "gripper",
         "tool_xml": "tool.xml",
         "robots": ["b601dm"],
+        "tcp_offset": [0.0, 0.0, 0.0],
     }
     tool_xml = (
         '<mujoco model="asym_jaw_tool">'
