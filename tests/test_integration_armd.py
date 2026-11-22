@@ -92,7 +92,9 @@ def test_connect_enable_move_home_park_release(armd_url):
         print(f"connected: {obs.safety_state}, torqued={obs.is_torqued}, ws={arm.session.ws_url}")
         assert obs.is_operational and obs.is_torqued
         x, y, z = _home_tcp()
-        target = (round(x, 3), round(y + 0.03, 3), round(z - 0.03, 3))
+        # up and sideways from home: home is the folded rest pose, and 3 cm lower puts link4 into
+        # base_link (armd self-collision check: -0.003 m), so a downward step is refused
+        target = (round(x, 3), round(y + 0.03, 3), round(z + 0.03, 3))
         res = arm.move_to(target, speed=0.1)
         print(f"move_to {target}: {res.action.state} in {res.duration_s:.2f}s")
         assert res.ok and res.action.kind == "move_to"
