@@ -187,21 +187,26 @@ def test_home_pose_jaws_horizontal_and_camera_side_up():
     assert K.B601DM_JOINT_MAP.to_model([0.0, 0.0, 0.0, 0.0, 0.0, math.pi / 2])[5] == pytest.approx(0.0)
 
 
-def test_joint_map_from_schema_and_fallback():
+def test_joint_map_from_schema_and_strict_validation():
     m = K.JointMap.from_schema(
         {"model_joint_map": [{"sign": 1.0, "offset_rad": 0.0}] * 5 + [{"sign": -1.0, "offset_rad": 0.25}]}
     )
+    assert m is not None
     assert m.sign[5] == -1.0 and m.offset_rad[5] == 0.25
     q = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
     assert m.to_motor(m.to_model(q)) == pytest.approx(q)
     assert m.to_model(q)[5] == pytest.approx(-0.6 + 0.25)
     for bad in (
         {},
+        {"model_joint_map": None},
         {"model_joint_map": []},
         {"model_joint_map": [{"sign": 2.0, "offset_rad": 0.0}] * 6},
+        {"model_joint_map": [{"sign": True, "offset_rad": 0.0}] * 6},
+        {"model_joint_map": [{"sign": 1.0, "offset_rad": float("nan")}] * 6},
         {"model_joint_map": [{"sign": 1.0}] * 6},
+        {"model_joint_map": [{"sign": 1.0, "offset_rad": 0.0}] * 5},
     ):
-        assert K.JointMap.from_schema(bad) is K.B601DM_JOINT_MAP
+        assert K.JointMap.from_schema(bad) is None
     # armd's published B601-DM map round-trips through the client schema type
     from rebot.client import ObservationSchema
 

@@ -7,6 +7,7 @@ from .arm import Arm
 from .client import (
     ActionResult,
     ActionStatus,
+    ActiveTool,
     ArmdClient,
     ArmObservation,
     ArmSession,
@@ -51,6 +52,7 @@ __all__ = [
     "ActionResult",
     "PolicyHandle",
     "ObservationSchema",
+    "ActiveTool",
     "JointLimit",
     "SafeExitOutcome",
     "Detection",

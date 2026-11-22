@@ -16,8 +16,8 @@
   "actuator": "m7_spindle",
   "motor_to_joint_scale": 1.0,
   "finger_geoms": [],
-  "tcp_site": "tcp",
-  "tcp_offset": [0.0, 0.0, 0.0],
+  "tcp_site": "driver_tcp",
+  "tcp_offset": [0.05061, -0.068, 0.0],
   "io": [
     {
       "name": "spindle_rpm",

@@ -88,7 +88,7 @@ def test_builtin_tool_packs_materialized():
     assert cup_gripper_path is not None
     tool_xml = (cup_gripper_path / "tool.xml").read_text(encoding="utf-8")
     assert 'priority="2"' in tool_xml
-    assert 'friction="2.4 0.04 0.004"' in tool_xml
+    assert 'friction="2.6 0.05 0.005"' in tool_xml
 
     coffee_kiosk_path = resolve_builtin_path("scene", "coffee_kiosk")
     assert coffee_kiosk_path is not None

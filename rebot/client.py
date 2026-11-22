@@ -45,6 +45,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import numbers
 import os
 import re
 import threading
@@ -317,6 +318,12 @@ def _req_int(v: Any, name: str = "value") -> int:
         return int(v)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ValueError(f"{name} must be an integer, got {v!r}") from exc
+
+
+def _strict_int(v: Any, name: str = "value") -> int:
+    if _is_bool(v) or not isinstance(v, numbers.Integral):
+        raise ValueError(f"{name} must be an integer, got {v!r}")
+    return int(v)
 
 
 def _req_float(v: Any, name: str = "value") -> float:
@@ -737,6 +744,173 @@ class JointLimit:
     max_acceleration: float
 
 
+_ACTIVE_TOOL_ID_RE = re.compile(r"\A[a-zA-Z0-9_.-]{1,64}\Z")
+_ACTIVE_TOOL_KINDS = frozenset(("gripper", "suction", "screwdriver"))
+_ACTIVE_TOOL_DIGEST_RE = re.compile(r"\Av1:[0-9a-f]{64}\Z")
+_ACTIVE_TOOL_PACK_DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_MAX_TCP_OFFSET_NORM_M = 0.30
+
+
+def _parse_model_joint_map(raw: Any) -> list[dict]:
+    """Parse ``model_joint_map`` fail-closed without dropping null or malformed slots."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        log.warning("ignoring invalid model_joint_map in observation schema: expected list")
+        return []
+    out: list[dict] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            log.warning(
+                "ignoring invalid model_joint_map in observation schema: slot %d is %s",
+                idx,
+                type(item).__name__,
+            )
+            return []
+        raw_s = item.get("sign")
+        raw_o = item.get("offset_rad")
+        if (
+            _is_bool(raw_s)
+            or _is_bool(raw_o)
+            or not isinstance(raw_s, numbers.Real)
+            or not isinstance(raw_o, numbers.Real)
+        ):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d has non-numeric field", idx)
+            return []
+        try:
+            s = float(raw_s)
+            o = float(raw_o)
+        except (TypeError, ValueError, OverflowError):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d has non-numeric field", idx)
+            return []
+        if s not in (1.0, -1.0) or not math.isfinite(o):
+            log.warning("ignoring invalid model_joint_map in observation schema: slot %d out of range", idx)
+            return []
+        out.append(dict(item))
+    return out
+
+
+@dataclass
+class ActiveTool:
+    """Active end-effector identity and TCP metadata from ``GET /api/v1/observation/schema``."""
+
+    schema_version: int
+    id: str
+    is_stock: bool
+    kind: str
+    tcp_offset_m: tuple[float, float, float]
+    config_digest: str
+    pack_digest: str | None = None
+    commissioning_required: bool = False
+
+    def to_dict(self) -> dict:
+        offset = list(self.tcp_offset_m) if isinstance(self.tcp_offset_m, tuple) else self.tcp_offset_m
+        return {
+            "schema_version": self.schema_version,
+            "id": self.id,
+            "is_stock": self.is_stock,
+            "kind": self.kind,
+            "tcp_offset_m": offset,
+            "config_digest": self.config_digest,
+            "pack_digest": self.pack_digest,
+            "commissioning_required": self.commissioning_required,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ActiveTool:
+        if not isinstance(d, dict):
+            raise ValueError(f"active_tool must be a dict, got {type(d).__name__}")
+        if "schema_version" not in d:
+            raise ValueError("active_tool.schema_version is required")
+        raw_sv = d.get("schema_version")
+        if _is_bool(raw_sv) or not isinstance(raw_sv, numbers.Integral):
+            raise ValueError(f"active_tool.schema_version must be an integer, got {raw_sv!r}")
+        schema_version = int(raw_sv)
+        if schema_version != 1:
+            raise ValueError(f"unsupported active_tool.schema_version: {schema_version!r} (expected 1)")
+
+        raw_id = d.get("id")
+        if not isinstance(raw_id, str) or raw_id in (".", "..") or not _ACTIVE_TOOL_ID_RE.fullmatch(raw_id):
+            raise ValueError(
+                f"active_tool.id must be 1..64 chars of [a-zA-Z0-9_.-] and not '.' or '..', got {raw_id!r}"
+            )
+        tool_id = raw_id
+
+        raw_kind = d.get("kind")
+        if not isinstance(raw_kind, str) or raw_kind not in _ACTIVE_TOOL_KINDS:
+            raise ValueError(
+                f"active_tool.kind must be one of {sorted(_ACTIVE_TOOL_KINDS)}, got {raw_kind!r}"
+            )
+        kind = raw_kind
+
+        raw_is_stock = d.get("is_stock")
+        if not isinstance(raw_is_stock, bool):
+            raise ValueError(f"active_tool.is_stock must be a bool, got {raw_is_stock!r}")
+        is_stock = raw_is_stock
+
+        raw_commissioning = d.get("commissioning_required")
+        if not isinstance(raw_commissioning, bool):
+            raise ValueError(
+                f"active_tool.commissioning_required must be a bool, got {raw_commissioning!r}"
+            )
+        commissioning_required = raw_commissioning
+
+        raw_offset = d.get("tcp_offset_m")
+        if not isinstance(raw_offset, (list, tuple)) or len(raw_offset) != 3:
+            raise ValueError(f"active_tool.tcp_offset_m must have 3 floats, got {raw_offset!r}")
+        parsed_offset: list[float] = []
+        for idx, comp in enumerate(raw_offset):
+            if _is_bool(comp) or not isinstance(comp, numbers.Real):
+                raise ValueError(f"active_tool.tcp_offset_m[{idx}] must be numeric, got {comp!r}")
+            parsed_offset.append(_req_float(comp, f"active_tool.tcp_offset_m[{idx}]"))
+        tcp_offset_m = (parsed_offset[0], parsed_offset[1], parsed_offset[2])
+        norm = math.sqrt(
+            tcp_offset_m[0] * tcp_offset_m[0]
+            + tcp_offset_m[1] * tcp_offset_m[1]
+            + tcp_offset_m[2] * tcp_offset_m[2]
+        )
+        if norm > _MAX_TCP_OFFSET_NORM_M:
+            raise ValueError(
+                f"|active_tool.tcp_offset_m|={norm:.4f} m exceeds maximum {_MAX_TCP_OFFSET_NORM_M:.2f} m"
+            )
+
+        raw_digest = d.get("config_digest")
+        if not isinstance(raw_digest, str) or not _ACTIVE_TOOL_DIGEST_RE.fullmatch(raw_digest):
+            raise ValueError(
+                f"active_tool.config_digest must match ^v1:[0-9a-f]{{64}}$, got {raw_digest!r}"
+            )
+        config_digest = raw_digest
+
+        raw_pack_digest = d.get("pack_digest")
+        if raw_pack_digest is None:
+            pack_digest = None
+        elif isinstance(raw_pack_digest, str) and _ACTIVE_TOOL_PACK_DIGEST_RE.fullmatch(raw_pack_digest):
+            pack_digest = raw_pack_digest
+        else:
+            raise ValueError(
+                f"active_tool.pack_digest must be null or match ^sha256:[0-9a-f]{{64}}$, got {raw_pack_digest!r}"
+            )
+
+        if is_stock and (tool_id != "default" or kind != "gripper" or any(c != 0.0 for c in tcp_offset_m)):
+            raise ValueError(
+                f"active_tool with is_stock=True must have id=='default', kind=='gripper', "
+                f"and tcp_offset_m==(0, 0, 0), got id={tool_id!r}, kind={kind!r}, tcp_offset_m={tcp_offset_m!r}"
+            )
+        if not is_stock and tool_id == "default":
+            raise ValueError("active_tool with is_stock=False cannot use reserved id 'default'")
+
+        return cls(
+            schema_version=schema_version,
+            id=tool_id,
+            is_stock=is_stock,
+            kind=kind,
+            tcp_offset_m=tcp_offset_m,
+            config_digest=config_digest,
+            pack_digest=pack_digest,
+            commissioning_required=commissioning_required,
+        )
+
+
 @dataclass
 class ObservationSchema:
     """``GET /api/v1/observation/schema``."""
@@ -748,7 +922,7 @@ class ObservationSchema:
     capabilities: dict = field(default_factory=dict)  # empty on armd without capabilities
     speed_cap: dict | None = None
     # armd joint -> URDF angle per arm joint, [{sign, offset_rad}] (model = sign * motor + offset_rad);
-    # empty on armd before 2026-11-12 (rebot_companion.kinematics.JointMap.from_schema falls back)
+    # empty when omitted on armd before 2026-11-12 or malformed (JointMap.from_schema returns None)
     model_joint_map: list[dict] = field(default_factory=list)
     profile_id: str | None = None
     arm_dof: int | None = None
@@ -757,6 +931,16 @@ class ObservationSchema:
     gripper_policy: dict | None = None
     feetech_joints: list[dict] | None = None
     servo_max_lead_rad: float | None = None
+    active_tool: ActiveTool | None = None
+    _has_model_joint_map: bool = field(default=False, repr=False, compare=False)
+    _has_active_tool: bool = field(default=False, repr=False, compare=False)
+    _active_tool_invalid: bool = field(default=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.model_joint_map:
+            self._has_model_joint_map = True
+        if self.active_tool is not None:
+            self._has_active_tool = True
 
     @property
     def capabilities_version(self) -> int:
@@ -801,16 +985,20 @@ class ObservationSchema:
 
     @classmethod
     def from_dict(cls, d: dict) -> ObservationSchema:
-        dof = int(d["dof"])
+        dof = _strict_int(d["dof"], "observation_schema.dof")
         raw_arm_dof = d.get("arm_dof")
         if raw_arm_dof is not None:
-            arm_dof = int(raw_arm_dof)
+            arm_dof = _strict_int(raw_arm_dof, "observation_schema.arm_dof")
         else:
             arm_dof = 6 if dof == 7 else (dof if dof < 6 else None)
 
         if "gripper_joint" in d:
             raw_gripper_joint = d["gripper_joint"]
-            gripper_joint = int(raw_gripper_joint) if raw_gripper_joint is not None else None
+            gripper_joint = (
+                _strict_int(raw_gripper_joint, "observation_schema.gripper_joint")
+                if raw_gripper_joint is not None
+                else None
+            )
         else:
             gripper_joint = 6 if dof == 7 and arm_dof != 7 else None
 
@@ -819,7 +1007,7 @@ class ObservationSchema:
 
         raw_orientation_dof = d.get("orientation_dof")
         if raw_orientation_dof is not None:
-            orientation_dof = int(raw_orientation_dof)
+            orientation_dof = _strict_int(raw_orientation_dof, "observation_schema.orientation_dof")
         else:
             orientation_dof = 3 if arm_dof == 6 else (2 if arm_dof == 5 else None)
 
@@ -828,6 +1016,20 @@ class ObservationSchema:
         feetech_joints = list(d["feetech_joints"]) if isinstance(d.get("feetech_joints"), list) else None
         raw_lead = d.get("servo_max_lead_rad")
         servo_max_lead_rad = float(raw_lead) if raw_lead is not None else None
+        has_active_tool = "active_tool" in d
+        raw_active_tool = d.get("active_tool")
+        active_tool = None
+        active_tool_invalid = False
+        if has_active_tool:
+            if raw_active_tool is None:
+                active_tool_invalid = True
+            else:
+                try:
+                    active_tool = ActiveTool.from_dict(raw_active_tool)
+                except ValueError as exc:
+                    log.warning("ignoring invalid active_tool in observation schema: %s", exc)
+                    active_tool = None
+                    active_tool_invalid = True
 
         return cls(
             dof=dof,
@@ -838,7 +1040,7 @@ class ObservationSchema:
             fields=list(d.get("fields") or []),
             capabilities=dict(d.get("capabilities") or {}),
             speed_cap=d.get("speed_cap") if isinstance(d.get("speed_cap"), dict) else None,
-            model_joint_map=[m for m in d.get("model_joint_map") or [] if isinstance(m, dict)],
+            model_joint_map=_parse_model_joint_map(d.get("model_joint_map")),
             profile_id=profile_id,
             arm_dof=arm_dof,
             gripper_joint=gripper_joint,
@@ -846,6 +1048,10 @@ class ObservationSchema:
             gripper_policy=gripper_policy,
             feetech_joints=feetech_joints,
             servo_max_lead_rad=servo_max_lead_rad,
+            active_tool=active_tool,
+            _has_model_joint_map="model_joint_map" in d,
+            _has_active_tool=has_active_tool,
+            _active_tool_invalid=active_tool_invalid,
         )
 
 
@@ -3682,6 +3888,7 @@ __all__ = [
     "PolicyHandle",
     "ActionFailed",
     "ObservationSchema",
+    "ActiveTool",
     "JointLimit",
     "ArmdError",
     "ArmConnectionError",
