@@ -14,6 +14,7 @@ import math
 import os
 import struct
 import tempfile
+import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -1251,6 +1252,37 @@ def _compute_file_sha256(path: str | Path, label: str, *, require_json_dict: boo
     return hashlib.sha256(data).hexdigest()
 
 
+_EXPORT_DIR_LOCKS_GUARD = threading.Lock()
+_EXPORT_DIR_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_export_dir_lock(directory: Path) -> threading.Lock:
+    resolved = directory.resolve()
+    with _EXPORT_DIR_LOCKS_GUARD:
+        lock = _EXPORT_DIR_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _EXPORT_DIR_LOCKS[resolved] = lock
+        return lock
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    if os.name != "posix":
+        return
+    dir_fd: int | None = None
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
 def export_rmlp_for_policy_dir(
     policy_dir: str | Path,
     *,
@@ -1355,40 +1387,81 @@ def export_rmlp_for_policy_dir(
         manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         resolved_pj = policy_json_path.resolve()
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        fd_m: int | None = None
-        fd_p: int | None = None
-        tmp_m: Path | None = None
-        tmp_p: Path | None = None
-        try:
-            fd_m, tmp_m_name = tempfile.mkstemp(prefix=f".{target_path.name}.tmp-", dir=str(target_path.parent))
-            tmp_m = Path(tmp_m_name)
-            with os.fdopen(fd_m, "wb") as fm:
-                fd_m = None
-                fm.write(rmlp_bytes)
-                fm.flush()
-                os.fsync(fm.fileno())
-            fd_p, tmp_p_name = tempfile.mkstemp(prefix=f".{resolved_pj.name}.tmp-", dir=str(resolved_pj.parent))
-            tmp_p = Path(tmp_p_name)
-            with os.fdopen(fd_p, "wb") as fp:
-                fd_p = None
-                fp.write(manifest_bytes)
-                fp.flush()
-                os.fsync(fp.fileno())
-            # Publish .rmlp before policy.json so the manifest never points to an unpublished binary.
-            os.replace(tmp_m, target_path)
-            tmp_m = None
-            os.replace(tmp_p, resolved_pj)
-            tmp_p = None
-        finally:
-            for fd in (fd_m, fd_p):
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            for tmp_path in (tmp_m, tmp_p):
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+        with _get_export_dir_lock(target_path.parent):
+            fd_m: int | None = None
+            fd_p: int | None = None
+            fd_bak: int | None = None
+            tmp_m: Path | None = None
+            tmp_p: Path | None = None
+            backup_m: Path | None = None
+            retain_backup = False
+            try:
+                had_existing_rmlp = target_path.exists()
+                if had_existing_rmlp:
+                    orig_rmlp_bytes = target_path.read_bytes()
+                    fd_bak, backup_m_name = tempfile.mkstemp(
+                        prefix=f".{target_path.name}.bak-",
+                        dir=str(target_path.parent),
+                    )
+                    backup_m = Path(backup_m_name)
+                    with os.fdopen(fd_bak, "wb") as fb:
+                        fd_bak = None
+                        fb.write(orig_rmlp_bytes)
+                        fb.flush()
+                        os.fsync(fb.fileno())
+
+                fd_m, tmp_m_name = tempfile.mkstemp(prefix=f".{target_path.name}.tmp-", dir=str(target_path.parent))
+                tmp_m = Path(tmp_m_name)
+                with os.fdopen(fd_m, "wb") as fm:
+                    fd_m = None
+                    fm.write(rmlp_bytes)
+                    fm.flush()
+                    os.fsync(fm.fileno())
+                fd_p, tmp_p_name = tempfile.mkstemp(prefix=f".{resolved_pj.name}.tmp-", dir=str(resolved_pj.parent))
+                tmp_p = Path(tmp_p_name)
+                with os.fdopen(fd_p, "wb") as fp:
+                    fd_p = None
+                    fp.write(manifest_bytes)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+
+                # Publish .rmlp before policy.json so the manifest never points to an unpublished binary.
+                os.replace(tmp_m, target_path)
+                tmp_m = None
+                try:
+                    os.replace(tmp_p, resolved_pj)
+                    tmp_p = None
+                except BaseException as replace_exc:
+                    if had_existing_rmlp and backup_m is not None:
+                        try:
+                            os.replace(backup_m, target_path)
+                            backup_m = None
+                        except OSError as restore_exc:
+                            retain_backup = True
+                            raise RmlpExportError(
+                                f"policy.json replace failed ({replace_exc}); failed to restore {target_path} "
+                                f"({restore_exc}); recovery copy retained at {backup_m}"
+                            ) from replace_exc
+                    else:
+                        try:
+                            target_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+
+                _fsync_dir_best_effort(target_path.parent)
+                if resolved_pj.parent != target_path.parent:
+                    _fsync_dir_best_effort(resolved_pj.parent)
+            finally:
+                for fd in (fd_m, fd_p, fd_bak):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                for leftover in (tmp_m, tmp_p, None if retain_backup else backup_m):
+                    if leftover is not None:
+                        leftover.unlink(missing_ok=True)
     else:
         _write_bytes_atomic(target_path, rmlp_bytes)
 
