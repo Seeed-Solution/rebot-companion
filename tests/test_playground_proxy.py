@@ -1269,3 +1269,130 @@ async def test_r1_m06_allowed_origins_exact_tuple_and_wildcard_scheme_mismatch(t
             assert len(upstream.http_requests) == 1
     finally:
         await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_r2_m1_wildcard_public_origin_trusted_proxy_without_xfh_rejects_evil_host(tmp_path: Path):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            host="0.0.0.0",
+            port=0,
+            public_origin="https://robot.local",
+            trust_forwarded_proto=True,
+            trusted_proxy_peers=["127.0.0.1"],
+        )
+        async with proxy:
+            for method, path, extra_headers, body in (
+                ("GET", "/api/v1/sandbox/state", [], b""),
+                ("POST", "/api/v1/sandbox/io", [("Origin", "https://robot.local")], b"{}"),
+            ):
+                st, _, resp_body = await _raw_http_request(
+                    "127.0.0.1",
+                    proxy.port,
+                    method,
+                    path,
+                    [
+                        ("Host", f"evil.example:{proxy.port}"),
+                        ("X-Forwarded-Proto", "https"),
+                        *extra_headers,
+                    ],
+                    body,
+                )
+                _assert_forbidden_origin(st, resp_body)
+            assert upstream.http_requests == []
+    finally:
+        await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_r2_m1_direct_client_exact_allowed_origin_host_succeeds_and_scheme_mismatch_rejected(
+    tmp_path: Path,
+):
+    upstream = _MockUpstream()
+    await upstream.start()
+    try:
+        sock_http = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock_http.bind(("127.0.0.1", 0))
+        http_port = sock_http.getsockname()[1]
+        sock_http.close()
+
+        sock_ws = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock_ws.bind(("127.0.0.1", 0))
+        ws_port = sock_ws.getsockname()[1]
+        sock_ws.close()
+
+        http_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.http_port}",
+            host="0.0.0.0",
+            port=http_port,
+            allowed_origins=[f"http://studio.local:{http_port}"],
+            trust_forwarded_proto=False,
+        )
+        ws_proxy = PlaygroundProxyServer(
+            static_dir=tmp_path,
+            armd_url=f"http://127.0.0.1:{upstream.ws_port}",
+            host="0.0.0.0",
+            port=ws_port,
+            allowed_origins=[f"http://studio.local:{ws_port}"],
+            trust_forwarded_proto=False,
+        )
+        async with http_proxy, ws_proxy:
+            # POST with Host: studio.local:<port> + matching allowed Origin succeeds
+            ok_st, _, _ = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"studio.local:{http_proxy.port}"),
+                    ("Origin", f"http://studio.local:{http_proxy.port}"),
+                ],
+                b"{}",
+            )
+            assert ok_st == 200
+            assert len(upstream.http_requests) == 1
+
+            # Scheme mismatch on same alias host/port MUST be rejected 403
+            bad_st, _, bad_body = await _raw_http_request(
+                "127.0.0.1",
+                http_proxy.port,
+                "POST",
+                "/api/v1/sandbox/io",
+                [
+                    ("Host", f"studio.local:{http_proxy.port}"),
+                    ("Origin", f"https://studio.local:{http_proxy.port}"),
+                ],
+                b"{}",
+            )
+            _assert_forbidden_origin(bad_st, bad_body)
+            assert len(upstream.http_requests) == 1
+
+            # WS upgrade with Host: studio.local:<port> + matching allowed Origin succeeds
+            async with websockets.asyncio.client.connect(
+                f"ws://studio.local:{ws_proxy.port}/api/v1/ws",
+                host="127.0.0.1",
+                port=ws_proxy.port,
+                origin=f"http://studio.local:{ws_proxy.port}",
+            ) as client_ws:
+                await client_ws.send("alias-ok")
+                assert await client_ws.recv() == "echo:alias-ok"
+            assert len(upstream.ws_connections) == 1
+
+            # WS upgrade with scheme mismatch Origin MUST be rejected 403
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc_ws:
+                async with websockets.asyncio.client.connect(
+                    f"ws://studio.local:{ws_proxy.port}/api/v1/ws",
+                    host="127.0.0.1",
+                    port=ws_proxy.port,
+                    origin=f"https://studio.local:{ws_proxy.port}",
+                ):
+                    pass
+            assert exc_ws.value.response.status_code == 403
+            assert len(upstream.ws_connections) == 1
+    finally:
+        await upstream.stop()

@@ -477,9 +477,11 @@ class PlaygroundProxyServer:
         req_host, req_port = parsed_host
         if (
             not has_xfh
-            and self._public_origin_tuple is None
             and self._configured_host in ("0.0.0.0", "::", "")
-            and not self._is_host_allowed_for_listener(req_host, local_ip=local_ip)
+            and not (
+                self._is_host_allowed_for_listener(req_host, local_ip=local_ip)
+                or (self._public_origin_tuple is not None and req_host == self._public_origin_tuple[1])
+            )
         ):
             return None
 
@@ -529,7 +531,34 @@ class PlaygroundProxyServer:
             local_ip=local_ip,
         )
         if trusted is None:
-            return False
+            if not self._is_request_authority_valid(
+                headers,
+                duplicate_headers=duplicate_headers,
+                peer_ip=peer_ip,
+                local_ip=local_ip,
+            ):
+                return False
+            raw_host = headers.get("host")
+            parsed_host = _parse_host_header(raw_host) if raw_host is not None else None
+            if parsed_host is None:
+                return False
+            req_host, req_port = parsed_host
+            o_scheme, o_host, o_port = parsed_origin
+            if (
+                o_port == self.port
+                and self._is_local_listener_host(o_host, local_ip=local_ip)
+                and o_scheme != self._scheme
+            ):
+                return False
+            if self._public_origin_tuple is not None:
+                pub_scheme, pub_host, pub_port = self._public_origin_tuple
+                if (o_host, o_port) == (pub_host, pub_port) and o_scheme != pub_scheme:
+                    return False
+            effective_host_port = req_port if req_port is not None else _default_port(o_scheme)
+            return parsed_origin in self._allowed_origins and (o_host, o_port) == (
+                req_host,
+                effective_host_port,
+            )
         if parsed_origin == trusted:
             return True
 
