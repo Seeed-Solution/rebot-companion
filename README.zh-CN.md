@@ -29,7 +29,7 @@
 
 ## 核心特性
 
-- **面向 AI Agent 的 stdio MCP 服务器（`rebot-mcp`）**：默认提供 24 个工具（状态、快照、检测、运动、夹爪、停止、命名位姿、放置、禁入区、故障恢复、碰撞保护、安全说明）。可用于支持 stdio 服务器的 MCP 客户端；端到端测试使用 Python `mcp` 客户端连接真机。清除故障和从驾驶舱接管默认关闭，需启动时显式开启（见 [MCP 服务器](#mcp-服务器agent-控制)）。
+- **面向 AI Agent 的 stdio MCP 服务器（`rebot-mcp`）**：**默认 40 个工具**（加 `--allow-clear-fault` 和 `--allow-safety-config` 最多 **43** 个；`--read-only` 模式下 **16 个**不需要租约的工具：从不获取控制租约，包括 `detect` 推理触发、`grasp_dry_run` 和 `e_stop`，因此并非全部是只读查询）。覆盖状态与环境信息、快照、检测、不需要租约的 `grasp_dry_run`、单视角/多视角物体测量、运动、夹爪、停止、命名位姿、放置、序列/轨迹、禁入区、故障恢复、碰撞保护、安全说明、沙箱包、real2sim 场景构建和板载策略运行。可用于支持 stdio 服务器的 MCP 客户端；端到端测试使用 Python `mcp` 客户端连接真机。运动、获取租约和写入默认只对 `mock`/`sim` follower 开放，除非传入 `--allow-real-arm`；清除故障和从驾驶舱接管默认关闭，需启动时显式开启（见 [MCP 服务器](#mcp-服务器agent-控制)）。
 - **手眼标定**：眼在手外（闭式 Horn 点配准）与眼在手上（Park & Martin $AX=XB$），测试中与 OpenCV `CALIB_HAND_EYE_PARK` 交叉对比。精度仅在合成数据上验证，尚未在真机上实测。
 - **两阶段**：阶段 1 由 Agent 编排工具；阶段 2 为不依赖大模型的本地确定性抓放流水线。
 - **运动学**：完整 URDF 正运动学（测试中与独立 URDF 解析器相差 0.1 mm 以内）及 B601-DM 平面解析逆运动学。
@@ -428,7 +428,8 @@ HTTP 超时或回复 `success: false` 时抛出 `CameraTriggerTimeout`；空列�
 ```bash
 uv run --directory /path/to/rebot-companion --extra agent rebot-mcp \
   --armd http://192.168.42.1:8765 --camera-ws ws://192.168.42.1:8001/ \
-  [--client-id rebot-mcp] [--no-auto-lease] [--decoder auto|pyav|ffmpeg] \
+  [--client-id rebot-mcp] [--no-auto-lease] [--read-only] [--sim-only] [--allow-real-arm] \
+  [--decoder auto|pyav|ffmpeg] [--sandbox-pack-root DIR] \
   [--allow-clear-fault] [--allow-preempt] [--allow-safety-config] [--log-level INFO]
 ```
 
@@ -472,10 +473,14 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `--camera-ws` | `ws://192.168.42.1:8001/` | 用于快照的相机 H.264 流 |
 | `--client-id` | `rebot-mcp` | 其他客户端看到的租约名称 |
 | `--no-auto-lease` | 关 | 在 `take_control` 之前不获取租约 |
+| `--read-only` | **关** | 只注册 16 个不需要租约的工具（从不获取控制租约；包括 `detect` 推理触发、`grasp_dry_run` 和 `e_stop`，并非全部是只读查询）（优先级最高） |
+| `--sim-only` | **关** | 除非 `safety_describe.device.follower` 为 `mock` 或 `sim`，拒绝运动、力矩、租约、配置写入（包括 `save_pose`）以及沙箱上传/激活（覆盖 `--allow-real-arm`） |
+| `--allow-real-arm` | **关** | 在真实或未知 follower 上允许运动、租约和写入工具（被 `--read-only` 和 `--sim-only` 覆盖） |
 | `--decoder` | `auto` | `pyav`、`ffmpeg`，或 `auto`（已安装 PyAV 时用 PyAV） |
-| `--allow-clear-fault` | **关** | 增加 `clear_fault` 工具 |
-| `--allow-preempt` | **关** | 给 `take_control` 增加 `force` 参数（从 Web 驾驶舱抢占控制） |
-| `--allow-safety-config` | **关** | 增加 `set_keepout` 和 `set_collision_guard` 工具（默认：禁入区与碰撞保护为只读） |
+| `--sandbox-pack-root` | `[]` | 允许 `pack_dir` 上传的上位机根目录；可重复（也读取 `REBOT_MCP_PACK_ROOTS`） |
+| `--allow-clear-fault` | **关** | 增加 `clear_fault` 工具（`--read-only` 下忽略） |
+| `--allow-preempt` | **关** | 给 `take_control` 增加 `force` 参数（从 Web 驾驶舱抢占控制；`--read-only` 下忽略） |
+| `--allow-safety-config` | **关** | 增加 `set_keepout` 和 `set_collision_guard` 工具（默认：禁入区与碰撞保护为只读；`--read-only` 下忽略） |
 | `--operator-token` | `None` | 受保护命令使用的操作员令牌（或 `REBOT_OPERATOR_TOKEN`） |
 | `--operator-pin` | `None` | 操作员 PIN，仅限操作员的调用按需解锁（或 `REBOT_OPERATOR_PIN`，推荐：命令行参数会出现在进程列表中） |
 | `--allow-insecure-auth` | `None` | 允许通过明文非回环 `http://` / `ws://` 发送操作员凭据（`--armd http://192.168.42.1:8765` 配合 PIN 或令牌时需要） |
@@ -484,16 +489,19 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 
 | 工具 | 输入 | 结果 |
 |---|---|---|
-| `get_state` | — | 安全状态、故障、力矩、租约、关节（位置 / 指令 / 速度 / 力矩 / 温度）、`tcp`（上位机 FK：`xyz_m`、`rpy_deg`、`quat` [w,x,y,z]）、夹爪、最近的 `action`、`epoch_id`。不需要租约 |
+| `get_state` | — | 安全状态、故障、力矩、租约、关节（位置 / 指令 / 速度 / 力矩 / 温度）、当前末端的 `tcp`（armd `obs.tcp`，否则用 observation schema 中 `active_tool.tcp_offset_m` 做上位机 FK；`xyz_m`、`rpy_deg`、`quat` [w,x,y,z]；未知时为 null）、夹爪、最近的 `action`、`epoch_id`、`environment: {follower, is_sim, sandbox_mode, profile_id}`。不需要租约 |
 | `snapshot` | `max_width`（800，64..1920）、`quality`（80，10..95） | JPEG 图像 + JSON `{width, height, device_ts_ms, age_ms}` |
 | `snapshot_annotated` | `min_score`（0.3）、`max_width`、`quality` | 叠加最新检测框的 JPEG + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms`（2500，0..5000）、`min_score`（0.3）、`pipelines`（`yolo` / `aruco` / `both`，默认 both） | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`；检测程序报告 `per_request_pipelines` 时（rebot-vision >= 1.3，感知接口版本 2）以 `{"pipelines": [...]}` 调用 `POST /api/v1/detection/trigger`；旧版检测程序运行其当前模式，结果中的 `pipelines` 为 null；返回 404 时：开启推理 → `latest` → 关闭（仅当推理是本次开启的） |
+| `grasp_dry_run` | `label`、`box_norm`（`[x0, y0, x1, y1]`），可选 `frame_id`、`ts_ms`、`task`、`timeout_s` | `{reachable, code, message}`，通过不需要租约的 REST `POST /api/v1/action/grasp`（`dry_run: true`）；`--read-only` 下可用，真实机械臂上不需要 `--allow-real-arm`。可选的 `task` 需要能力 `grasp_tasks` |
+| `measure_objects` | 可选 `label`、`min_score`（0.3） | 单视角深度模型尺寸估计（`{frame_id, table_fit, objects, reasons, note}`）；不运动，不需要租约（`--read-only` 下可用） |
+| `measure_objects_multiview` | 可选 `label`、`box_norm`、`frame_id`、`min_score`（0.3）、`views`（3，2..5）、`baseline_m`（0.08，0.03..0.12）、`speed_scale`（0.3，0.1..0.5）、`return_to_start`、`motion`（`orbit` / `translate`）、`axes`（`x` / `xy`）、`pose_refine`（`auto` / `aruco` / `off`）、`settle_min_s`（armd 默认 1.0，0.5..3.0；仅在给出时发送）、`timeout_s` | **会移动机械臂**，绕物体运动并三角测量尺寸（`measurement`，armd 1.5.0 起带 `timing`、`settle_min_s`、`camera_hold`、`frame_source`、`pose_refine`，否则为 null）；机械臂在某个视点不能保持静止时以 `NOT_SETTLED` / `MOVED` 失败；能力 `measure_multiview` |
 | `move_to` | `x, y, z`（m）、`roll_deg/pitch_deg/yaw_deg` 或 `quat`、`speed_mps`（≤ 0.15，默认 0.05）、`timeout_s`（≤ 60） | `{action_id, state, settled, tcp_after, duration_s}`；`end_link` 直线运动；省略姿态 = 保持当前姿态 |
 | `move_relative` | `frame`（`base`/`tool`/`camera`）、`dx/dy/dz`（每项 ≤ 0.30 m）、`dyaw_deg/dpitch_deg/droll_deg`（每项 ≤ 90）、`level`、`speed_mps` | 同 `move_to` |
 | `gripper` | `command`（`open`/`close`/`move`）、`fraction`（0 闭合 .. 1 张开）、`grasp` | `{holding, gap_rad, torque_nm, fraction, state}` |
 | `home` / `park` | — | 动作结果；`park` 结束于 Idle 且力矩关闭 |
 | `stop` | — | `{state}`；在其他工具运动时也可执行 |
-| `e_stop` | — | `{safety_state, epoch_id}`；不需要租约 |
+| `e_stop` | — | `{safety_state, epoch_id}`；不需要租约；始终可用，包括 `--read-only` |
 | `enable` | — | 开启力矩 |
 | `list_poses` | — | `{count, poses[{name, positions, tcp}]}`；不需要租约。需要 armd 能力 `poses` |
 | `save_pose` | `name`（字母、数字、`_`、`-`；最长 64） | 以 `name` 保存当前关节位置，同名位姿被替换。会修改设备上保存的位姿。能力 `poses` |
@@ -511,6 +519,17 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `clear_fault` | — | 清除 EStop 或 Fault；仅在 `--allow-clear-fault` 时列出 |
 | `take_control` | `force`（仅在 `--allow-preempt` 时） | 获取空闲租约；带 `--allow-preempt` 时，`force=true` 从 Web 驾驶舱抢占控制 |
 | `release_control` | — | 释放租约；机械臂带力矩时，armd 看门狗会将其收纳 |
+| `sandbox_catalog` | — | 列出服务器上的场景、末端、策略、当前模式和内置本地包；不需要租约 |
+| `sandbox_status` | — | 当前沙箱模式、激活的场景/末端/策略 ID、任务阶段、I/O 和策略状态；不需要租约 |
+| `upload_sandbox_pack` | `kind`、`pack_dir` 或 `files`，可选 `pack_id` | 校验场景/末端/策略包并上传到 armd 的沙箱存储 |
+| `activate_sandbox` | `mode`（`none`/`wasm`/`sim`），可选 `scene`、`tool`、`policy`、`seed`、`auto_start_policy` | 在 armd 上激活沙箱仿真包 |
+| `upload_scene_pack`、`upload_tool_pack` | `pack_dir`（位于 `--sandbox-pack-root` 下）或 `inline_files`（相对路径 → UTF-8 文本或 `base64:...`），可选 `pack_id` | 校验并上传场景包或末端包（MJCF + STL/OBJ；不支持 URDF；总计 ≤ 10 MiB，单个网格 ≤ 4 MiB，≤ 16 个网格，XML ≤ 512 KiB）；不需要租约 |
+| `real2sim_scan_asset` | `input_mesh`、`output_root`（位于 `--sandbox-pack-root` 下），可选 `asset_id`、`unit`（`auto`/`mm`/`cm`/`m`）、`up_axis`、`mass_kg`、`material`、`semantic_label`、`max_faces`（10000）、`max_hulls`（8）、`collision`（`auto`/`coacd`/`convex_hull`）、`preserve_texture` | 网格或点云 → MuJoCo 资产目录（`visual.obj`、凸包碰撞体、`asset.json`）；需要 `real2sim` extra，否则返回 `UNSUPPORTED` |
+| `real2sim_build_scene` | `output_dir`、`scene_spec` 或 `capture_bundle`，可选 `scene_id`、`asset_library_dir` | 把 SceneSpec 或 CaptureBundle 编译为 MuJoCo 场景包并校验 |
+| `real2sim_verify_scene` | `pack_dir`、`duration_s`（2.0）、`table_z`（0.0），可选 `render_dir` | 无界面 MuJoCo 稳定性检查（NaN/Inf、位移、速度、穿透桌面） |
+| `policy_runtime_status` | — | 读取 armd 板载策略运行时的能力和实时执行状态；不需要租约 |
+| `run_onboard_policy` | `policy_id`、`mode`（`shadow`/`live_sim`，默认 `shadow`）、`max_seconds`（10.0，≤ 300），可选 `fps` | 在 armd 上以 `shadow` 或 `live_sim` 模式运行已上传的策略 |
+| `stop_onboard_policy` | — | 停止 armd 上正在运行的板载策略（`/api/v1/action/policy/stop`）；需要本 MCP 服务器持有控制租约（其他客户端持有控制时返回 `NO_LEASE`；不能停止其他客户端的运行） |
 
 `save_pose` 会写入设备（位姿文件），默认已注册；`set_keepout` 和 `set_collision_guard` 默认隐藏，仅在传入 `--allow-safety-config` 时暴露。
 需要能力的工具在 armd 版本较旧时返回 `UNSUPPORTED`，提示 "Update rebot-armd"。
@@ -529,7 +548,11 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 
 租约与安全规则：
 
-- 启动时服务器尝试以非 force 方式获取租约。如果 Web 驾驶舱或其他客户端持有租约，服务器继续运行但
+- **模式优先级**：`--read-only` > `--sim-only` > `--allow-real-arm`。
+  - `--read-only`：只注册 16 个不需要租约的工具（从不获取控制租约；包括 `detect` 推理触发、`grasp_dry_run` 和 `e_stop`，并非全部是只读查询）；启动、延迟加载和重连时都不获取租约；覆盖 `--allow-clear-fault`、`--allow-preempt`、`--allow-safety-config`、`--sim-only` 和 `--allow-real-arm`。
+  - `--sim-only`：即使同时给出 `--allow-real-arm`，除非 `safety_describe.device.follower` 为 `mock` 或 `sim`，也拒绝运动、力矩、租约获取/抢占、配置写入（包括 `save_pose`）以及 `upload_sandbox_pack`/`activate_sandbox`。
+  - 默认（不带 `--allow-real-arm`）：只有 `safety_describe.device.follower` 为 `mock` 或 `sim` 时才允许运动、获取租约和写入工具；真实或未知 follower 只能使用只读工具和 `e_stop`，不发出任何租约调用，并在启动、延迟加载、重连和工具调用时重新核对。`sandbox_mode`（`"wasm"` / `"sim"`）从不作为 follower 身份使用。
+- 启动时服务器尝试以非 force 方式获取租约（`--read-only`、`--no-auto-lease` 或 follower 检查拒绝时跳过）。如果 Web 驾驶舱或其他客户端持有租约，服务器继续运行但
   不持有租约，执行器工具返回 `LEASE_BUSY`；每次执行器调用会重试一次非 force 获取。服务器不会自行发送
   `force=true`。
 - 服务器持有租约期间，150 ms 心跳维持租约；驾驶舱的非 force 重试不会接管。
@@ -551,7 +574,7 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
   由 armd 的租约看门狗处理（见[机械臂控制](#机械臂控制)）。
 
 错误以 `isError` 结果返回，文本为 JSON `{code, message, hint, safety_state}`；错误码包括
-`LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
+`PERMISSION_DENIED`、`LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
 `WORKSPACE_VIOLATION`、`IK_UNREACHABLE`、`IK_BRANCH_FLIP`、`MOTION_BUSY`、`MOTION_TIMEOUT`
 （已发送 stop）、`TRACKING_STALL`、`STOPPED`、`SUPERSEDED`、`BUSY`、`CAMERA_UNAVAILABLE`、
 `SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`、`OPERATOR_REQUIRED`、`INVALID_PIN`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
