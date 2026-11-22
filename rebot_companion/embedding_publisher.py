@@ -31,6 +31,21 @@ class EmbeddingError(RuntimeError):
     """Base error for frozen embedding encoding, transport, or window assembly."""
 
 
+class EmbeddingHttpError(EmbeddingError):
+    """HTTP transport error carrying status code and structured server error code."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+
+
 class EmbeddingConfigError(EmbeddingError, ValueError):
     """Raised when encoder/preprocess configuration or manifest bindings are invalid."""
 
@@ -779,6 +794,7 @@ class EmbeddingPublisher:
         self._handshake_expires_at_ms: float | None = None
         self._handshake_ttl_ms: float | None = None
         self._handshake_effective_uncertainty_ms: float | None = None
+        self._last_handshake_rtt_ms: float = 0.0
         self._clip_frames: collections.deque[tuple[np.ndarray, float]] = collections.deque(
             maxlen=self.preprocess_config.temporal_frames
         )
@@ -928,16 +944,45 @@ class EmbeddingPublisher:
         )
         return arr
 
+    @staticmethod
+    def _extract_http_error_fields(res: Any) -> tuple[int | None, str | None, str | None]:
+        status_raw = getattr(res, "status_code", getattr(res, "status", None))
+        status_code = int(status_raw) if isinstance(status_raw, int) and not isinstance(status_raw, bool) else None
+        error_code: str | None = None
+        err_msg: str | None = None
+        if hasattr(res, "json") and callable(res.json):
+            try:
+                body = res.json()
+            except Exception:
+                body = None
+            if isinstance(body, dict):
+                raw_code = body.get("code", body.get("error_code"))
+                if isinstance(raw_code, str) and raw_code.strip():
+                    error_code = raw_code.strip()
+                raw_err = body.get("error", body.get("message", body.get("detail")))
+                if isinstance(raw_err, dict):
+                    if error_code is None and isinstance(raw_err.get("code"), str):
+                        error_code = raw_err["code"].strip() or None
+                    if isinstance(raw_err.get("message"), str):
+                        err_msg = raw_err["message"]
+                elif isinstance(raw_err, str) and raw_err.strip():
+                    err_msg = raw_err.strip()
+        return status_code, error_code, err_msg
+
     def _post_json(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         self._require_http_allowed()
         try:
             res = self.client.request("POST", path, json=body)
+            status_code, error_code, err_msg = self._extract_http_error_fields(res)
+            if status_code is not None and status_code >= 400:
+                detail = f": {err_msg}" if err_msg else ""
+                raise EmbeddingHttpError(
+                    f"POST {path} failed with HTTP {status_code}{detail}",
+                    status_code=status_code,
+                    error_code=error_code,
+                )
             if hasattr(res, "raise_for_status") and callable(res.raise_for_status):
                 res.raise_for_status()
-            elif hasattr(res, "status_code") and int(res.status_code) >= 400:
-                raise EmbeddingError(f"POST {path} failed with HTTP {res.status_code}")
-            elif hasattr(res, "status") and int(res.status) >= 400:
-                raise EmbeddingError(f"POST {path} failed with HTTP {res.status}")
             if hasattr(res, "json") and callable(res.json):
                 data = res.json()
                 return dict(data) if isinstance(data, dict) else {}
@@ -945,6 +990,16 @@ class EmbeddingPublisher:
         except EmbeddingError:
             raise
         except Exception as exc:
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                status_code, error_code, err_msg = self._extract_http_error_fields(resp)
+                if status_code is not None:
+                    detail = f": {err_msg}" if err_msg else f": {exc}"
+                    raise EmbeddingHttpError(
+                        f"POST {path} failed with HTTP {status_code}{detail}",
+                        status_code=status_code,
+                        error_code=error_code,
+                    ) from exc
             raise EmbeddingError(f"POST {path} failed: {exc}") from exc
 
     def clock_handshake(self, *, now_ms: float | None = None) -> int:
@@ -1016,6 +1071,7 @@ class EmbeddingPublisher:
             self._handshake_ttl_ms = ttl_val
             self._handshake_expires_at_ms = t0 + ttl_val
             self._handshake_effective_uncertainty_ms = eff_unc
+            self._last_handshake_rtt_ms = float(rtt_ms)
             return int(gen)
 
     def ensure_handshake(self, *, force: bool = False, now_ms: float | None = None) -> int:
@@ -1030,7 +1086,10 @@ class EmbeddingPublisher:
                 or self._handshake_ttl_ms is None
             ):
                 return self.clock_handshake(now_ms=now)
-            margin = min(self.handshake_ttl_margin_ms, self._handshake_ttl_ms * 0.25)
+            margin = min(
+                max(self.handshake_ttl_margin_ms, 2.0 * self._last_handshake_rtt_ms),
+                self._handshake_ttl_ms * 0.25,
+            )
             if now >= self._handshake_expires_at_ms - margin:
                 return self.clock_handshake(now_ms=now)
             return self._handshake_generation
@@ -1074,45 +1133,39 @@ class EmbeddingPublisher:
                 f"oldest_captured_at_ms ({oldest_cap_ms}) must be <= captured_at_ms ({cap_ms})"
             )
 
-        if cap_ms > now + self.ring_buffer.max_future_skew_ms:
-            raise EmbeddingStaleError(
-                f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
-                f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
-            )
-        unc = self._effective_uncertainty_ms()
-        oldest_age_ms = now - oldest_cap_ms
-        if oldest_age_ms + unc > self.ring_buffer.max_staleness_ms:
-            raise EmbeddingStaleError(
-                f"Embedding oldest plausible age {oldest_age_ms + unc:.1f} ms "
-                f"(age {oldest_age_ms:.1f} + uncertainty {unc:.1f}) exceeds "
-                f"max_staleness_ms {self.ring_buffer.max_staleness_ms:g}"
-            )
-        if (
-            oldest_age_ms + unc > self.ring_buffer.max_window_span_ms
-            or (cap_ms - oldest_cap_ms) > self.ring_buffer.max_window_span_ms
-        ):
-            raise EmbeddingWindowError(
-                f"Embedding clip span ({cap_ms - oldest_cap_ms:.1f} ms) or oldest plausible age "
-                f"({oldest_age_ms + unc:.1f} ms) exceeds max_window_span_ms "
-                f"{self.ring_buffer.max_window_span_ms:g}"
-            )
+        self._check_http_freshness(cap_ms, oldest_cap_ms, now)
         if cap_ms < self._last_http_captured_at_ms:
             raise EmbeddingStaleError(
                 f"Non-monotonic captured_at_ms {cap_ms} < previous {self._last_http_captured_at_ms}"
             )
         return vec, cap_ms, oldest_cap_ms, now
 
-    def _transmit_http_embedding(
-        self,
-        vec: np.ndarray,
-        fid: int,
-        cap_ms: int,
-        now: float,
-        *,
-        oldest_cap_ms: int | None = None,
-    ) -> dict[str, Any]:
-        oldest_ms = cap_ms if oldest_cap_ms is None else int(oldest_cap_ms)
-        gen = self.ensure_handshake(now_ms=now)
+    @staticmethod
+    def _is_retryable_handshake_409(exc: EmbeddingHttpError) -> bool:
+        if exc.status_code != 409:
+            return False
+        if exc.error_code is not None:
+            return exc.error_code in ("HANDSHAKE_MISMATCH", "HANDSHAKE_EXPIRED")
+        msg = str(exc).lower()
+        return (
+            "handshake_generation" in msg
+            or "handshake expired" in msg
+            or "handshake mismatch" in msg
+            or "handshake missing" in msg
+        )
+
+    def _clear_handshake_cache(self) -> None:
+        self._handshake_generation = None
+        self._handshake_expires_at_ms = None
+        self._handshake_ttl_ms = None
+        self._handshake_effective_uncertainty_ms = None
+
+    def _check_http_freshness(self, cap_ms: int, oldest_ms: int, now: float) -> None:
+        if cap_ms > now + self.ring_buffer.max_future_skew_ms:
+            raise EmbeddingStaleError(
+                f"Embedding captured_at_ms is {cap_ms - now:.1f} ms in the future "
+                f"(> tolerance {self.ring_buffer.max_future_skew_ms:g} ms)"
+            )
         unc = self._effective_uncertainty_ms()
         oldest_age_ms = now - oldest_ms
         if oldest_age_ms + unc > self.ring_buffer.max_staleness_ms:
@@ -1130,6 +1183,20 @@ class EmbeddingPublisher:
                 f"({oldest_age_ms + unc:.1f} ms) exceeds max_window_span_ms "
                 f"{self.ring_buffer.max_window_span_ms:g}"
             )
+
+    def _transmit_http_embedding(
+        self,
+        vec: np.ndarray,
+        fid: int,
+        cap_ms: int,
+        now: float,
+        *,
+        oldest_cap_ms: int | None = None,
+        use_live_clock_on_renew: bool = True,
+    ) -> dict[str, Any]:
+        oldest_ms = cap_ms if oldest_cap_ms is None else int(oldest_cap_ms)
+        gen = self.ensure_handshake(now_ms=now)
+        self._check_http_freshness(cap_ms, oldest_ms, now)
         payload = {
             "frame_id": fid,
             "captured_at_ms": cap_ms,
@@ -1142,7 +1209,24 @@ class EmbeddingPublisher:
         }
         # Reserve frame_id once transmitted over HTTP so timeouts/lost ACKs never reuse an accepted id.
         self._frame_id = fid
-        return self._post_json("/api/v1/vision/embedding", payload)
+        try:
+            return self._post_json("/api/v1/vision/embedding", payload)
+        except EmbeddingHttpError as exc:
+            if not self._is_retryable_handshake_409(exc):
+                raise
+            self._clear_handshake_cache()
+            if use_live_clock_on_renew:
+                new_gen = self.clock_handshake()
+                post_renew_now = self._clock_ms()
+            else:
+                new_gen = self.clock_handshake(now_ms=now)
+                post_renew_now = now
+            self._check_http_freshness(cap_ms, oldest_ms, post_renew_now)
+            retry_fid = self._frame_id + 1
+            self._frame_id = retry_fid
+            payload["frame_id"] = retry_fid
+            payload["handshake_generation"] = new_gen
+            return self._post_json("/api/v1/vision/embedding", payload)
 
     def push_http(
         self,
@@ -1161,7 +1245,15 @@ class EmbeddingPublisher:
                 now_ms=now_ms,
             )
             fid = self._frame_id + 1
-            resp = self._transmit_http_embedding(vec, fid, cap_ms, now, oldest_cap_ms=oldest_cap_ms)
+            use_live = self._has_custom_clock or now_ms is None
+            resp = self._transmit_http_embedding(
+                vec,
+                fid,
+                cap_ms,
+                now,
+                oldest_cap_ms=oldest_cap_ms,
+                use_live_clock_on_renew=use_live,
+            )
             self._last_http_captured_at_ms = cap_ms
             return resp
 
@@ -1256,10 +1348,11 @@ class EmbeddingPublisher:
                 cap_int_ms,
                 now_checked,
                 oldest_cap_ms=oldest_int_ms,
+                use_live_clock_on_renew=self._has_custom_clock or now_ms is None,
             )
             te = self.ring_buffer.push(
                 vec,
-                frame_id=fid,
+                frame_id=self._frame_id,
                 captured_at_ms=clip_end_ms,
                 now_ms=post_now,
                 window_start_ms=clip_start_ms,
@@ -1308,6 +1401,7 @@ __all__ = [
     "EmbeddingConfigError",
     "EmbeddingDigestMismatchError",
     "EmbeddingError",
+    "EmbeddingHttpError",
     "EmbeddingPublisher",
     "EmbeddingRingBuffer",
     "EmbeddingStaleError",

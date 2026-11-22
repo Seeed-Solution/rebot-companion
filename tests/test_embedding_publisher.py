@@ -17,6 +17,7 @@ from rebot_companion.embedding_publisher import (
     EmbeddingConfigError,
     EmbeddingDigestMismatchError,
     EmbeddingError,
+    EmbeddingHttpError,
     EmbeddingPublisher,
     EmbeddingRingBuffer,
     EmbeddingStaleError,
@@ -122,6 +123,7 @@ class _StrictMockArmdVisionClient:
         self._challenge_seq = 0
         self._pending_challenges: dict[str, dict[str, Any]] = {}
         self.fail_next_embedding_status: int | None = None
+        self.fail_next_embedding_body: dict[str, Any] | None = None
         self.handshakes: list[dict[str, Any]] = []
         self.handshake_requests: list[dict[str, Any]] = []
         self.embeddings: list[dict[str, Any]] = []
@@ -292,8 +294,10 @@ class _StrictMockArmdVisionClient:
         if path == "/api/v1/vision/embedding":
             if self.fail_next_embedding_status is not None:
                 code = self.fail_next_embedding_status
+                body = self.fail_next_embedding_body or {"error": "injected HTTP failure"}
                 self.fail_next_embedding_status = None
-                return self._make_resp(code, {"error": "injected HTTP failure"})
+                self.fail_next_embedding_body = None
+                return self._make_resp(code, body)
 
             required = (
                 "frame_id",
@@ -310,21 +314,29 @@ class _StrictMockArmdVisionClient:
                 return self._make_resp(400, {"error": f"missing embedding fields: {missing}"})
 
             if self.generation < 1 or server_now_ms > self.handshake_expires_server_ms:
-                return self._make_resp(409, {"error": "handshake expired or missing"})
-            if json["handshake_generation"] != self.generation or json["producer_epoch"] != self.active_epoch:
-                return self._make_resp(409, {"error": "handshake_generation or producer_epoch mismatch"})
+                return self._make_resp(409, {"error": "handshake expired or missing", "code": "HANDSHAKE_EXPIRED"})
+            if json["producer_epoch"] != self.active_epoch:
+                return self._make_resp(409, {"error": "producer_epoch mismatch", "code": "EPOCH_MISMATCH"})
+            if json["handshake_generation"] != self.generation:
+                return self._make_resp(
+                    409, {"error": "handshake_generation mismatch", "code": "HANDSHAKE_MISMATCH"}
+                )
             if (
                 json["encoder_artifact_sha256"] != self.active_enc_sha
                 or json["preprocess_config_sha256"] != self.active_prep_sha
             ):
-                return self._make_resp(409, {"error": "digest mismatch against handshake"})
+                return self._make_resp(
+                    409, {"error": "digest mismatch against handshake", "code": "ARTIFACT_MISMATCH"}
+                )
 
             fid = json["frame_id"]
             cap_ms = json["captured_at_ms"]
             oldest_cap_ms = json["oldest_captured_at_ms"]
             emb = json["embedding"]
             if isinstance(fid, bool) or not isinstance(fid, int) or fid <= self.last_frame_id:
-                return self._make_resp(409, {"error": f"non-monotonic frame_id {fid}"})
+                return self._make_resp(
+                    409, {"error": f"non-monotonic frame_id {fid}", "code": "NON_MONOTONIC_FRAME_ID"}
+                )
             if isinstance(cap_ms, bool) or not isinstance(cap_ms, int) or cap_ms < self.last_captured_at_ms:
                 return self._make_resp(409, {"error": f"non-monotonic captured_at_ms {cap_ms}"})
             if isinstance(oldest_cap_ms, bool) or not isinstance(oldest_cap_ms, int) or oldest_cap_ms < 0:
@@ -1120,3 +1132,80 @@ def test_b2_temporal_clip_sends_oldest_and_newest_timestamps_and_rejects_stale_o
             oldest_captured_at_ms=1330.0,
             now_ms=1320.0,
         )
+
+
+def test_m3_proactive_rtt_margin_renewal_and_structured_409_handling(tmp_path: Path) -> None:
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW"}).encode("utf-8"))
+
+    # 1) Proactive renewal accounts for RTT margin (2 * rtt_ms) and keeps frame_ids monotonic
+    client = _StrictMockArmdVisionClient(
+        ttl_ms=400.0,
+        max_staleness_ms=200.0,
+        handshake_rtt_ms=30.0,
+        same_host=True,
+    )
+    pub = EmbeddingPublisher(
+        preprocess_path=prep_path,
+        encoder_fn=lambda _x: np.ones((4,), dtype=np.float32),
+        embedding_dim=4,
+        max_staleness_ms=200.0,
+        client=client,
+        allow_test_encoder_http=True,
+        handshake_ttl_margin_ms=10.0,
+        clock_fn=lambda: client.sim_producer_now_ms,
+    )
+    client.sim_producer_now_ms = 1000.0
+    pub.clock_handshake()  # t0=1000, t1=1030, rtt=30, expires=1400
+    assert pub.handshake_generation == 1
+    assert len(client.handshakes) == 1
+
+    # margin = min(max(10, 2 * 30), 400 * 0.25) = 60 -> renewal window starts at 1400 - 60 = 1340
+    client.sim_producer_now_ms = 1330.0
+    pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1330.0, now_ms=1330.0)
+    assert len(client.handshakes) == 1
+    assert client.embeddings[-1]["frame_id"] == 1
+    assert client.embeddings[-1]["handshake_generation"] == 1
+
+    # At t=1345 >= 1340, proactive 2-step renewal happens before expiry; frame_id continues monotonically
+    client.sim_producer_now_ms = 1345.0
+    pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1345.0, now_ms=1345.0)
+    assert len(client.handshakes) == 2
+    assert pub.handshake_generation == 2
+    assert client.embeddings[-1]["frame_id"] == 2
+    assert client.embeddings[-1]["handshake_generation"] == 2
+
+    # 2) Server 409 HANDSHAKE_MISMATCH triggers exactly ONE forced re-handshake and succeeds with newer frame_id
+    client.sim_producer_now_ms = 1400.0
+    client.generation = 5  # Simulate server generation bump / restart invalidating client's cached gen=2
+    pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1400.0)
+    assert len(client.handshakes) == 3
+    assert pub.handshake_generation == 6
+    # frame_id=3 failed with 409 HANDSHAKE_MISMATCH, retry allocated strictly newer frame_id=4
+    assert client.embeddings[-1]["frame_id"] == 4
+    assert client.embeddings[-1]["handshake_generation"] == 6
+
+    # 3) Non-handshake 409 (e.g. ARTIFACT_MISMATCH) is NOT retried and does NOT trigger re-handshake
+    hs_before = len(client.handshakes)
+    client.fail_next_embedding_status = 409
+    client.fail_next_embedding_body = {"error": "digest mismatch against handshake", "code": "ARTIFACT_MISMATCH"}
+    client.sim_producer_now_ms = 1450.0
+    with pytest.raises(EmbeddingHttpError) as exc_info:
+        pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1450.0)
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.error_code == "ARTIFACT_MISMATCH"
+    assert len(client.handshakes) == hs_before
+    assert pub._frame_id == 5
+
+    # 4) Frame that becomes stale during forced re-handshake renewal is rejected instead of retried
+    client.sim_producer_now_ms = 1600.0
+    client.generation = 9  # Force 409 HANDSHAKE_MISMATCH on first POST
+    client.handshake_rtt_ms = 35.0  # During forced re-handshake, clock advances to 1635; new unc = ceil(35/2)+1 = 19
+    # Push frame captured at 1420 (>= previous 1400): at t=1600, age=180 + old_unc(16) = 196 <= 200 (passes pre-check),
+    # then 409 HANDSHAKE_MISMATCH -> re-handshake advances clock to 1635 -> age=215 + 19 = 234 > 200 -> rejected!
+    emb_count_before = len(client.embeddings)
+    with pytest.raises(EmbeddingStaleError, match="max_staleness_ms"):
+        pub.push_http(np.ones((4,), dtype=np.float32), captured_at_ms=1420.0)
+    assert len(client.handshakes) == hs_before + 1
+    assert len(client.embeddings) == emb_count_before
+    assert pub._frame_id == 6
