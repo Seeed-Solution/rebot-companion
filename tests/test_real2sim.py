@@ -16,13 +16,18 @@ from rebot_companion.real2sim.compile_mujoco import compile_mujoco_scene_pack
 from rebot_companion.real2sim.scan2sim import scan_to_sim_asset
 from rebot_companion.real2sim.spec import (
     AssetMeta,
+    CameraIntrinsics,
     CaptureBundle,
+    CaptureFrame,
+    RobotMountSpec,
     SceneObjectSpec,
+    SceneRobotSpec,
     SceneSpec,
     _resolve_within,
     _validate_rel_path_str,
     capture_bundle_to_scene_spec,
     validate_id,
+    validate_se3_matrix,
 )
 from rebot_companion.real2sim.verify import verify_scene_pack
 
@@ -182,6 +187,356 @@ def test_capture_bundle_to_scene_spec_from_multiview_payload(tmp_path: Path):
     assert cup.pose[2] == pytest.approx(0.02)  # clamped to table_z
     assert cup.pose[5] == pytest.approx(math.radians(-45.0))
     assert cup.size_m == pytest.approx([0.07, 0.07, 0.04])
+
+
+def test_camera_intrinsics_validation_and_fovy():
+    for dist_len in (0, 4, 5, 8):
+        intr = CameraIntrinsics(
+            width=1280,
+            height=720,
+            fx=900.0,
+            fy=600.0,
+            cx=0.0,
+            cy=360.0,
+            dist=[0.01 * i for i in range(dist_len)],
+        )
+        assert intr.cx == 0.0
+        assert len(intr.dist) == dist_len
+        expected_fovy = math.degrees(2.0 * math.atan(720.0 / (2.0 * 600.0)))
+        assert intr.fovy_deg == pytest.approx(expected_fovy)
+        assert CameraIntrinsics.from_dict(intr.to_dict()) == intr
+
+    for bad_len in (1, 2, 3, 6, 7, 9):
+        with pytest.raises(ValueError, match="dist length"):
+            CameraIntrinsics(width=640, height=480, fx=500.0, fy=500.0, cx=320.0, cy=240.0, dist=[0.0] * bad_len)
+
+    with pytest.raises(ValueError, match="fx"):
+        CameraIntrinsics(width=640, height=480, fx=0.0, fy=500.0, cx=320.0, cy=240.0)
+    with pytest.raises(ValueError, match="cx"):
+        CameraIntrinsics(width=640, height=480, fx=500.0, fy=500.0, cx=-0.1, cy=240.0)
+    with pytest.raises(ValueError, match="dist"):
+        CameraIntrinsics.from_dict(
+            {"width": 640, "height": 480, "fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0, "dist": None}
+        )
+    no_dist = CameraIntrinsics.from_dict(
+        {"width": 640, "height": 480, "fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    )
+    assert no_dist.dist == []
+
+
+def test_validate_se3_matrix_accepts_noise_and_rejects_invalid():
+    import numpy as np
+
+    theta = 0.4
+    rot = np.array(
+        [
+            [math.cos(theta), -math.sin(theta), 0.0],
+            [math.sin(theta), math.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    mat = np.eye(4)
+    mat[:3, :3] = rot
+    mat[:3, 3] = [0.1, -0.2, 0.3]
+
+    # Small numerical noise (< 1e-3) is projected cleanly onto SO(3)
+    noisy = mat.copy()
+    noisy[0, 0] += 1e-4
+    proj = validate_se3_matrix(noisy, "noisy")
+    assert np.allclose(proj[:3, :3].T @ proj[:3, :3], np.eye(3), atol=1e-12)
+    assert np.linalg.det(proj[:3, :3]) == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(proj[:3, 3], [0.1, -0.2, 0.3])
+
+    # Reflection (det = -1) rejected
+    refl = mat.copy()
+    refl[:, 0] *= -1.0
+    with pytest.raises(ValueError, match="determinant"):
+        validate_se3_matrix(refl, "reflection")
+
+    # Scaling rejected
+    scaled = mat.copy()
+    scaled[:3, :3] *= 1.05
+    with pytest.raises(ValueError):
+        validate_se3_matrix(scaled, "scaling")
+
+    # Shear rejected
+    sheared = np.eye(4)
+    sheared[0, 1] = 0.01
+    with pytest.raises(ValueError, match="orthogonality"):
+        validate_se3_matrix(sheared, "shear")
+
+    # Exact boundary ||R^T R - I||_F >= 1e-3 rejected (strict < 1e-3)
+    boundary = np.eye(4)
+    boundary[0, 0] = math.nextafter(math.sqrt(1.0 + 1e-3), math.inf)
+    with pytest.raises(ValueError, match="orthogonality"):
+        validate_se3_matrix(boundary, "boundary")
+
+    # Bad bottom row, non-4x4, non-finite rejected
+    bad_row = mat.copy()
+    bad_row[3, 3] = 2.0
+    with pytest.raises(ValueError, match="bottom row"):
+        validate_se3_matrix(bad_row, "bad_row")
+    with pytest.raises(ValueError, match="shape"):
+        validate_se3_matrix(np.eye(3), "shape3")
+    non_finite = mat.copy()
+    non_finite[0, 3] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        validate_se3_matrix(non_finite, "nan")
+
+
+def test_robot_mount_and_scene_robot_spec_single_authority():
+    import numpy as np
+
+    # Legacy non-zero base_pose adopts into mount.origin_pose
+    legacy_robot = SceneRobotSpec(base_pose=[0.2, -0.1, 0.05, 0.0, 0.0, 0.5])
+    assert legacy_robot.mount is not None
+    assert legacy_robot.mount.kind == "fixed"
+    assert legacy_robot.mount.origin_pose == pytest.approx([0.2, -0.1, 0.05, 0.0, 0.0, 0.5])
+
+    # Rotated linear_rail at two positions
+    rail = RobotMountSpec(
+        kind="linear_rail",
+        origin_pose=[1.0, 2.0, 0.5, 0.0, 0.0, math.pi / 2.0],
+        axis=[2.0, 0.0, 0.0],  # unnormalized -> normalized to [1, 0, 0]
+        range_m=[-0.2, 0.8],
+        initial_pos_m=0.0,
+    )
+    assert rail.axis == pytest.approx([1.0, 0.0, 0.0])
+    t0 = rail.base_to_world_matrix(0.0)
+    t4 = rail.base_to_world_matrix(0.4)
+    assert np.allclose(t0[:3, 3], [1.0, 2.0, 0.5], atol=1e-9)
+    assert np.allclose(t4[:3, 3], [1.0, 2.4, 0.5], atol=1e-9)
+    with pytest.raises(ValueError, match="range_m"):
+        rail.base_to_world_matrix(1.0)
+
+    # Fixed mount rejects rail_pos_m
+    with pytest.raises(ValueError, match="fixed"):
+        RobotMountSpec(kind="fixed").base_to_world_matrix(0.1)
+
+    # Tilted base rejected
+    with pytest.raises(ValueError, match="world-vertical"):
+        RobotMountSpec(origin_pose=[0.0, 0.0, 0.0, 0.01, 0.0, 0.0])
+    with pytest.raises(ValueError, match="world-vertical"):
+        SceneRobotSpec(base_pose=[0.0, 0.0, 0.0, 0.0, -0.01, 0.0])
+
+    # Conflicting non-default base_pose and mount.origin_pose rejected
+    with pytest.raises(ValueError, match="Conflicting"):
+        SceneRobotSpec(
+            base_pose=[0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            mount=RobotMountSpec(origin_pose=[0.1, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        )
+
+    # Mount alone populates base_pose
+    mounted = SceneRobotSpec(mount=rail)
+    assert mounted.base_pose == pytest.approx(rail.origin_pose)
+
+    # Overflow/underflow-safe axis normalization + zero-axis rejection
+    huge_axis_rail = RobotMountSpec(kind="linear_rail", axis=[1e200, 0.0, 0.0], range_m=[-0.5, 0.5])
+    assert huge_axis_rail.axis == pytest.approx([1.0, 0.0, 0.0])
+    tiny_axis_rail = RobotMountSpec(kind="linear_rail", axis=[1e-10, 0.0, 0.0], range_m=[-0.5, 0.5])
+    assert tiny_axis_rail.axis == pytest.approx([1.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="non-zero"):
+        RobotMountSpec(kind="linear_rail", axis=[0.0, 0.0, 0.0], range_m=[-0.5, 0.5])
+
+    # Unify base_pose and mount.origin_pose to validated mount.origin_pose when within 1e-6
+    near_mount = RobotMountSpec(origin_pose=[0.2, 0.0, 0.0, 9.95e-5, 0.0, 0.0])
+    unified_robot = SceneRobotSpec(
+        base_pose=[0.2, 0.0, 0.0, 1.002e-4, 0.0, 0.0],
+        mount=near_mount,
+    )
+    assert unified_robot.base_pose == pytest.approx(near_mount.origin_pose)
+    assert abs(unified_robot.base_pose[3]) < 1e-4
+
+
+def test_capture_bundle_backwards_compat_v1_v2_and_duplicate_frames():
+    import numpy as np
+
+    # 1. Raw MultiViewResult.to_dict()
+    mv_raw = {
+        "method": "motion_stereo",
+        "objects": [],
+        "table_check": {"n_points": 50},
+        "views": [],
+        "why": None,
+    }
+    b_mv = CaptureBundle.from_dict(mv_raw)
+    assert b_mv.robot_model == "b601dm"
+    assert b_mv.frames == []
+
+    # 2. v1 bundle
+    v1_raw = {
+        "method": "motion_stereo",
+        "objects": [],
+        "table_check": {},
+        "views": [],
+        "why": None,
+        "table_z": 0.0,
+        "robot_model": "b601dm",
+        "scan_pose": "scan",
+    }
+    b_v1 = CaptureBundle.from_dict(v1_raw)
+    assert b_v1.to_dict() == v1_raw
+
+    # 3. v2 bundle with frames, intrinsics, mount, rail_pos_m, table_checks
+    intr = CameraIntrinsics(
+        width=1280,
+        height=720,
+        fx=900.0,
+        fy=900.0,
+        cx=640.0,
+        cy=360.0,
+        dist=[0.1, -0.2, 0.0, 0.0, 0.05],
+    )
+    mount = RobotMountSpec(
+        kind="linear_rail",
+        origin_pose=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        axis=[0.0, 1.0, 0.0],
+        range_m=[0.0, 1.0],
+    )
+    frame0 = CaptureFrame(
+        id="frame_000",
+        image_path="frames/frame_000.jpg",
+        t_cam_to_world=np.eye(4).tolist(),
+        t_base_to_world=mount.base_to_world_matrix(0.4).tolist(),
+        rail_pos_m=0.4,
+        intrinsics=intr,
+        pose_name="view_a",
+        joints=[0.0] * 7,
+        timestamp_source="device_ts_ms",
+    )
+    b_v2 = CaptureBundle(
+        robot_mount=mount,
+        rail_pos_m=0.4,
+        camera_intrinsics=intr,
+        frames=[frame0],
+        table_checks=[{"n_points": 100}],
+    )
+    roundtrip = CaptureBundle.from_dict(b_v2.to_dict())
+    assert roundtrip.to_dict() == b_v2.to_dict()
+
+    spec = capture_bundle_to_scene_spec(roundtrip, scene_id="rail_scene")
+    assert spec.robots[0].mount is not None
+    assert spec.robots[0].mount.kind == "linear_rail"
+    assert spec.robots[0].mount.initial_pos_m == pytest.approx(0.4)
+
+    # 4. Duplicate frame id rejected
+    with pytest.raises(ValueError, match="Duplicate frame id"):
+        CaptureBundle(frames=[frame0, CaptureFrame(id="frame_000", image_path="frames/dup.jpg")])
+
+    # 5. Strict bool validation for CaptureFrame.pose_valid
+    assert CaptureFrame(id="f_false", pose_valid=False).pose_valid is False
+    assert CaptureFrame.from_dict({"id": "f_false_dict", "pose_valid": False}).pose_valid is False
+    for bad_bool in ("false", 1, 0, None):
+        with pytest.raises(ValueError, match="pose_valid"):
+            CaptureFrame(id="f_bad", pose_valid=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="pose_valid"):
+            CaptureFrame.from_dict({"id": "f_bad_dict", "pose_valid": bad_bool})
+
+    # 6. CaptureBundle rejects rail_pos_m without a linear_rail robot_mount
+    with pytest.raises(ValueError, match="linear_rail"):
+        CaptureBundle(rail_pos_m=0.2)
+    with pytest.raises(ValueError, match="linear_rail"):
+        CaptureBundle.from_dict({"rail_pos_m": 0.2})
+    with pytest.raises(ValueError, match="linear_rail"):
+        CaptureBundle(robot_mount=RobotMountSpec(kind="fixed"), rail_pos_m=0.2)
+
+
+def test_r3_subtraction3_immutability_raw_types_single_authority_and_frame_cross_validation():
+    import numpy as np
+
+    # M-10 & m-02: reject bytes, bytearray, memoryview, str, and complex numbers before list()/np.asarray()
+    for bad_seq in (b"1234", bytearray(b"1234"), memoryview(b"1234"), "1234"):
+        with pytest.raises(ValueError):
+            CameraIntrinsics(width=640, height=480, fx=500.0, fy=500.0, cx=320.0, cy=240.0, dist=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            CameraIntrinsics.from_dict(
+                {"width": 640, "height": 480, "fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0, "dist": bad_seq}
+            )
+    for bad_axis in (b"012", bytearray(b"012"), "012"):
+        with pytest.raises(ValueError):
+            RobotMountSpec(kind="linear_rail", axis=bad_axis, range_m=[0.0, 1.0])  # type: ignore[arg-type]
+    for bad_joints in (b"123", bytearray(b"123"), memoryview(b"123"), "123"):
+        with pytest.raises(ValueError):
+            CaptureFrame(id="f_bad_j", joints=bad_joints)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            CaptureFrame.from_dict({"id": "f_bad_j", "joints": bad_joints})
+
+    complex_mat = np.eye(4, dtype=np.complex128)
+    complex_mat[0, 3] = 0.1 + 1j
+    with pytest.raises(ValueError, match="complex"):
+        validate_se3_matrix(complex_mat, "complex_mat")
+    complex_list = [[1 + 0j, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    with pytest.raises(ValueError, match="complex"):
+        validate_se3_matrix(complex_list, "complex_list")
+
+    # Immutable internal tuples: mutating returned lists never mutates internal state; setters validate
+    intr = CameraIntrinsics(width=640, height=480, fx=500.0, fy=500.0, cx=320.0, cy=240.0, dist=[0.1, 0.2, 0.0, 0.0])
+    intr.dist.append(99.0)
+    assert intr.dist == [0.1, 0.2, 0.0, 0.0]
+    with pytest.raises(ValueError, match="dist length"):
+        intr.dist = [1.0, 2.0]
+
+    rail = RobotMountSpec(kind="linear_rail", origin_pose=[0.1, 0.2, 0.0, 0.0, 0.0, 0.0], range_m=[0.0, 1.0])
+    rail.origin_pose[3] = 0.5
+    rail.axis[0] = 99.0
+    rail.range_m[1] = -5.0
+    assert rail.origin_pose == [0.1, 0.2, 0.0, 0.0, 0.0, 0.0]
+    assert rail.axis == pytest.approx([0.0, 1.0, 0.0])
+    assert rail.range_m == [0.0, 1.0]
+    with pytest.raises(ValueError, match="world-vertical"):
+        rail.origin_pose = [0.0, 0.0, 0.0, 0.2, 0.0, 0.0]
+
+    frame = CaptureFrame(
+        id="f0",
+        joints=[0.1, 0.2],
+        t_cam_to_world=np.eye(4).tolist(),
+        t_base_to_world=np.eye(4).tolist(),
+    )
+    frame.joints.append(9.9)
+    frame.t_cam_to_world[0][3] = 99.0
+    frame.t_base_to_world[0][3] = 99.0
+    assert frame.joints == [0.1, 0.2]
+    assert frame.t_cam_to_world[0][3] == 0.0
+    assert frame.t_base_to_world[0][3] == 0.0
+    with pytest.raises(ValueError):
+        frame.joints = b"123"
+
+    # M-09: SceneRobotSpec.base_pose stays synced with mount.origin_pose
+    robot = SceneRobotSpec(mount=rail)
+    robot.base_pose[0] = 99.0
+    robot.mount.origin_pose[1] = 88.0
+    assert robot.base_pose == [0.1, 0.2, 0.0, 0.0, 0.0, 0.0]
+    assert robot.mount.origin_pose == [0.1, 0.2, 0.0, 0.0, 0.0, 0.0]
+    robot.base_pose = [0.5, 0.6, 0.0, 0.0, 0.0, 0.2]
+    assert robot.mount.origin_pose == pytest.approx([0.5, 0.6, 0.0, 0.0, 0.0, 0.2])
+    with pytest.raises(ValueError, match="world-vertical"):
+        robot.base_pose = [0.0, 0.0, 0.0, 0.5, 0.0, 0.0]
+
+    # M-08: CaptureBundle cross-validates frame rail_pos_m and t_base_to_world against robot_mount / rail_pos_m
+    with pytest.raises(ValueError, match="rail_pos_m"):
+        CaptureBundle(
+            robot_mount=rail,
+            rail_pos_m=0.4,
+            frames=[CaptureFrame(id="f_oor", rail_pos_m=2.0)],
+        )
+    with pytest.raises(ValueError, match="conflicts with bundle rail_pos_m"):
+        CaptureBundle(
+            robot_mount=rail,
+            rail_pos_m=0.4,
+            frames=[CaptureFrame(id="f_diff", rail_pos_m=0.5)],
+        )
+    with pytest.raises(ValueError, match="without a linear_rail robot_mount"):
+        CaptureBundle(
+            robot_mount=RobotMountSpec(kind="fixed"),
+            frames=[CaptureFrame(id="f_fixed_rail", rail_pos_m=0.2)],
+        )
+    wrong_b2w = rail.base_to_world_matrix(0.9).tolist()
+    with pytest.raises(ValueError, match="t_base_to_world conflicts"):
+        CaptureBundle(
+            robot_mount=rail,
+            rail_pos_m=0.4,
+            frames=[CaptureFrame(id="f_b2w", t_base_to_world=wrong_b2w)],
+        )
 
 
 # ---- scan2sim.py tests -------------------------------------------------------------
@@ -745,3 +1100,50 @@ def test_real2sim_core_has_no_rebot_or_scenes_imports():
                     violations.append(f"{path.name}:{node.lineno} from {'.' * node.level}{mod} import ...")
 
     assert not violations, f"Forbidden core imports in real2sim: {violations}"
+
+
+def test_r4_spec_fixes_bool_se3_tcp_deepcopy_and_default_mount_b2w():
+    import numpy as np
+
+    # m2: boolean identity matrix with True translation must be rejected
+    bool_mat_list = [
+        [True, False, False, True],
+        [False, True, False, False],
+        [False, False, True, False],
+        [False, False, False, True],
+    ]
+    with pytest.raises(ValueError, match="numeric|bool"):
+        validate_se3_matrix(bool_mat_list, "bool_mat_list")
+
+    bool_mat_arr = np.eye(4, dtype=bool)
+    bool_mat_arr[0, 3] = True
+    with pytest.raises(ValueError, match="numeric|bool"):
+        validate_se3_matrix(bool_mat_arr, "bool_mat_arr")
+
+    # m3: mutating returned nested tcp structures from to_dict() or caller dict does not alter frame.tcp
+    caller_tcp = {"xyz_m": [0.2, 0.0, 0.3], "rpy_rad": [0.0, 0.0, 0.0]}
+    frame = CaptureFrame(id="f_tcp", tcp=caller_tcp)
+    caller_tcp["xyz_m"][0] = -999.0
+    assert frame.tcp == {"xyz_m": [0.2, 0.0, 0.3], "rpy_rad": [0.0, 0.0, 0.0]}
+
+    dumped = frame.to_dict()
+    dumped["tcp"]["xyz_m"][0] = 999.0
+    assert frame.tcp == {"xyz_m": [0.2, 0.0, 0.3], "rpy_rad": [0.0, 0.0, 0.0]}
+
+    # M4: when robot_mount is None, explicit frame t_base_to_world must match I_4 (while None continues to pass)
+    ok_bundle = CaptureBundle(
+        robot_mount=None,
+        frames=[
+            CaptureFrame(id="f_none", t_base_to_world=None),
+            CaptureFrame(id="f_eye", t_base_to_world=np.eye(4, dtype=np.float64).tolist()),
+        ],
+    )
+    assert len(ok_bundle.frames) == 2
+
+    bad_b2w = np.eye(4, dtype=np.float64)
+    bad_b2w[0, 3] = 2.0
+    with pytest.raises(ValueError, match="t_base_to_world conflicts"):
+        CaptureBundle(
+            robot_mount=None,
+            frames=[CaptureFrame(id="f_shifted", t_base_to_world=bad_b2w.tolist())],
+        )

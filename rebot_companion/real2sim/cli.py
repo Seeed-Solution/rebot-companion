@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -96,10 +97,34 @@ def _cmd_capture(args: argparse.Namespace) -> int:
             raise ValueError(f"--extra-targets JSON must be a list, got {type(raw_extra).__name__}")
         extra_targets = raw_extra
 
-    out_dir = Path(args.output).expanduser().resolve()
-    scan_pose = None if args.no_move else args.scan_pose
+    sweep_poses: list[str] | None = None
+    if args.sweep_poses is not None:
+        sweep_poses = []
+        for token in args.sweep_poses:
+            for part in token.split(","):
+                cleaned = part.strip()
+                if not cleaned:
+                    raise ValueError(f"--sweep-poses contains an empty pose name in {token!r}")
+                sweep_poses.append(cleaned)
+
+    robot_mount: dict[str, Any] | None = None
+    if args.robot_mount is not None:
+        mount_path = Path(args.robot_mount).expanduser().resolve()
+        raw_mount = json.loads(mount_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_mount, dict):
+            raise ValueError(f"--robot-mount JSON must be an object, got {type(raw_mount).__name__}")
+        robot_mount = raw_mount
+
+    out_dir = Path(os.path.abspath(Path(args.output).expanduser()))
+    if args.single_view_only and args.scan_pose is not None:
+        raise ValueError("--single-view-only cannot be combined with --scan-pose")
+    if args.no_move or args.single_view_only:
+        scan_pose = None
+    else:
+        scan_pose = "scan" if args.scan_pose is None else args.scan_pose
+
     bundle = capture_scene_bundle(
-        out_dir,
+        args.output,
         host=args.host,
         port=args.port,
         scan_pose=scan_pose,
@@ -116,6 +141,11 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         save_snapshot=args.save_snapshot,
         allow_insecure_operator_auth=True if args.allow_insecure_auth else None,
         table_z=args.table_z,
+        sweep_poses=sweep_poses,
+        hand_eye_path=args.hand_eye,
+        intrinsics_path=args.intrinsics,
+        robot_mount=robot_mount,
+        rail_pos_m=args.rail_pos_m,
     )
 
     result: dict[str, Any] = {
@@ -221,8 +251,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--output", required=True, help="Output directory for capture_bundle.json")
     p_cap.add_argument("--host", default="127.0.0.1", help="armd host")
     p_cap.add_argument("--port", type=int, default=8765, help="armd port")
-    p_cap.add_argument("--scan-pose", default="scan", help="Saved pose name to move to before scanning")
+    p_cap.add_argument("--scan-pose", default=None, help="Saved pose name to move to before scanning (default: scan)")
     p_cap.add_argument("--no-move", action="store_true", help="Do not move to a saved scan pose before measuring")
+    p_cap.add_argument(
+        "--sweep-poses",
+        nargs="+",
+        default=None,
+        help="Saved poses to visit and capture calibrated multi-view frames",
+    )
+    p_cap.add_argument("--hand-eye", default=None, help="Path to hand-eye calibration JSON file")
+    p_cap.add_argument(
+        "--intrinsics",
+        default=None,
+        help="Path to camera intrinsics (.json or /etc/aruco-detector.conf)",
+    )
+    p_cap.add_argument(
+        "--robot-mount",
+        default=None,
+        help="Path to RobotMountSpec JSON file describing fixed or linear_rail mount",
+    )
+    p_cap.add_argument(
+        "--rail-pos-m",
+        type=float,
+        default=None,
+        help="Static measured linear rail position in metres",
+    )
     p_cap.add_argument("--label", default=None, help="Optional detection label filter")
     p_cap.add_argument("--min-score", type=float, default=0.3, help="Minimum detection score (0..1)")
     p_cap.add_argument("--max-objects", type=int, default=10, help="Maximum objects to measure (1..30)")
