@@ -305,6 +305,35 @@ def validate_stl_bytes(rel_path: str, data: bytes) -> int:
     raise ValueError(f"{rel_path}: invalid or truncated STL ({len(data)} bytes)")
 
 
+def validate_msh_bytes(rel_path: str, data: bytes) -> int:
+    """Validate a MuJoCo binary ``.msh`` payload; return its vertex count.
+
+    Layout: int32 ``nvertex, nnormal, ntexcoord, nface``, then float32 vertices (3 per vertex),
+    normals (3 each), texcoords (2 each) and int32 faces (3 indices each).
+    """
+    if len(data) < 16:
+        raise ValueError(f"{rel_path}: MSH file is truncated ({len(data)} bytes, header needs 16)")
+    nvert, nnorm, ntex, nface = struct.unpack_from("<4i", data, 0)
+    if nvert <= 0 or nnorm < 0 or ntex < 0 or nface < 0:
+        raise ValueError(
+            f"{rel_path}: MSH header has invalid counts (vertex={nvert}, normal={nnorm}, "
+            f"texcoord={ntex}, face={nface})"
+        )
+    if nnorm not in (0, nvert) or ntex not in (0, nvert):
+        raise ValueError(f"{rel_path}: MSH normal/texcoord counts must be 0 or equal to the vertex count")
+    expected_len = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex + 3 * nface)
+    if len(data) != expected_len:
+        raise ValueError(f"{rel_path}: MSH size {len(data)} bytes does not match its header ({expected_len} bytes)")
+    float_end = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex)
+    for (val,) in struct.iter_unpack("<f", data[16:float_end]):
+        if not math.isfinite(val):
+            raise ValueError(f"{rel_path}: MSH contains non-finite coordinates")
+    for (idx,) in struct.iter_unpack("<i", data[float_end:]):
+        if not 0 <= idx < nvert:
+            raise ValueError(f"{rel_path}: MSH face index {idx} out of range 0..{nvert - 1}")
+    return nvert
+
+
 def validate_obj_bytes(rel_path: str, data: bytes) -> int:
     """Validate Wavefront OBJ mesh payload and in-bounds face indices; return vertex count."""
     if not data:
@@ -767,6 +796,8 @@ def validate_scene_tool_pack_files(
                 total_vertices += validate_stl_bytes(rel, data)
             elif ext == ".obj":
                 total_vertices += validate_obj_bytes(rel, data)
+            elif ext == ".msh":
+                total_vertices += validate_msh_bytes(rel, data)
 
     # C8: Check every .xml file AND manifest-selected primary XML individually <= 512 KiB
     xml_rels = sorted({rel for rel in normalized_files if rel.lower().endswith(".xml")} | {xml_key})

@@ -560,3 +560,78 @@ def test_capture_no_park_when_refused_before_motion(armd, tmp_path, monkeypatch)
     assert calls["enable"] == 0
     assert calls["park"] == 0
     assert calls["exit_park"] == 0
+
+
+# ---- .msh vertex budget (WASM pack validators) --------------------------------------
+
+
+def _msh_bytes(nvert: int, nface: int = 0, *, bad_index: bool = False, nan: bool = False) -> bytes:
+    import struct
+
+    verts = [0.0] * (3 * nvert)
+    if nan:
+        verts[0] = float("nan")
+    faces = [0, 1, nvert if bad_index else 2] * nface
+    return (
+        struct.pack("<4i", nvert, 0, 0, nface)
+        + struct.pack(f"<{len(verts)}f", *verts)
+        + struct.pack(f"<{len(faces)}i", *faces)
+    )
+
+
+def test_validate_msh_bytes_counts_and_rejects_malformed():
+    from rebot_companion.scenes.client import validate_msh_bytes
+
+    assert validate_msh_bytes("ok.msh", _msh_bytes(4, 2)) == 4
+    for bad, match in [
+        (b"\x00" * 8, "truncated"),
+        (_msh_bytes(4, 2)[:-4], "does not match"),
+        (_msh_bytes(4, 2, bad_index=True), "out of range"),
+        (_msh_bytes(4, 1, nan=True), "non-finite"),
+        (__import__("struct").pack("<4i", 0, 0, 0, 0), "invalid counts"),
+        (__import__("struct").pack("<4i", 4, 3, 0, 0) + b"\x00" * (4 * 21), "normal/texcoord"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            validate_msh_bytes("bad.msh", bad)
+
+
+def _scene_pack_files(mesh_name: str, mesh: bytes) -> dict[str, bytes]:
+    import json
+
+    return {
+        "scene.json": json.dumps(
+            {"id": "msh_scene", "name": "Msh", "world_xml": "world.xml", "robots": ["b601dm"]}
+        ).encode(),
+        "world.xml": (
+            f'<mujoco><asset><mesh name="m" file="{mesh_name}"/></asset>'
+            '<worldbody><body name="b"><geom type="mesh" mesh="m"/></body></worldbody></mujoco>'
+        ).encode(),
+        mesh_name: mesh,
+    }
+
+
+def test_wasm_validators_count_msh_vertices(tmp_path: Path):
+    from rebot_companion.real2sim.compile_mujoco import WASM_MAX_TOTAL_VERTICES, _validate_wasm_pack_dir
+    from rebot_companion.scenes.client import validate_scene_tool_pack_files
+
+    big = _msh_bytes(WASM_MAX_TOTAL_VERTICES + 1)  # ~1.8 MB: under the 4 MiB per-mesh cap
+    assert len(big) < 4 * 1024 * 1024
+    with pytest.raises(ValueError, match="vertex limit"):
+        validate_scene_tool_pack_files("scene", _scene_pack_files("dense.msh", big))
+
+    pack = tmp_path / "wasm_pack"
+    pack.mkdir()
+    for rel, data in _scene_pack_files("dense.msh", big).items():
+        (pack / rel).write_bytes(data)
+    with pytest.raises(ValueError, match="vertex limit"):
+        _validate_wasm_pack_dir(pack)
+
+    (pack / "dense.msh").write_bytes(_msh_bytes(8, 4)[:-4])
+    with pytest.raises(ValueError, match="does not match"):
+        _validate_wasm_pack_dir(pack)
+    with pytest.raises(ValueError, match="does not match"):
+        validate_scene_tool_pack_files("scene", _scene_pack_files("dense.msh", _msh_bytes(8, 4)[:-4]))
+
+    (pack / "dense.msh").write_bytes(_msh_bytes(8, 4))
+    _validate_wasm_pack_dir(pack)
+    validate_scene_tool_pack_files("scene", _scene_pack_files("dense.msh", _msh_bytes(8, 4)))

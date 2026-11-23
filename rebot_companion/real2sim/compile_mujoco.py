@@ -578,6 +578,38 @@ def _count_obj_vertices(source_name: str, data: bytes) -> int:
     return v_count
 
 
+def _count_msh_vertices(source_name: str, data: bytes) -> int:
+    """Validate a MuJoCo binary ``.msh`` payload and return its vertex count.
+
+    Same checks as ``rebot_companion.scenes.client.validate_msh_bytes`` (real2sim core does not import
+    the scenes package). Layout: int32 ``nvertex, nnormal, ntexcoord, nface``, then float32 vertices
+    (3 each), normals (3 each), texcoords (2 each) and int32 faces (3 indices each).
+    """
+    if len(data) < 16:
+        raise ValueError(f"{source_name}: MSH file is truncated ({len(data)} bytes, header needs 16)")
+    nvert, nnorm, ntex, nface = struct.unpack_from("<4i", data, 0)
+    if nvert <= 0 or nnorm < 0 or ntex < 0 or nface < 0:
+        raise ValueError(
+            f"{source_name}: MSH header has invalid counts (vertex={nvert}, normal={nnorm}, "
+            f"texcoord={ntex}, face={nface})"
+        )
+    if nnorm not in (0, nvert) or ntex not in (0, nvert):
+        raise ValueError(f"{source_name}: MSH normal/texcoord counts must be 0 or equal to the vertex count")
+    expected_len = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex + 3 * nface)
+    if len(data) != expected_len:
+        raise ValueError(
+            f"{source_name}: MSH size {len(data)} bytes does not match its header ({expected_len} bytes)"
+        )
+    float_end = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex)
+    floats = np.frombuffer(data, dtype="<f4", count=(float_end - 16) // 4, offset=16)
+    if not np.all(np.isfinite(floats)):
+        raise ValueError(f"{source_name}: MSH contains non-finite coordinates")
+    faces = np.frombuffer(data, dtype="<i4", offset=float_end)
+    if faces.size and (int(faces.min()) < 0 or int(faces.max()) >= nvert):
+        raise ValueError(f"{source_name}: MSH face index out of range 0..{nvert - 1}")
+    return nvert
+
+
 def _count_stl_vertices(source_name: str, data: bytes) -> int:
     if not data:
         raise ValueError(f"{source_name}: STL file is empty")
@@ -713,6 +745,8 @@ def _validate_wasm_pack_dir(pack_dir: Path) -> None:
                 total_vertices += _count_obj_vertices(rel, data)
             elif ext == ".stl":
                 total_vertices += _count_stl_vertices(rel, data)
+            elif ext == ".msh":
+                total_vertices += _count_msh_vertices(rel, data)
         elif ext == ".xml":
             try:
                 xml_text = data.decode("utf-8")
