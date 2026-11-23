@@ -1,0 +1,23 @@
+{
+  "id": "thin_compliant_gripper",
+  "name": "Thin-Blade Compliant Parallel Gripper",
+  "kind": "gripper",
+  "version": "1.0.0",
+  "description": "Slender 3 mm TPU-tipped parallel gripper for B601-DM modular assembly: high-friction compliant pads clear fixture guide rails without occluding the wrist camera.",
+  "tool_xml": "tool.xml",
+  "robots": ["b601dm"],
+  "attach_body": "end_link",
+  "replace_bodies": ["finger_left", "finger_right"],
+  "replace_geoms": [],
+  "replace_equalities": ["jaw_coupling"],
+  "replace_actuators": ["m7"],
+  "driven_joint": "thin_jaw_left",
+  "coupled_joint": "thin_jaw_right",
+  "actuator": "m7_thin",
+  "motor_to_joint_scale": -0.007456140350877194,
+  "finger_geoms": ["thin_left_tip", "thin_left_blade", "thin_right_tip", "thin_right_blade"],
+  "tcp_site": "thin_tcp",
+  "tcp_offset": [0.026, 0.0, 0.0],
+  "io": [],
+  "assets": []
+}

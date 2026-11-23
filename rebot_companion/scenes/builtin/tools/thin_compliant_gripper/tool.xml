@@ -1,0 +1,36 @@
+<mujoco model="thin_compliant_gripper_tool">
+  <worldbody>
+    <site name="thin_tcp" pos="0.026 0 0" size="0.003" rgba="0.2 0.85 0.5 0.5"/>
+
+    <body name="thin_jaw_left" pos="0 0 0">
+      <joint name="thin_jaw_left" type="slide" axis="0 1 0" range="0.0 0.042" damping="1.5" armature="0.02" frictionloss="0.05"/>
+      <inertial pos="0.0 0.012 0" mass="0.018" diaginertia="1e-5 1e-5 1e-5"/>
+      <geom name="thin_left_mount" type="box" pos="-0.032 0.018 0" size="0.018 0.012 0.013"
+            rgba="0.20 0.22 0.26 1"/>
+      <geom name="thin_left_blade" type="box" pos="-0.002 0.006 0" size="0.016 0.0035 0.009"
+            rgba="0.16 0.68 0.44 1" friction="1.6 0.02 0.002" condim="4"/>
+      <geom name="thin_left_tip" type="box" pos="0.020 0.004 0" size="0.010 0.0025 0.008"
+            rgba="0.18 0.78 0.48 1" priority="2" friction="2.0 0.02 0.002" condim="4" solimp="0.9 0.95 0.002" solref="0.008 1"/>
+    </body>
+
+    <body name="thin_jaw_right" pos="0 0 0">
+      <joint name="thin_jaw_right" type="slide" axis="0 -1 0" range="0.0 0.042" damping="1.5" armature="0.02" frictionloss="0.05"/>
+      <inertial pos="0.0 -0.012 0" mass="0.018" diaginertia="1e-5 1e-5 1e-5"/>
+      <geom name="thin_right_mount" type="box" pos="-0.032 -0.018 0" size="0.018 0.012 0.013"
+            rgba="0.20 0.22 0.26 1"/>
+      <geom name="thin_right_blade" type="box" pos="-0.002 -0.006 0" size="0.016 0.0035 0.009"
+            rgba="0.16 0.68 0.44 1" friction="1.6 0.02 0.002" condim="4"/>
+      <geom name="thin_right_tip" type="box" pos="0.020 -0.004 0" size="0.010 0.0025 0.008"
+            rgba="0.18 0.78 0.48 1" priority="2" friction="2.0 0.02 0.002" condim="4" solimp="0.9 0.95 0.002" solref="0.008 1"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <joint name="thin_jaw_coupling" joint1="thin_jaw_right" joint2="thin_jaw_left"
+           polycoef="0 1 0 0 0" solimp="0.99 0.995 0.001" solref="0.002 1"/>
+  </equality>
+
+  <actuator>
+    <velocity name="m7_thin" joint="thin_jaw_left" gear="-134.1176" kv="0.05" forcerange="-1.2 1.2"/>
+  </actuator>
+</mujoco>

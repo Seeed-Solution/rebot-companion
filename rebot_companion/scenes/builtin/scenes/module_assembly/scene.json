@@ -1,0 +1,98 @@
+{
+  "id": "module_assembly",
+  "name": "Modular Bracket Assembly & Latch Cell",
+  "version": "1.1.0",
+  "description": "3-stage ACT assembly cell on B601-DM: visually grasp a randomized orange U-bracket from the multi-compartment parts tray, mate it into the guided baseplate fixture, then flip and press shut the hinged locking cover (non-prehensile contact arc).",
+  "world_xml": "world.xml",
+  "robots": ["b601dm"],
+  "default_tool": "thin_compliant_gripper",
+  "recommended_tools": ["thin_compliant_gripper", "soft_finray_gripper", "default"],
+  "objects": [
+    {
+      "name": "joint_bracket",
+      "body": "joint_bracket",
+      "geom": "joint_bracket_col",
+      "class_name": "joint_bracket",
+      "default_pos": [0.25, -0.09, 0.017],
+      "jitter_xy": 0.025
+    }
+  ],
+  "zones": {
+    "base_mating_slot": {
+      "center": [0.26, 0.07, 0.029],
+      "half_extents": [0.024, 0.024, 0.024]
+    }
+  },
+  "io": [
+    {
+      "name": "latch_led",
+      "kind": "bool",
+      "direction": "output",
+      "default": false,
+      "description": "Fixture locking cover status LED (red open -> green latched)"
+    }
+  ],
+  "task_stages": [
+    {
+      "id": "module_grasped",
+      "type": "object_grasped",
+      "object": "joint_bracket",
+      "min_z": 0.055,
+      "latch": true
+    },
+    {
+      "id": "module_mated",
+      "type": "object_in_zone",
+      "object": "joint_bracket",
+      "zone": "base_mating_slot",
+      "requires": ["module_grasped"],
+      "latch": true
+    },
+    {
+      "id": "latch_closed",
+      "type": "joint_threshold",
+      "joint": "latch_hinge",
+      "op": "<=",
+      "threshold": -1.35,
+      "indicator_geom": "latch_led",
+      "indicator_rgba": [0.15, 0.9, 0.35, 1.0],
+      "requires": ["module_mated"],
+      "latch": true
+    }
+  ],
+  "poses": {
+    "scan": {
+      "xyz": [0.25, -0.09, 0.21],
+      "rpy": [0.0, 1.5707963, 0.0],
+      "note": "Overhead wrist-camera scan pose looking at the blue parts tray"
+    },
+    "mate_above": {
+      "xyz": [0.26, 0.07, 0.115],
+      "rpy": [0.0, 1.5707963, 0.0],
+      "note": "Clear above the white baseplate mating fixture before descending"
+    },
+    "mate_insert": {
+      "xyz": [0.26, 0.07, 0.022],
+      "rpy": [0.0, 1.5707963, 0.0],
+      "note": "Mating insertion pose aligned with fixture guide rails"
+    },
+    "latch_approach": {
+      "xyz": [0.335, 0.07, 0.078],
+      "rpy": [0.0, 1.5707963, 0.0],
+      "note": "Behind the upright hinged locking cover before sweeping it shut"
+    },
+    "latch_press": {
+      "xyz": [0.265, 0.07, 0.054],
+      "rpy": [0.0, 1.5707963, 0.0],
+      "note": "Pressing the hinged locking cover flat onto the mated bracket"
+    }
+  },
+  "keepout_boxes": [],
+  "training": {
+    "recommended_approach": "act_lite_single_wrist_cam",
+    "rules_stages": [],
+    "vision_stages": ["module_grasped", "module_mated", "latch_closed"],
+    "il_notes": "Showcases ACT strengths: randomized-pose grasp + guided mating + non-prehensile hinged cover flip-and-press."
+  },
+  "assets": []
+}

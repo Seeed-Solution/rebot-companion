@@ -40,6 +40,14 @@
       "robots": ["so-arm101"],
       "default_tool": "default",
       "recommended_tools": ["default"]
+    },
+    {
+      "id": "module_assembly",
+      "name": "Modular Bracket Assembly Cell",
+      "description": "2-stage modular bracket mating workflow: visually pick randomized orange U-bracket from blue parts tray and mate onto white baseplate fixture.",
+      "robots": ["b601dm"],
+      "default_tool": "thin_compliant_gripper",
+      "recommended_tools": ["thin_compliant_gripper", "soft_finray_gripper", "default"]
     }
   ],
   "tools": [
@@ -76,6 +84,13 @@
       "name": "Soft FinRay Parallel Gripper (Plan A)",
       "kind": "gripper",
       "description": "FinRay compliant fingers (332000195) on rigid mounts (332000196) bolted to stock B601-DM 2-SLIDER-FIX (10x15mm M3). +28.8mm tip extension, 3.6mm closed gap.",
+      "robots": ["b601dm"]
+    },
+    {
+      "id": "thin_compliant_gripper",
+      "name": "Thin-Blade Compliant Parallel Gripper",
+      "kind": "gripper",
+      "description": "Slender 3 mm TPU-tipped parallel gripper for B601-DM modular assembly with fixture wall clearance.",
       "robots": ["b601dm"]
     }
   ]
