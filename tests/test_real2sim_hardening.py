@@ -277,3 +277,98 @@ def test_bev_total_decode_budget(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(images, "MAX_TOTAL_DECODED_PIXELS", 2 * 64 * 48)
     with pytest.raises(ValueError, match="pixel budget"):
         build_metric_bev(bundle, bundle_dir, tmp_path / "bev.png", bounds_xy_m=[0.1, 0.4, -0.15, 0.15], px_per_m=200)
+
+
+# ---- robot mount transform in collision verification --------------------------------
+
+_HIT_ROBOT_XML = (
+    '<mujoco model="mini_arm">'
+    "<worldbody>"
+    '<body name="base_link" pos="0.0 0.0 0.04">'
+    '<geom name="base_geom" type="box" size="0.02 0.02 0.02"/>'
+    '<body name="arm_link" pos="0.24 0.0 0.0">'
+    '<joint name="j1" type="hinge" axis="0 0 1"/>'
+    '<geom name="arm_geom" type="box" size="0.03 0.03 0.03"/>'
+    "</body>"
+    "</body>"
+    "</worldbody>"
+    "</mujoco>"
+)
+
+
+def _mounted_pack(tmp_path: Path, name: str, box_xy: tuple[float, float], robot) -> Path:
+    spec = SceneSpec(
+        id="mount_scene",
+        table_z=0.0,
+        robots=[robot],
+        objects=[
+            SceneObjectSpec(
+                id="target_box",
+                kind="box",
+                size_m=[0.08, 0.08, 0.08],
+                pose=[box_xy[0], box_xy[1], 0.0, 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                fixed=True,
+            )
+        ],
+    )
+    return compile_mujoco_scene_pack(spec, tmp_path / name)
+
+
+def test_verify_collision_uses_fixed_mount_offset_and_yaw(tmp_path: Path):
+    import math
+
+    from rebot_companion.real2sim.spec import SceneRobotSpec
+
+    robot_xml = tmp_path / "robot.xml"
+    robot_xml.write_text(_HIT_ROBOT_XML, encoding="utf-8")
+
+    # Mount at x=0.30: the arm link sits at world x=0.54 and overlaps a box at x=0.55.
+    pack = _mounted_pack(
+        tmp_path, "offset", (0.55, 0.0), SceneRobotSpec(id="arm", base_pose=[0.30, 0.0, 0.0, 0.0, 0.0, 0.0])
+    )
+    rep = verify_scene_pack(pack, duration_s=0.05, robot_xml=robot_xml)
+    assert rep.ok is False
+    assert [(c["robot_geom"], c["scene_geom"]) for c in rep.robot_collisions] == [("arm_geom", "target_box")]
+    # At identity (old behaviour) the same robot would be reported clear.
+    import numpy as np
+
+    rep_identity = verify_scene_pack(pack, duration_s=0.05, robot_xml=robot_xml, robot_base_to_world=np.eye(4))
+    assert rep_identity.robot_collisions == []
+
+    # Yaw 90 deg: the arm link points along world +y.
+    pack_yaw = _mounted_pack(
+        tmp_path, "yaw", (0.0, 0.25), SceneRobotSpec(id="arm", base_pose=[0.0, 0.0, 0.0, 0.0, 0.0, math.pi / 2])
+    )
+    rep_yaw = verify_scene_pack(pack_yaw, duration_s=0.05, robot_xml=robot_xml)
+    assert len(rep_yaw.robot_collisions) == 1
+    assert rep_yaw.robot_collisions[0]["pos"][1] > 0.15
+
+
+def test_verify_collision_uses_rail_position_from_capture_bundle(tmp_path: Path):
+    from rebot_companion.real2sim.spec import CaptureBundle, CaptureEntry, RobotMountSpec, capture_bundle_to_scene_spec
+
+    robot_xml = tmp_path / "robot.xml"
+    robot_xml.write_text(_HIT_ROBOT_XML, encoding="utf-8")
+    mount = RobotMountSpec(kind="linear_rail", axis=[0.0, 1.0, 0.0], range_m=[0.0, 0.5])
+    bundle = CaptureBundle(
+        table_z=0.0,
+        robot_mount=mount,
+        rail_pos_m=0.30,
+        objects=[
+            CaptureEntry(
+                label="box",
+                centroid_m=[0.25, 0.30, 0.04],
+                top_z_m=0.08,
+                height_m=0.08,
+                width_m=0.08,
+                length_m=0.08,
+            )
+        ],
+    )
+    spec = capture_bundle_to_scene_spec(bundle, scene_id="rail_scene")
+    pack = compile_mujoco_scene_pack(spec, tmp_path / "rail_pack")
+    rep = verify_scene_pack(pack, duration_s=0.05, robot_xml=robot_xml)
+    assert rep.ok is False
+    assert rep.robot_collisions and rep.robot_collisions[0]["robot_geom"] == "arm_geom"
+    assert rep.robot_collisions[0]["pos"][1] == pytest.approx(0.30, abs=0.05)

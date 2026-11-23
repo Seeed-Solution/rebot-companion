@@ -298,8 +298,13 @@ def verify_scene_pack(
     overlay_alpha: float = 0.45,
     max_render_width: int = 640,
     allowed_roots: Sequence[Path] | None = None,
+    robot_base_to_world: Any | None = None,
 ) -> VerifyReport:
-    """Simulate a compiled scene pack in MuJoCo, check stability, matched renders, and robot collisions."""
+    """Simulate a compiled scene pack in MuJoCo, check stability, matched renders, and robot collisions.
+
+    ``robot_xml`` is attached at ``robot_base_to_world`` (4x4); by default at the robot mount and rail
+    position saved in the pack's ``scene_spec.json`` (from the capture bundle's ``robot_mount``).
+    """
     import mujoco
 
     if isinstance(duration_s, bool) or duration_s < 0.0 or not math.isfinite(duration_s):
@@ -324,6 +329,7 @@ def verify_scene_pack(
     input_paths: set[Path] = {
         (pack / "world.xml").resolve(),
         (pack / "scene.json").resolve(),
+        (pack / "scene_spec.json").resolve(),
     }
     if robot_xml is not None:
         input_paths.add(Path(robot_xml).expanduser().resolve())
@@ -398,6 +404,7 @@ def verify_scene_pack(
             extra_cameras=extra_cameras,
             robot_xml=robot_xml,
             allowed_roots=allowed_roots,
+            robot_base_to_world=robot_base_to_world,
         )
         input_paths.update(asset_paths)
         xml_str = None

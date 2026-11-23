@@ -1786,6 +1786,29 @@ def _build_standalone_scene_xml_and_assets(
     return _indent_xml(src_root), asset_paths
 
 
+MAX_SCENE_SPEC_JSON_BYTES = 4 * 1024 * 1024
+
+
+def pack_robot_base_to_world(pack_dir: str | Path) -> np.ndarray:
+    """``T_base_to_world`` of the first robot in ``<pack>/scene_spec.json`` (mount and rail position).
+
+    Returns identity when the pack has no ``scene_spec.json`` or no robot.
+    """
+    spec_path = Path(pack_dir).expanduser() / "scene_spec.json"
+    if not spec_path.exists():
+        return np.eye(4, dtype=np.float64)
+    if spec_path.is_symlink() or not spec_path.is_file():
+        raise ValueError(f"scene_spec.json must be a regular file: {spec_path}")
+    with spec_path.open("rb") as fh:
+        raw = fh.read(MAX_SCENE_SPEC_JSON_BYTES + 1)
+    if len(raw) > MAX_SCENE_SPEC_JSON_BYTES:
+        raise ValueError(f"{spec_path}: size exceeds {MAX_SCENE_SPEC_JSON_BYTES} bytes")
+    spec = SceneSpec.from_dict(json.loads(raw.decode("utf-8")))
+    if not spec.robots:
+        return np.eye(4, dtype=np.float64)
+    return spec.robots[0].mount.base_to_world_matrix()
+
+
 def build_attached_verify_spec(
     pack_dir: str | Path,
     table_z: float = 0.0,
@@ -1793,9 +1816,19 @@ def build_attached_verify_spec(
     extra_cameras: Sequence[dict[str, Any]] | None = None,
     robot_xml: str | Path,
     allowed_roots: Sequence[Path] | None = None,
+    robot_base_to_world: Any | None = None,
 ) -> tuple[Any, set[Path]]:
-    """Build a MuJoCo ``MjSpec`` with ``robot_xml`` attached via native ``MjSpec.attach``."""
+    """Build a MuJoCo ``MjSpec`` with ``robot_xml`` attached via native ``MjSpec.attach``.
+
+    The robot is attached at ``robot_base_to_world`` (4x4 SE(3)); when it is None, at the mount and rail
+    position recorded for the first robot in the pack's ``scene_spec.json`` (identity without one).
+    """
     import mujoco
+
+    t_b2w = validate_se3_matrix(
+        pack_robot_base_to_world(pack_dir) if robot_base_to_world is None else robot_base_to_world,
+        "robot_base_to_world",
+    )
 
     scene_xml, asset_paths = _build_standalone_scene_xml_and_assets(
         pack_dir,
@@ -1853,6 +1886,10 @@ def build_attached_verify_spec(
             anon_idx += 1
 
     attach_frame = base_spec.worldbody.add_frame()
+    attach_frame.pos = [float(v) for v in t_b2w[:3, 3]]
+    quat = np.zeros(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(quat, np.ascontiguousarray(t_b2w[:3, :3], dtype=np.float64).reshape(9))
+    attach_frame.quat = [float(v) for v in quat]
     base_spec.attach(robot_spec, prefix="__robot_", frame=attach_frame)
     return base_spec, asset_paths
 
@@ -1864,6 +1901,7 @@ def build_standalone_verify_xml(
     extra_cameras: Sequence[dict[str, Any]] | None = None,
     robot_xml: str | Path | None = None,
     allowed_roots: Sequence[Path] | None = None,
+    robot_base_to_world: Any | None = None,
 ) -> str:
     """Build a self-contained MJCF XML string for physics verification and rendering."""
     if robot_xml is None:
@@ -1880,5 +1918,6 @@ def build_standalone_verify_xml(
         extra_cameras=extra_cameras,
         robot_xml=robot_xml,
         allowed_roots=allowed_roots,
+        robot_base_to_world=robot_base_to_world,
     )
     return str(base_spec.to_xml())
