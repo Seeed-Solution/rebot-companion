@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
+import stat
+import struct
+import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat_mod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -53,10 +58,18 @@ ALLOWED_ASSET_ELEMENTS = frozenset({"mesh", "texture", "material"})
 TEXTURE_FILE_ATTRS = ("file", "fileright", "fileleft", "fileup", "filedown", "filefront", "fileback")
 COMPILER_DIR_ATTRS = ("assetdir", "meshdir", "texturedir")
 DEFAULT_MAX_XML_BYTES = 512 * 1024
+WASM_MAX_TOTAL_BYTES = 10 * 1024 * 1024
+WASM_MAX_MESH_BYTES = 4 * 1024 * 1024
+WASM_MAX_XML_BYTES = DEFAULT_MAX_XML_BYTES
+WASM_MAX_MESH_COUNT = 16
+WASM_MAX_TOTAL_VERTICES = 150_000
+WASM_MAX_FILES = 64
+WASM_MESH_EXTENSIONS = frozenset({".stl", ".obj", ".msh"})
+_MANAGED_PACK_FILES = frozenset({"scene.json", "world.xml", "scene_spec.json"})
 
 
-def _fmt_floats(vals: list[float]) -> str:
-    return " ".join(f"{float(v):.6g}" for v in vals)
+def _fmt_floats(vals: Sequence[float]) -> str:
+    return " ".join(f"{float(v):.8g}" for v in vals)
 
 
 def _is_within_root(candidate: Path, root: Path) -> bool:
@@ -393,9 +406,424 @@ def _valid_diag_inertia(diag: list[float]) -> bool:
     return (ix + iy >= iz) and (ix + iz >= iy) and (iy + iz >= ix)
 
 
+def assert_obj_no_mtllib(obj_bytes: bytes, source_name: str) -> None:
+    """Reject Wavefront OBJ payloads that declare an ``mtllib`` directive."""
+    try:
+        text = obj_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source_name}: OBJ file is not valid UTF-8: {exc}") from exc
+    acc = ""
+    for raw_ln in text.splitlines():
+        stripped = raw_ln.rstrip()
+        if stripped.endswith("\\"):
+            acc += stripped[:-1] + " "
+            continue
+        logical = (acc + stripped).strip()
+        acc = ""
+        code = logical.split("#", 1)[0].strip()
+        if code and code.split(None, 1)[0].lower() == "mtllib":
+            raise ValueError(f"{source_name}: OBJ 'mtllib' directive is forbidden when wasm_compat=True")
+    if acc:
+        code = acc.strip().split("#", 1)[0].strip()
+        if code and code.split(None, 1)[0].lower() == "mtllib":
+            raise ValueError(f"{source_name}: OBJ 'mtllib' directive is forbidden when wasm_compat=True")
+
+
+def _count_obj_vertices(source_name: str, data: bytes) -> int:
+    if not data:
+        raise ValueError(f"{source_name}: OBJ file is empty")
+    if b"\x00" in data:
+        raise ValueError(f"{source_name}: NUL bytes are forbidden in OBJ")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source_name}: OBJ file is not valid UTF-8: {exc}") from exc
+
+    logical_lines: list[str] = []
+    acc = ""
+    for raw_ln in text.splitlines():
+        stripped = raw_ln.rstrip()
+        if stripped.endswith("\\"):
+            acc += stripped[:-1] + " "
+        else:
+            logical_lines.append((acc + stripped).strip())
+            acc = ""
+    if acc:
+        logical_lines.append(acc.strip())
+
+    counts = {"v": 0, "vt": 0, "vn": 0}
+    vec_specs = {
+        "v": (4, "vertex", "vertex coordinate"),
+        "vt": (2, "texcoord", "texcoord"),
+        "vn": (4, "normal", "normal"),
+    }
+    faces: list[list[str]] = []
+
+    for ln in logical_lines:
+        if not ln or ln.startswith("#"):
+            continue
+        code = ln.split("#", 1)[0].strip()
+        if not code:
+            continue
+        parts = code.split()
+        kw = parts[0]
+        if kw in vec_specs:
+            min_parts, line_label, coord_label = vec_specs[kw]
+            if len(parts) < min_parts:
+                raise ValueError(f"{source_name}: malformed OBJ {line_label} line {ln!r}")
+            try:
+                coords = [float(x) for x in parts[1:]]
+            except ValueError as exc:
+                raise ValueError(f"{source_name}: invalid OBJ {coord_label}: {exc}") from exc
+            if not all(math.isfinite(c) for c in coords):
+                raise ValueError(f"{source_name}: non-finite OBJ {coord_label}")
+            counts[kw] += 1
+        elif kw == "f":
+            if len(parts) < 4:
+                raise ValueError(f"{source_name}: OBJ face must have at least 3 vertices")
+            faces.append(parts[1:])
+
+    v_count, vt_count, vn_count = counts["v"], counts["vt"], counts["vn"]
+    if v_count == 0:
+        raise ValueError(f"{source_name}: OBJ file contains no vertices")
+
+    def _check_idx(raw_idx: str, count: int, kind_label: str) -> None:
+        try:
+            idx = int(raw_idx)
+        except ValueError as exc:
+            raise ValueError(f"{source_name}: invalid OBJ {kind_label} index {raw_idx!r}") from exc
+        if idx == 0 or (idx > 0 and idx > count) or (idx < 0 and -idx > count):
+            raise ValueError(f"{source_name}: OBJ {kind_label} index {idx} out of bounds (count={count})")
+
+    for face_tokens in faces:
+        for tok in face_tokens:
+            segs = tok.split("/")
+            if len(segs) > 3 or not segs[0]:
+                raise ValueError(f"{source_name}: malformed OBJ face token {tok!r}")
+            _check_idx(segs[0], v_count, "vertex")
+            if len(segs) >= 2 and segs[1]:
+                _check_idx(segs[1], vt_count, "texcoord")
+            if len(segs) == 3 and segs[2]:
+                _check_idx(segs[2], vn_count, "normal")
+
+    return v_count
+
+
+def _count_stl_vertices(source_name: str, data: bytes) -> int:
+    if not data:
+        raise ValueError(f"{source_name}: STL file is empty")
+    if len(data) >= 84:
+        tri_count = struct.unpack_from("<I", data, 80)[0]
+        if len(data) == 84 + 50 * tri_count:
+            if tri_count == 0:
+                raise ValueError(f"{source_name}: binary STL has 0 triangles")
+            return 3 * tri_count
+    if data.lstrip().startswith(b"solid") and b"\x00" not in data:
+        v_count = sum(
+            1
+            for ln in data.decode("utf-8", errors="strict").splitlines()
+            if ln.strip().lower().startswith("vertex ")
+        )
+        if v_count == 0:
+            raise ValueError(f"{source_name}: ASCII STL contains no vertices")
+        return v_count
+    raise ValueError(f"{source_name}: invalid or truncated STL ({len(data)} bytes)")
+
+
+def assert_xml_elem_no_inline_mesh(root: ET.Element, source_name: str) -> None:
+    """Reject inline ``<mesh vertex=...>`` elements when ``wasm_compat=True``."""
+    for elem in root.iter():
+        if isinstance(elem.tag, str) and _local_xml_name(elem.tag) == "mesh":
+            if any(_local_xml_name(k) == "vertex" for k in elem.attrib):
+                raise ValueError(f"{source_name}: inline <mesh vertex=...> is forbidden when wasm_compat=True")
+
+
+def assert_xml_no_inline_mesh(xml_bytes: bytes, source_name: str) -> None:
+    """Decode XML bytes and reject inline ``<mesh vertex=...>`` elements."""
+    try:
+        text = xml_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source_name}: XML file is not valid UTF-8: {exc}") from exc
+    root = validate_xml_safe(text, max_bytes=WASM_MAX_XML_BYTES, source_name=source_name)
+    assert_xml_elem_no_inline_mesh(root, source_name)
+
+
+def _read_pack_files_bounded(
+    pack_dir: str | Path,
+    *,
+    max_total_bytes: int = WASM_MAX_TOTAL_BYTES,
+    max_mesh_bytes: int = WASM_MAX_MESH_BYTES,
+    max_xml_bytes: int = WASM_MAX_XML_BYTES,
+    max_files: int = WASM_MAX_FILES,
+) -> dict[str, bytes]:
+    """Read all regular files under ``pack_dir`` with strict type, count, per-file, and total byte caps."""
+    root = Path(pack_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Pack directory not found: {root}")
+
+    files: dict[str, bytes] = {}
+    total_bytes = 0
+    visited_entries = 0
+    max_visited = max(512, max_files * 8)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    def _walk(cur: Path) -> None:
+        nonlocal total_bytes, visited_entries
+        for entry in sorted(cur.iterdir(), key=lambda p: p.name):
+            visited_entries += 1
+            if visited_entries > max_visited:
+                raise ValueError(f"Pack directory traversal exceeds {max_visited} entries limit")
+            st = entry.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink {entry.relative_to(root).as_posix()!r} is forbidden in pack")
+            if stat.S_ISDIR(st.st_mode):
+                _walk(entry)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Non-regular file {entry.relative_to(root).as_posix()!r} is forbidden in pack")
+
+            if len(files) >= max_files:
+                raise ValueError(f"Pack exceeds {max_files} file limit")
+
+            rel = entry.relative_to(root).as_posix()
+            ext = entry.suffix.lower()
+            if ext in WASM_MESH_EXTENSIONS:
+                file_cap = max_mesh_bytes
+            elif ext == ".xml":
+                file_cap = max_xml_bytes
+            else:
+                file_cap = max_total_bytes
+
+            if st.st_size > file_cap:
+                raise ValueError(f"{rel}: file size {st.st_size} bytes exceeds limit {file_cap}")
+            if total_bytes + st.st_size > max_total_bytes:
+                raise ValueError(f"Pack total size exceeds {max_total_bytes} byte limit")
+
+            read_cap = min(file_cap, max_total_bytes - total_bytes)
+            fd = os.open(entry, os.O_RDONLY | o_nofollow)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise ValueError(f"Non-regular file {rel!r} is forbidden in pack")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    data = fh.read(read_cap + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+
+            if len(data) > file_cap:
+                raise ValueError(f"{rel}: file size exceeds limit {file_cap}")
+            if total_bytes + len(data) > max_total_bytes:
+                raise ValueError(f"Pack total size exceeds {max_total_bytes} byte limit")
+            total_bytes += len(data)
+            files[rel] = data
+
+    _walk(root)
+    return files
+
+
+def _validate_wasm_pack_dir(pack_dir: Path) -> None:
+    """Enforce built-in WASM/rebot-sim pack budgets and format restrictions on ``pack_dir``."""
+    files = _read_pack_files_bounded(
+        pack_dir,
+        max_total_bytes=WASM_MAX_TOTAL_BYTES,
+        max_mesh_bytes=WASM_MAX_MESH_BYTES,
+        max_xml_bytes=WASM_MAX_XML_BYTES,
+    )
+    mesh_count = 0
+    total_vertices = 0
+    for rel, data in sorted(files.items()):
+        ext = Path(rel).suffix.lower()
+        if ext in WASM_MESH_EXTENSIONS:
+            mesh_count += 1
+            if mesh_count > WASM_MAX_MESH_COUNT:
+                raise ValueError(f"scene pack exceeds {WASM_MAX_MESH_COUNT} mesh file limit")
+            if ext == ".obj":
+                assert_obj_no_mtllib(data, rel)
+                total_vertices += _count_obj_vertices(rel, data)
+            elif ext == ".stl":
+                total_vertices += _count_stl_vertices(rel, data)
+        elif ext == ".xml":
+            try:
+                xml_text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{rel}: XML file is not valid UTF-8: {exc}") from exc
+            root = validate_xml_safe(
+                xml_text,
+                max_bytes=WASM_MAX_XML_BYTES,
+                source_name=rel,
+                base_dir=pack_dir,
+            )
+            assert_xml_elem_no_inline_mesh(root, rel)
+
+    if total_vertices > WASM_MAX_TOTAL_VERTICES:
+        raise ValueError(
+            f"scene pack exceeds {WASM_MAX_TOTAL_VERTICES} total vertex limit ({total_vertices})"
+        )
+
+
+def _assert_obj_no_mtllib(obj_path: Path, rel_label: str) -> None:
+    """Reject Wavefront OBJ payloads that declare an ``mtllib`` directive."""
+    assert_obj_no_mtllib(obj_path.read_bytes(), rel_label)
+
+
+def _euler_xyz_intrinsic_matrix(r: float, p: float, y: float) -> np.ndarray:
+    """Return 3x3 rotation matrix for MuJoCo default ``eulerseq='xyz'`` (intrinsic XYZ = Rx @ Ry @ Rz)."""
+    cr, sr = math.cos(r), math.sin(r)
+    cp, sp = math.cos(p), math.sin(p)
+    cy, sy = math.cos(y), math.sin(y)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rx @ ry @ rz
+
+
+def _compute_composite_properties(
+    obj: SceneObjectSpec,
+) -> tuple[list[float], np.ndarray, np.ndarray, float]:
+    """Compute part masses, total COM, parallel-axis full inertia tensor, and Z-extent midpoint."""
+    parts = obj.parts
+    if all(p.mass_ratio is not None for p in parts):
+        ratios = [float(p.mass_ratio) for p in parts if p.mass_ratio is not None]
+        max_ratio = max(ratios)
+        if not math.isfinite(max_ratio) or max_ratio <= 0.0:
+            raise ValueError(f"Composite object {obj.id!r} has non-positive mass_ratio")
+        scaled_ratios = [r / max_ratio for r in ratios]
+        total_weight = sum(scaled_ratios)
+        if not math.isfinite(total_weight) or total_weight <= 0.0:
+            raise ValueError(f"Composite object {obj.id!r} has degenerate zero total mass_ratio")
+        masses = [float(obj.mass_kg) * (w / total_weight) for w in scaled_ratios]
+    else:
+        volumes: list[float] = []
+        for part in parts:
+            lx, ly, lz = part.size_m
+            if part.shape == "box":
+                volumes.append(lx * ly * lz)
+            else:
+                if abs(lx - ly) > 1e-6:
+                    raise ValueError(
+                        f"Composite cylinder part {part.name!r} requires equal XY diameters, got {part.size_m}"
+                    )
+                radius = 0.25 * (lx + ly)
+                volumes.append(math.pi * radius * radius * lz)
+        max_vol = max(volumes)
+        if not math.isfinite(max_vol) or max_vol <= 0.0:
+            raise ValueError(f"Composite object {obj.id!r} parts have degenerate zero total volume")
+        scaled_vols = [v / max_vol for v in volumes]
+        total_vol = sum(scaled_vols)
+        if not math.isfinite(total_vol) or total_vol <= 0.0:
+            raise ValueError(f"Composite object {obj.id!r} parts have degenerate zero total volume")
+        masses = [float(obj.mass_kg) * (v / total_vol) for v in scaled_vols]
+
+    centers = [np.asarray(part.pos, dtype=np.float64) for part in parts]
+    total_mass = float(obj.mass_kg)
+    c_total = sum((m_i * c_i for m_i, c_i in zip(masses, centers)), np.zeros(3, dtype=np.float64)) / total_mass
+
+    eye3 = np.eye(3, dtype=np.float64)
+    i_total = np.zeros((3, 3), dtype=np.float64)
+    z_min = math.inf
+    z_max = -math.inf
+
+    for part, m_i, c_i in zip(parts, masses, centers):
+        lx, ly, lz = part.size_m
+        r_i = _euler_xyz_intrinsic_matrix(*part.euler_rad)
+        if part.shape == "box":
+            i_local = np.diag(
+                [
+                    m_i * (ly * ly + lz * lz) / 12.0,
+                    m_i * (lx * lx + lz * lz) / 12.0,
+                    m_i * (lx * lx + ly * ly) / 12.0,
+                ]
+            )
+            hx, hy, hz = 0.5 * lx, 0.5 * ly, 0.5 * lz
+            dz = abs(float(r_i[2, 0])) * hx + abs(float(r_i[2, 1])) * hy + abs(float(r_i[2, 2])) * hz
+        else:
+            radius = 0.25 * (lx + ly)
+            ixy = m_i * (3.0 * radius * radius + lz * lz) / 12.0
+            iz = 0.5 * m_i * radius * radius
+            i_local = np.diag([ixy, ixy, iz])
+            r22 = float(r_i[2, 2])
+            dz = radius * math.sqrt(max(0.0, 1.0 - r22 * r22)) + 0.5 * lz * abs(r22)
+
+        pz = float(c_i[2])
+        z_min = min(z_min, pz - dz)
+        z_max = max(z_max, pz + dz)
+
+        d_i = c_i - c_total
+        i_total += r_i @ i_local @ r_i.T + m_i * (float(d_i @ d_i) * eye3 - np.outer(d_i, d_i))
+
+    i_total = 0.5 * (i_total + i_total.T)
+    eigvals = np.linalg.eigvalsh(i_total)
+    if not np.all(np.isfinite(eigvals)) or float(eigvals.min()) < 1e-7:
+        raise ValueError(
+            f"Composite object {obj.id!r} inertia tensor is not symmetric positive-definite "
+            f"(min eigenvalue={float(eigvals.min()):.3e} < 1e-7)"
+        )
+
+    mid_z = 0.5 * (z_min + z_max)
+    return masses, c_total, i_total, mid_z
+
+
 def _indent_xml(elem: ET.Element) -> str:
     ET.indent(elem, space="  ")
     return ET.tostring(elem, encoding="unicode") + "\n"
+
+
+def _stage_mesh_file(
+    src_path: Path,
+    dst_path: Path,
+    rel_label: str,
+    *,
+    wasm_compat: bool,
+    budget_state: dict[str, int],
+) -> None:
+    """Validate source mesh file type and WASM byte budgets before copying into ``stage_dir``."""
+    if not src_path.exists():
+        raise FileNotFoundError(f"Mesh file not found: {src_path}")
+    st = src_path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{rel_label}: source mesh {src_path} is not a regular file")
+
+    if wasm_compat:
+        next_count = budget_state["mesh_count"] + 1
+        if next_count > WASM_MAX_MESH_COUNT:
+            raise ValueError(f"scene pack exceeds {WASM_MAX_MESH_COUNT} mesh file limit")
+        if st.st_size > WASM_MAX_MESH_BYTES:
+            raise ValueError(
+                f"{rel_label}: mesh file size {st.st_size} bytes exceeds {WASM_MAX_MESH_BYTES} byte (4 MiB) limit"
+            )
+        if budget_state["total_bytes"] + st.st_size > WASM_MAX_TOTAL_BYTES:
+            raise ValueError(f"scene pack exceeds {WASM_MAX_TOTAL_BYTES} byte (10 MiB) total limit")
+
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        read_cap = min(WASM_MAX_MESH_BYTES, WASM_MAX_TOTAL_BYTES - budget_state["total_bytes"])
+        fd = os.open(src_path, os.O_RDONLY | o_nofollow)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f"{rel_label}: source mesh {src_path} is not a regular file")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(read_cap + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        if len(data) > WASM_MAX_MESH_BYTES:
+            raise ValueError(
+                f"{rel_label}: mesh file size {len(data)} bytes exceeds {WASM_MAX_MESH_BYTES} byte (4 MiB) limit"
+            )
+        if budget_state["total_bytes"] + len(data) > WASM_MAX_TOTAL_BYTES:
+            raise ValueError(f"scene pack exceeds {WASM_MAX_TOTAL_BYTES} byte (10 MiB) total limit")
+        if dst_path.suffix.lower() == ".obj":
+            assert_obj_no_mtllib(data, rel_label)
+        dst_path.write_bytes(data)
+        budget_state["mesh_count"] = next_count
+        budget_state["total_bytes"] += len(data)
+        return
+
+    shutil.copy2(src_path, dst_path)
 
 
 def _stage_asset(
@@ -404,9 +832,15 @@ def _stage_asset(
     meshes_dir: Path,
     asset_elem: ET.Element,
     staged: dict[str, AssetMeta],
+    *,
+    wasm_compat: bool = False,
+    budget_state: dict[str, int] | None = None,
 ) -> AssetMeta:
     if asset_id in staged:
         return staged[asset_id]
+
+    if budget_state is None:
+        budget_state = {"mesh_count": 0, "total_bytes": 0}
 
     asset_dir = _resolve_within(asset_library_dir, asset_id)
     manifest_path = asset_dir / "asset.json"
@@ -416,38 +850,53 @@ def _stage_asset(
 
     meshes_dir.mkdir(parents=True, exist_ok=True)
     vis_src = _resolve_within(asset_dir, meta.visual_mesh)
-    if not vis_src.is_file():
-        raise FileNotFoundError(f"Visual mesh not found: {vis_src}")
     vis_rel = f"meshes/{asset_id}_visual.obj"
-    shutil.copy2(vis_src, meshes_dir / f"{asset_id}_visual.obj")
+    vis_dst = meshes_dir / f"{asset_id}_visual.obj"
+    _stage_mesh_file(vis_src, vis_dst, vis_rel, wasm_compat=wasm_compat, budget_state=budget_state)
     ET.SubElement(asset_elem, "mesh", {"name": f"{asset_id}_visual", "file": vis_rel})
 
-    if meta.material_file:
-        mat_src = _resolve_within(asset_dir, meta.material_file)
-        if not mat_src.is_file():
-            raise FileNotFoundError(f"Material file not found: {mat_src}")
-        mat_dst = _resolve_within(meshes_dir, meta.material_file)
-        mat_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(mat_src, mat_dst)
+    if not wasm_compat:
+        if meta.material_file:
+            mat_src = _resolve_within(asset_dir, meta.material_file)
+            if not mat_src.exists():
+                raise FileNotFoundError(f"Material file not found: {mat_src}")
+            if not stat.S_ISREG(mat_src.lstat().st_mode):
+                raise ValueError(f"Material file {mat_src} is not a regular file")
+            mat_dst = _resolve_within(meshes_dir, meta.material_file)
+            mat_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(mat_src, mat_dst)
 
-    if meta.texture_file:
-        tex_src = _resolve_within(asset_dir, meta.texture_file)
-        if not tex_src.is_file():
-            raise FileNotFoundError(f"Texture file not found: {tex_src}")
-        tex_dst = _resolve_within(meshes_dir, meta.texture_file)
-        tex_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(tex_src, tex_dst)
+        if meta.texture_file:
+            tex_src = _resolve_within(asset_dir, meta.texture_file)
+            if not tex_src.exists():
+                raise FileNotFoundError(f"Texture file not found: {tex_src}")
+            if not stat.S_ISREG(tex_src.lstat().st_mode):
+                raise ValueError(f"Texture file {tex_src} is not a regular file")
+            tex_dst = _resolve_within(meshes_dir, meta.texture_file)
+            tex_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tex_src, tex_dst)
 
     for idx, col_rel in enumerate(meta.collision_meshes):
         col_src = _resolve_within(asset_dir, col_rel)
-        if not col_src.is_file():
-            raise FileNotFoundError(f"Collision mesh not found: {col_src}")
         dst_name = f"{asset_id}_hull_{idx:02d}.obj"
-        shutil.copy2(col_src, meshes_dir / dst_name)
+        col_dst = meshes_dir / dst_name
+        _stage_mesh_file(
+            col_src,
+            col_dst,
+            f"meshes/{dst_name}",
+            wasm_compat=wasm_compat,
+            budget_state=budget_state,
+        )
         ET.SubElement(asset_elem, "mesh", {"name": f"{asset_id}_hull_{idx:02d}", "file": f"meshes/{dst_name}"})
 
     staged[asset_id] = meta
     return meta
+
+
+def _register_geom_name(seen: set[str], name: str) -> None:
+    if name in seen:
+        raise ValueError(f"Duplicate compiled geom name {name!r}")
+    seen.add(name)
 
 
 def _emit_object_body(
@@ -455,14 +904,22 @@ def _emit_object_body(
     obj: SceneObjectSpec,
     *,
     asset_meta: AssetMeta | None = None,
+    seen_geom_names: set[str] | None = None,
 ) -> list[float]:
+    if seen_geom_names is None:
+        seen_geom_names = set()
     x, y, z, r_rad, p_rad, y_rad = obj.pose
     euler_deg = [math.degrees(r_rad), math.degrees(p_rad), math.degrees(y_rad)]
     lx, ly, lz = obj.size_m
 
+    composite_props: tuple[list[float], np.ndarray, np.ndarray, float] | None = None
     if obj.kind == "asset":
         assert asset_meta is not None
         body_z = z if obj.pose_anchor == "bottom" else z - 0.5 * asset_meta.size_m[2]
+    elif obj.kind == "composite":
+        composite_props = _compute_composite_properties(obj)
+        _masses, _c_total, _i_total, mid_z = composite_props
+        body_z = z if obj.pose_anchor == "bottom" else z - mid_z
     else:
         body_z = z + 0.5 * lz if obj.pose_anchor == "bottom" else z
 
@@ -476,6 +933,67 @@ def _emit_object_body(
             "euler": _fmt_floats(euler_deg),
         },
     )
+
+    if obj.kind == "composite":
+        assert composite_props is not None
+        _masses, c_total, i_total, _mid_z = composite_props
+        if not obj.fixed:
+            ET.SubElement(body, "freejoint", {"name": f"{obj.id}_joint"})
+            fullinertia = [
+                float(i_total[0, 0]),
+                float(i_total[1, 1]),
+                float(i_total[2, 2]),
+                float(i_total[0, 1]),
+                float(i_total[0, 2]),
+                float(i_total[1, 2]),
+            ]
+            fullinertia_strs = [f"{v:.17g}" for v in fullinertia]
+            ixx, iyy, izz, ixy, ixz, iyz = (float(s) for s in fullinertia_strs)
+            i_formatted = np.array(
+                [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]],
+                dtype=np.float64,
+            )
+            eigvals_fmt = np.linalg.eigvalsh(i_formatted)
+            if not np.all(np.isfinite(eigvals_fmt)) or float(eigvals_fmt.min()) < 1e-7:
+                raise ValueError(
+                    f"Composite object {obj.id!r} formatted fullinertia is not symmetric positive-definite "
+                    f"(min eigenvalue={float(eigvals_fmt.min()):.3e} < 1e-7)"
+                )
+            ET.SubElement(
+                body,
+                "inertial",
+                {
+                    "pos": _fmt_floats(c_total.tolist()),
+                    "mass": f"{obj.mass_kg:.8g}",
+                    "fullinertia": " ".join(fullinertia_strs),
+                },
+            )
+        for part in obj.parts:
+            geom_name = f"{obj.id}_{part.name}"
+            _register_geom_name(seen_geom_names, geom_name)
+            plx, ply, plz = part.size_m
+            part_size = (
+                [0.5 * plx, 0.5 * ply, 0.5 * plz]
+                if part.shape == "box"
+                else [0.25 * (plx + ply), 0.5 * plz]
+            )
+            part_euler_deg = [math.degrees(a) for a in part.euler_rad]
+            part_rgba = part.rgba if part.rgba is not None else obj.rgba
+            ET.SubElement(
+                body,
+                "geom",
+                {
+                    "name": geom_name,
+                    "type": part.shape,
+                    "pos": _fmt_floats(part.pos),
+                    "euler": _fmt_floats(part_euler_deg),
+                    "size": _fmt_floats(part_size),
+                    "rgba": _fmt_floats(part_rgba),
+                    "friction": _fmt_floats(obj.friction),
+                    "condim": "4",
+                },
+            )
+        return body_pos
 
     if obj.kind == "asset":
         assert asset_meta is not None
@@ -492,17 +1010,19 @@ def _emit_object_body(
                 "inertial",
                 {
                     "pos": _fmt_floats(com),
-                    "mass": f"{mass:.6g}",
+                    "mass": f"{mass:.8g}",
                     "diaginertia": _fmt_floats(diag),
                 },
             )
         is_default_rgba = all(abs(a - b) <= 1e-6 for a, b in zip(obj.rgba, [0.7, 0.7, 0.7, 1.0]))
         visual_rgba = asset_meta.mean_rgba if (is_default_rgba and asset_meta.mean_rgba is not None) else obj.rgba
+        vis_geom_name = f"{obj.id}_visual"
+        _register_geom_name(seen_geom_names, vis_geom_name)
         ET.SubElement(
             body,
             "geom",
             {
-                "name": f"{obj.id}_visual",
+                "name": vis_geom_name,
                 "type": "mesh",
                 "mesh": f"{asset_meta.id}_visual",
                 "rgba": _fmt_floats(visual_rgba),
@@ -512,11 +1032,13 @@ def _emit_object_body(
             },
         )
         for idx in range(len(asset_meta.collision_meshes)):
+            col_geom_name = f"{obj.id}_col_{idx:02d}"
+            _register_geom_name(seen_geom_names, col_geom_name)
             ET.SubElement(
                 body,
                 "geom",
                 {
-                    "name": f"{obj.id}_col_{idx:02d}",
+                    "name": col_geom_name,
                     "type": "mesh",
                     "mesh": f"{asset_meta.id}_hull_{idx:02d}",
                     "rgba": _fmt_floats(obj.rgba),
@@ -536,10 +1058,11 @@ def _emit_object_body(
                 "inertial",
                 {
                     "pos": "0 0 0",
-                    "mass": f"{obj.mass_kg:.6g}",
+                    "mass": f"{obj.mass_kg:.8g}",
                     "diaginertia": _fmt_floats(diag),
                 },
             )
+        _register_geom_name(seen_geom_names, obj.id)
         ET.SubElement(
             body,
             "geom",
@@ -565,10 +1088,11 @@ def _emit_object_body(
                 "inertial",
                 {
                     "pos": "0 0 0",
-                    "mass": f"{obj.mass_kg:.6g}",
+                    "mass": f"{obj.mass_kg:.8g}",
                     "diaginertia": _fmt_floats(diag),
                 },
             )
+        _register_geom_name(seen_geom_names, obj.id)
         ET.SubElement(
             body,
             "geom",
@@ -596,7 +1120,7 @@ def _emit_object_body(
             "inertial",
             {
                 "pos": "0 0 0",
-                "mass": f"{obj.mass_kg:.6g}",
+                "mass": f"{obj.mass_kg:.8g}",
                 "diaginertia": _fmt_floats(diag),
             },
         )
@@ -608,6 +1132,7 @@ def _emit_object_body(
         (f"{obj.id}_wall_ny", [0.0, -(hy - 0.5 * t), wall_cz], [hx - t, 0.5 * t, whz]),
     ]
     for part_name, part_pos, part_size in bin_parts:
+        _register_geom_name(seen_geom_names, part_name)
         ET.SubElement(
             body,
             "geom",
@@ -624,84 +1149,351 @@ def _emit_object_body(
     return body_pos
 
 
+def _collect_obj_mtl_sidecars(
+    obj_path: Path,
+    *,
+    out_resolved: Path,
+    meshes_resolved: Path,
+) -> set[str]:
+    """Collect relative POSIX paths (under ``out_resolved``) of ``mtllib`` and texture sidecars."""
+    if not obj_path.exists():
+        return set()
+    obj_st = obj_path.lstat()
+    if stat.S_ISLNK(obj_st.st_mode) or not stat.S_ISREG(obj_st.st_mode):
+        return set()
+
+    sidecars: set[str] = set()
+    mtl_paths: list[Path] = []
+    with obj_path.open("rb") as fh:
+        raw_obj = fh.read(64 * 1024 * 1024)
+    obj_text = raw_obj.decode("utf-8", errors="replace")
+
+    acc = ""
+    for raw_ln in obj_text.splitlines():
+        stripped = raw_ln.rstrip()
+        if stripped.endswith("\\"):
+            acc += stripped[:-1] + " "
+            continue
+        logical = (acc + stripped).strip()
+        acc = ""
+        code = logical.split("#", 1)[0].strip()
+        if not code:
+            continue
+        parts = code.split()
+        if parts[0].lower() == "mtllib" and len(parts) >= 2:
+            rest = code[len(parts[0]) :].strip()
+            candidates = [rest] if (obj_path.parent / rest).exists() else parts[1:]
+            for mtl_ref in candidates:
+                mtl_cand = (obj_path.parent / mtl_ref).resolve()
+                if _is_within_root(mtl_cand, meshes_resolved):
+                    sidecars.add(mtl_cand.relative_to(out_resolved).as_posix())
+                    mtl_paths.append(mtl_cand)
+
+    for mtl_path in mtl_paths:
+        if not mtl_path.exists():
+            continue
+        mtl_st = mtl_path.lstat()
+        if stat.S_ISLNK(mtl_st.st_mode) or not stat.S_ISREG(mtl_st.st_mode):
+            continue
+        with mtl_path.open("rb") as fh:
+            raw_mtl = fh.read(4 * 1024 * 1024)
+        mtl_text = raw_mtl.decode("utf-8", errors="replace")
+        for raw_ln in mtl_text.splitlines():
+            code = raw_ln.split("#", 1)[0].strip()
+            if not code:
+                continue
+            parts = code.split()
+            kw = parts[0].lower()
+            if len(parts) >= 2 and (kw.startswith("map_") or kw in {"bump", "disp", "decal", "refl", "norm"}):
+                tex_ref = parts[-1]
+                if tex_ref.startswith("-"):
+                    continue
+                tex_cand = (mtl_path.parent / tex_ref).resolve()
+                if _is_within_root(tex_cand, meshes_resolved):
+                    sidecars.add(tex_cand.relative_to(out_resolved).as_posix())
+
+    return sidecars
+
+
+def _collect_managed_mesh_rels(out_raw: Path) -> set[str]:
+    """Collect relative paths under ``meshes/`` referenced by existing ``world.xml`` and OBJ/MTL sidecars."""
+    world_xml_path = out_raw / "world.xml"
+    if not world_xml_path.exists():
+        return set()
+    w_st = world_xml_path.lstat()
+    if stat.S_ISLNK(w_st.st_mode) or not stat.S_ISREG(w_st.st_mode):
+        return set()
+
+    out_resolved = out_raw.resolve()
+    meshes_resolved = out_resolved / "meshes"
+    root = validate_xml_safe(
+        _read_xml_bounded(world_xml_path),
+        source_name="world.xml",
+        base_dir=out_resolved,
+    )
+    mesh_anchor, tex_anchor = _resolve_compiler_dirs(
+        root,
+        base_dir=out_resolved,
+        allowed_roots=[out_resolved],
+        source_name="world.xml",
+    )
+
+    managed_rels: set[str] = set()
+    referenced_objs: list[Path] = []
+    for elem in root.iter():
+        tag = _local_xml_name(elem.tag) if isinstance(elem.tag, str) else ""
+        if tag == "mesh":
+            for attr, val in elem.attrib.items():
+                if _local_xml_name(attr) == "file":
+                    resolved = _resolve_xml_path(
+                        val,
+                        rel_anchor=mesh_anchor,
+                        base_dir=out_resolved,
+                        allowed_roots=[out_resolved],
+                        source_name="world.xml",
+                        label=f"<mesh {attr}>",
+                    )
+                    if resolved is not None and _is_within_root(resolved, meshes_resolved):
+                        managed_rels.add(resolved.relative_to(out_resolved).as_posix())
+                        if resolved.suffix.lower() == ".obj":
+                            referenced_objs.append(resolved)
+        elif tag == "texture":
+            for attr, val in elem.attrib.items():
+                attr_l = _local_xml_name(attr)
+                if attr_l == "file" or attr_l.startswith("file"):
+                    resolved = _resolve_xml_path(
+                        val,
+                        rel_anchor=tex_anchor,
+                        base_dir=out_resolved,
+                        allowed_roots=[out_resolved],
+                        source_name="world.xml",
+                        label=f"<texture {attr}>",
+                    )
+                    if resolved is not None and _is_within_root(resolved, meshes_resolved):
+                        managed_rels.add(resolved.relative_to(out_resolved).as_posix())
+
+    for obj_path in referenced_objs:
+        managed_rels.update(
+            _collect_obj_mtl_sidecars(obj_path, out_resolved=out_resolved, meshes_resolved=meshes_resolved)
+        )
+    return managed_rels
+
+
+def _verify_existing_pack_dir_managed(out_raw: Path) -> None:
+    """Verify every existing entry in ``out_raw`` is a compiler-managed scene pack file."""
+    has_meshes_dir = False
+    for entry in out_raw.iterdir():
+        st = entry.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"output_dir {out_raw} contains symlink {entry.name!r}")
+        if entry.name in _MANAGED_PACK_FILES:
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"output_dir {out_raw} entry {entry.name!r} is not a regular file")
+        elif entry.name == "meshes":
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"output_dir {out_raw} entry 'meshes' is not a directory")
+            has_meshes_dir = True
+        else:
+            raise ValueError(f"output_dir {out_raw} contains unmanaged entry {entry.name!r}")
+
+    if has_meshes_dir:
+        managed_mesh_rels = _collect_managed_mesh_rels(out_raw)
+
+        def _walk_meshes(cur: Path) -> bool:
+            has_managed = False
+            for sub in sorted(cur.iterdir(), key=lambda p: p.name):
+                sub_st = sub.lstat()
+                sub_rel = sub.relative_to(out_raw).as_posix()
+                if stat.S_ISLNK(sub_st.st_mode):
+                    raise ValueError(f"output_dir {out_raw} contains unmanaged entry {sub_rel!r}")
+                if stat.S_ISDIR(sub_st.st_mode):
+                    if not _walk_meshes(sub):
+                        raise ValueError(f"output_dir {out_raw} contains unmanaged entry {sub_rel!r}")
+                    has_managed = True
+                elif stat.S_ISREG(sub_st.st_mode):
+                    if sub_rel not in managed_mesh_rels:
+                        raise ValueError(f"output_dir {out_raw} contains unmanaged entry {sub_rel!r}")
+                    has_managed = True
+                else:
+                    raise ValueError(f"output_dir {out_raw} contains unmanaged entry {sub_rel!r}")
+            return has_managed
+
+        _walk_meshes(out_raw / "meshes")
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically write ``src`` bytes into ``dst`` via same-dir temp file + ``os.replace``."""
+    data = src.read_bytes()
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
 def compile_mujoco_scene_pack(
     spec: SceneSpec,
     output_dir: str | Path,
     *,
     asset_library_dir: str | Path | None = None,
+    wasm_compat: bool = False,
+    pre_publish_validator: Callable[[Path], Any] | None = None,
 ) -> Path:
     """Compile a ``SceneSpec`` into a ``rebot_companion.scenes``-compatible pack directory."""
-    out = Path(output_dir).expanduser().resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    out_raw = Path(os.path.abspath(Path(output_dir).expanduser()))
+    if out_raw == out_raw.parent:
+        raise ValueError(f"Invalid output_dir {out_raw}")
+    if out_raw.is_symlink() or (out_raw.exists() and not out_raw.is_dir()):
+        raise ValueError(f"output_dir {out_raw} is a symlink or exists and is not a directory")
+    was_existing = out_raw.exists()
+    if was_existing:
+        _verify_existing_pack_dir_managed(out_raw)
+    out_raw.parent.mkdir(parents=True, exist_ok=True)
 
     asset_lib = Path(asset_library_dir).expanduser().resolve() if asset_library_dir is not None else None
-    meshes_dir = out / "meshes"
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_raw.name}_stage_", dir=str(out_raw.parent)))
 
-    root = ET.Element("mujoco", {"model": f"{spec.id}_world"})
-    asset_elem = ET.Element("asset")
-    worldbody = ET.Element("worldbody")
+    try:
+        meshes_dir = stage_dir / "meshes"
 
-    staged_assets: dict[str, AssetMeta] = {}
-    manifest_objects: list[dict[str, Any]] = []
+        root = ET.Element("mujoco", {"model": f"{spec.id}_world"})
+        asset_elem = ET.Element("asset")
+        worldbody = ET.Element("worldbody")
 
-    for obj in spec.objects:
-        asset_meta: AssetMeta | None = None
-        if obj.kind == "asset":
-            if asset_lib is None:
-                raise ValueError(f"Object {obj.id!r} requires asset_library_dir to resolve asset {obj.asset_id!r}")
-            assert obj.asset_id is not None
-            asset_meta = _stage_asset(obj.asset_id, asset_lib, meshes_dir, asset_elem, staged_assets)
+        staged_assets: dict[str, AssetMeta] = {}
+        budget_state: dict[str, int] = {"mesh_count": 0, "total_bytes": 0}
+        manifest_objects: list[dict[str, Any]] = []
+        seen_geom_names: set[str] = set()
 
-        body_pos = _emit_object_body(worldbody, obj, asset_meta=asset_meta)
-        if obj.kind in ("box", "cylinder"):
-            geom_name = obj.id
-        elif obj.kind == "bin":
-            geom_name = f"{obj.id}_floor"
-        else:
-            geom_name = f"{obj.id}_visual"
-        obj_entry: dict[str, Any] = {
-            "name": obj.id,
-            "body": obj.id,
-            "geom": geom_name,
-            "class_name": obj.semantic_label or obj.name or obj.id,
-            "default_pos": body_pos,
+        for obj in spec.objects:
+            asset_meta: AssetMeta | None = None
+            if obj.kind == "asset":
+                if asset_lib is None:
+                    raise ValueError(
+                        f"Object {obj.id!r} requires asset_library_dir to resolve asset {obj.asset_id!r}"
+                    )
+                assert obj.asset_id is not None
+                asset_meta = _stage_asset(
+                    obj.asset_id,
+                    asset_lib,
+                    meshes_dir,
+                    asset_elem,
+                    staged_assets,
+                    wasm_compat=wasm_compat,
+                    budget_state=budget_state,
+                )
+
+            body_pos = _emit_object_body(
+                worldbody,
+                obj,
+                asset_meta=asset_meta,
+                seen_geom_names=seen_geom_names,
+            )
+            if obj.kind in ("box", "cylinder"):
+                geom_name = obj.id
+            elif obj.kind == "bin":
+                geom_name = f"{obj.id}_floor"
+            elif obj.kind == "composite":
+                geom_name = f"{obj.id}_{obj.parts[0].name}"
+            else:
+                geom_name = f"{obj.id}_visual"
+            obj_entry: dict[str, Any] = {
+                "name": obj.id,
+                "body": obj.id,
+                "geom": geom_name,
+                "class_name": obj.semantic_label or obj.name or obj.id,
+                "default_pos": body_pos,
+            }
+            if not obj.fixed:
+                obj_entry["jitter_xy"] = float(obj.randomize.get("jitter_xy", 0.02))
+            manifest_objects.append(obj_entry)
+
+        if len(asset_elem) > 0:
+            root.append(asset_elem)
+        root.append(worldbody)
+
+        world_xml_path = stage_dir / "world.xml"
+        world_xml_path.write_text(_indent_xml(root), encoding="utf-8")
+
+        robots = [r.model for r in spec.robots] if spec.robots else ["b601dm"]
+        default_tool = spec.robots[0].tool if spec.robots else "default"
+        recommended_tools = list(dict.fromkeys([r.tool for r in spec.robots] or ["default"]))
+
+        scene_manifest: dict[str, Any] = {
+            "id": spec.id,
+            "name": spec.name,
+            "version": spec.version if "." in spec.version and spec.version.count(".") == 2 else f"{spec.version}.0",
+            "description": spec.description or f"Real2Sim compiled scene {spec.id}",
+            "world_xml": "world.xml",
+            "robots": robots,
+            "default_tool": default_tool,
+            "recommended_tools": recommended_tools,
+            "objects": manifest_objects,
+            "zones": {},
+            "io": [],
+            "task_stages": [],
+            "poses": dict(spec.poses),
+            "keepout_boxes": list(spec.keepout_boxes),
+            "training": {},
+            "assets": [],
         }
-        if not obj.fixed:
-            obj_entry["jitter_xy"] = float(obj.randomize.get("jitter_xy", 0.02))
-        manifest_objects.append(obj_entry)
+        (stage_dir / "scene.json").write_text(json.dumps(scene_manifest, indent=2) + "\n", encoding="utf-8")
+        spec.save_json(stage_dir / "scene_spec.json")
 
-    if len(asset_elem) > 0:
-        root.append(asset_elem)
-    root.append(worldbody)
+        if wasm_compat:
+            _validate_wasm_pack_dir(stage_dir)
+        if pre_publish_validator is not None:
+            pre_publish_validator(stage_dir)
 
-    world_xml_path = out / "world.xml"
-    world_xml_path.write_text(_indent_xml(root), encoding="utf-8")
+        if not was_existing:
+            cur_umask = os.umask(0o022)
+            os.umask(cur_umask)
+            os.chmod(stage_dir, 0o755 & ~cur_umask)
+            os.replace(stage_dir, out_raw)
+            return out_raw
 
-    robots = [r.model for r in spec.robots] if spec.robots else ["b601dm"]
-    default_tool = spec.robots[0].tool if spec.robots else "default"
-    recommended_tools = list(dict.fromkeys([r.tool for r in spec.robots] or ["default"]))
+        new_mesh_rels: set[str] = set()
+        out_meshes = out_raw / "meshes"
+        if meshes_dir.is_dir():
+            out_meshes.mkdir(exist_ok=True)
+            for src_mesh in sorted(meshes_dir.rglob("*")):
+                if src_mesh.is_file() and not src_mesh.is_symlink():
+                    rel = src_mesh.relative_to(meshes_dir)
+                    dst_mesh = out_meshes / rel
+                    dst_mesh.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_copy_file(src_mesh, dst_mesh)
+                    new_mesh_rels.add(rel.as_posix())
 
-    scene_manifest: dict[str, Any] = {
-        "id": spec.id,
-        "name": spec.name,
-        "version": spec.version if "." in spec.version and spec.version.count(".") == 2 else f"{spec.version}.0",
-        "description": spec.description or f"Real2Sim compiled scene {spec.id}",
-        "world_xml": "world.xml",
-        "robots": robots,
-        "default_tool": default_tool,
-        "recommended_tools": recommended_tools,
-        "objects": manifest_objects,
-        "zones": {},
-        "io": [],
-        "task_stages": [],
-        "poses": dict(spec.poses),
-        "keepout_boxes": list(spec.keepout_boxes),
-        "training": {},
-        "assets": [],
-    }
-    (out / "scene.json").write_text(json.dumps(scene_manifest, indent=2) + "\n", encoding="utf-8")
-    spec.save_json(out / "scene_spec.json")
-    return out
+        _atomic_copy_file(stage_dir / "scene_spec.json", out_raw / "scene_spec.json")
+        _atomic_copy_file(stage_dir / "world.xml", out_raw / "world.xml")
+        _atomic_copy_file(stage_dir / "scene.json", out_raw / "scene.json")
+
+        if out_meshes.is_dir():
+            for dirpath, dirnames, filenames in os.walk(out_meshes, topdown=False, followlinks=False):
+                dp = Path(dirpath)
+                for fname in filenames:
+                    fpath = dp / fname
+                    if fpath.relative_to(out_meshes).as_posix() not in new_mesh_rels:
+                        fpath.unlink()
+                for dname in dirnames:
+                    dpath = dp / dname
+                    if dpath.is_dir() and not dpath.is_symlink() and not any(dpath.iterdir()):
+                        dpath.rmdir()
+            if not new_mesh_rels and not any(out_meshes.iterdir()):
+                out_meshes.rmdir()
+
+        return out_raw
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _camera_xyaxes(cam_pos: list[float], target_pos: list[float]) -> str:

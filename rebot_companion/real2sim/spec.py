@@ -14,7 +14,9 @@ from typing import Any
 import numpy as np
 
 VALID_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
-VALID_OBJECT_KINDS = frozenset({"box", "cylinder", "bin", "asset"})
+VALID_OBJECT_KINDS = frozenset({"box", "cylinder", "bin", "asset", "composite"})
+VALID_COMPOSITE_SHAPES = frozenset({"box", "cylinder"})
+MAX_COMPOSITE_PARTS = 32
 VALID_POSE_ANCHORS = frozenset({"bottom", "center"})
 VALID_UP_AXES = ("z", "y", "x", "-z", "-y", "-x")
 VALID_DIST_LENGTHS = frozenset({0, 4, 5, 8})
@@ -684,8 +686,78 @@ class SceneRobotSpec:
 
 
 @dataclass
+class CompositePartSpec:
+    """One rigid primitive child geometry inside a ``SceneObjectSpec(kind='composite')``."""
+
+    name: str
+    shape: str = "box"
+    pos: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    euler_rad: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    size_m: list[float] = field(default_factory=lambda: [0.05, 0.05, 0.05])
+    mass_ratio: float | None = None
+    rgba: list[float] | None = None
+
+    def __post_init__(self) -> None:
+        self.name = validate_id(self.name, "composite part name")
+        if not isinstance(self.shape, str) or self.shape not in VALID_COMPOSITE_SHAPES:
+            raise ValueError(
+                f"Composite part {self.name!r} invalid shape {self.shape!r}; "
+                f"expected one of {sorted(VALID_COMPOSITE_SHAPES)}"
+            )
+        self.pos = _finite_float_list(self.pos, 3, f"parts[{self.name!r}].pos")
+        self.euler_rad = _finite_float_list(self.euler_rad, 3, f"parts[{self.name!r}].euler_rad")
+        self.size_m = _finite_float_list(
+            self.size_m, 3, f"parts[{self.name!r}].size_m", strictly_positive=True
+        )
+        if self.shape == "cylinder" and abs(self.size_m[0] - self.size_m[1]) > 1e-6:
+            raise ValueError(
+                f"Composite cylinder part {self.name!r} requires equal XY diameters "
+                f"(|size_m[0] - size_m[1]| <= 1e-6), got size_m={self.size_m}"
+            )
+        if self.mass_ratio is not None:
+            _reject_raw_sequence_types(self.mass_ratio, f"parts[{self.name!r}].mass_ratio")
+            mr = _finite_float(self.mass_ratio, f"parts[{self.name!r}].mass_ratio")
+            if mr <= 0.0:
+                raise ValueError(f"parts[{self.name!r}].mass_ratio must be > 0, got {mr}")
+            self.mass_ratio = mr
+        if self.rgba is not None:
+            self.rgba = _finite_float_list(
+                self.rgba, 4, f"parts[{self.name!r}].rgba", min_value=0.0, max_value=1.0
+            )
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CompositePartSpec:
+        if not isinstance(raw, dict):
+            raise ValueError("CompositePartSpec must be a JSON object")
+        for req in ("name", "shape", "pos", "size_m"):
+            if req not in raw or raw[req] is None:
+                raise ValueError(f"CompositePartSpec missing required field {req!r}")
+        euler_rad = raw["euler_rad"] if "euler_rad" in raw else [0.0, 0.0, 0.0]
+        return cls(
+            name=raw["name"],
+            shape=raw["shape"],
+            pos=raw["pos"],
+            euler_rad=euler_rad,
+            size_m=raw["size_m"],
+            mass_ratio=raw.get("mass_ratio"),
+            rgba=raw.get("rgba"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "shape": self.shape,
+            "pos": list(self.pos),
+            "euler_rad": list(self.euler_rad),
+            "size_m": list(self.size_m),
+            "mass_ratio": self.mass_ratio,
+            "rgba": list(self.rgba) if self.rgba is not None else None,
+        }
+
+
+@dataclass
 class SceneObjectSpec:
-    """One primitive or mesh-asset object in a ``SceneSpec``.
+    """One primitive, composite, or mesh-asset object in a ``SceneSpec``.
 
     ``pose`` is ``[x, y, z, roll, pitch, yaw]`` in metres and radians.
     """
@@ -705,6 +777,7 @@ class SceneObjectSpec:
     semantic_label: str = ""
     randomize: dict[str, Any] = field(default_factory=dict)
     measurement_meta: dict[str, Any] = field(default_factory=dict)
+    parts: list[CompositePartSpec] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.id = validate_id(self.id, "object id")
@@ -740,10 +813,51 @@ class SceneObjectSpec:
         self.friction = _finite_float_list(self.friction, 3, "friction", min_value=0.0)
         self.rgba = _finite_float_list(self.rgba, 4, "rgba", min_value=0.0, max_value=1.0)
 
+        _reject_raw_sequence_types(self.parts, "parts")
+        if not isinstance(self.parts, list):
+            raise ValueError(f"Object {self.id!r} parts must be a list, got {type(self.parts).__name__}")
+        normalized_parts: list[CompositePartSpec] = []
+        for item in self.parts:
+            if isinstance(item, CompositePartSpec):
+                normalized_parts.append(CompositePartSpec.from_dict(item.to_dict()))
+            elif isinstance(item, dict):
+                normalized_parts.append(CompositePartSpec.from_dict(item))
+            else:
+                raise ValueError(
+                    f"Object {self.id!r} parts entries must be CompositePartSpec, got {type(item).__name__}"
+                )
+        self.parts = normalized_parts
+
+        if self.kind == "composite":
+            if not (1 <= len(self.parts) <= MAX_COMPOSITE_PARTS):
+                raise ValueError(
+                    f"Composite object {self.id!r} must have 1..{MAX_COMPOSITE_PARTS} parts, "
+                    f"got {len(self.parts)}"
+                )
+            seen_part_names: set[str] = set()
+            for part in self.parts:
+                if part.name in seen_part_names:
+                    raise ValueError(
+                        f"Composite object {self.id!r} has duplicate part name {part.name!r}"
+                    )
+                seen_part_names.add(part.name)
+            has_ratio = [p.mass_ratio is not None for p in self.parts]
+            if any(has_ratio) and not all(has_ratio):
+                raise ValueError(
+                    f"Composite object {self.id!r} parts must either ALL specify mass_ratio "
+                    f"or NONE specify mass_ratio"
+                )
+        elif self.parts:
+            raise ValueError(f"Object {self.id!r} with kind={self.kind!r} cannot specify parts")
+
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SceneObjectSpec:
         if not isinstance(raw, dict):
             raise ValueError("SceneObjectSpec must be a JSON object")
+        raw_parts = raw["parts"] if "parts" in raw else []
+        _reject_raw_sequence_types(raw_parts, "SceneObjectSpec.parts")
+        if not isinstance(raw_parts, list):
+            raise ValueError("SceneObjectSpec 'parts' must be a list")
         return cls(
             id=raw.get("id", ""),
             name=str(raw.get("name") or ""),
@@ -760,6 +874,7 @@ class SceneObjectSpec:
             semantic_label=str(raw.get("semantic_label", "")),
             randomize=dict(raw.get("randomize", {})),
             measurement_meta=dict(raw.get("measurement_meta", {})),
+            parts=[CompositePartSpec.from_dict(p) for p in raw_parts],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -779,6 +894,7 @@ class SceneObjectSpec:
             "semantic_label": self.semantic_label,
             "randomize": dict(self.randomize),
             "measurement_meta": dict(self.measurement_meta),
+            "parts": [p.to_dict() for p in self.parts],
         }
 
 

@@ -31,6 +31,7 @@ def _cmd_scan2sim(args: argparse.Namespace) -> int:
         coacd_max_hulls=args.max_hulls,
         up_axis=args.up_axis,
         preserve_texture=not args.no_texture,
+        wasm_compat=args.wasm_compat,
     )
     print(json.dumps(meta.to_dict(), indent=2, ensure_ascii=False))
     return 0
@@ -52,7 +53,22 @@ def _cmd_build(args: argparse.Namespace) -> int:
             asset_library_dir=args.assets,
         )
 
-    out_dir = compile_mujoco_scene_pack(spec, args.output, asset_library_dir=args.assets)
+    pre_publish_validator = None
+    if args.wasm_compat:
+        from .adapters.rebot_scene import validate_rebot_scene_pack
+
+        def _validate_wasm(stage_dir: Path) -> None:
+            validate_rebot_scene_pack(stage_dir, wasm_compat=True)
+
+        pre_publish_validator = _validate_wasm
+
+    out_dir = compile_mujoco_scene_pack(
+        spec,
+        args.output,
+        asset_library_dir=args.assets,
+        wasm_compat=args.wasm_compat,
+        pre_publish_validator=pre_publish_validator,
+    )
     print(json.dumps({"output_dir": str(out_dir), "scene_id": spec.id, "objects": len(spec.objects)}, indent=2))
     return 0
 
@@ -289,6 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable texture/color extraction and sidecar MTL/image export",
     )
+    p_scan.add_argument(
+        "--wasm-compat",
+        action="store_true",
+        help="Enforce WASM/rebot-sim compatibility (disable mtllib/textures and cap hulls <= 8)",
+    )
     p_scan.set_defaults(func=_cmd_scan2sim)
 
     p_build = sub.add_parser("build", help="Compile a SceneSpec or CaptureBundle into a MuJoCo scene pack")
@@ -298,6 +319,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--output", required=True, help="Destination scene pack directory")
     p_build.add_argument("--assets", default=None, help="Asset library root directory containing <asset_id>/asset.json")
     p_build.add_argument("--id", default=None, help="Override scene id")
+    p_build.add_argument(
+        "--wasm-compat",
+        action="store_true",
+        help="Validate WASM/rebot-sim pack budgets before publishing and strip mtllib/textures",
+    )
     p_build.set_defaults(func=_cmd_build)
 
     p_verify = sub.add_parser("verify", help="Verify a compiled MuJoCo scene pack in headless simulation")

@@ -19,6 +19,7 @@ from rebot_companion.real2sim.spec import (
     CameraIntrinsics,
     CaptureBundle,
     CaptureFrame,
+    CompositePartSpec,
     RobotMountSpec,
     SceneObjectSpec,
     SceneRobotSpec,
@@ -3001,6 +3002,1079 @@ def test_b1_r5_xml_namespace_cam_default_vertical_plane_far_bev_exif_and_missing
             render_dir=tmp_path / "trav_renders",
             compare_bundle=trav_bpath,
         )
+
+
+# ---- Phase C tests: Composite rigid bodies & authoritative WASM validation ---------
+
+
+def _analytical_rx_ry_rz(r: float, p: float, y: float):
+    import numpy as np
+
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(r), -math.sin(r)], [0.0, math.sin(r), math.cos(r)]])
+    ry = np.array([[math.cos(p), 0.0, math.sin(p)], [0.0, 1.0, 0.0], [-math.sin(p), 0.0, math.cos(p)]])
+    rz = np.array([[math.cos(y), -math.sin(y), 0.0], [math.sin(y), math.cos(y), 0.0], [0.0, 0.0, 1.0]])
+    return rx @ ry @ rz
+
+
+def test_c1_composite_parallel_axis_inertia_rotation_and_settle(tmp_path: Path):
+    import mujoco
+    import numpy as np
+
+    total_mass = 1.6
+    p0_pos = [0.03, -0.02, 0.025]
+    p0_euler = [0.4, -0.3, 0.7]
+    p0_size = [0.08, 0.05, 0.03]  # box
+
+    p1_pos = [-0.04, 0.05, 0.06]
+    p1_euler = [-0.2, 0.5, -0.4]
+    p1_size = [0.05, 0.05, 0.09]  # cylinder: r = 0.025, h = 0.09
+
+    comp_obj = SceneObjectSpec(
+        id="l_bracket",
+        kind="composite",
+        pose=[0.25, 0.05, 0.0, 0.0, 0.0, 0.0],
+        pose_anchor="bottom",
+        mass_kg=total_mass,
+        parts=[
+            CompositePartSpec(
+                name="base_plate",
+                shape="box",
+                pos=p0_pos,
+                euler_rad=p0_euler,
+                size_m=p0_size,
+                mass_ratio=0.25,
+                rgba=[0.8, 0.2, 0.2, 1.0],
+            ),
+            CompositePartSpec(
+                name="upright_post",
+                shape="cylinder",
+                pos=p1_pos,
+                euler_rad=p1_euler,
+                size_m=p1_size,
+                mass_ratio=0.75,
+                rgba=[0.2, 0.4, 0.8, 1.0],
+            ),
+        ],
+    )
+    spec = SceneSpec(id="composite_inertia_test", objects=[comp_obj])
+    roundtrip = SceneSpec.from_dict(spec.to_dict())
+    assert roundtrip.to_dict() == spec.to_dict()
+
+    pack_dir = compile_mujoco_scene_pack(spec, tmp_path / "pack_comp")
+    manifest = validate_rebot_scene_pack(pack_dir, wasm_compat=True)
+    assert manifest.objects[0]["geom"] == "l_bracket_base_plate"
+
+    model = mujoco.MjModel.from_xml_string((pack_dir / "world.xml").read_text(encoding="utf-8"))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    # Analytical COM & parallel-axis inertia tensor
+    m0 = total_mass * 0.25
+    m1 = total_mass * 0.75
+    c0 = np.array(p0_pos, dtype=np.float64)
+    c1 = np.array(p1_pos, dtype=np.float64)
+    c_total = (m0 * c0 + m1 * c1) / total_mass
+
+    r0 = _analytical_rx_ry_rz(*p0_euler)
+    r1 = _analytical_rx_ry_rz(*p1_euler)
+
+    lx0, ly0, lz0 = p0_size
+    i0_local = np.diag(
+        [
+            m0 * (ly0**2 + lz0**2) / 12.0,
+            m0 * (lx0**2 + lz0**2) / 12.0,
+            m0 * (lx0**2 + ly0**2) / 12.0,
+        ]
+    )
+    rad1 = 0.25 * (p1_size[0] + p1_size[1])
+    h1 = p1_size[2]
+    i1_xy = m1 * (3.0 * rad1**2 + h1**2) / 12.0
+    i1_z = 0.5 * m1 * rad1**2
+    i1_local = np.diag([i1_xy, i1_xy, i1_z])
+
+    d0 = c0 - c_total
+    d1 = c1 - c_total
+    i_total = (
+        r0 @ i0_local @ r0.T
+        + m0 * (float(d0 @ d0) * np.eye(3) - np.outer(d0, d0))
+        + r1 @ i1_local @ r1.T
+        + m1 * (float(d1 @ d1) * np.eye(3) - np.outer(d1, d1))
+    )
+
+    body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "l_bracket")
+    assert body_id > 0
+    assert float(model.body_mass[body_id]) == pytest.approx(total_mass, abs=1e-6)
+    assert np.allclose(model.body_ipos[body_id], c_total, atol=1e-6)
+
+    q_flat = np.zeros(9, dtype=np.float64)
+    mujoco.mju_quat2Mat(q_flat, model.body_iquat[body_id])
+    r_inert = q_flat.reshape(3, 3)
+    i_reconstructed = r_inert @ np.diag(model.body_inertia[body_id]) @ r_inert.T
+    assert i_reconstructed[0, 0] == pytest.approx(i_total[0, 0], abs=1e-6)
+    assert i_reconstructed[1, 1] == pytest.approx(i_total[1, 1], abs=1e-6)
+    assert i_reconstructed[2, 2] == pytest.approx(i_total[2, 2], abs=1e-6)
+    assert i_reconstructed[0, 1] == pytest.approx(i_total[0, 1], abs=1e-6)
+    assert i_reconstructed[0, 2] == pytest.approx(i_total[0, 2], abs=1e-6)
+    assert i_reconstructed[1, 2] == pytest.approx(i_total[1, 2], abs=1e-6)
+
+    g0 = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "l_bracket_base_plate")
+    g1 = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "l_bracket_upright_post")
+    assert np.allclose(data.geom_xmat[g0].reshape(3, 3), r0, atol=1e-5)
+    assert np.allclose(data.geom_xmat[g1].reshape(3, 3), r1, atol=1e-5)
+
+    # Gravity settle with a stable table-resting composite T-block
+    stable_comp = SceneObjectSpec(
+        id="t_block",
+        kind="composite",
+        pose=[0.22, -0.05, 0.0, 0.0, 0.0, 0.3],
+        pose_anchor="bottom",
+        mass_kg=0.25,
+        parts=[
+            CompositePartSpec(name="foot", shape="box", pos=[0.0, 0.0, 0.01], size_m=[0.10, 0.08, 0.02]),
+            CompositePartSpec(name="stem", shape="cylinder", pos=[0.0, 0.0, 0.045], size_m=[0.03, 0.03, 0.05]),
+        ],
+    )
+    settle_pack = compile_mujoco_scene_pack(
+        SceneSpec(id="comp_settle", objects=[stable_comp]),
+        tmp_path / "pack_settle",
+    )
+    rep = verify_scene_pack(settle_pack, duration_s=1.0, table_z=0.0)
+    assert rep.ok is True, f"issues={rep.issues}"
+    assert len(rep.bodies) == 1
+    assert rep.bodies[0].displacement_m < 0.02
+
+
+def test_c1_composite_validation_and_pose_anchor_center(tmp_path: Path):
+    import mujoco
+
+    # Mixed mass_ratio (one set, one None) raises ValueError
+    with pytest.raises(ValueError, match="mass_ratio"):
+        SceneObjectSpec(
+            id="mixed_ratio",
+            kind="composite",
+            parts=[
+                CompositePartSpec(
+                    name="a",
+                    shape="box",
+                    pos=[0.0, 0.0, 0.02],
+                    size_m=[0.04, 0.04, 0.04],
+                    mass_ratio=0.5,
+                ),
+                CompositePartSpec(name="b", shape="box", pos=[0.0, 0.0, 0.06], size_m=[0.04, 0.04, 0.04]),
+            ],
+        )
+
+    # Empty parts, >32 parts, duplicate part names, parts on non-composite rejected
+    with pytest.raises(ValueError, match="1..32"):
+        SceneObjectSpec(id="empty_comp", kind="composite", parts=[])
+    with pytest.raises(ValueError, match="1..32"):
+        SceneObjectSpec(
+            id="too_many",
+            kind="composite",
+            parts=[
+                CompositePartSpec(name=f"p{i}", shape="box", pos=[0.0, 0.0, 0.02], size_m=[0.02, 0.02, 0.02])
+                for i in range(33)
+            ],
+        )
+    with pytest.raises(ValueError, match="duplicate part name"):
+        SceneObjectSpec(
+            id="dup_parts",
+            kind="composite",
+            parts=[
+                CompositePartSpec(name="p", shape="box", pos=[0.0, 0.0, 0.02], size_m=[0.02, 0.02, 0.02]),
+                CompositePartSpec(name="p", shape="cylinder", pos=[0.0, 0.0, 0.05], size_m=[0.02, 0.02, 0.02]),
+            ],
+        )
+    with pytest.raises(ValueError, match="cannot specify parts"):
+        SceneObjectSpec(
+            id="box_with_parts",
+            kind="box",
+            parts=[CompositePartSpec(name="p", shape="box", pos=[0.0, 0.0, 0.02], size_m=[0.02, 0.02, 0.02])],
+        )
+
+    # Non-positive-definite inertia (eigenvalue < 1e-7) rejected at compile time
+    tiny_comp = SceneObjectSpec(
+        id="tiny_comp",
+        kind="composite",
+        mass_kg=1e-4,
+        parts=[CompositePartSpec(name="p", shape="box", pos=[0.0, 0.0, 0.001], size_m=[0.002, 0.002, 0.002])],
+    )
+    with pytest.raises(ValueError, match="positive-definite"):
+        compile_mujoco_scene_pack(SceneSpec(id="tiny_scene", objects=[tiny_comp]), tmp_path / "tiny_pack")
+
+    # pose_anchor="center" shifts by -mid_z so world part centers match pose_anchor="bottom"
+    # Part goes from z=0.02..0.06 and z=0.06..0.14 => mid_z = 0.5*(0.02 + 0.14) = 0.08
+    parts = [
+        CompositePartSpec(name="low", shape="box", pos=[0.0, 0.0, 0.04], size_m=[0.04, 0.04, 0.04]),
+        CompositePartSpec(name="high", shape="box", pos=[0.0, 0.0, 0.10], size_m=[0.04, 0.04, 0.08]),
+    ]
+    pack_bot = compile_mujoco_scene_pack(
+        SceneSpec(
+            id="anc_bot",
+            objects=[
+                SceneObjectSpec(
+                    id="c",
+                    kind="composite",
+                    pose=[0.2, 0.0, 0.0, 0, 0, 0],
+                    pose_anchor="bottom",
+                    parts=parts,
+                )
+            ],
+        ),
+        tmp_path / "pack_bot",
+    )
+    pack_ctr = compile_mujoco_scene_pack(
+        SceneSpec(
+            id="anc_ctr",
+            objects=[
+                SceneObjectSpec(
+                    id="c",
+                    kind="composite",
+                    pose=[0.2, 0.0, 0.08, 0, 0, 0],
+                    pose_anchor="center",
+                    parts=parts,
+                )
+            ],
+        ),
+        tmp_path / "pack_ctr",
+    )
+    m_bot = mujoco.MjModel.from_xml_string((pack_bot / "world.xml").read_text(encoding="utf-8"))
+    d_bot = mujoco.MjData(m_bot)
+    mujoco.mj_forward(m_bot, d_bot)
+    m_ctr = mujoco.MjModel.from_xml_string((pack_ctr / "world.xml").read_text(encoding="utf-8"))
+    d_ctr = mujoco.MjData(m_ctr)
+    mujoco.mj_forward(m_ctr, d_ctr)
+    assert d_bot.geom_xpos[0][2] == pytest.approx(d_ctr.geom_xpos[0][2], abs=1e-6)
+    assert d_bot.geom_xpos[1][2] == pytest.approx(d_ctr.geom_xpos[1][2], abs=1e-6)
+
+
+def test_c2_wasm_compat_scan_authoritative_validation_and_atomic_staging(tmp_path: Path):
+    import numpy as np
+    from PIL import Image
+
+    from rebot_companion.real2sim.cli import main as real2sim_cli_main
+
+    # 1. Textured mesh with wasm_compat=True strips mtllib/textures and caps hulls <= 8
+    bars = [trimesh.creation.box(extents=[120.0, 20.0, 15.0])]
+    bars[0].apply_translation([0.0, -25.0, 7.5])
+    for idx in range(5):
+        tooth = trimesh.creation.box(extents=[14.0, 40.0, 15.0])
+        tooth.apply_translation([-48.0 + idx * 24.0, 5.0, 7.5])
+        bars.append(tooth)
+    comb = trimesh.util.concatenate(bars)
+    uv = np.full((len(comb.vertices), 2), 0.5, dtype=np.float64)
+    img = Image.new("RGB", (8, 8), (200, 100, 50))
+    comb.visual = trimesh.visual.TextureVisuals(
+        uv=uv,
+        material=trimesh.visual.material.SimpleMaterial(image=img),
+    )
+    textured_comb_obj = tmp_path / "textured_comb.obj"
+    comb.export(str(textured_comb_obj), include_normals=True, include_texture=True)
+
+    assets_root = tmp_path / "assets"
+    meta_wasm = scan_to_sim_asset(
+        textured_comb_obj,
+        assets_root,
+        asset_id="comb_wasm",
+        unit="mm",
+        coacd_max_hulls=16,
+        preserve_texture=True,
+        wasm_compat=True,
+    )
+    assert meta_wasm.material_file is None
+    assert meta_wasm.texture_file is None
+    assert len(meta_wasm.collision_meshes) <= 8
+    vis_text = (assets_root / "comb_wasm" / "visual.obj").read_text(encoding="utf-8")
+    assert "mtllib" not in vis_text.lower()
+    assert not (assets_root / "comb_wasm" / "material.mtl").exists()
+
+    # Non-wasm textured asset is rejected by compile_mujoco_scene_pack(..., wasm_compat=True)
+    meta_tex = scan_to_sim_asset(
+        textured_comb_obj,
+        assets_root,
+        asset_id="comb_tex",
+        unit="mm",
+        collision_method="convex_hull",
+        preserve_texture=True,
+        wasm_compat=False,
+    )
+    assert meta_tex.material_file is not None
+    with pytest.raises(ValueError, match="mtllib"):
+        compile_mujoco_scene_pack(
+            SceneSpec(
+                id="bad_tex_scene",
+                objects=[SceneObjectSpec(id="o", kind="asset", asset_id="comb_tex", pose=[0.2, 0.0, 0.0, 0, 0, 0])],
+            ),
+            tmp_path / "bad_tex_pack",
+            asset_library_dir=assets_root,
+            wasm_compat=True,
+        )
+
+    # 2. Helper to create clean 6-mesh (1 visual + 5 hulls) and 8-mesh (1 visual + 7 hulls) assets
+    def _make_n_hull_asset(asset_id: str, n_hulls: int) -> None:
+        adir = assets_root / asset_id
+        (adir / "collision").mkdir(parents=True, exist_ok=True)
+        box_m = trimesh.creation.box(extents=[0.04, 0.04, 0.04])
+        box_m.apply_translation([0.0, 0.0, 0.02])
+        obj_txt = box_m.export(file_type="obj", include_normals=True, include_texture=False)
+        (adir / "visual.obj").write_text(obj_txt, encoding="utf-8")
+        cols = []
+        for hidx in range(n_hulls):
+            rel = f"collision/hull_{hidx:02d}.obj"
+            (adir / rel).write_text(obj_txt, encoding="utf-8")
+            cols.append(rel)
+        AssetMeta(
+            id=asset_id,
+            size_m=[0.04, 0.04, 0.04],
+            mass_kg=0.1,
+            visual_mesh="visual.obj",
+            collision_meshes=cols,
+        ).save_json(adir / "asset.json")
+
+    for k in range(3):
+        _make_n_hull_asset(f"six_mesh_{k}", 5)  # 1 + 5 = 6 meshes each (individually valid!)
+    for k in range(2):
+        _make_n_hull_asset(f"eight_mesh_{k}", 7)  # 1 + 7 = 8 meshes each
+
+    # Exact-limit pack: 2 * 8 = 16 meshes passes validate_rebot_scene_pack(..., wasm_compat=True)
+    ok_spec = SceneSpec(
+        id="exact_16",
+        objects=[
+            SceneObjectSpec(id="a0", kind="asset", asset_id="eight_mesh_0", pose=[0.2, -0.1, 0.0, 0, 0, 0]),
+            SceneObjectSpec(id="a1", kind="asset", asset_id="eight_mesh_1", pose=[0.2, 0.1, 0.0, 0, 0, 0]),
+        ],
+    )
+    ok_pack = compile_mujoco_scene_pack(
+        ok_spec,
+        tmp_path / "target_pack",
+        asset_library_dir=assets_root,
+        wasm_compat=True,
+        pre_publish_validator=lambda p: validate_rebot_scene_pack(p, wasm_compat=True),
+    )
+    ok_manifest = validate_rebot_scene_pack(ok_pack, wasm_compat=True)
+    assert ok_manifest.id == "exact_16"
+
+    # Snapshot every file in target_pack to assert byte-for-byte preservation on failure
+    def _snapshot_bytes(root_dir: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(root_dir).as_posix(): p.read_bytes()
+            for p in sorted(root_dir.rglob("*"))
+            if p.is_file()
+        }
+
+    before_snapshot = _snapshot_bytes(ok_pack)
+
+    # Multi-asset pack exceeding 16 meshes (3 * 6 = 18 meshes) fails validation & leaves existing pack untouched
+    over_spec = SceneSpec(
+        id="over_18",
+        objects=[
+            SceneObjectSpec(id="s0", kind="asset", asset_id="six_mesh_0", pose=[0.2, -0.15, 0.0, 0, 0, 0]),
+            SceneObjectSpec(id="s1", kind="asset", asset_id="six_mesh_1", pose=[0.2, 0.0, 0.0, 0, 0, 0]),
+            SceneObjectSpec(id="s2", kind="asset", asset_id="six_mesh_2", pose=[0.2, 0.15, 0.0, 0, 0, 0]),
+        ],
+    )
+    over_unvalidated = compile_mujoco_scene_pack(
+        over_spec,
+        tmp_path / "over_unvalidated",
+        asset_library_dir=assets_root,
+        wasm_compat=False,
+    )
+    with pytest.raises(ValueError, match="16 mesh"):
+        validate_rebot_scene_pack(over_unvalidated, wasm_compat=True)
+
+    # Attempting to overwrite ok_pack via CLI `build --wasm-compat` must fail and leave ok_pack untouched
+    over_spec_path = over_spec.save_json(tmp_path / "over_spec.json")
+    rc_fail = real2sim_cli_main(
+        [
+            "build",
+            "--spec",
+            str(over_spec_path),
+            "--assets",
+            str(assets_root),
+            "--output",
+            str(ok_pack),
+            "--wasm-compat",
+        ]
+    )
+    assert rc_fail == 2
+    assert _snapshot_bytes(ok_pack) == before_snapshot
+
+    # CLI `scan2sim --wasm-compat` and `build --wasm-compat` succeed on valid inputs
+    cli_assets = tmp_path / "cli_assets"
+    rc_scan = real2sim_cli_main(
+        [
+            "scan2sim",
+            str(textured_comb_obj),
+            "--output-root",
+            str(cli_assets),
+            "--id",
+            "cli_comb",
+            "--unit",
+            "mm",
+            "--max-hulls",
+            "16",
+            "--wasm-compat",
+        ]
+    )
+    assert rc_scan == 0
+    cli_meta = AssetMeta.load_json(cli_assets / "cli_comb" / "asset.json")
+    assert cli_meta.material_file is None
+    assert len(cli_meta.collision_meshes) <= 8
+
+    ok_spec_path = ok_spec.save_json(tmp_path / "ok_spec.json")
+    cli_pack = tmp_path / "cli_pack"
+    rc_build = real2sim_cli_main(
+        [
+            "build",
+            "--spec",
+            str(ok_spec_path),
+            "--assets",
+            str(assets_root),
+            "--output",
+            str(cli_pack),
+            "--wasm-compat",
+        ]
+    )
+    assert rc_build == 0
+    assert validate_rebot_scene_pack(cli_pack, wasm_compat=True).id == "exact_16"
+
+
+# ---- Phase C R1 Review Fixes Verification Tests ------------------------------------
+
+
+def test_c_r1_output_dir_safety_symlink_unmanaged_and_zero_enoent_rebuild(tmp_path: Path):
+    import os
+
+    spec1 = SceneSpec(
+        id="rebuild_v1",
+        objects=[SceneObjectSpec(id="box1", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.2, 0, 0, 0, 0, 0])],
+    )
+
+    # (a) Existing output_dir with unrelated notes.txt is rejected and notes.txt is untouched
+    unmanaged_dir = tmp_path / "unmanaged_out"
+    unmanaged_dir.mkdir()
+    notes = unmanaged_dir / "notes.txt"
+    notes.write_text("do not delete me", encoding="utf-8")
+    with pytest.raises(ValueError, match="unmanaged entry"):
+        compile_mujoco_scene_pack(spec1, unmanaged_dir)
+    assert notes.read_text(encoding="utf-8") == "do not delete me"
+    assert not (unmanaged_dir / "scene.json").exists()
+
+    # Unknown subdirectory (.git) is also rejected without touching it
+    git_dir = tmp_path / "git_out"
+    (git_dir / ".git").mkdir(parents=True)
+    head_file = git_dir / ".git" / "HEAD"
+    head_file.write_text("ref: refs/heads/main\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unmanaged entry"):
+        compile_mujoco_scene_pack(spec1, git_dir)
+    assert head_file.read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+
+    # (b) Symlink output_dir is rejected with target untouched
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    sentinel = real_target / "keep.txt"
+    sentinel.write_text("target_intact", encoding="utf-8")
+    sym_out = tmp_path / "sym_out"
+    sym_out.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink"):
+        compile_mujoco_scene_pack(spec1, sym_out)
+    assert sentinel.read_text(encoding="utf-8") == "target_intact"
+    assert not (real_target / "scene.json").exists()
+
+    # (c) Successful rebuild updates pack while preserving directory mode and pruning obsolete meshes
+    assets_root = tmp_path / "assets"
+    for aid in ("asset_a", "asset_b"):
+        adir = assets_root / aid
+        (adir / "collision").mkdir(parents=True)
+        obj_txt = trimesh.creation.box([0.04, 0.04, 0.04]).export(
+            file_type="obj", include_normals=True, include_texture=False
+        )
+        (adir / "visual.obj").write_text(obj_txt, encoding="utf-8")
+        (adir / "collision" / "hull_00.obj").write_text(obj_txt, encoding="utf-8")
+        AssetMeta(
+            id=aid,
+            size_m=[0.04, 0.04, 0.04],
+            mass_kg=0.1,
+            visual_mesh="visual.obj",
+            collision_meshes=["collision/hull_00.obj"],
+        ).save_json(adir / "asset.json")
+
+    pack_dir = tmp_path / "rebuild_pack"
+    compile_mujoco_scene_pack(
+        SceneSpec(
+            id="pack_a",
+            objects=[SceneObjectSpec(id="obj_a", kind="asset", asset_id="asset_a", pose=[0.2, 0, 0, 0, 0, 0])],
+        ),
+        pack_dir,
+        asset_library_dir=assets_root,
+    )
+    os.chmod(pack_dir, 0o750)
+    assert (pack_dir / "meshes" / "asset_a_visual.obj").is_file()
+
+    compile_mujoco_scene_pack(
+        SceneSpec(
+            id="pack_b",
+            objects=[SceneObjectSpec(id="obj_b", kind="asset", asset_id="asset_b", pose=[0.2, 0, 0, 0, 0, 0])],
+        ),
+        pack_dir,
+        asset_library_dir=assets_root,
+    )
+    assert (pack_dir.stat().st_mode & 0o777) == 0o750
+    assert (pack_dir / "meshes" / "asset_b_visual.obj").is_file()
+    assert not (pack_dir / "meshes" / "asset_a_visual.obj").exists()
+    assert json.loads((pack_dir / "scene.json").read_text(encoding="utf-8"))["id"] == "pack_b"
+
+
+def test_c_r1_builtin_wasm_checks_bounded_reader_and_inline_mesh_ban(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+
+    import rebot_companion.real2sim.compile_mujoco as compile_mod
+    from rebot_companion.real2sim.compile_mujoco import _read_pack_files_bounded
+
+    assets_root = tmp_path / "assets"
+
+    def _make_asset(aid: str, n_hulls: int) -> None:
+        adir = assets_root / aid
+        (adir / "collision").mkdir(parents=True, exist_ok=True)
+        txt = trimesh.creation.box([0.04, 0.04, 0.04]).export(
+            file_type="obj", include_normals=True, include_texture=False
+        )
+        (adir / "visual.obj").write_text(txt, encoding="utf-8")
+        cols = []
+        for idx in range(n_hulls):
+            rel = f"collision/hull_{idx:02d}.obj"
+            (adir / rel).write_text(txt, encoding="utf-8")
+            cols.append(rel)
+        AssetMeta(
+            id=aid, size_m=[0.04, 0.04, 0.04], mass_kg=0.1, visual_mesh="visual.obj", collision_meshes=cols
+        ).save_json(adir / "asset.json")
+
+    for i in range(3):
+        _make_asset(f"six_{i}", 5)
+    for i in range(2):
+        _make_asset(f"eight_{i}", 7)
+
+    # Without pre_publish_validator: exact 16-mesh pack passes
+    ok_spec = SceneSpec(
+        id="builtin_16",
+        objects=[
+            SceneObjectSpec(id="a0", kind="asset", asset_id="eight_0", pose=[0.2, -0.1, 0, 0, 0, 0]),
+            SceneObjectSpec(id="a1", kind="asset", asset_id="eight_1", pose=[0.2, 0.1, 0, 0, 0, 0]),
+        ],
+    )
+    ok_pack = compile_mujoco_scene_pack(
+        ok_spec, tmp_path / "ok_16", asset_library_dir=assets_root, wasm_compat=True
+    )
+    assert (ok_pack / "scene.json").is_file()
+
+    # Without pre_publish_validator: 18-mesh pack is rejected
+    over_18_spec = SceneSpec(
+        id="builtin_18",
+        objects=[
+            SceneObjectSpec(id="s0", kind="asset", asset_id="six_0", pose=[0.2, -0.15, 0, 0, 0, 0]),
+            SceneObjectSpec(id="s1", kind="asset", asset_id="six_1", pose=[0.2, 0.0, 0, 0, 0, 0]),
+            SceneObjectSpec(id="s2", kind="asset", asset_id="six_2", pose=[0.2, 0.15, 0, 0, 0, 0]),
+        ],
+    )
+    with pytest.raises(ValueError, match="16 mesh"):
+        compile_mujoco_scene_pack(
+            over_18_spec, tmp_path / "fail_18", asset_library_dir=assets_root, wasm_compat=True
+        )
+    assert not (tmp_path / "fail_18").exists()
+
+    # Without pre_publish_validator: oversized world.xml (> 512 KiB) is rejected
+    many_boxes = [
+        SceneObjectSpec(
+            id=f"box_{idx:04d}",
+            kind="box",
+            size_m=[0.02, 0.02, 0.02],
+            pose=[0.2 + 0.001 * (idx % 10), 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        for idx in range(2500)
+    ]
+    with pytest.raises(ValueError, match="exceeds limit"):
+        compile_mujoco_scene_pack(
+            SceneSpec(id="oversized_xml", objects=many_boxes),
+            tmp_path / "fail_xml",
+            wasm_compat=True,
+        )
+    assert not (tmp_path / "fail_xml").exists()
+
+    # Inline <mesh vertex=...> rejected in BOTH compile_mujoco_scene_pack(..., wasm_compat=True) and adapter
+    inline_xml = (
+        '<mujoco model="inline_bad"><asset><mesh name="m" vertex="0 0 0 1 0 0 0 1 0"/></asset>'
+        '<worldbody><body name="b" pos="0.2 0 0.02"><geom name="b" type="mesh" mesh="m"/></body></worldbody></mujoco>\n'
+    )
+    monkeypatch.setattr(compile_mod, "_indent_xml", lambda _root: inline_xml)
+    with pytest.raises(ValueError, match="inline <mesh vertex=...>"):
+        compile_mujoco_scene_pack(
+            SceneSpec(id="inline_bad", objects=[]),
+            tmp_path / "fail_inline",
+            wasm_compat=True,
+        )
+    monkeypatch.undo()
+    assert not (tmp_path / "fail_inline").exists()
+
+    inline_pack = tmp_path / "inline_pack_dir"
+    inline_pack.mkdir()
+    (inline_pack / "world.xml").write_text(inline_xml, encoding="utf-8")
+    (inline_pack / "scene.json").write_text(
+        json.dumps({"id": "inline_bad", "name": "inline_bad", "world_xml": "world.xml", "objects": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="inline <mesh vertex=...>"):
+        validate_rebot_scene_pack(inline_pack, wasm_compat=True)
+
+    # _read_pack_files_bounded rejects symlinks, FIFOs, single-file cap, and cumulative cap
+    sym_pack = tmp_path / "sym_pack"
+    sym_pack.mkdir()
+    (sym_pack / "a.txt").write_text("hi", encoding="utf-8")
+    (sym_pack / "link.txt").symlink_to(sym_pack / "a.txt")
+    with pytest.raises(ValueError, match="Symlink"):
+        _read_pack_files_bounded(sym_pack)
+
+    fifo_pack = tmp_path / "fifo_pack"
+    fifo_pack.mkdir()
+    os.mkfifo(fifo_pack / "pipe.txt")
+    with pytest.raises(ValueError, match="Non-regular"):
+        _read_pack_files_bounded(fifo_pack)
+
+    cap_pack = tmp_path / "cap_pack"
+    cap_pack.mkdir()
+    (cap_pack / "a.bin").write_bytes(b"x" * 60)
+    (cap_pack / "b.bin").write_bytes(b"y" * 60)
+    with pytest.raises(ValueError, match="total size exceeds"):
+        _read_pack_files_bounded(cap_pack, max_total_bytes=100)
+
+
+def test_c_r1_fullinertia_precision_and_mass_ratio_overflow(tmp_path: Path):
+    import mujoco
+    import numpy as np
+
+    # M5: 100 kg thin box rotated 45 deg keeps SPD >= 1e-7 after .17g round-trip
+    thin_obj = SceneObjectSpec(
+        id="thin_plate",
+        kind="composite",
+        pose=[0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+        mass_kg=100.0,
+        parts=[
+            CompositePartSpec(
+                name="blade",
+                shape="box",
+                pos=[0.0, 0.0, 0.005],
+                euler_rad=[0.0, 0.0, math.pi / 4.0],
+                size_m=[0.5, 0.0002, 0.0002],
+            )
+        ],
+    )
+    thin_pack = compile_mujoco_scene_pack(SceneSpec(id="thin_100kg", objects=[thin_obj]), tmp_path / "thin_pack")
+    xml_text = (thin_pack / "world.xml").read_text(encoding="utf-8")
+    m_thin = mujoco.MjModel.from_xml_string(xml_text)
+    bid = mujoco.mj_name2id(m_thin, mujoco.mjtObj.mjOBJ_BODY, "thin_plate")
+    assert float(m_thin.body_inertia[bid].min()) >= 1e-7
+
+    # m5: [1e308, 1e308] mass ratios normalize cleanly to [0.5, 0.5] without overflow
+    huge_obj = SceneObjectSpec(
+        id="huge_ratio",
+        kind="composite",
+        pose=[0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+        mass_kg=2.0,
+        parts=[
+            CompositePartSpec(
+                name="left",
+                shape="box",
+                pos=[-0.05, 0.0, 0.02],
+                size_m=[0.04, 0.04, 0.04],
+                mass_ratio=1e308,
+            ),
+            CompositePartSpec(
+                name="right",
+                shape="box",
+                pos=[0.05, 0.0, 0.02],
+                size_m=[0.04, 0.04, 0.04],
+                mass_ratio=1e308,
+            ),
+        ],
+    )
+    huge_pack = compile_mujoco_scene_pack(SceneSpec(id="huge_ratio_scene", objects=[huge_obj]), tmp_path / "huge_pack")
+    m_huge = mujoco.MjModel.from_xml_string((huge_pack / "world.xml").read_text(encoding="utf-8"))
+    bid_huge = mujoco.mj_name2id(m_huge, mujoco.mjtObj.mjOBJ_BODY, "huge_ratio")
+    assert float(m_huge.body_mass[bid_huge]) == pytest.approx(2.0, abs=1e-9)
+    assert np.allclose(m_huge.body_ipos[bid_huge], [0.0, 0.0, 0.02], atol=1e-9)
+
+
+def test_c_r1_cylinder_equal_xy_coacd_cap_rescan_cleanup_and_geom_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+    import types
+
+    import numpy as np
+    from PIL import Image
+
+    # M6: unequal XY diameters on composite cylinder rejected
+    with pytest.raises(ValueError, match="equal XY diameters"):
+        CompositePartSpec(name="oval", shape="cylinder", pos=[0.0, 0.0, 0.05], size_m=[0.04, 0.06, 0.09])
+
+    # M7: coacd returning >8 hulls in wasm_compat=True never truncates
+    src_obj = tmp_path / "cube.obj"
+    trimesh.creation.box([0.05, 0.05, 0.05]).export(src_obj)
+
+    fake_hull_v = np.array([[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 0.02]], dtype=np.float64)
+    fake_hull_f = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]], dtype=np.int32)
+    fake_coacd = types.ModuleType("coacd")
+    fake_coacd.Mesh = lambda vs, fs: (vs, fs)
+    fake_coacd.run_coacd = lambda *_args, **_kwargs: [(fake_hull_v, fake_hull_f) for _ in range(10)]
+    monkeypatch.setitem(sys.modules, "coacd", fake_coacd)
+
+    assets_root = tmp_path / "coacd_assets"
+    with pytest.raises(ValueError, match="exceeding limit 8"):
+        scan_to_sim_asset(
+            src_obj,
+            assets_root,
+            asset_id="too_many_hulls",
+            unit="m",
+            collision_method="coacd",
+            wasm_compat=True,
+        )
+
+    meta_auto = scan_to_sim_asset(
+        src_obj,
+        assets_root,
+        asset_id="auto_fallback",
+        unit="m",
+        collision_method="auto",
+        wasm_compat=True,
+    )
+    assert meta_auto.convex_method == "convex_hull"
+    assert len(meta_auto.collision_meshes) == 1
+    monkeypatch.undo()
+
+    # m2: rescanning same asset_id from textured -> wasm_compat=True cleans up old mtl/texture files
+    tex_mesh = trimesh.creation.box([0.05, 0.05, 0.05])
+    uv = np.full((len(tex_mesh.vertices), 2), 0.5, dtype=np.float64)
+    img = Image.new("RGB", (8, 8), (120, 200, 80))
+    tex_mesh.visual = trimesh.visual.TextureVisuals(
+        uv=uv,
+        material=trimesh.visual.material.SimpleMaterial(image=img),
+    )
+    tex_obj_path = tmp_path / "textured_cube.obj"
+    tex_mesh.export(str(tex_obj_path), include_normals=True, include_texture=True)
+
+    rescan_root = tmp_path / "rescan_assets"
+    meta_tex = scan_to_sim_asset(
+        tex_obj_path,
+        rescan_root,
+        asset_id="reused_id",
+        unit="m",
+        collision_method="convex_hull",
+        preserve_texture=True,
+        wasm_compat=False,
+    )
+    assert meta_tex.material_file is not None
+    assert meta_tex.texture_file is not None
+    old_mtl = rescan_root / "reused_id" / meta_tex.material_file
+    old_tex = rescan_root / "reused_id" / meta_tex.texture_file
+    assert old_mtl.is_file()
+    assert old_tex.is_file()
+
+    meta_clean = scan_to_sim_asset(
+        tex_obj_path,
+        rescan_root,
+        asset_id="reused_id",
+        unit="m",
+        collision_method="convex_hull",
+        wasm_compat=True,
+    )
+    assert meta_clean.material_file is None
+    assert meta_clean.texture_file is None
+    assert not old_mtl.exists()
+    assert not old_tex.exists()
+
+    # m4: cross-object geom name collision (composite `a` part `b` vs box `a_b`) raises ValueError
+    dup_spec = SceneSpec(
+        id="cross_dup",
+        objects=[
+            SceneObjectSpec(
+                id="a",
+                kind="composite",
+                parts=[CompositePartSpec(name="b", shape="box", pos=[0.0, 0.0, 0.02], size_m=[0.04, 0.04, 0.04])],
+            ),
+            SceneObjectSpec(id="a_b", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.3, 0.0, 0.0, 0, 0, 0]),
+        ],
+    )
+    with pytest.raises(ValueError, match="Duplicate compiled geom name 'a_b'"):
+        compile_mujoco_scene_pack(dup_spec, tmp_path / "dup_pack")
+
+
+# ---- Phase C R2 Review Fixes Verification Tests ------------------------------------
+
+
+def test_c_r2_unmanaged_meshes_notes_and_nested_texture_publish(tmp_path: Path):
+    import os
+
+    assets_root = tmp_path / "assets"
+    tex_asset_dir = assets_root / "nested_tex_asset"
+    (tex_asset_dir / "collision").mkdir(parents=True)
+    (tex_asset_dir / "textures").mkdir(parents=True)
+
+    box_obj = trimesh.creation.box([0.04, 0.04, 0.04]).export(
+        file_type="obj", include_normals=True, include_texture=False
+    )
+    (tex_asset_dir / "visual.obj").write_text("mtllib material.mtl\n" + box_obj, encoding="utf-8")
+    (tex_asset_dir / "collision" / "hull_00.obj").write_text(box_obj, encoding="utf-8")
+    (tex_asset_dir / "material.mtl").write_text("newmtl m0\nmap_Kd textures/color.png\n", encoding="utf-8")
+    tex_bytes = b"\x89PNG\r\n\x1a\nfake_png_payload"
+    (tex_asset_dir / "textures" / "color.png").write_bytes(tex_bytes)
+    AssetMeta(
+        id="nested_tex_asset",
+        size_m=[0.04, 0.04, 0.04],
+        mass_kg=0.1,
+        visual_mesh="visual.obj",
+        collision_meshes=["collision/hull_00.obj"],
+        material_file="material.mtl",
+        texture_file="textures/color.png",
+    ).save_json(tex_asset_dir / "asset.json")
+
+    plain_dir = assets_root / "plain_asset"
+    (plain_dir / "collision").mkdir(parents=True)
+    (plain_dir / "visual.obj").write_text(box_obj, encoding="utf-8")
+    (plain_dir / "collision" / "hull_00.obj").write_text(box_obj, encoding="utf-8")
+    AssetMeta(
+        id="plain_asset",
+        size_m=[0.04, 0.04, 0.04],
+        mass_kg=0.1,
+        visual_mesh="visual.obj",
+        collision_meshes=["collision/hull_00.obj"],
+    ).save_json(plain_dir / "asset.json")
+
+    spec_nested = SceneSpec(
+        id="nested_v1",
+        objects=[
+            SceneObjectSpec(id="obj_tex", kind="asset", asset_id="nested_tex_asset", pose=[0.2, 0.0, 0.0, 0, 0, 0])
+        ],
+    )
+    spec_plain = SceneSpec(
+        id="plain_v2",
+        objects=[
+            SceneObjectSpec(id="obj_plain", kind="asset", asset_id="plain_asset", pose=[0.2, 0.0, 0.0, 0, 0, 0])
+        ],
+    )
+
+    # M1: first build sets standard directory permissions (0o755 & ~umask) and publishes nested texture
+    cur_umask = os.umask(0o022)
+    os.umask(cur_umask)
+    pack_dir = compile_mujoco_scene_pack(spec_nested, tmp_path / "nested_pack", asset_library_dir=assets_root)
+    assert (pack_dir.stat().st_mode & 0o777) == (0o755 & ~cur_umask)
+    assert (pack_dir / "meshes" / "textures" / "color.png").read_bytes() == tex_bytes
+
+    # B1: stray file under meshes/ (meshes/notes.txt) is rejected and notes.txt bytes remain untouched
+    notes_file = pack_dir / "meshes" / "notes.txt"
+    notes_file.write_bytes(b"keep-these-notes")
+    with pytest.raises(ValueError, match="unmanaged entry 'meshes/notes.txt'"):
+        compile_mujoco_scene_pack(spec_plain, pack_dir, asset_library_dir=assets_root)
+    assert notes_file.read_bytes() == b"keep-these-notes"
+    assert json.loads((pack_dir / "scene.json").read_text(encoding="utf-8"))["id"] == "nested_v1"
+
+    # Remove stray notes.txt: rebuild from plain -> nested preserves textures/color.png,
+    # and rebuild from nested -> plain prunes obsolete nested textures/color.png cleanly.
+    notes_file.unlink()
+    compile_mujoco_scene_pack(spec_plain, pack_dir, asset_library_dir=assets_root)
+    assert not (pack_dir / "meshes" / "textures" / "color.png").exists()
+    assert not (pack_dir / "meshes" / "textures").exists()
+
+    compile_mujoco_scene_pack(spec_nested, pack_dir, asset_library_dir=assets_root)
+    assert (pack_dir / "meshes" / "textures" / "color.png").read_bytes() == tex_bytes
+
+
+def test_c_r2_wasm_strict_obj_prestage_limits_and_max_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+
+    import rebot_companion.real2sim.compile_mujoco as compile_mod
+    from rebot_companion.real2sim.compile_mujoco import _read_pack_files_bounded
+
+    assets_root = tmp_path / "assets"
+
+    # M2: `v invalid` rejected by BOTH compile_mujoco_scene_pack(..., wasm_compat=True) and validate_rebot_scene_pack
+    bad_obj_dir = assets_root / "bad_v_asset"
+    (bad_obj_dir / "collision").mkdir(parents=True)
+    bad_obj_txt = "v invalid\nv 0 0 0\nv 0 1 0\nf 1 2 3\n"
+    (bad_obj_dir / "visual.obj").write_text(bad_obj_txt, encoding="utf-8")
+    (bad_obj_dir / "collision" / "hull_00.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+    AssetMeta(
+        id="bad_v_asset",
+        size_m=[0.04, 0.04, 0.04],
+        mass_kg=0.1,
+        visual_mesh="visual.obj",
+        collision_meshes=["collision/hull_00.obj"],
+    ).save_json(bad_obj_dir / "asset.json")
+
+    bad_v_spec = SceneSpec(
+        id="bad_v_scene",
+        objects=[SceneObjectSpec(id="o", kind="asset", asset_id="bad_v_asset", pose=[0.2, 0.0, 0.0, 0, 0, 0])],
+    )
+    with pytest.raises(ValueError, match="malformed OBJ vertex line"):
+        compile_mujoco_scene_pack(
+            bad_v_spec, tmp_path / "bad_v_wasm", asset_library_dir=assets_root, wasm_compat=True
+        )
+    assert not (tmp_path / "bad_v_wasm").exists()
+
+    raw_bad_pack = compile_mujoco_scene_pack(
+        bad_v_spec, tmp_path / "bad_v_raw", asset_library_dir=assets_root, wasm_compat=False
+    )
+    with pytest.raises(ValueError, match="malformed OBJ vertex line"):
+        validate_rebot_scene_pack(raw_bad_pack, wasm_compat=True)
+
+    # M3: _stage_asset rejects oversized mesh (> 4 MiB) and cumulative (> 10 MiB) BEFORE copying into stage_dir
+    big_dir = assets_root / "big_mesh_asset"
+    (big_dir / "collision").mkdir(parents=True)
+    valid_tri = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    (big_dir / "visual.obj").write_text(
+        valid_tri + ("# pad\n" * ((4 * 1024 * 1024) // 6 + 100)),
+        encoding="utf-8",
+    )
+    (big_dir / "collision" / "hull_00.obj").write_text(valid_tri, encoding="utf-8")
+    AssetMeta(
+        id="big_mesh_asset",
+        size_m=[0.04, 0.04, 0.04],
+        mass_kg=0.1,
+        visual_mesh="visual.obj",
+        collision_meshes=["collision/hull_00.obj"],
+    ).save_json(big_dir / "asset.json")
+
+    copy_calls: list[Path] = []
+    orig_copy2 = compile_mod.shutil.copy2
+
+    def _spy_copy2(src, dst, *args, **kwargs):
+        copy_calls.append(Path(src))
+        return orig_copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(compile_mod.shutil, "copy2", _spy_copy2)
+    with pytest.raises(ValueError, match="4 MiB"):
+        compile_mujoco_scene_pack(
+            SceneSpec(
+                id="big_single",
+                objects=[SceneObjectSpec(id="o", kind="asset", asset_id="big_mesh_asset", pose=[0.2, 0, 0, 0, 0, 0])],
+            ),
+            tmp_path / "big_single_out",
+            asset_library_dir=assets_root,
+            wasm_compat=True,
+        )
+    assert copy_calls == []
+
+    # Cumulative > 10 MiB across 3 assets of 3.5 MiB each (3 * 3.5 = 10.5 MiB)
+    chunk_payload = valid_tri + ("# x\n" * ((3 * 1024 * 1024 + 512 * 1024) // 4))
+    cum_objs = []
+    for i in range(3):
+        aid = f"med_{i}"
+        adir = assets_root / aid
+        (adir / "collision").mkdir(parents=True)
+        (adir / "visual.obj").write_text(chunk_payload, encoding="utf-8")
+        (adir / "collision" / "hull_00.obj").write_text(valid_tri, encoding="utf-8")
+        AssetMeta(
+            id=aid,
+            size_m=[0.04, 0.04, 0.04],
+            mass_kg=0.1,
+            visual_mesh="visual.obj",
+            collision_meshes=["collision/hull_00.obj"],
+        ).save_json(adir / "asset.json")
+        cum_objs.append(
+            SceneObjectSpec(id=f"m{i}", kind="asset", asset_id=aid, pose=[0.2 + 0.05 * i, 0, 0, 0, 0, 0])
+        )
+    with pytest.raises(ValueError, match="10 MiB"):
+        compile_mujoco_scene_pack(
+            SceneSpec(id="big_cum", objects=cum_objs),
+            tmp_path / "big_cum_out",
+            asset_library_dir=assets_root,
+            wasm_compat=True,
+        )
+    assert copy_calls == []
+
+    # FIFO source mesh rejected via stat.S_ISREG before reading/copying
+    fifo_dir = assets_root / "fifo_asset"
+    (fifo_dir / "collision").mkdir(parents=True)
+    os.mkfifo(fifo_dir / "visual.obj")
+    (fifo_dir / "collision" / "hull_00.obj").write_text(valid_tri, encoding="utf-8")
+    AssetMeta(
+        id="fifo_asset",
+        size_m=[0.04, 0.04, 0.04],
+        mass_kg=0.1,
+        visual_mesh="visual.obj",
+        collision_meshes=["collision/hull_00.obj"],
+    ).save_json(fifo_dir / "asset.json")
+    with pytest.raises(ValueError, match="not a regular file"):
+        compile_mujoco_scene_pack(
+            SceneSpec(
+                id="fifo_scene",
+                objects=[SceneObjectSpec(id="f", kind="asset", asset_id="fifo_asset", pose=[0.2, 0, 0, 0, 0, 0])],
+            ),
+            tmp_path / "fifo_out",
+            asset_library_dir=assets_root,
+            wasm_compat=True,
+        )
+
+    # _read_pack_files_bounded enforces max_files=64 during traversal
+    many_dir = tmp_path / "many_files_pack"
+    many_dir.mkdir()
+    for idx in range(65):
+        (many_dir / f"f_{idx:03d}.txt").write_text("ok", encoding="utf-8")
+    with pytest.raises(ValueError, match="64 file limit"):
+        _read_pack_files_bounded(many_dir)
+
+
+def test_c_r2_scan2sim_never_deletes_source_ply_and_volume_underflow_guard(tmp_path: Path):
+    # R2 Minor: prior asset.json pointing texture_file to source.ply must NOT delete source.ply
+    assets_root = tmp_path / "assets"
+    aid = "protected_src"
+    adir = assets_root / aid
+    adir.mkdir(parents=True)
+    source_ply = adir / "source.ply"
+    trimesh.creation.box([0.05, 0.05, 0.05]).export(source_ply)
+    source_bytes = source_ply.read_bytes()
+
+    AssetMeta(
+        id=aid,
+        size_m=[0.05, 0.05, 0.05],
+        mass_kg=0.1,
+        visual_mesh="visual.obj",
+        collision_meshes=["collision/hull_00.obj"],
+        material_file=None,
+        texture_file="source.ply",
+    ).save_json(adir / "asset.json")
+
+    meta = scan_to_sim_asset(
+        source_ply,
+        assets_root,
+        asset_id=aid,
+        unit="m",
+        collision_method="convex_hull",
+        wasm_compat=True,
+    )
+    assert meta.texture_file is None
+    assert source_ply.is_file()
+    assert source_ply.read_bytes() == source_bytes
+
+    # R2 Minor: composite volume underflow (1e-110^3 -> 0.0) raises ValueError cleanly before ZeroDivisionError
+    underflow_obj = SceneObjectSpec(
+        id="underflow_comp",
+        kind="composite",
+        mass_kg=1.0,
+        parts=[
+            CompositePartSpec(
+                name="tiny",
+                shape="box",
+                pos=[0.0, 0.0, 0.001],
+                size_m=[1e-110, 1e-110, 1e-110],
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="zero total volume"):
+        compile_mujoco_scene_pack(
+            SceneSpec(id="underflow_scene", objects=[underflow_obj]),
+            tmp_path / "underflow_pack",
+        )
+
+
 
 
 
