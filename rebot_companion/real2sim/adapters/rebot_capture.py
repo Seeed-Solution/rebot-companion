@@ -756,7 +756,8 @@ def _extract_joints(obs: Any) -> list[float] | None:
 
 
 def _obs_sample_stamp(obs: Any) -> float | None:
-    for attr in ("ts_ms", "timestamp_ms", "seq", "frame_id"):
+    # ``ArmStatus.timestamp`` (seconds since armd start) is armd's own sample time.
+    for attr in ("timestamp", "ts_ms", "timestamp_ms", "seq", "frame_id"):
         val = getattr(obs, attr, None)
         if (
             val is not None
@@ -767,6 +768,12 @@ def _obs_sample_stamp(obs: Any) -> float | None:
             if math.isfinite(f):
                 return f
     return None
+
+
+def _obs_feedback_valid(obs: Any) -> bool:
+    """True only when armd marks the observation's joint feedback as valid (``ArmStatus.feedback_valid``)."""
+    raw = getattr(obs, "feedback_valid", None)
+    return isinstance(raw, (bool, np.bool_)) and bool(raw)
 
 
 def _obs_is_stationary(obs: Any) -> bool:
@@ -868,8 +875,15 @@ def _capture_sweep_frames(
 
         before_stamp = _obs_sample_stamp(obs_before)
         after_stamp = _obs_sample_stamp(obs_after)
-        obs_fresh = obs_after is not obs_before and not (
-            before_stamp is not None and after_stamp is not None and after_stamp <= before_stamp
+        # Fresh: a later armd sample (strictly advancing timestamp) taken after the snapshot, and both
+        # samples carry valid joint feedback. A missing timestamp or feedback flag does not qualify.
+        obs_fresh = (
+            obs_after is not obs_before
+            and before_stamp is not None
+            and after_stamp is not None
+            and after_stamp > before_stamp
+            and _obs_feedback_valid(obs_before)
+            and _obs_feedback_valid(obs_after)
         )
 
         joints = joints_before if joints_before is not None else joints_after
