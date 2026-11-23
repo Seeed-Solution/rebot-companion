@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -62,9 +63,78 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         duration_s=args.duration,
         table_z=args.table_z,
         render_dir=args.render_dir,
+        compare_bundle=args.compare_bundle,
+        robot_xml=args.robot_xml,
+        overlay_alpha=args.overlay_alpha,
     )
     print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     return 0 if report.ok else 1
+
+
+def _validate_grid_step_m(grid_step_m: float) -> float:
+    if (
+        isinstance(grid_step_m, bool)
+        or not isinstance(grid_step_m, (int, float))
+        or not math.isfinite(float(grid_step_m))
+        or not (0.0 < float(grid_step_m) <= 1.0)
+    ):
+        raise ValueError(f"grid_step_m must be in (0.0, 1.0] and finite, got {grid_step_m!r}")
+    return float(grid_step_m)
+
+
+def summarize_capture_bundle(
+    bundle: CaptureBundle,
+    *,
+    bundle_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a structured JSON-serializable summary dictionary for a ``CaptureBundle``."""
+    summary: dict[str, Any] = {}
+    if bundle_path is not None:
+        summary["bundle_path"] = str(bundle_path)
+    summary.update(
+        {
+            "method": bundle.method,
+            "table_z": float(bundle.table_z),
+            "table_check": dict(bundle.table_check),
+            "robot_model": bundle.robot_model,
+            "robot_mount": bundle.robot_mount.to_dict() if bundle.robot_mount is not None else None,
+            "rail_pos_m": bundle.rail_pos_m,
+            "frame_count": len(bundle.frames),
+            "valid_frame_count": sum(
+                1
+                for f in bundle.frames
+                if f.pose_valid and bool(f.image_path) and f.t_cam_to_world is not None
+            ),
+            "object_count": len(bundle.objects),
+            "objects": [o.to_dict() for o in bundle.objects],
+            "failed_targets": [dict(ft) for ft in bundle.failed_targets],
+            "has_intrinsics": (
+                bundle.camera_intrinsics is not None
+                or any(f.intrinsics is not None for f in bundle.frames)
+            ),
+        }
+    )
+    return summary
+
+
+def _cmd_inspect_bundle(args: argparse.Namespace) -> int:
+    grid_step_m = _validate_grid_step_m(args.grid_step_m)
+    bundle_path = Path(args.bundle_json).expanduser().resolve()
+    bundle = CaptureBundle.load_json(bundle_path)
+    summary = summarize_capture_bundle(bundle, bundle_path=bundle_path)
+    if args.bev_out is not None:
+        from .bev import build_metric_bev
+
+        bev_meta = build_metric_bev(
+            bundle_path,
+            bundle_path.parent,
+            args.bev_out,
+            px_per_m=args.px_per_m,
+            grid_step_m=grid_step_m,
+        )
+        summary["bev"] = bev_meta
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
 
 
 def _cmd_deploy(args: argparse.Namespace) -> int:
@@ -235,7 +305,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--duration", type=float, default=2.0, help="Simulation duration in seconds")
     p_verify.add_argument("--table-z", type=float, default=0.0, help="Table plane Z height in metres")
     p_verify.add_argument("--render-dir", default=None, help="Optional directory to write top/oblique PNG renders")
+    p_verify.add_argument(
+        "--compare-bundle",
+        default=None,
+        help="Optional CaptureBundle JSON for camera-matched render comparison",
+    )
+    p_verify.add_argument(
+        "--robot-xml",
+        default=None,
+        help="Optional robot MJCF XML for attachment and collision checking",
+    )
+    p_verify.add_argument(
+        "--overlay-alpha",
+        type=float,
+        default=0.45,
+        help="Blend alpha [0..1] for sim/real overlay renders",
+    )
     p_verify.set_defaults(func=_cmd_verify)
+
+    p_inspect = sub.add_parser(
+        "inspect-bundle",
+        help="Inspect a CaptureBundle JSON and optionally stitch a metric BEV PNG",
+    )
+    p_inspect.add_argument("bundle_json", help="Path to CaptureBundle JSON file")
+    p_inspect.add_argument("--bev-out", default=None, help="Optional output path for metric BEV PNG")
+    p_inspect.add_argument("--grid-step-m", type=float, default=0.05, help="Metric grid spacing in metres")
+    p_inspect.add_argument("--px-per-m", type=float, default=1000.0, help="BEV resolution in pixels per metre")
+    p_inspect.set_defaults(func=_cmd_inspect_bundle)
 
     p_deploy = sub.add_parser("deploy", help="Validate, upload, and optionally activate a scene pack on armd")
     p_deploy.add_argument("pack_dir", help="Compiled scene pack directory")
