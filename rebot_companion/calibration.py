@@ -258,7 +258,7 @@ def gripper_pose(
     """``T_base_gripper`` from raw armd joint positions (J1..J6 via the URDF chain; gripper ignored).
 
     Single FK entry point for calibration samples and eye_in_hand. Motor indices 4 / 5 are URDF
-    joint5 (wrist swing) / joint6 (tool roll) through ``joint_map`` (B601-DM: joint6 = motor - pi/2;
+    joint5 (wrist swing) / joint6 (tool roll) through ``joint_map`` (B601-DM default: all offsets 0;
     armd publishes its map as ``model_joint_map``, :meth:`kinematics.JointMap.from_schema`).
     """
     if schema is not None:

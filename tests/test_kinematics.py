@@ -93,17 +93,15 @@ def test_to_model_sign_offset():
     sign, off = (1, -1, -1, 1), (0.0, 0.1, 0.0, -0.2)
     q = K.to_model(pos, sign, off)
     assert K.to_motor(q, sign, off) == pytest.approx(pos[:4])
-    # motor J6 0 is URDF joint6 -pi/2 on the B601-DM
-    np.testing.assert_allclose(
-        K.tcp_pose_from_joints(pos, sign, off).matrix, K.tcp_pose(q + [0.0, -math.pi / 2]).matrix
-    )
+    # B601-DM default offsets are all 0 (motor J6 = URDF joint6)
+    np.testing.assert_allclose(K.tcp_pose_from_joints(pos, sign, off).matrix, K.tcp_pose(q + [0.0, 0.0]).matrix)
     with pytest.raises(ValueError):
         K.to_model([0.0, 0.0])
-    # J5 maps 1:1, J6 = motor - pi/2 (B601DM_JOINT_MAP), the gripper (index 6) is ignored
+    # J5 and J6 map 1:1 (B601DM_JOINT_MAP), the gripper (index 6) is ignored
     pos = [0.1, -0.5, -1.0, 0.3, 0.4, -0.7, 0.02]
     np.testing.assert_allclose(
         K.tcp_pose_from_joints(pos, sign, off).matrix,
-        K.tcp_pose(K.to_model(pos, sign, off) + [0.4, -0.7 - math.pi / 2]).matrix,
+        K.tcp_pose(K.to_model(pos, sign, off) + [0.4, -0.7]).matrix,
     )
     np.testing.assert_allclose(
         K.tcp_pose_from_joints(pos).matrix, K.tcp_pose_from_joints(pos[:6] + [-5.7]).matrix, atol=1e-15
@@ -178,13 +176,13 @@ def test_park_pose_wrist_motion():
 
 # ------------------------------------------------------------- joint map ---
 def test_home_pose_jaws_horizontal_and_camera_side_up():
-    # profile home (motor J6 = pi/2): the real arm's jaws open left-right, camera holder on top
-    T = K.tcp_pose_from_joints([0.0, 0.0, 0.0, 0.0, 0.0, 1.5707963, 0.0])
+    # profile home (motor J6 = 0): jaws open left-right, camera holder on top
+    T = K.tcp_pose_from_joints([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     R = T.rotation
     assert abs(R[2, 1]) < 1e-3 and R[1, 1] > 0.9999, R[:, 1]  # jaw axis (end_link y) along world +y
     assert R[2, 2] > 0.9999, R[:, 2]  # end_link +z (camera side) up
     # URDF joint6 there is 0
-    assert K.B601DM_JOINT_MAP.to_model([0.0, 0.0, 0.0, 0.0, 0.0, math.pi / 2])[5] == pytest.approx(0.0)
+    assert K.B601DM_JOINT_MAP.to_model([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])[5] == pytest.approx(0.0)
 
 
 def test_joint_map_from_schema_and_strict_validation():

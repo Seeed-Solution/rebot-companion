@@ -108,6 +108,7 @@ _HINTS = {
         "was refused because inference is slower than the requested fps; "
         "use a smaller model or a lower fps (the message gives the highest fps the model holds)"
     ),
+    "OBSERVATION_UNAVAILABLE": "observation not ready yet; wait and retry once",
 }
 
 SENSITIVITIES = ("low", "medium", "high")

@@ -258,6 +258,7 @@ class FakeArmd:
         self.measure_route = True  # POST /api/v1/grasp/measure exists
         self.measure_reply: dict = json.loads(json.dumps(MEASURE_REPLY))
         self.measure_error: tuple[int, str] | None = None
+        self.observation_error: tuple[int, str] | tuple[int, str, str] | None = None
         self.measure_bodies: list = []
         self.dry_run_reply: dict = {"reachable": True}  # ack fields of a grasp dry run
         self.unsupported_tasks: set[str] = set()  # tasks armd rejects with TASK_UNSUPPORTED
@@ -1685,6 +1686,15 @@ class FakeArmd:
             if method == "GET" and path == "/api/v1/gripper/calibration" and self.serve_gripper_calibration:
                 return Response(200, json={"offset_rad": None, "jaw_opening": None, "calibrated": False})
             if method == "GET" and path == "/api/v1/observation":
+                if self.observation_error is not None:
+                    status = self.observation_error[0]
+                    code = self.observation_error[1]
+                    msg = (
+                        self.observation_error[2]
+                        if len(self.observation_error) > 2
+                        else f"observation error ({code})"
+                    )
+                    return Response(status, json={"error": code, "code": code, "message": msg})
                 return Response(200, json=self.observation())
             if method == "GET" and path == "/api/v1/calibration" and self.calibration_doc is not None:
                 return Response(200, json=self.calibration_doc)
@@ -1701,7 +1711,7 @@ class FakeArmd:
                                 "profile_id": "b601dm",
                                 "model_joint_map": [
                                     {"sign": 1.0, "offset_rad": o}
-                                    for o in (0.0, 0.0, 0.0, 0.0, 0.0, -math.pi / 2)
+                                    for o in (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                                 ],
                                 "active_tool": {
                                     "schema_version": 1,

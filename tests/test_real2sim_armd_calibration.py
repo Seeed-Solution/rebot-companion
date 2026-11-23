@@ -77,8 +77,12 @@ def test_schema_joint_map_wins_and_stored_values_are_fallback():
     calib = AC.from_documents(doc, FIXTURE["schema"])
     view = FIXTURE["views"][0]
     np.testing.assert_allclose(calib.cam_to_base(view["joints_rad"]).matrix[:3, 3], view["camera"]["c_m"], atol=1e-9)
-    # the legacy companion default (J6 = motor - pi/2) would roll the camera by 90 deg
-    legacy = calib.hand_eye.cam_to_base(view["joints_rad"], joint_map=K.B601DM_JOINT_MAP).matrix
+    # companion's B601-DM default (all offsets 0) matches armd's live schema
+    default_pose = calib.hand_eye.cam_to_base(view["joints_rad"], joint_map=K.B601DM_JOINT_MAP).matrix
+    np.testing.assert_allclose(default_pose[:3, :3], view["camera"]["r_base_cam"], atol=1e-9)
+    # a legacy -pi/2 J6 offset would roll the camera by 90 deg
+    legacy_map = K.JointMap(offset_rad=(0.0, 0.0, 0.0, 0.0, 0.0, -math.pi / 2))
+    legacy = calib.hand_eye.cam_to_base(view["joints_rad"], joint_map=legacy_map).matrix
     assert _rot_deg(legacy[:3, :3], np.asarray(view["camera"]["r_base_cam"])) == pytest.approx(90.0, abs=0.5)
 
 

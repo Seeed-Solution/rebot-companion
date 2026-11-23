@@ -2020,11 +2020,12 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
         assert len(calib_bad.samples) == 0
 
     # M2: calibration.gripper_pose(..., schema=rs_schema) prefers schema model_joint_map over default B601DM map
+    rs_map = [{"sign": 1.0, "offset_rad": 0.0} for _ in range(5)] + [{"sign": 1.0, "offset_rad": -float(np.pi / 2)}]
     rs_schema = {
         "dof": 6,
         "arm_dof": 6,
         "profile_id": "rebot-rs",
-        "model_joint_map": id_map,
+        "model_joint_map": rs_map,
         "limits": [],
     }
     rs_joints = [0.0, 0.25, -0.3, 0.1, 0.2, 0.4]
