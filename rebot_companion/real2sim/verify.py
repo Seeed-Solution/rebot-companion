@@ -17,8 +17,10 @@ from typing import Any
 import numpy as np
 
 from .compile_mujoco import (
+    MAX_OFFSCREEN_DIM,
     build_attached_verify_spec,
     build_standalone_verify_xml,
+    check_offscreen_size,
     opencv_cam_to_mujoco_pos_xyaxes,
 )
 from .spec import CaptureBundle, CaptureFrame, _resolve_within
@@ -280,6 +282,8 @@ def verify_scene_pack(
         raise ValueError(f"overlay_alpha must be in [0.0, 1.0], got {overlay_alpha!r}")
     if isinstance(max_render_width, bool) or not isinstance(max_render_width, int) or max_render_width <= 0:
         raise ValueError(f"max_render_width must be a positive int, got {max_render_width!r}")
+    if max_render_width > MAX_OFFSCREEN_DIM:
+        raise ValueError(f"max_render_width={max_render_width} exceeds {MAX_OFFSCREEN_DIM} px")
 
     if compare_bundle is not None and render_dir is None:
         raise ValueError("compare_bundle requires render_dir")
@@ -308,6 +312,11 @@ def verify_scene_pack(
         all_issues.extend(frame_issues)
         if not matched_specs:
             all_issues.append("compare_bundle contains zero valid renderable frames")
+
+    # Offscreen framebuffer size used by every renderer below; bounded before any renderer exists.
+    offscreen_w = max([640, *(spec["w_r"] for spec in matched_specs)])
+    offscreen_h = max([480, *(spec["h_r"] for spec in matched_specs)])
+    check_offscreen_size(offscreen_w, offscreen_h, source_name="verification renders")
 
     rdir: Path | None = None
     manifest_path: Path | None = None
@@ -561,10 +570,10 @@ def verify_scene_pack(
                 if matched_specs:
                     import cv2
 
-                max_w = max([640, *(spec["w_r"] for spec in matched_specs)])
-                max_h = max([480, *(spec["h_r"] for spec in matched_specs)])
-                model.vis.global_.offwidth = max(int(model.vis.global_.offwidth), int(max_w))
-                model.vis.global_.offheight = max(int(model.vis.global_.offheight), int(max_h))
+                # The XML's own <visual><global offwidth/offheight> is replaced, not enlarged: the
+                # framebuffer only needs to fit the renders made here (bounded above).
+                model.vis.global_.offwidth = int(offscreen_w)
+                model.vis.global_.offheight = int(offscreen_h)
 
                 def _get_renderer(w: int, h: int) -> Any:
                     key = (w, h)

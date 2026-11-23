@@ -70,6 +70,70 @@ WASM_MAX_TOTAL_VERTICES = 150_000
 WASM_MAX_FILES = 64
 WASM_MESH_EXTENSIONS = frozenset({".stl", ".obj", ".msh"})
 _MANAGED_PACK_FILES = frozenset({"scene.json", "world.xml", "scene_spec.json"})
+# Offscreen framebuffer bounds (``<visual><global offwidth/offheight>`` and verification renders).
+MAX_OFFSCREEN_DIM = 4096
+MAX_OFFSCREEN_PIXELS = 4096 * 2160
+# Builtin/procedural texture bounds (``<texture width/height>``) and ``<size memory>`` arena bound.
+MAX_TEXTURE_DIM = 4096
+MAX_TEXTURE_PIXELS = 4096 * 4096
+MAX_SIZE_MEMORY_BYTES = 256 * 1024 * 1024
+_MEMORY_SUFFIXES = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4, "p": 1024**5}
+
+
+def check_offscreen_size(width: int, height: int, source_name: str = "offscreen buffer") -> None:
+    """Raise ``ValueError`` when an offscreen framebuffer exceeds the per-dimension or total-pixel bound."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{source_name}: offscreen size must be positive, got {width}x{height}")
+    if width > MAX_OFFSCREEN_DIM or height > MAX_OFFSCREEN_DIM:
+        raise ValueError(
+            f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_DIM} px per dimension"
+        )
+    if width * height > MAX_OFFSCREEN_PIXELS:
+        raise ValueError(
+            f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_PIXELS} total pixels"
+        )
+
+
+def _parse_xml_int_attr(raw: str, *, source_name: str, label: str) -> int:
+    try:
+        val = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"{source_name}: {label}={raw!r} must be an integer") from exc
+    return val
+
+
+def _parse_memory_attr(raw: str, *, source_name: str) -> int:
+    text = str(raw).strip().lower()
+    if text in ("-1", ""):
+        return -1
+    suffix = text[-1] if text and text[-1].isalpha() else ""
+    digits = text[:-1] if suffix else text
+    if suffix not in _MEMORY_SUFFIXES or not digits.isdigit():
+        raise ValueError(f"{source_name}: <size memory={raw!r}> is not a valid memory size")
+    return int(digits) * _MEMORY_SUFFIXES[suffix]
+
+
+def _check_allocation_attrs(name: str, parent_tag: str | None, attrs: dict[str, str], source_name: str) -> None:
+    """Bound XML attributes that make MuJoCo allocate memory proportional to their value."""
+    attrs_lower = {_local_xml_name(k): v for k, v in attrs.items()}
+    if name == "global" and parent_tag == "visual":
+        w = _parse_xml_int_attr(attrs_lower.get("offwidth", "640"), source_name=source_name, label="offwidth")
+        h = _parse_xml_int_attr(attrs_lower.get("offheight", "480"), source_name=source_name, label="offheight")
+        check_offscreen_size(w, h, source_name=f"{source_name}: <visual><global>")
+    elif name == "texture" and ("width" in attrs_lower or "height" in attrs_lower):
+        w = _parse_xml_int_attr(attrs_lower.get("width", "0"), source_name=source_name, label="texture width")
+        h = _parse_xml_int_attr(attrs_lower.get("height", "0"), source_name=source_name, label="texture height")
+        if w < 0 or h < 0 or w > MAX_TEXTURE_DIM or h > MAX_TEXTURE_DIM or w * h > MAX_TEXTURE_PIXELS:
+            raise ValueError(
+                f"{source_name}: <texture> size {w}x{h} exceeds {MAX_TEXTURE_DIM} px per dimension "
+                f"or {MAX_TEXTURE_PIXELS} total pixels"
+            )
+    elif name == "size" and "memory" in attrs_lower:
+        mem = _parse_memory_attr(attrs_lower["memory"], source_name=source_name)
+        if mem > MAX_SIZE_MEMORY_BYTES:
+            raise ValueError(
+                f"{source_name}: <size memory={attrs_lower['memory']!r}> exceeds {MAX_SIZE_MEMORY_BYTES} bytes"
+            )
 
 
 def _fmt_floats(vals: Sequence[float]) -> str:
@@ -247,6 +311,7 @@ def _parse_xml_with_expat_guard(
         for attr in attrs:
             if attr == "xmlns" or attr.startswith("xmlns:"):
                 raise ValueError(f"{source_name}: XML namespace declarations ({attr!r}) are forbidden")
+        _check_allocation_attrs(name, parent_tag, attrs, source_name)
 
         if name == "worldbody":
             if len(stack) != 1 or stack[0] != "mujoco":
