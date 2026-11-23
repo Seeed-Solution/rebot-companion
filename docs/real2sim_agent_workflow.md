@@ -9,6 +9,8 @@ This workflow builds, verifies, and deploys MuJoCo simulation scene packs (`worl
 Move the robot through saved sweep poses and record multi-view object triangulation (`CaptureBundle` v2) together with calibrated camera frames, intrinsics, and robot mount geometry:
 
 > **Safety Warning — Live Arm Motion:** `rebot-real2sim capture` moves the real robot arm (to `--scan-pose` if set, through `--sweep-poses`, and around each target during `measure_multiview`). Note that `--no-move` **only** skips the initial `scan_pose` move while `--sweep-poses` and `measure_multiview` still move the arm; **only** `--single-view-only` is completely motion-free. Before running any moving capture, ensure clear paths between all poses with no obstacles or people in the workspace, and have the operator physically at the arm with immediate access to the stop button and power cut.
+>
+> When armd drives a real arm (`device.follower` in `GET /api/v1/safety/describe` is not `mock` or `sim`, or armd does not report it), a moving capture is refused before torque is turned on unless `--i-am-at-the-arm` is given (`capture_scene_bundle(..., operator_present=True)` in Python). Pass it only after the operator confirms they are next to the arm and can cut power; do not put it in scripts or defaults. Against `armd --follower mock` / `sim` the flag is not needed. Once the arm has started moving, the capture parks the arm when it ends, also after an error, Ctrl+C or SIGTERM.
 
 ```bash
 rebot-real2sim capture \
@@ -17,7 +19,8 @@ rebot-real2sim capture \
   --sweep-poses scan,view_left,view_right \
   --hand-eye ./calib/hand_eye.json \
   --intrinsics ./calib/camera_intrinsics.json \
-  --table-z 0.0
+  --table-z 0.0 \
+  --i-am-at-the-arm
 ```
 
 Options for mounted setups:

@@ -48,6 +48,36 @@ NON_FATAL_MEASURE_CODES = frozenset(
 )
 FAULT_REJECTION_CODES = frozenset({"FAULT", "FAULT_ACTIVE", "ESTOP", "ESTOP_ACTIVE"})
 MAX_SWEEP_POSES = 20
+SIM_FOLLOWERS = ("mock", "sim")
+
+
+class OperatorPresenceRequired(RuntimeError):
+    """Raised before motion when armd drives a real arm and the operator did not confirm presence."""
+
+
+def _armd_follower(arm: Any) -> str | None:
+    """``device.follower`` from armd's safety description, or None when unknown."""
+    safety = getattr(arm, "safety", None)
+    if not callable(safety):
+        return None
+    try:
+        describe = safety()
+    except Exception:
+        return None
+    device = describe.get("device") if isinstance(describe, dict) else None
+    follower = device.get("follower") if isinstance(device, dict) else None
+    return follower if isinstance(follower, str) else None
+
+
+def _require_operator_presence(arm: Any, operator_present: bool) -> None:
+    follower = _armd_follower(arm)
+    if follower in SIM_FOLLOWERS or operator_present:
+        return
+    raise OperatorPresenceRequired(
+        f"armd follower is {follower or 'unknown'} (not mock/sim): capture turns torque on and moves a real arm "
+        "through the scan, multi-view and sweep poses. Stand at the arm with a way to cut power and pass "
+        "--i-am-at-the-arm (operator_present=True)."
+    )
 
 
 def box_iou(a: Sequence[float], b: Sequence[float]) -> float:
@@ -933,6 +963,8 @@ def _run_capture(
     robot_mount: RobotMountSpec | None,
     rail_pos_m: float | None,
     enable_before_motion: bool = False,
+    operator_present: bool = False,
+    on_motion_start: Any | None = None,
 ) -> CaptureBundle:
     robot_model = _infer_robot_model(arm)
     snapshot_path: str | None = None
@@ -977,6 +1009,9 @@ def _run_capture(
             table_checks=[tc] if tc else [],
         )
 
+    # Every path below moves the arm (scan pose, multi-view measurement, sweep poses).
+    _require_operator_presence(arm, operator_present)
+
     # Pre-motion pose verification: verify scan_pose and all sweep_poses exist before moving.
     required_poses: list[str] = []
     if scan_pose is not None:
@@ -995,6 +1030,8 @@ def _run_capture(
         joints0 = _extract_joints(obs0)
         hand_eye.cam_to_base(joints0, schema=getattr(arm, "schema", None))
 
+    if on_motion_start is not None:
+        on_motion_start()
     if enable_before_motion:
         arm.enable()
 
@@ -1143,8 +1180,15 @@ def capture_scene_bundle(
     camera_intrinsics: CameraIntrinsics | dict[str, Any] | None = None,
     robot_mount: RobotMountSpec | dict[str, Any] | None = None,
     rail_pos_m: float | None = None,
+    operator_present: bool = False,
 ) -> CaptureBundle:
-    """Capture a tabletop scene from a live or fake ``rebot-armd`` into a :class:`CaptureBundle`."""
+    """Capture a tabletop scene from a live or fake ``rebot-armd`` into a :class:`CaptureBundle`.
+
+    Unless ``single_view_only``, the capture moves the arm. When armd's follower is not ``mock`` / ``sim``
+    (or unknown), ``operator_present=True`` (CLI ``--i-am-at-the-arm``) is required, else
+    :class:`OperatorPresenceRequired` is raised before any motion. With an arm opened here, once motion
+    has started the arm is parked when the capture ends, also after an error, Ctrl+C or SIGTERM.
+    """
     (
         parsed_extras,
         parsed_sweep,
@@ -1210,6 +1254,7 @@ def capture_scene_bundle(
                 intrinsics=resolved_intrinsics,
                 robot_mount=resolved_mount,
                 rail_pos_m=effective_rail_pos,
+                operator_present=operator_present,
             )
             if staging_dir is not None and out_dir is not None:
                 _publish_capture(staging_dir, out_dir, bundle, run_id)
@@ -1224,6 +1269,12 @@ def capture_scene_bundle(
                 operator_pin=operator_pin,
                 allow_insecure_operator_auth=allow_insecure_operator_auth,
             ) as opened_arm:
+
+                def _park_on_exit_from_now() -> None:
+                    # From the first motion on, leaving the ``with`` block for any reason (error,
+                    # KeyboardInterrupt, SIGTERM -> SystemExit) parks the arm before control is released.
+                    opened_arm.park_on_exit = True
+
                 bundle = _run_capture(
                     opened_arm,
                     staging_dir=staging_dir,
@@ -1251,10 +1302,12 @@ def capture_scene_bundle(
                     robot_mount=resolved_mount,
                     rail_pos_m=effective_rail_pos,
                     enable_before_motion=not single_view_only,
+                    operator_present=operator_present,
+                    on_motion_start=_park_on_exit_from_now,
                 )
                 if staging_dir is not None and out_dir is not None:
                     _publish_capture(staging_dir, out_dir, bundle, run_id)
-                if not single_view_only:
+                if opened_arm.park_on_exit:
                     opened_arm.park()
     finally:
         if staging_dir is not None:

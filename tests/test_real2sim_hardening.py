@@ -372,3 +372,191 @@ def test_verify_collision_uses_rail_position_from_capture_bundle(tmp_path: Path)
     assert rep.ok is False
     assert rep.robot_collisions and rep.robot_collisions[0]["robot_geom"] == "arm_geom"
     assert rep.robot_collisions[0]["pos"][1] == pytest.approx(0.30, abs=0.05)
+
+
+# ---- capture: operator presence on real followers, park after motion ----------------
+
+
+def _capture_env(armd, monkeypatch, *, follower: str | None):
+    """Fake armd with scan + sweep poses; ``Arm.safety`` reports ``follower`` (None: describe fails)."""
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from fake_armd import HOME
+    from PIL import Image
+
+    from rebot import Arm
+
+    armd.devplat = True
+    armd.measure_multiview_cap = True
+    armd.action_duration = 0.05
+    for i, name in enumerate(("scan", "view_a", "view_b")):
+        armd.poses[name] = {"name": name, "positions": list(HOME), "tcp": None, "saved_at_ms": i + 1}
+    armd.detections = []
+    buf = BytesIO()
+    Image.new("RGB", (64, 48), (10, 20, 30)).save(buf, format="JPEG")
+    jpeg = buf.getvalue()
+    monkeypatch.setattr(
+        "rebot_companion.snapshot.snapshot_once",
+        lambda url="", **kw: SimpleNamespace(jpeg=jpeg, width=64, height=48, device_ts_ms=0, host_rx_ms=1),
+    )
+    orig_safety = Arm.safety
+
+    def fake_safety(self):
+        if follower is None:
+            raise RuntimeError("no describe")
+        out = dict(orig_safety(self))
+        out["device"] = {**out.get("device", {}), "follower": follower}
+        return out
+
+    monkeypatch.setattr(Arm, "safety", fake_safety)
+    calls = {"enable": 0, "park": 0, "exit_park": 0}
+    orig_enable, orig_park, orig_exit_park = Arm.enable, Arm.park, Arm._park_for_exit
+
+    def tracked_enable(self, *a, **kw):
+        calls["enable"] += 1
+        return orig_enable(self, *a, **kw)
+
+    def tracked_park(self, *a, **kw):
+        calls["park"] += 1
+        return orig_park(self, *a, **kw)
+
+    def tracked_exit_park(self, *a, **kw):
+        calls["exit_park"] += 1
+        return orig_exit_park(self, *a, **kw)
+
+    monkeypatch.setattr(Arm, "enable", tracked_enable)
+    monkeypatch.setattr(Arm, "park", tracked_park)
+    monkeypatch.setattr(Arm, "_park_for_exit", tracked_exit_park)
+    monkeypatch.setattr("rebot._http.default_transport", armd.transport)
+    return calls
+
+
+def _cli_capture_args(armd, out: Path, *extra: str) -> list[str]:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(armd.url)
+    return [
+        "capture",
+        "--output",
+        str(out),
+        "--host",
+        parsed.hostname or "127.0.0.1",
+        "--port",
+        str(parsed.port),
+        "--no-move",
+        "--sweep-poses",
+        "view_a",
+        "view_b",
+        *extra,
+    ]
+
+
+@pytest.mark.parametrize("follower", ["b601dm", None])
+def test_cli_capture_refuses_real_or_unknown_follower_without_flag(armd, tmp_path, monkeypatch, capsys, follower):
+    from rebot_companion.real2sim.cli import main
+
+    calls = _capture_env(armd, monkeypatch, follower=follower)
+    rc = main(_cli_capture_args(armd, tmp_path / "out"))
+    err = capsys.readouterr().err
+    assert rc != 0
+    assert "--i-am-at-the-arm" in err
+    assert calls["enable"] == 0
+    assert [p for p, _b in armd.action_bodies] == []
+    assert not (tmp_path / "out").exists()
+
+
+def test_cli_capture_real_follower_with_flag_moves_and_parks(armd, tmp_path, monkeypatch, capsys):
+    from rebot_companion.real2sim.cli import main
+
+    calls = _capture_env(armd, monkeypatch, follower="b601dm")
+    rc = main(_cli_capture_args(armd, tmp_path / "out", "--i-am-at-the-arm"))
+    assert rc == 0, capsys.readouterr().err
+    assert calls["enable"] == 1
+    assert calls["park"] == 1
+    assert (tmp_path / "out" / "capture_bundle.json").is_file()
+
+
+def test_capture_mock_follower_needs_no_flag(armd, tmp_path, monkeypatch):
+    from rebot_companion.real2sim.adapters.rebot_capture import capture_scene_bundle
+
+    calls = _capture_env(armd, monkeypatch, follower="mock")
+    host, port = armd.url.split("//")[1].split(":")
+    bundle = capture_scene_bundle(tmp_path / "out", host=host, port=int(port), scan_pose=None, sweep_poses=["view_a"])
+    assert len(bundle.frames) == 1
+    assert calls["park"] == 1
+
+
+def test_capture_provided_arm_refused_on_real_follower(armd, tmp_path, monkeypatch):
+    from fake_armd import open_arm
+
+    from rebot_companion.real2sim.adapters.rebot_capture import OperatorPresenceRequired, capture_scene_bundle
+
+    _capture_env(armd, monkeypatch, follower="so-arm101")
+    with open_arm(armd) as arm:
+        with pytest.raises(OperatorPresenceRequired, match="i-am-at-the-arm"):
+            capture_scene_bundle(tmp_path / "out", arm=arm, scan_pose="scan", sweep_poses=["view_a"])
+    assert [p for p, _b in armd.action_bodies] == []
+
+
+@pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit, OSError])
+def test_capture_parks_when_interrupted_after_motion_started(armd, tmp_path, monkeypatch, exc_type):
+    """Ctrl+C, SIGTERM (SystemExit via Arm's handler) or a disk/camera error mid-sweep still parks the arm."""
+    from rebot_companion.real2sim.adapters.rebot_capture import capture_scene_bundle
+
+    calls = _capture_env(armd, monkeypatch, follower="mock")
+    n = {"snap": 0}
+    from types import SimpleNamespace
+
+    def failing_snapshot(url="", **kw):
+        n["snap"] += 1
+        if n["snap"] == 2:
+            raise exc_type("interrupted mid-sweep")
+        from io import BytesIO
+
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (64, 48)).save(buf, format="JPEG")
+        return SimpleNamespace(jpeg=buf.getvalue(), width=64, height=48, device_ts_ms=0, host_rx_ms=1)
+
+    monkeypatch.setattr("rebot_companion.snapshot.snapshot_once", failing_snapshot)
+    host, port = armd.url.split("//")[1].split(":")
+    with pytest.raises(exc_type):
+        capture_scene_bundle(
+            tmp_path / "out", host=host, port=int(port), scan_pose=None, sweep_poses=["view_a", "view_b"]
+        )
+    assert calls["enable"] == 1
+    assert calls["exit_park"] == 1
+    assert armd.is_torqued is False
+    assert not (tmp_path / "out").exists()
+
+
+def test_capture_parks_when_publish_fails(armd, tmp_path, monkeypatch):
+    from rebot_companion.real2sim.adapters import rebot_capture
+
+    calls = _capture_env(armd, monkeypatch, follower="mock")
+
+    def broken_publish(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(rebot_capture, "_publish_capture", broken_publish)
+    host, port = armd.url.split("//")[1].split(":")
+    with pytest.raises(OSError, match="No space"):
+        rebot_capture.capture_scene_bundle(
+            tmp_path / "out", host=host, port=int(port), scan_pose=None, sweep_poses=["view_a"]
+        )
+    assert calls["exit_park"] == 1
+    assert armd.is_torqued is False
+
+
+def test_capture_no_park_when_refused_before_motion(armd, tmp_path, monkeypatch):
+    from rebot_companion.real2sim.adapters.rebot_capture import capture_scene_bundle
+
+    calls = _capture_env(armd, monkeypatch, follower="mock")
+    host, port = armd.url.split("//")[1].split(":")
+    with pytest.raises(ValueError, match="not found"):
+        capture_scene_bundle(tmp_path / "out", host=host, port=int(port), scan_pose=None, sweep_poses=["missing"])
+    assert calls["enable"] == 0
+    assert calls["park"] == 0
+    assert calls["exit_park"] == 0
