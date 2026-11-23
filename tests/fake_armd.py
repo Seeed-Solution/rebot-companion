@@ -342,6 +342,7 @@ class FakeArmd:
         self.rev_bump_next = 0
         self.rev_writes: list[tuple[str, int | None]] = []  # (path, expected_revision sent)
         self.serve_gripper_calibration = False
+        self.calibration_doc: dict | None = None  # GET /api/v1/calibration body when set
 
     # one token store and one revision store for both auth / revision test styles
     @property
@@ -1685,6 +1686,8 @@ class FakeArmd:
                 return Response(200, json={"offset_rad": None, "jaw_opening": None, "calibrated": False})
             if method == "GET" and path == "/api/v1/observation":
                 return Response(200, json=self.observation())
+            if method == "GET" and path == "/api/v1/calibration" and self.calibration_doc is not None:
+                return Response(200, json=self.calibration_doc)
             if method == "GET" and path == "/api/v1/observation/schema":
                 return Response(
                     200,

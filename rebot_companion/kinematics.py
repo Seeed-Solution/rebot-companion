@@ -256,27 +256,108 @@ def fk(q: Sequence[float]) -> TcpPoint:
     return TcpPoint(x=r * math.cos(q[0]), y=r * math.sin(q[0]), z=z, pitch=p4 - DW)
 
 
+@dataclass(frozen=True)
+class JointCorrection:
+    """Kinematic fine calibration of one joint (rebot-armd ``kinematics.joints[i]``).
+
+    armd ``src/kinematics.rs`` ``JointCorrection``: walking the chain, joint ``i`` becomes
+    ``F_i @ [Rx(tilt_rad[0]) @ Ry(tilt_rad[1]), origin_m] @ Rot(axis_i, q_i * (1 + scale) + offset_rad)``
+    with ``F_i`` the URDF joint origin and ``q_i`` the URDF (model) angle. All zero = the URDF chain.
+    """
+
+    offset_rad: float = 0.0
+    scale: float = 0.0
+    tilt_rad: tuple[float, float] = (0.0, 0.0)
+    origin_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> JointCorrection:
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"kinematic correction joint must be an object, got {raw!r}")
+        unknown = set(raw) - {"offset_rad", "scale", "tilt_rad", "origin_m"}
+        if unknown:
+            raise ValueError(f"kinematic correction joint has unknown fields {sorted(unknown)}")
+
+        def _num(v: Any, label: str) -> float:
+            if isinstance(v, bool) or not isinstance(v, numbers.Real) or not math.isfinite(float(v)):
+                raise ValueError(f"kinematic correction {label} must be a finite number, got {v!r}")
+            return float(v)
+
+        def _vec(v: Any, n: int, label: str) -> tuple[float, ...]:
+            if isinstance(v, (str, bytes, Mapping)) or not isinstance(v, Sequence) or len(v) != n:
+                raise ValueError(f"kinematic correction {label} must be {n} numbers, got {v!r}")
+            return tuple(_num(x, label) for x in v)
+
+        return cls(
+            offset_rad=_num(raw.get("offset_rad", 0.0), "offset_rad"),
+            scale=_num(raw.get("scale", 0.0), "scale"),
+            tilt_rad=_vec(raw.get("tilt_rad", (0.0, 0.0)), 2, "tilt_rad"),  # type: ignore[arg-type]
+            origin_m=_vec(raw.get("origin_m", (0.0, 0.0, 0.0)), 3, "origin_m"),  # type: ignore[arg-type]
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "offset_rad": self.offset_rad,
+            "scale": self.scale,
+            "tilt_rad": list(self.tilt_rad),
+            "origin_m": list(self.origin_m),
+        }
+
+
+def parse_kinematic_correction(raw: Any) -> tuple[JointCorrection, ...] | None:
+    """armd ``kinematics_correction`` (list of 6 joint objects, or ``{"joints": [...]}``); None stays None."""
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        raw = raw.get("joints")
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or len(raw) != 6:
+        raise ValueError(f"kinematic correction must list 6 joints, got {raw!r}")
+    return tuple(j if isinstance(j, JointCorrection) else JointCorrection.from_dict(j) for j in raw)
+
+
+def _rx(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def _ry(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
 def tcp_pose(
     q: Sequence[float],
     *,
     tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
+    correction: Sequence[JointCorrection] | None = None,
 ) -> Transform:
     """Full URDF FK ``T_base_tcp`` from model angles [q1..q4] or [q1..q6].
 
     Missing q5 / q6 are taken as 0. With q5 = q6 = 0 the rotation equals the planar model's
     ``Rz(q1) @ Ry(-q2 + q3 + q4)`` to < 1e-4. ``tcp_offset`` translates the TCP in the
-    ``end_link`` frame (``p = p_end + R_end @ tcp_offset``).
+    ``end_link`` frame (``p = p_end + R_end @ tcp_offset``). ``correction`` (6 :class:`JointCorrection`,
+    armd ``kinematics_correction``) gives armd's corrected chain (``kinematics::frames_prepared``).
     """
     if len(q) < 4:
         raise ValueError(f"need at least 4 joint angles, got {len(q)}")
+    if correction is not None and len(correction) != 6:
+        raise ValueError(f"correction must have 6 joints, got {len(correction)}")
     offset_arr = np.asarray(validate_tcp_offset(tcp_offset, "tcp_offset"), dtype=np.float64)
     qs = [float(v) for v in q[:6]] + [0.0] * (6 - min(len(q), 6))
     M = np.eye(4)
     i = 0
     for fixed, axis in _CHAIN:
+        if axis is not None and correction is not None:
+            c = correction[i]
+            fixed = fixed.copy()
+            fixed[:3, 3] = fixed[:3, 3] + fixed[:3, :3] @ np.asarray(c.origin_m, dtype=np.float64)
+            fixed[:3, :3] = fixed[:3, :3] @ _rx(c.tilt_rad[0]) @ _ry(c.tilt_rad[1])
         M = M @ fixed
         if axis is not None:
-            M[:3, :3] = M[:3, :3] @ _axis_rot(axis, qs[i])
+            a = qs[i]
+            if correction is not None:
+                a = a * (1.0 + correction[i].scale) + correction[i].offset_rad
+            M[:3, :3] = M[:3, :3] @ _axis_rot(axis, a)
             i += 1
     T = Transform.from_matrix(M)
     if np.any(offset_arr != 0.0):
@@ -291,13 +372,15 @@ def tcp_pose_from_joints(
     joint_map: JointMap = B601DM_JOINT_MAP,
     *,
     tcp_offset: Sequence[float] = (0.0, 0.0, 0.0),
+    correction: Sequence[JointCorrection] | None = None,
 ) -> Transform:
     """Raw motor positions (as returned by armd observation) -> ``T_base_tcp``.
 
     Requires at least 6 joint positions (J1..J6): J1..J4 go through ``joint_map`` and then the Web
     ``sign`` / ``offset`` overrides (:func:`to_model`; defaults leave them unchanged); J5 / J6
     (indices 4, 5) go through ``joint_map`` (B601-DM: URDF joint6 = motor - pi/2); the gripper
-    (index 6) is ignored. ``tcp_offset`` translates the TCP in the ``end_link`` frame.
+    (index 6) is ignored. ``tcp_offset`` translates the TCP in the ``end_link`` frame; ``correction``
+    is armd's kinematic correction (:func:`tcp_pose`), applied to the URDF angles.
     """
     if joint_map is None:
         raise ValueError(
@@ -307,7 +390,7 @@ def tcp_pose_from_joints(
     if len(positions) < 6:
         raise ValueError(f"need at least 6 joint positions, got {len(positions)}")
     q = joint_map.to_model(positions)
-    return tcp_pose(to_model(q[:4], sign, offset) + q[4:6], tcp_offset=tcp_offset)
+    return tcp_pose(to_model(q[:4], sign, offset) + q[4:6], tcp_offset=tcp_offset, correction=correction)
 
 
 def reach(p: TcpPoint) -> float:

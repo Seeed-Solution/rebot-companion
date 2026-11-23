@@ -26,6 +26,8 @@ from rebot import (
     UnsupportedError,
 )
 from rebot_companion.calibration import HandEyeCalibration, HandEyeResult
+from rebot_companion.real2sim.adapters.armd_calibration import ArmdCameraCalibration
+from rebot_companion.real2sim.adapters.armd_calibration import fetch as fetch_armd_calibration
 from rebot_companion.real2sim.spec import (
     CameraIntrinsics,
     CaptureBundle,
@@ -1195,14 +1197,29 @@ def capture_scene_bundle(
     robot_mount: RobotMountSpec | dict[str, Any] | None = None,
     rail_pos_m: float | None = None,
     operator_present: bool = False,
+    calibration_from_armd: bool = False,
+    armd_calibration: ArmdCameraCalibration | None = None,
 ) -> CaptureBundle:
     """Capture a tabletop scene from a live or fake ``rebot-armd`` into a :class:`CaptureBundle`.
+
+    ``calibration_from_armd=True`` reads the camera calibration armd holds (``GET /api/v1/calibration``
+    at ``host:port``, :func:`armd_calibration.fetch`) instead of ``hand_eye_path`` / ``intrinsics_path``:
+    intrinsics with distortion and an eye_in_hand mount on armd's corrected kinematics, so sweep frames get
+    the camera pose armd computes. ``armd_calibration`` passes an already fetched one (implies the flag).
 
     Unless ``single_view_only``, the capture moves the arm. When armd's follower is not ``mock`` / ``sim``
     (or unknown), ``operator_present=True`` (CLI ``--i-am-at-the-arm``) is required, else
     :class:`OperatorPresenceRequired` is raised before any motion. With an arm opened here, once motion
     has started the arm is parked when the capture ends, also after an error, Ctrl+C or SIGTERM.
     """
+    if armd_calibration is not None or calibration_from_armd:
+        if hand_eye_path is not None or intrinsics_path is not None or camera_intrinsics is not None:
+            raise ValueError(
+                "calibration_from_armd cannot be combined with hand_eye_path, intrinsics_path or camera_intrinsics"
+            )
+        if armd_calibration is None:
+            armd_calibration = fetch_armd_calibration(host, port)
+        camera_intrinsics = armd_calibration.intrinsics
     (
         parsed_extras,
         parsed_sweep,
@@ -1232,6 +1249,8 @@ def capture_scene_bundle(
         robot_mount=robot_mount,
         rail_pos_m=rail_pos_m,
     )
+    if armd_calibration is not None:
+        hand_eye = armd_calibration.hand_eye
     out_dir = Path(os.path.abspath(Path(output_dir).expanduser())) if output_dir is not None else None
     run_id = f"run_{uuid.uuid4().hex}"
     staging_dir: Path | None = None
