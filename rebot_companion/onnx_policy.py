@@ -22,6 +22,8 @@ SUPPORTED_ROBOTS = ("b601dm", "so-arm101")
 SUPPORTED_UNIT_MODES = ("rad", "so101_norm")
 SUPPORTED_ACTION_DIMS = (6, 7)
 MAX_POLICY_INPUT_DIM = 1024
+MAX_POLICY_OUTPUT_DIM = 1024
+MAX_CHUNK_SIZE = 128
 VIDEO_EMBEDDING_SOURCE = "video_embedding"
 EMBEDDING_V1_LAYOUT = "embedding_v1"
 TOP1_BOX_NORM_V1_LAYOUT = "top1_box_norm_v1"
@@ -328,6 +330,164 @@ def validate_vision_spec(vision_spec: Any, *, state_dim: int | None = None) -> d
     return normalized
 
 
+def validate_chunking_spec(chunking_spec: Any, *, action_dim: int | None = None) -> dict[str, Any]:
+    """Validate the optional ``chunking`` section of a ``rebot-onnx-policy/v1`` manifest.
+
+    Matches armd's ``parse_chunking_section`` limits:
+    - ``chunk_size``: integer in ``1..=128`` (default ``1``); ``chunk_size * action_dim <= 1024``.
+    - ``replan_every``: integer in ``1..=chunk_size`` (default ``chunk_size``).
+    - ``temporal_ensemble_k``: finite number ``>= 0`` or omitted/``None``.
+    """
+    if not isinstance(chunking_spec, dict):
+        raise ValueError(f"chunking must be a dictionary, got {type(chunking_spec).__name__}")
+
+    raw_chunk_size = chunking_spec.get("chunk_size")
+    if raw_chunk_size is None:
+        chunk_size = 1
+    else:
+        if (
+            isinstance(raw_chunk_size, bool)
+            or not isinstance(raw_chunk_size, int)
+            or not (1 <= raw_chunk_size <= MAX_CHUNK_SIZE)
+        ):
+            raise ValueError(
+                f"chunking.chunk_size must be an integer in 1..={MAX_CHUNK_SIZE}, got {raw_chunk_size!r}"
+            )
+        chunk_size = int(raw_chunk_size)
+
+    if action_dim is not None:
+        total_out = chunk_size * int(action_dim)
+        if total_out > MAX_POLICY_OUTPUT_DIM:
+            raise ValueError(
+                f"chunking.chunk_size * action_dim ({chunk_size} * {action_dim} = {total_out}) "
+                f"exceeds budget ({MAX_POLICY_OUTPUT_DIM})"
+            )
+
+    raw_replan_every = chunking_spec.get("replan_every")
+    if raw_replan_every is None:
+        replan_every = chunk_size
+    else:
+        if (
+            isinstance(raw_replan_every, bool)
+            or not isinstance(raw_replan_every, int)
+            or not (1 <= raw_replan_every <= chunk_size)
+        ):
+            raise ValueError(
+                f"chunking.replan_every must be an integer in 1..={chunk_size}, got {raw_replan_every!r}"
+            )
+        replan_every = int(raw_replan_every)
+
+    raw_k = chunking_spec.get("temporal_ensemble_k")
+    temporal_ensemble_k: float | None = None
+    if raw_k is not None:
+        if isinstance(raw_k, bool) or not isinstance(raw_k, (int, float)):
+            raise ValueError(f"chunking.temporal_ensemble_k must be a finite number >= 0, got {raw_k!r}")
+        fk = float(raw_k)
+        if not math.isfinite(fk) or fk < 0.0:
+            raise ValueError(f"chunking.temporal_ensemble_k must be a finite number >= 0, got {raw_k!r}")
+        temporal_ensemble_k = fk
+
+    normalized: dict[str, Any] = {
+        "chunk_size": chunk_size,
+        "replan_every": replan_every,
+    }
+    if temporal_ensemble_k is not None:
+        normalized["temporal_ensemble_k"] = temporal_ensemble_k
+    return normalized
+
+
+def validate_action_output_shape(shape: Any, *, action_dim: int, chunk_size: int = 1) -> tuple[int, ...]:
+    """Validate ``outputs.action.shape`` against ``(action_dim, chunk_size)``.
+
+    Accepted shapes (matching armd):
+    - ``chunk_size == 1``: ``[N]`` or ``[1, N]`` where ``N == action_dim``.
+    - ``chunk_size > 1``: ``[N]``, ``[1, N]``, ``[k, d]``, or ``[1, k, d]``
+      where ``N == chunk_size * action_dim``, ``k == chunk_size``, ``d == action_dim``.
+    """
+    if not isinstance(shape, (list, tuple)) or len(shape) == 0:
+        raise ValueError(f"outputs.action.shape must be a non-empty list of positive integers, got {shape!r}")
+    dims: list[int] = []
+    for dim in shape:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+            raise ValueError(f"outputs.action.shape elements must be positive integers, got {shape!r}")
+        dims.append(int(dim))
+
+    d = int(action_dim)
+    k = int(chunk_size)
+    expected_flat = k * d
+    t_dims = tuple(dims)
+
+    if t_dims in ((expected_flat,), (1, expected_flat)):
+        return t_dims
+    if k > 1 and t_dims in ((k, d), (1, k, d)):
+        return t_dims
+
+    if k <= 1:
+        raise ValueError(
+            f"outputs.action.shape {dims!r} is incompatible with action_dim={d}; "
+            f"expected [{expected_flat}] or [1, {expected_flat}]"
+        )
+    raise ValueError(
+        f"outputs.action.shape {dims!r} is incompatible with chunk_size={k}, action_dim={d}; "
+        f"expected [{expected_flat}], [1, {expected_flat}], [{k}, {d}], or [1, {k}, {d}]"
+    )
+
+
+def _is_valid_onnx_batch_dim(dim: Any) -> bool:
+    if isinstance(dim, bool):
+        return False
+    if isinstance(dim, int):
+        return dim == 1
+    return dim is None or isinstance(dim, str)
+
+
+def _onnx_dim_matches(dim: Any, expected: int) -> bool:
+    if isinstance(dim, bool):
+        return False
+    if isinstance(dim, int):
+        return dim == expected
+    return dim is None or isinstance(dim, str)
+
+
+def is_compatible_onnx_action_shape(shape: Sequence[Any], action_dim: int, chunk_size: int = 1) -> bool:
+    """Return True if an ONNX Runtime output tensor shape matches ``(action_dim, chunk_size)``."""
+    d = int(action_dim)
+    k = int(chunk_size)
+    expected_flat = k * d
+    rank = len(shape)
+    if rank == 1:
+        return _onnx_dim_matches(shape[0], expected_flat)
+    if rank == 2:
+        if _is_valid_onnx_batch_dim(shape[0]) and _onnx_dim_matches(shape[1], expected_flat):
+            return True
+        if k > 1 and _onnx_dim_matches(shape[0], k) and _onnx_dim_matches(shape[1], d):
+            return True
+        return False
+    if rank == 3 and k > 1:
+        return _is_valid_onnx_batch_dim(shape[0]) and _onnx_dim_matches(shape[1], k) and _onnx_dim_matches(shape[2], d)
+    return False
+
+
+def allowed_concrete_action_shapes(action_dim: int, chunk_size: int = 1) -> tuple[tuple[int, ...], ...]:
+    """Allowed concrete NumPy output shapes for a single policy step."""
+    d = int(action_dim)
+    k = int(chunk_size)
+    if k <= 1:
+        return ((d,), (1, d))
+    n = k * d
+    return ((n,), (1, n), (k, d), (1, k, d))
+
+
+def format_expected_action_shapes(action_dim: int, chunk_size: int = 1) -> str:
+    """Human-readable description of accepted concrete action output shapes."""
+    d = int(action_dim)
+    k = int(chunk_size)
+    if k <= 1:
+        return f"({d},) or (1, {d})"
+    n = k * d
+    return f"({n},), (1, {n}), ({k}, {d}), or (1, {k}, {d})"
+
+
 @dataclass
 class OnnxPolicyManifest:
     """Metadata manifest matching the rebot-onnx-policy/v1 contract."""
@@ -347,6 +507,7 @@ class OnnxPolicyManifest:
     image_y_up: bool = False
     joint_names: tuple[str, ...] | None = None
     vision: dict[str, Any] | None = None
+    chunking: dict[str, Any] | None = None
     has_explicit_action_space: bool = field(default=True, repr=False, compare=False)
     has_explicit_unit_mode: bool = field(default=True, repr=False, compare=False)
 
@@ -363,9 +524,32 @@ class OnnxPolicyManifest:
             return 6
         return 0
 
+    @property
+    def chunk_size(self) -> int:
+        if isinstance(self.chunking, dict):
+            return int(self.chunking.get("chunk_size", 1))
+        return 1
+
+    @property
+    def replan_every(self) -> int:
+        if isinstance(self.chunking, dict):
+            return int(self.chunking.get("replan_every", self.chunk_size))
+        return 1
+
+    @property
+    def temporal_ensemble_k(self) -> float | None:
+        if isinstance(self.chunking, dict):
+            val = self.chunking.get("temporal_ensemble_k")
+            return float(val) if val is not None else None
+        return None
+
+    @property
+    def expected_output_dim(self) -> int:
+        return int(self.action_dim) * self.chunk_size
+
     def to_dict(self) -> dict[str, Any]:
         """Convert manifest to a plain JSON-serializable dictionary."""
-        excluded = {"has_explicit_action_space", "has_explicit_unit_mode", "joint_names", "vision"}
+        excluded = {"has_explicit_action_space", "has_explicit_unit_mode", "joint_names", "vision", "chunking"}
         if not self.has_explicit_action_space:
             excluded.add("action_space")
         if not self.has_explicit_unit_mode:
@@ -375,6 +559,8 @@ class OnnxPolicyManifest:
             d["joint_names"] = list(self.joint_names)
         if self.vision is not None:
             d["vision"] = copy.deepcopy(self.vision)
+        if self.chunking is not None:
+            d["chunking"] = copy.deepcopy(self.chunking)
         return d
 
     @classmethod
@@ -432,6 +618,12 @@ class OnnxPolicyManifest:
         if "image" in inputs:
             validate_image_spec(inputs["image"])
 
+        chunking_raw = data.get("chunking")
+        chunking: dict[str, Any] | None = None
+        if chunking_raw is not None:
+            chunking = validate_chunking_spec(chunking_raw, action_dim=action_dim)
+        chunk_size = int(chunking["chunk_size"]) if chunking is not None else 1
+
         outputs = data.get("outputs")
         if not isinstance(outputs, dict):
             raise ValueError("outputs must be a dictionary")
@@ -442,6 +634,7 @@ class OnnxPolicyManifest:
             raise ValueError("outputs.action must have a non-empty 'name' string")
         if "shape" not in act_out or not isinstance(act_out["shape"], (list, tuple)):
             raise ValueError("outputs.action must have a 'shape' list")
+        validate_action_output_shape(act_out["shape"], action_dim=action_dim, chunk_size=chunk_size)
 
         if "io" in outputs:
             io_out = outputs["io"]
@@ -535,6 +728,7 @@ class OnnxPolicyManifest:
             image_y_up=image_y_up,
             joint_names=joint_names,
             vision=vision,
+            chunking=chunking,
             has_explicit_action_space=has_explicit_action_space,
             has_explicit_unit_mode=has_explicit_unit_mode,
         )

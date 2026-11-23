@@ -26,6 +26,7 @@ from .onnx_policy import (
     EMBEDDING_V1_LAYOUT,
     TOP1_BOX_NORM_V1_LAYOUT,
     VIDEO_EMBEDDING_SOURCE,
+    validate_chunking_spec,
     validate_vision_spec,
 )
 from .release_gate import ReleaseGateError, _resolve_policy_dir_files, reject_external_onnx_data
@@ -1432,7 +1433,14 @@ def validate_rmlp_against_manifest(
         elif validated_vision.get("layout") == TOP1_BOX_NORM_V1_LAYOUT:
             vision_dim = 6
 
+    chunking_cfg = manifest_dict.get("chunking")
+    chunk_size = 1
+    if chunking_cfg is not None:
+        validated_chunking = validate_chunking_spec(chunking_cfg, action_dim=action_dim)
+        chunk_size = int(validated_chunking["chunk_size"])
+
     expected_in = state_dim + vision_dim
+    expected_out = action_dim * chunk_size
     actual_in = layers[0].in_dim
     actual_out = layers[-1].out_dim
     if actual_in != expected_in:
@@ -1440,7 +1448,12 @@ def validate_rmlp_against_manifest(
             f"RMLP input_dim ({actual_in}) does not match policy.json expected input dim "
             f"({expected_in} = state_dim {state_dim} + vision_dim {vision_dim})"
         )
-    if actual_out != action_dim:
+    if actual_out != expected_out:
+        if chunk_size > 1:
+            raise ValueError(
+                f"RMLP output_dim ({actual_out}) does not match policy.json "
+                f"chunk_size * action_dim ({chunk_size} * {action_dim} = {expected_out})"
+            )
         raise ValueError(
             f"RMLP output_dim ({actual_out}) does not match policy.json action_dim ({action_dim})"
         )
