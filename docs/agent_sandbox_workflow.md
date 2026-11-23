@@ -110,6 +110,12 @@ A portable policy directory contains `policy.json` and `model.onnx`:
 Optional keys:
 - Visual input under `inputs["image"]`: `{"name": "observation.images.wrist", "shape": [1, 3, H, W], "dtype": "float32", "layout": "NCHW", "scale": 0.00392156862745098, "mean": [0, 0, 0], "std": [1, 1, 1]}`.
 - Virtual tool I/O output under `outputs["io"]`: `{"name": "io", "channels": ["vacuum"], "threshold": 0.5}`.
+- Action chunking under `chunking`: `{"chunk_size": 4, "replan_every": 2, "temporal_ensemble_k": 0.01}`:
+  - `chunk_size`: integer in `1..=128` (`chunk_size * action_dim <= 1024`).
+  - `replan_every`: integer in `1..=chunk_size` (default `chunk_size`).
+  - `temporal_ensemble_k`: finite number `>= 0` or omitted; when set, overlapping predictions are averaged with weights `exp(-k * age)` (oldest prediction first, weight `1`).
+  - `outputs["action"]["shape"]` accepts `[N]`, `[1, N]`, `[k, d]`, or `[1, k, d]` where `N = chunk_size * action_dim`, `k = chunk_size`, `d = action_dim`.
+  - The runner advances the chunk index by elapsed control periods at `--fps` and replans every `replan_every` periods. Without `chunking`, single-step behaviour is unchanged.
 
 Helpers in `rebot_companion.onnx_policy`:
 - `scaffold_onnx_policy(target_dir, policy_id, action_dim=7, include_image=False, *, joint_names=None, host=None)`: needs `joint_names` (or `host` to read them from armd) and generates a valid `policy.json` + identity linear `model.onnx` using Python stdlib + `numpy` only (no `torch`/`onnx` required).

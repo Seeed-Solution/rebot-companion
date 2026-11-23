@@ -329,6 +329,14 @@ do not add them to `pyproject.toml`.
   `onnxruntime-web`. On SO-ARM101, `rebot-onnx-policy/v1` packages require `"unit_mode"` in
   `policy.json` (while browser WASM defaults missing `unit_mode` to `"rad"`), or explicit
   `--action-units`/`--state-units` with `--override-unit-mode`.
+- Action chunking in `policy.json`: optional `"chunking"` object with `chunk_size` (int `1..=128`,
+  `chunk_size * action_dim <= 1024`), `replan_every` (int `1..=chunk_size`, default `chunk_size`),
+  and optional `temporal_ensemble_k` (finite number `>= 0`). The model outputs `chunk_size * action_dim`
+  values (`outputs.action.shape`: `[N]`, `[1, N]`, `[k, d]`, or `[1, k, d]`). `rebot-policy` advances
+  the chunk index by elapsed control periods at `--fps`, replans every `replan_every` periods, and
+  averages overlapping predictions with weights `exp(-k * age)` (oldest first, weight 1) when
+  `temporal_ensemble_k` is set. Without `"chunking"`, behaviour is unchanged. `rebot-policy-export`
+  accepts `--chunk-size`, `--replan-every`, and `--temporal-ensemble-k` (`export_onnx_policy_package(..., chunking=...)`).
 - On-board policy telemetry (newer armd): the start ACK gives `PolicyHandle.warmup_infer_us` `{p50, max, n}` (µs) and,
   in shadow mode, `too_slow`; the policy action gives `policy_stats` `{steps, overruns, skipped, infer_us: {p50, p99,
   max}, period_us}` (`ActionStatus.policy_stats`, MCP `policy_runtime_status` / `run_onboard_policy`). `overruns` counts

@@ -1000,6 +1000,14 @@ pre/post-processors (`make_pre_post_processors`), and stepped with `predict_acti
 step; ACT-style policies return the next action of their chunk). Policies with more than one camera
 or other inputs are refused.
 
+`rebot-onnx-policy/v1` packages (`--policy onnx:<dir>`) accept an optional `"chunking"` object in
+`policy.json`: `chunk_size` (integer in `1..=128`, `chunk_size * action_dim <= 1024`), `replan_every`
+(integer in `1..=chunk_size`, default `chunk_size`), and optional `temporal_ensemble_k` (finite number
+`>= 0`). The model outputs `chunk_size * action_dim` values (`outputs.action.shape`: `[N]`, `[1, N]`,
+`[k, d]`, or `[1, k, d]`). The runner indexes the chunk by elapsed control periods at `--fps`, replans
+every `replan_every` periods, and averages overlapping predictions with weights `exp(-k * age)` (oldest
+first, weight `1`) when `temporal_ensemble_k` is set. Without `"chunking"`, behaviour is unchanged.
+
 Timing: policy steps run at `--fps`; inference runs on a worker thread and the main loop waits for it
 at most until the deadline or `--stall-s`, then stops, parks and releases the lease (a call that never
 returns is abandoned; the warm-up call may take up to 120 s). A sender thread streams servo frames at

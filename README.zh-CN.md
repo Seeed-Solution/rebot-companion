@@ -874,6 +874,14 @@ schema 没有给出 7 个有限且 min < max 的关节限位时，运行器在�
 和保存的前/后处理器（`make_pre_post_processors`）加载，每步调用 `predict_action`（每步一个动作；ACT
 类策略返回其动作块中的下一个动作）。有多个相机或其他输入的策略会被拒绝。
 
+`rebot-onnx-policy/v1` 策略包（`--policy onnx:<dir>`）在 `policy.json` 中支持可选的 `"chunking"` 段：
+`chunk_size`（`1..=128` 整数，`chunk_size * action_dim <= 1024`）、`replan_every`（`1..=chunk_size`
+整数，默认等于 `chunk_size`）以及可选的 `temporal_ensemble_k`（有限数 `>= 0`）。模型输出
+`chunk_size * action_dim` 个值（`outputs.action.shape` 接受 `[N]`、`[1, N]`、`[k, d]` 或 `[1, k, d]`）。
+运行器按 `--fps` 对应的已过控制周期推进块索引，每 `replan_every` 个周期重规划一次；设置
+`temporal_ensemble_k` 时，重叠预测按最早优先、权重 `exp(-k * age)`（最早为 `1`）加权平均。不含
+`"chunking"` 时行为不变。
+
 时序：策略步按 `--fps` 运行；推理在工作线程中执行，主循环最多等到截止时间或 `--stall-s`，之后停止、停靠并
 释放租约（不返回的调用被放弃；预热调用最长 120 s）。发送线程按 `--servo-hz` 发送 servo 帧：每个新目标在一个策略周期内
 从上一个实际发送的帧（裁剪后；首帧前为实测位置）线性插值到达，之后保持。策略结束时（回放结束、`--max-steps`）继续发送，直到最后一段到达目标后再保持一个策略周期，然后停止。保持期间仍检查相机帧新鲜度（`camera_stale`）；保持期间到达 `--max-seconds` 时以 `max_seconds` 结束。
