@@ -156,6 +156,18 @@ def _elapsed_period(now_s: float, origin_s: float, period_s: float) -> int:
     period_ns = max(1, int(round(float(period_s) * 1_000_000_000.0)))
     elapsed_ns = max(0, int(round((float(now_s) - float(origin_s)) * 1_000_000_000.0)))
     return elapsed_ns // period_ns
+
+
+def _policy_chunk_size(policy: Any) -> int:
+    raw = getattr(policy, "chunk_size", 1)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else 1
+
+
+def _policy_replan_every(policy: Any) -> int:
+    raw = getattr(policy, "replan_every", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return _policy_chunk_size(policy)
 EMBEDDING_KEY = "observation.embedding"
 VISION_KEY = "observation.vision"
 EXTRA_KEYS = dict(EXTRAS.values())  # dataset key -> ArmStatus attribute, as rebot-record writes them
@@ -2279,17 +2291,18 @@ class PolicyRunner:
             raise ValueError(f"fps must be a whole number, got {fps!r}")
         self.fps = int(fps_v)
         p_manifest = getattr(policy, "manifest", None)
+        p_chunk_size = _policy_chunk_size(policy)
         if isinstance(p_manifest, OnnxPolicyManifest) and p_manifest.chunk_size > 1:
             try:
                 validate_chunking_horizon(p_manifest.chunking, self.fps)
             except ValueError as exc:
                 raise RunnerError(str(exc)) from exc
-        elif getattr(policy, "chunk_size", 1) > 1:
+        elif p_chunk_size > 1:
             try:
                 validate_chunking_horizon(
                     {
-                        "chunk_size": int(getattr(policy, "chunk_size", 1)),
-                        "replan_every": int(getattr(policy, "replan_every", getattr(policy, "chunk_size", 1))),
+                        "chunk_size": p_chunk_size,
+                        "replan_every": _policy_replan_every(policy),
                     },
                     self.fps,
                 )
@@ -2508,7 +2521,7 @@ class PolicyRunner:
         """First reason wins. Cancels the stream first; returns after any in-flight frame has been written."""
         self._stop.set()
         self._wake.set()
-        if hasattr(self.policy, "clear_chunk_buffer") and callable(self.policy.clear_chunk_buffer):
+        if isinstance(self.policy, _ManifestPolicyBase):
             self.policy.clear_chunk_buffer()
         # Wait for an in-flight frame (bounded by the send timeout). If the lock is not free within
         # sender_join_s the sender is stuck; _stop_sender then fails closed.
@@ -3759,7 +3772,7 @@ class PolicyRunner:
     def _prepare_shadow(self, stream: _ObservationStream) -> None:
         obs = stream.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
-        if hasattr(self.policy, "set_control_fps") and callable(self.policy.set_control_fps):
+        if isinstance(self.policy, _ManifestPolicyBase):
             self.policy.set_control_fps(self.fps)
         self.policy.reset()
         if not self._wait_for_embedding_window():
@@ -3773,7 +3786,7 @@ class PolicyRunner:
         t0 = time.monotonic()
         t_origin = t0
         uses_gate = self._uses_commit_gate()
-        is_chunked = getattr(self.policy, "chunk_size", 1) > 1
+        is_chunked = _policy_chunk_size(self.policy) > 1
         last_committed_period: int | None = None
         tick_k = 0
         k = 0
@@ -3895,10 +3908,10 @@ class PolicyRunner:
 
     def _uses_commit_gate(self) -> bool:
         """True for manifest policies (both single-step ``chunk_size == 1`` and chunked ``chunk_size > 1``)."""
-        return hasattr(self.policy, "plan_chunk_step") and hasattr(self.policy, "commit_gate_now")
+        return isinstance(self.policy, _ManifestPolicyBase)
 
     def _chunk_horizon_ms(self) -> float:
-        replan_every = int(getattr(self.policy, "replan_every", getattr(self.policy, "chunk_size", 1)))
+        replan_every = _policy_replan_every(self.policy)
         return float(max(0, round(float(replan_every) * (1000.0 / float(self.fps)))))
 
     def _make_live_embedding_ctx(self, *, now_ms: float | None = None) -> ChunkEmbeddingLiveContext | None:
@@ -3932,7 +3945,7 @@ class PolicyRunner:
         return None, None
 
     def _make_chunk_freshness_limits(self, now_s: float) -> ChunkFreshnessLimits:
-        replan_every = int(getattr(self.policy, "replan_every", getattr(self.policy, "chunk_size", 1)))
+        replan_every = _policy_replan_every(self.policy)
         _, cached_vis_ms = self._make_chunk_vision_age_limits_ms()
         return ChunkFreshnessLimits(
             now_s=now_s,
@@ -3943,7 +3956,7 @@ class PolicyRunner:
         )
 
     def _make_commit_gate_params(self) -> CommitGateParams:
-        replan_every = int(getattr(self.policy, "replan_every", getattr(self.policy, "chunk_size", 1)))
+        replan_every = _policy_replan_every(self.policy)
         fresh_vis_ms, cached_vis_ms = self._make_chunk_vision_age_limits_ms()
         return CommitGateParams(
             max_fresh_joint_age_ms=float(max_policy_input_age_ms(self.fps)),
@@ -4003,7 +4016,7 @@ class PolicyRunner:
                     raise RunnerError(f"torque on did not arm the arm (state {obs.safety_state})")
                 obs = s.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
-        if hasattr(self.policy, "set_control_fps") and callable(self.policy.set_control_fps):
+        if isinstance(self.policy, _ManifestPolicyBase):
             self.policy.set_control_fps(self.fps)
         self.policy.reset()
         if not self._wait_for_embedding_window():
@@ -4214,7 +4227,7 @@ class PolicyRunner:
         s = self.session
         period = 1.0 / self.fps
         uses_gate = self._uses_commit_gate()
-        is_chunked = getattr(self.policy, "chunk_size", 1) > 1
+        is_chunked = _policy_chunk_size(self.policy) > 1
         if uses_gate:
             if ramped:
                 # Quintic ramp-in lasted across multiple periods; drop step-0 cached chunk so _loop replans fresh.
