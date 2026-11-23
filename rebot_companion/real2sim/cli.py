@@ -201,6 +201,19 @@ def _cmd_capture(args: argparse.Namespace) -> int:
             raise ValueError(f"--robot-mount JSON must be an object, got {type(raw_mount).__name__}")
         robot_mount = raw_mount
 
+    armd_calib = None
+    if args.calibration_from_armd:
+        if args.hand_eye is not None or args.intrinsics is not None:
+            raise ValueError("--calibration-from-armd cannot be combined with --hand-eye or --intrinsics")
+        from .adapters.armd_calibration import fetch as fetch_armd_calibration
+
+        armd_calib = fetch_armd_calibration(args.host, args.port)
+    table_z = args.table_z
+    if table_z is None:
+        # armd's table_z_m is in the arm base frame; with a robot mount the bundle frame is the world frame
+        use_armd_z = armd_calib is not None and armd_calib.table_z_m is not None and robot_mount is None
+        table_z = armd_calib.table_z_m if use_armd_z else 0.0
+
     out_dir = Path(os.path.abspath(Path(args.output).expanduser()))
     if args.single_view_only and args.scan_pose is not None:
         raise ValueError("--single-view-only cannot be combined with --scan-pose")
@@ -226,13 +239,14 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         single_view_only=args.single_view_only,
         save_snapshot=args.save_snapshot,
         allow_insecure_operator_auth=True if args.allow_insecure_auth else None,
-        table_z=args.table_z,
+        table_z=table_z,
         sweep_poses=sweep_poses,
         hand_eye_path=args.hand_eye,
         intrinsics_path=args.intrinsics,
         robot_mount=robot_mount,
         rail_pos_m=args.rail_pos_m,
         operator_present=bool(args.i_am_at_the_arm),
+        armd_calibration=armd_calib,
     )
 
     result: dict[str, Any] = {
@@ -268,6 +282,21 @@ def _cmd_capture(args: argparse.Namespace) -> int:
 
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return exit_code
+
+
+def _cmd_export_calibration(args: argparse.Namespace) -> int:
+    from .adapters.armd_calibration import fetch as fetch_armd_calibration
+
+    calib = fetch_armd_calibration(args.host, args.port, use_correction=not args.no_correction)
+    paths = calib.export(args.output)
+    result: dict[str, Any] = {
+        "files": paths,
+        "intrinsics": calib.intrinsics.to_dict(),
+        "table_z_m": calib.table_z_m,
+        "armd": calib.provenance,
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -382,6 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Saved poses to visit and capture calibrated multi-view frames",
     )
+    p_cap.add_argument(
+        "--calibration-from-armd",
+        action="store_true",
+        help="Use the camera calibration armd holds (intrinsics, mount, kinematic correction) for frame poses",
+    )
     p_cap.add_argument("--hand-eye", default=None, help="Path to hand-eye calibration JSON file")
     p_cap.add_argument(
         "--intrinsics",
@@ -412,7 +446,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--views", type=int, default=None, help="Number of views (2..5)")
     p_cap.add_argument("--baseline-m", type=float, default=0.08, help="Multi-view baseline in metres (0.03..0.12)")
     p_cap.add_argument("--speed-scale", type=float, default=0.3, help="Motion speed scale (0.1..0.5)")
-    p_cap.add_argument("--table-z", type=float, default=0.0, help="Table plane Z height in metres")
+    p_cap.add_argument(
+        "--table-z",
+        type=float,
+        default=None,
+        help="Table plane Z height in metres (default: armd table_z_m with --calibration-from-armd, else 0)",
+    )
     p_cap.add_argument(
         "--single-view-only",
         action="store_true",
@@ -440,6 +479,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--verify", action="store_true", help="Run MuJoCo physics verification after --build-pack")
     p_cap.add_argument("--render-dir", default=None, help="Optional directory for verification renders")
     p_cap.set_defaults(func=_cmd_capture)
+
+    p_exp = sub.add_parser(
+        "export-calibration",
+        help="Write armd's camera calibration as hand_eye.json + intrinsics.json (read-only GET, no motion)",
+    )
+    p_exp.add_argument("--output", required=True, help="Output directory")
+    p_exp.add_argument("--host", default="127.0.0.1", help="armd host")
+    p_exp.add_argument("--port", type=int, default=8765, help="armd port")
+    p_exp.add_argument(
+        "--no-correction",
+        action="store_true",
+        help="Leave out armd's kinematic correction (URDF chain); for comparisons only",
+    )
+    p_exp.set_defaults(func=_cmd_export_calibration)
 
     return parser
 
