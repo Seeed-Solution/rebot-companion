@@ -23,6 +23,7 @@ from .compile_mujoco import (
     check_offscreen_size,
     opencv_cam_to_mujoco_pos_xyaxes,
 )
+from .images import MAX_COMPARE_FRAMES, DecodeBudget, probe_image_size
 from .spec import CaptureBundle, CaptureFrame, _resolve_within
 
 VERIFY_MANIFEST_SCHEMA = "rebot-real2sim-verify/v1"
@@ -139,6 +140,13 @@ def _prepare_matched_frames(
     valid_frames: list[CaptureFrame] = [
         f for f in bundle.frames if f.pose_valid and f.t_cam_to_world is not None and bool(f.image_path)
     ]
+    if len(valid_frames) > MAX_COMPARE_FRAMES:
+        raise ValueError(
+            f"compare_bundle has {len(valid_frames)} renderable frames, above the {MAX_COMPARE_FRAMES} frame limit"
+        )
+    budget = DecodeBudget()
+    # Frames sharing one image file share one decoded (and downscaled) copy.
+    decoded_by_path: dict[Path, np.ndarray] = {}
     for frame in valid_frames:
         intr = frame.intrinsics or bundle.camera_intrinsics
         if intr is None:
@@ -150,12 +158,10 @@ def _prepare_matched_frames(
             continue
 
         try:
-            with Image.open(img_path) as im:
-                real_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-        except Exception as exc:
-            frame_issues.append(f"Frame {frame.id!r} failed to decode image {img_path}: {exc}")
+            actual_w, actual_h = probe_image_size(img_path, f"Frame {frame.id!r}")
+        except ValueError as exc:
+            frame_issues.append(str(exc))
             continue
-        actual_h, actual_w = int(real_rgb.shape[0]), int(real_rgb.shape[1])
         if (actual_w, actual_h) != (intr.width, intr.height):
             raise ValueError(
                 f"Frame {frame.id!r} image dimensions {(actual_w, actual_h)} do not match "
@@ -169,6 +175,31 @@ def _prepare_matched_frames(
         else:
             w_r = int(intr.width)
             h_r = int(intr.height)
+        check_offscreen_size(w_r, h_r, source_name=f"Frame {frame.id!r} matched render")
+
+        img_key = img_path.resolve()
+        real_rgb = decoded_by_path.get(img_key)
+        if real_rgb is None:
+            budget.reserve(actual_w, actual_h, f"Frame {frame.id!r}")
+            try:
+                with Image.open(img_path) as im:
+                    if (w_r, h_r) != (actual_w, actual_h):
+                        im.draft("RGB", (w_r, h_r))  # JPEG: decode at a reduced scale when possible
+                    rgb_im = im.convert("RGB")
+                    if rgb_im.size != (w_r, h_r):
+                        rgb_im = rgb_im.resize((w_r, h_r), Image.BILINEAR)
+                    real_rgb = np.asarray(rgb_im, dtype=np.uint8)
+            except Exception as exc:
+                frame_issues.append(f"Frame {frame.id!r} failed to decode image {img_path}: {exc}")
+                continue
+            decoded_by_path[img_key] = real_rgb
+        # Source intrinsics at the stored (possibly downscaled) image resolution.
+        sx = float(w_r) / float(intr.width)
+        sy = float(h_r) / float(intr.height)
+        k_src = np.array(
+            [[intr.fx * sx, 0.0, intr.cx * sx], [0.0, intr.fy * sy, intr.cy * sy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
 
         fy_v = float(intr.fy) * (float(h_r) / float(intr.height))
         fx_v = fy_v
@@ -184,6 +215,7 @@ def _prepare_matched_frames(
                 "frame": frame,
                 "intr": intr,
                 "real_rgb": real_rgb,
+                "k_src": k_src,
                 "w_r": w_r,
                 "h_r": h_r,
                 "fx_v": fx_v,
@@ -595,10 +627,7 @@ def verify_scene_pack(
                     intr = spec["intr"]
                     w_r = spec["w_r"]
                     h_r = spec["h_r"]
-                    k_src = np.array(
-                        [[intr.fx, 0.0, intr.cx], [0.0, intr.fy, intr.cy], [0.0, 0.0, 1.0]],
-                        dtype=np.float64,
-                    )
+                    k_src = spec["k_src"]
                     dist_arr = (
                         np.asarray(intr.dist, dtype=np.float64) if intr.dist else np.zeros(5, dtype=np.float64)
                     )

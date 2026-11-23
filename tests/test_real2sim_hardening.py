@@ -130,3 +130,150 @@ def test_verify_replaces_xml_offscreen_size_with_render_size(tmp_path: Path, mon
     report = verify_scene_pack(pack, duration_s=0.05, render_dir=tmp_path / "renders")
     assert seen == [(640, 480)]
     assert "Headless render unavailable" in report.render_note
+
+
+# ---- frame image decode budgets -----------------------------------------------------
+
+
+def _overhead_c2w(z: float = 0.6) -> list[list[float]]:
+    # OpenCV camera looking straight down at (0.25, 0, 0): +Z down, +X along world +X, +Y along world -Y
+    return [
+        [1.0, 0.0, 0.0, 0.25],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, z],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def _image_bundle(tmp_path: Path, *, n_frames: int, shared_image: bool, w: int = 64, h: int = 48):
+    from PIL import Image
+
+    from rebot_companion.real2sim.spec import CameraIntrinsics, CaptureBundle, CaptureFrame
+
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "frames").mkdir(parents=True, exist_ok=True)
+    frames = []
+    for i in range(n_frames):
+        name = "frames/shared.png" if shared_image else f"frames/f{i}.png"
+        if not (bundle_dir / name).exists():
+            Image.new("RGB", (w, h), (100 + i % 100, 50, 50)).save(bundle_dir / name)
+        frames.append(CaptureFrame(id=f"f{i}", image_path=name, t_cam_to_world=_overhead_c2w(), pose_valid=True))
+    intr = CameraIntrinsics(width=w, height=h, fx=60.0, fy=60.0, cx=w / 2.0, cy=h / 2.0)
+    bundle = CaptureBundle(table_z=0.0, camera_intrinsics=intr, frames=frames)
+    return bundle, bundle_dir, bundle.save_json(bundle_dir / "capture_bundle.json")
+
+
+def _count_decodes(monkeypatch) -> list[int]:
+    from PIL import Image
+
+    calls: list[int] = []
+    orig = Image.Image.convert
+
+    def counting(self, *a, **kw):
+        calls.append(1)
+        return orig(self, *a, **kw)
+
+    monkeypatch.setattr(Image.Image, "convert", counting)
+    return calls
+
+
+def test_verify_rejects_too_many_compare_frames(tmp_path: Path):
+    from rebot_companion.real2sim.images import MAX_COMPARE_FRAMES
+
+    pack = _box_pack(tmp_path)
+    _, _, bpath = _image_bundle(tmp_path, n_frames=MAX_COMPARE_FRAMES + 1, shared_image=True)
+    with pytest.raises(ValueError, match="frame limit"):
+        verify_scene_pack(pack, duration_s=0.05, render_dir=tmp_path / "r", compare_bundle=bpath)
+
+
+def test_verify_decodes_shared_image_once(tmp_path: Path, monkeypatch):
+    from rebot_companion.real2sim import verify as verify_mod
+
+    pack = _box_pack(tmp_path)
+    _, _, bpath = _image_bundle(tmp_path, n_frames=4, shared_image=True)
+    calls = _count_decodes(monkeypatch)
+    prepared, cams, _inputs, issues = verify_mod._prepare_matched_frames(
+        bpath, pack=pack, table_z=0.0, max_render_width=640, allowed_roots=None
+    )
+    assert issues == []
+    assert len(prepared) == 4 and len(cams) == 4
+    assert len(calls) == 1
+    assert all(p["real_rgb"] is prepared[0]["real_rgb"] for p in prepared)
+
+
+def test_verify_header_pixel_limit_checked_before_decode(tmp_path: Path, monkeypatch):
+    from rebot_companion.real2sim import images
+    from rebot_companion.real2sim import verify as verify_mod
+
+    pack = _box_pack(tmp_path)
+    _, _, bpath = _image_bundle(tmp_path, n_frames=1, shared_image=False)
+    monkeypatch.setattr(images, "MAX_IMAGE_PIXELS", 64 * 48 - 1)
+    calls = _count_decodes(monkeypatch)
+    prepared, _cams, _inputs, issues = verify_mod._prepare_matched_frames(
+        bpath, pack=pack, table_z=0.0, max_render_width=640, allowed_roots=None
+    )
+    assert prepared == []
+    assert any("pixel limit" in i for i in issues)
+    assert calls == []
+
+
+def test_verify_total_decode_budget(tmp_path: Path, monkeypatch):
+    from rebot_companion.real2sim import images
+    from rebot_companion.real2sim import verify as verify_mod
+
+    pack = _box_pack(tmp_path)
+    _, _, bpath = _image_bundle(tmp_path, n_frames=3, shared_image=False)
+    monkeypatch.setattr(images, "MAX_TOTAL_DECODED_PIXELS", 2 * 64 * 48)
+    with pytest.raises(ValueError, match="pixel budget"):
+        verify_mod._prepare_matched_frames(bpath, pack=pack, table_z=0.0, max_render_width=640, allowed_roots=None)
+
+
+def test_verify_downscales_source_and_scales_intrinsics(tmp_path: Path):
+    from rebot_companion.real2sim import verify as verify_mod
+
+    pack = _box_pack(tmp_path)
+    _, _, bpath = _image_bundle(tmp_path, n_frames=1, shared_image=False, w=640, h=480)
+    prepared, _c, _i, issues = verify_mod._prepare_matched_frames(
+        bpath, pack=pack, table_z=0.0, max_render_width=320, allowed_roots=None
+    )
+    assert issues == []
+    spec = prepared[0]
+    assert spec["real_rgb"].shape == (240, 320, 3)
+    assert spec["k_src"][0, 0] == pytest.approx(30.0)
+    assert spec["k_src"][0, 2] == pytest.approx(160.0)
+    assert spec["k_src"][1, 2] == pytest.approx(120.0)
+
+
+def test_bev_header_checked_before_decode_and_shared_image_decoded_once(tmp_path: Path, monkeypatch):
+    import cv2
+
+    from rebot_companion.real2sim import images
+    from rebot_companion.real2sim.bev import build_metric_bev
+
+    bundle, bundle_dir, _ = _image_bundle(tmp_path, n_frames=3, shared_image=True)
+    reads: list[str] = []
+    orig_imread = cv2.imread
+
+    def counting_imread(path, *a, **kw):
+        reads.append(path)
+        return orig_imread(path, *a, **kw)
+
+    monkeypatch.setattr(cv2, "imread", counting_imread)
+    build_metric_bev(bundle, bundle_dir, tmp_path / "bev.png", bounds_xy_m=[0.1, 0.4, -0.15, 0.15], px_per_m=200)
+    assert len(reads) == 1
+
+    reads.clear()
+    monkeypatch.setattr(images, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(ValueError, match="pixel limit"):
+        build_metric_bev(bundle, bundle_dir, tmp_path / "bev2.png", bounds_xy_m=[0.1, 0.4, -0.15, 0.15], px_per_m=200)
+    assert reads == []
+
+
+def test_bev_total_decode_budget(tmp_path: Path, monkeypatch):
+    from rebot_companion.real2sim import images
+    from rebot_companion.real2sim.bev import build_metric_bev
+
+    bundle, bundle_dir, _ = _image_bundle(tmp_path, n_frames=3, shared_image=False)
+    monkeypatch.setattr(images, "MAX_TOTAL_DECODED_PIXELS", 2 * 64 * 48)
+    with pytest.raises(ValueError, match="pixel budget"):
+        build_metric_bev(bundle, bundle_dir, tmp_path / "bev.png", bounds_xy_m=[0.1, 0.4, -0.15, 0.15], px_per_m=200)
