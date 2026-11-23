@@ -72,16 +72,26 @@ class HandEyeResult:
     * ``eye_in_hand``: ``transform`` is ``T_cam_to_gripper`` (camera on the gripper) relative to the
       calibrated TCP frame (at ``tcp_offset_m`` from the wrist flange); the camera pose in the base
       frame is ``T_base_gripper(q, tcp_offset=self.tcp_offset_m) @ transform``.
+
+    ``kinematics_correction`` (armd's corrected chain, :func:`kinematics.tcp_pose`) is applied in that
+    forward kinematics; ``joint_map`` is used when ``cam_to_base`` gets neither ``joint_map`` nor
+    ``schema``. A result read from rebot-armd (:mod:`rebot_companion.real2sim.adapters.armd_calibration`)
+    sets both, so its camera pose equals armd's own.
     """
 
     setup: str
     transform: Transform
     tcp_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    kinematics_correction: tuple[kinematics.JointCorrection, ...] | None = None
+    joint_map: kinematics.JointMap | None = None
 
     def __post_init__(self) -> None:
         if self.setup not in MODES:
             raise ValueError(f"setup must be one of {MODES}, got {self.setup!r}")
         object.__setattr__(self, "tcp_offset_m", _normalize_tcp_offset(self.tcp_offset_m, "tcp_offset_m"))
+        object.__setattr__(
+            self, "kinematics_correction", kinematics.parse_kinematic_correction(self.kinematics_correction)
+        )
 
     @property
     def needs_joints(self) -> bool:
@@ -102,7 +112,20 @@ class HandEyeResult:
         if joints is None:
             raise ValueError("eye_in_hand calibration needs the arm joints at detection time")
         eff_tcp = self.tcp_offset_m if tcp_offset is None else tcp_offset
-        return gripper_pose(joints, sign, offset, joint_map, schema=schema, tcp_offset=eff_tcp) @ self.transform
+        if joint_map is _JOINT_MAP_UNSET and schema is None and self.joint_map is not None:
+            joint_map = self.joint_map
+        return (
+            gripper_pose(
+                joints,
+                sign,
+                offset,
+                joint_map,
+                schema=schema,
+                tcp_offset=eff_tcp,
+                correction=self.kinematics_correction,
+            )
+            @ self.transform
+        )
 
 
 B601_RS_PROFILES = frozenset({"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"})
@@ -230,6 +253,7 @@ def gripper_pose(
     joint_map: Any = _JOINT_MAP_UNSET,
     schema: Any = None,
     tcp_offset: Sequence[float] | None = None,
+    correction: Sequence[kinematics.JointCorrection] | None = None,
 ) -> Transform:
     """``T_base_gripper`` from raw armd joint positions (J1..J6 via the URDF chain; gripper ignored).
 
@@ -246,7 +270,7 @@ def gripper_pose(
             )
     jm = _require_joint_map(joint_map, schema)
     eff_tcp = _resolve_tcp_offset(tcp_offset, schema)
-    return kinematics.tcp_pose_from_joints(joints, sign, offset, jm, tcp_offset=eff_tcp)
+    return kinematics.tcp_pose_from_joints(joints, sign, offset, jm, tcp_offset=eff_tcp, correction=correction)
 
 
 class CalibrationError(ValueError):
@@ -641,13 +665,28 @@ class HandEyeCalibration:
             raise ValueError(f"{filepath}: unknown setup {declared!r}, expected one of {MODES}")
         res = data.get("result")
         tcp_off = cls._read_persisted_tcp_offset(data, filepath)
+        try:
+            corr = kinematics.parse_kinematic_correction(data.get("kinematics_correction"))
+        except ValueError as exc:
+            raise CalibrationError(f"{filepath}: {exc}") from exc
+        jm: kinematics.JointMap | None = None
+        if data.get("model_joint_map") is not None:
+            jm = kinematics.JointMap.from_schema({"model_joint_map": data["model_joint_map"]})
+            if jm is None:
+                raise CalibrationError(f"{filepath}: invalid model_joint_map")
         if isinstance(res, dict):
             for setup, key in TRANSFORM_KEYS.items():
                 if res.get(key) is None:
                     continue
                 if declared is not None and declared != setup:
                     raise ValueError(f"{filepath}: setup {declared!r} does not match result key {key!r}")
-                return HandEyeResult(setup=setup, transform=Transform.from_matrix(res[key]), tcp_offset_m=tcp_off)
+                return HandEyeResult(
+                    setup=setup,
+                    transform=Transform.from_matrix(res[key]),
+                    tcp_offset_m=tcp_off,
+                    kinematics_correction=corr,
+                    joint_map=jm,
+                )
         if isinstance(data.get("transform"), dict):
             if declared is None:
                 raise ValueError(
