@@ -277,6 +277,8 @@ enforces it.
 | `TOO_FEW_POINTS` (`measure_multiview`) | too few points on the object to triangulate | light the object evenly, use `motion="translate"` (axes `xy`), more `views` or a larger `baseline_m`; a plain object as bright as the table cannot be measured |
 | `OUT_OF_FRAME` (`measure_multiview`) | every offset of a view would move the object out of the image | start with the object nearer the image centre or use a smaller `baseline_m` |
 | `IK_UNREACHABLE`, `WORKSPACE_VIOLATION` (`measure_multiview`) | a view pose is out of reach, outside the workspace or in a keep-out box | start closer to the object or use a smaller `baseline_m`; do not loop |
+| `FEEDBACK_SLOW` (`measure_multiview`) | too few fresh joint-feedback updates arrived within the settle window to confirm the arm is still | stop; check CAN/arm power and connections, then retry once after the arm reports fresh state |
+| `CALIBRATION_OBSTRUCTED` (`gripper_calibrate`) | a calibration stroke stopped short, stalled, hit the torque cap, moved too slowly, or exceeded the free-motion torque limit; the stored baseline is unchanged | empty the jaws and clear any obstruction, then run again with the user at the arm |
 | `POLICY_TOO_SLOW` | armd refused a live policy start: inference is slower than the requested fps | use a smaller model or a lower fps; the message gives the highest fps the model holds |
 
 ## MCP tools for interactive work
