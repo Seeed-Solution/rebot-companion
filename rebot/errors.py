@@ -212,6 +212,24 @@ class DetectorUnavailable(RebotError):
     code = "DETECTION_UNAVAILABLE"
 
 
+class ObservationUnavailable(RebotError):
+    """armd answered 503 ``OBSERVATION_UNAVAILABLE`` (observation not ready yet)."""
+
+    code = "OBSERVATION_UNAVAILABLE"
+    hint = "observation not ready yet; wait and retry once"
+
+    def __init__(self, message: str = "", raw: Optional[dict] = None) -> None:
+        self.raw = raw or {}
+        detail = str(message).strip()
+        if not detail:
+            full = self.hint
+        elif self.hint in detail:
+            full = detail
+        else:
+            full = f"{detail}; {self.hint}"
+        super().__init__(full, self.code)
+
+
 class OperatorRequired(ArmCommandRejected):
     """armd enforces operator unlock and refused an operator-only call (no operator token or PIN known,
     or the session could not be renewed). The message names the action and how to unlock.
@@ -251,6 +269,7 @@ __all__ = [
     "ServoJumpError",
     "UnloadFailed",
     "DetectorUnavailable",
+    "ObservationUnavailable",
     "GuardTimeout",
     "OperatorRequired",
     "format_violation_details",

@@ -744,3 +744,45 @@ def test_client_upload_sandbox_pack_validates_paths_ids_and_size_before_sending(
         with pytest.raises(ValueError):
             client.upload_sandbox_pack("scene", **kwargs)
     assert sent == []
+
+
+def test_observation_unavailable_503_mapped_with_hint(armd):
+    import rebot
+    from rebot import _http
+    from rebot.client import ObservationUnavailable, RebotError
+
+    assert rebot.ObservationUnavailable is ObservationUnavailable
+    assert issubclass(ObservationUnavailable, RebotError)
+    assert not issubclass(ObservationUnavailable, ArmConnectionError)
+
+    armd.observation_error = (
+        503,
+        "OBSERVATION_UNAVAILABLE",
+        "No current observation: the control tick has not published and the supervisor lock stayed busy",
+    )
+    with pytest.raises(ObservationUnavailable) as exc:
+        armd.client.get_observation()
+    err = exc.value
+    assert err.code == "OBSERVATION_UNAVAILABLE"
+    assert "observation not ready yet; wait and retry once" in err.message
+    assert "control tick has not published" in err.message
+    assert err.raw["status"] == 503
+
+    # Once ready, retry succeeds.
+    armd.observation_error = None
+    obs = armd.client.get_observation()
+    assert obs.safety_state == "Idle" and len(obs.positions) == DOF
+
+    # Non-OBSERVATION_UNAVAILABLE 503 stays an HttpStatusError.
+    armd.observation_error = (503, "SERVICE_BUSY", "busy")
+    with pytest.raises(_http.HttpStatusError) as http_exc:
+        armd.client.get_observation()
+    assert http_exc.value.response.status == 503
+
+    # Coded endpoints (e.g. POST /api/v1/grasp/measure) also map 503 OBSERVATION_UNAVAILABLE.
+    armd.observation_error = None
+    armd.measure_error = (503, "OBSERVATION_UNAVAILABLE")
+    with pytest.raises(ObservationUnavailable) as m_exc:
+        armd.client.measure()
+    assert m_exc.value.code == "OBSERVATION_UNAVAILABLE"
+    assert "observation not ready yet; wait and retry once" in m_exc.value.message

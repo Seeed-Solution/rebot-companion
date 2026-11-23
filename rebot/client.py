@@ -64,6 +64,7 @@ from .errors import (
     ArmFaultError,
     LeaseError,
     MotionTimeout,
+    ObservationUnavailable,
     RebotError,
     ServoJumpError,
     ServoRejected,
@@ -1193,11 +1194,13 @@ class ArmdClient:
 
     def _get(self, path: str, timeout: float | None = None) -> Any:
         res = self.request("GET", path, timeout=timeout)
+        _check_observation_unavailable(res)
         res.raise_for_status()
         return res.json()
 
     def _post(self, path: str, json: Any = None, timeout: float | None = None) -> Any:
         res = self.request("POST", path, json=json, timeout=timeout)
+        _check_observation_unavailable(res)
         res.raise_for_status()
         return res.json()
 
@@ -1465,6 +1468,7 @@ class ArmdClient:
     ) -> dict:
         res = self.request(method, path, json=json_body, timeout=timeout)
         if res.status_code >= 400:
+            _check_observation_unavailable(res)
             msg = res.text[:200].strip() or f"HTTP {res.status_code}"
             body: Any = None
             try:
@@ -1709,10 +1713,20 @@ def _path_id(value: str) -> str:
     return text
 
 
+def _check_observation_unavailable(res: Any) -> None:
+    """Map HTTP 503 ``OBSERVATION_UNAVAILABLE`` to :class:`ObservationUnavailable`."""
+    if res.status == 503:
+        data = _json_dict(res)
+        code = data.get("code") or data.get("error")
+        if code == ObservationUnavailable.code:
+            raise ObservationUnavailable(str(data.get("message") or ""), raw={**data, "status": res.status})
+
+
 def _raise_coded(res: Any) -> None:
     """Raise :class:`ArmCommandRejected` for an error reply with a ``code``; other errors as HTTP errors."""
     if res.ok:
         return
+    _check_observation_unavailable(res)
     data = _json_dict(res)
     code = data.get("code") or data.get("error")
     if code:
@@ -3897,6 +3911,7 @@ __all__ = [
     "ServoRejected",
     "ArmFaultError",
     "MotionTimeout",
+    "ObservationUnavailable",
     "ServoJumpError",
     "UnloadFailed",
     "SafeExitOutcome",
