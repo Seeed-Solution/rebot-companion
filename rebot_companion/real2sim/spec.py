@@ -17,6 +17,22 @@ VALID_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 VALID_OBJECT_KINDS = frozenset({"box", "cylinder", "bin", "asset", "composite"})
 VALID_COMPOSITE_SHAPES = frozenset({"box", "cylinder"})
 MAX_COMPOSITE_PARTS = 32
+# Upper bound for SceneSpec / CaptureBundle / AssetMeta JSON files read from disk.
+MAX_SPEC_JSON_BYTES = 16 * 1024 * 1024
+
+
+def read_json_bounded(path: str | Path, max_bytes: int | None = None) -> Any:
+    """Read and parse a JSON file of at most ``max_bytes`` (default ``MAX_SPEC_JSON_BYTES``) bytes."""
+    limit = MAX_SPEC_JSON_BYTES if max_bytes is None else int(max_bytes)
+    p = Path(path).expanduser().resolve()
+    with p.open("rb") as fh:
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{p.name}: JSON file exceeds {limit} bytes")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"{p.name}: invalid JSON: {exc}") from exc
 VALID_POSE_ANCHORS = frozenset({"bottom", "center"})
 VALID_UP_AXES = ("z", "y", "x", "-z", "-y", "-x")
 VALID_DIST_LENGTHS = frozenset({0, 4, 5, 8})
@@ -560,9 +576,7 @@ class AssetMeta:
 
     @classmethod
     def load_json(cls, path: str | Path) -> AssetMeta:
-        p = Path(path).expanduser().resolve()
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
+        return cls.from_dict(read_json_bounded(path))
 
     def save_json(self, path: str | Path) -> Path:
         p = Path(path).expanduser().resolve()
@@ -966,9 +980,7 @@ class SceneSpec:
 
     @classmethod
     def load_json(cls, path: str | Path) -> SceneSpec:
-        p = Path(path).expanduser().resolve()
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
+        return cls.from_dict(read_json_bounded(path))
 
     def save_json(self, path: str | Path) -> Path:
         p = Path(path).expanduser().resolve()
@@ -1447,9 +1459,7 @@ class CaptureBundle:
 
     @classmethod
     def load_json(cls, path: str | Path) -> CaptureBundle:
-        p = Path(path).expanduser().resolve()
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
+        return cls.from_dict(read_json_bounded(path))
 
     def save_json(self, path: str | Path) -> Path:
         p = Path(path).expanduser().resolve()

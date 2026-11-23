@@ -24,6 +24,38 @@ MATERIAL_DENSITY_KG_M3: dict[str, float] = {
     "wood": 650.0,
 }
 
+# Input formats trimesh loads from a single file plus same-directory sidecars (MTL, textures, glTF
+# buffers). Archive formats (zip, tar.*, bz2, 3mf) are refused: trimesh extracts them into memory.
+SCAN_INPUT_EXTENSIONS = frozenset({".stl", ".obj", ".ply", ".off", ".glb", ".gltf", ".xyz"})
+MAX_SCAN_INPUT_BYTES = 256 * 1024 * 1024
+MAX_SCAN_SIDECAR_BYTES = 64 * 1024 * 1024
+
+
+def _confined_resolver(in_path: Path) -> Any:
+    """trimesh resolver that serves only regular files inside ``in_path``'s directory (any trimesh version)."""
+    import trimesh
+
+    class _ConfinedResolver(trimesh.resolvers.FilePathResolver):
+        def get(self, name: str) -> bytes:
+            parent = Path(self.parent).resolve()
+            raw = str(name).strip()
+            for candidate in (raw, raw.lstrip("/"), os.path.split(raw)[-1]):
+                if not candidate:
+                    continue
+                path = (parent / candidate).resolve()
+                if parent not in path.parents or not path.is_file():
+                    continue
+                size = path.stat().st_size
+                if size > MAX_SCAN_SIDECAR_BYTES:
+                    raise ValueError(
+                        f"{in_path.name}: referenced file {candidate!r} exceeds {MAX_SCAN_SIDECAR_BYTES} bytes"
+                    )
+                return path.read_bytes()
+            raise FileNotFoundError(f"{in_path.name}: referenced file {name!r} not found inside {parent}")
+
+    return _ConfinedResolver(str(in_path))
+
+
 _UNIT_SCALES: dict[str, float] = {
     "m": 1.0,
     "cm": 0.01,
@@ -244,6 +276,15 @@ def scan_to_sim_asset(
     in_path = Path(input_path).expanduser().resolve()
     if not in_path.is_file():
         raise FileNotFoundError(f"Input mesh not found: {in_path}")
+    in_ext = in_path.suffix.lower()
+    if in_ext not in SCAN_INPUT_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported input format {in_ext or '(none)'!r} for {in_path.name}; "
+            f"expected one of {sorted(SCAN_INPUT_EXTENSIONS)} (archives are not accepted)"
+        )
+    in_size = in_path.stat().st_size
+    if in_size > MAX_SCAN_INPUT_BYTES:
+        raise ValueError(f"Input mesh {in_path.name} is {in_size} bytes, above the {MAX_SCAN_INPUT_BYTES} byte limit")
 
     resolved_id = validate_id(asset_id if asset_id is not None else _sanitize_id(in_path.stem, "asset"), "asset_id")
     if unit not in ("auto", "mm", "cm", "m"):
@@ -269,7 +310,7 @@ def scan_to_sim_asset(
     if len(friction_list) != 3 or any(not math.isfinite(f) or f < 0.0 for f in friction_list):
         raise ValueError(f"friction must be 3 finite non-negative numbers, got {friction!r}")
 
-    loaded = trimesh.load(str(in_path), force=None)
+    loaded = trimesh.load(str(in_path), file_type=in_ext.lstrip("."), resolver=_confined_resolver(in_path), force=None)
     source_kind = "mesh"
     if isinstance(loaded, trimesh.Scene):
         dumped = loaded.dump(concatenate=True)

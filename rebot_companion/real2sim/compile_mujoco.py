@@ -1820,9 +1820,6 @@ def _build_standalone_scene_xml_and_assets(
     return _indent_xml(src_root), asset_paths
 
 
-MAX_SCENE_SPEC_JSON_BYTES = 4 * 1024 * 1024
-
-
 def pack_robot_base_to_world(pack_dir: str | Path) -> np.ndarray:
     """``T_base_to_world`` of the first robot in ``<pack>/scene_spec.json`` (mount and rail position).
 
@@ -1833,11 +1830,7 @@ def pack_robot_base_to_world(pack_dir: str | Path) -> np.ndarray:
         return np.eye(4, dtype=np.float64)
     if spec_path.is_symlink() or not spec_path.is_file():
         raise ValueError(f"scene_spec.json must be a regular file: {spec_path}")
-    with spec_path.open("rb") as fh:
-        raw = fh.read(MAX_SCENE_SPEC_JSON_BYTES + 1)
-    if len(raw) > MAX_SCENE_SPEC_JSON_BYTES:
-        raise ValueError(f"{spec_path}: size exceeds {MAX_SCENE_SPEC_JSON_BYTES} bytes")
-    spec = SceneSpec.from_dict(json.loads(raw.decode("utf-8")))
+    spec = SceneSpec.load_json(spec_path)  # bounded read
     if not spec.robots:
         return np.eye(4, dtype=np.float64)
     return spec.robots[0].mount.base_to_world_matrix()

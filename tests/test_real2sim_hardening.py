@@ -635,3 +635,92 @@ def test_wasm_validators_count_msh_vertices(tmp_path: Path):
     (pack / "dense.msh").write_bytes(_msh_bytes(8, 4))
     _validate_wasm_pack_dir(pack)
     validate_scene_tool_pack_files("scene", _scene_pack_files("dense.msh", _msh_bytes(8, 4)))
+
+
+# ---- scan2sim inputs: archives, size, sidecar containment; bounded JSON -------------
+
+
+def _box_obj_text() -> str:
+    import trimesh
+
+    return trimesh.exchange.obj.export_obj(trimesh.creation.box(extents=[0.05, 0.05, 0.05]))
+
+
+@pytest.mark.parametrize("name", ["scan.zip", "scan.3mf", "scan.tar.gz", "scan.bz2", "scan"])
+def test_scan2sim_refuses_archives_and_unknown_formats(tmp_path: Path, name: str):
+    import zipfile
+
+    from rebot_companion.real2sim.scan2sim import scan_to_sim_asset
+
+    src = tmp_path / name
+    with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("box.obj", _box_obj_text())
+    with pytest.raises(ValueError, match="Unsupported input format"):
+        scan_to_sim_asset(src, tmp_path / "assets", asset_id="arch")
+    assert not (tmp_path / "assets").exists()
+
+
+def test_scan2sim_refuses_oversized_input(tmp_path: Path, monkeypatch):
+    from rebot_companion.real2sim import scan2sim
+
+    src = tmp_path / "box.obj"
+    src.write_text(_box_obj_text(), encoding="utf-8")
+    monkeypatch.setattr(scan2sim, "MAX_SCAN_INPUT_BYTES", src.stat().st_size - 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        scan2sim.scan_to_sim_asset(src, tmp_path / "assets", asset_id="big")
+
+
+def test_scan2sim_sidecars_confined_to_input_directory(tmp_path: Path):
+    from PIL import Image
+
+    from rebot_companion.real2sim.scan2sim import _confined_resolver
+
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    (tmp_path / "outside.png").write_bytes(b"secret")
+    Image.new("RGB", (4, 4)).save(scan_dir / "tex.png")
+    (scan_dir / "link.png").symlink_to(tmp_path / "outside.png")
+    src = scan_dir / "box.obj"
+    src.write_text(_box_obj_text(), encoding="utf-8")
+
+    res = _confined_resolver(src)
+    assert res.get("tex.png") == (scan_dir / "tex.png").read_bytes()
+    # ``../outside.png`` falls back to the basename inside the directory, which does not exist there
+    for name in ("../outside.png", str(tmp_path / "outside.png"), "link.png"):
+        with pytest.raises(FileNotFoundError):
+            res.get(name)
+
+
+def test_scan2sim_obj_with_escaping_mtllib_does_not_read_outside(tmp_path: Path):
+    from rebot_companion.real2sim.scan2sim import scan_to_sim_asset
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "evil.mtl").write_text("newmtl m\nmap_Kd secret.png\n", encoding="utf-8")
+    from PIL import Image
+
+    Image.new("RGB", (8, 8), (255, 0, 0)).save(outside / "secret.png")
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir()
+    src = scan_dir / "box.obj"
+    src.write_text("mtllib ../outside/evil.mtl\nusemtl m\n" + _box_obj_text(), encoding="utf-8")
+    meta = scan_to_sim_asset(src, tmp_path / "assets", asset_id="mtl_escape", unit="m", collision_method="convex_hull")
+    assert meta.texture_file is None
+
+
+def test_spec_json_reads_are_bounded(tmp_path: Path, monkeypatch):
+    from rebot_companion.real2sim import spec as spec_mod
+
+    big = tmp_path / "bundle.json"
+    big.write_text('{"frames": []}' + " " * 64, encoding="utf-8")
+    monkeypatch.setattr(spec_mod, "MAX_SPEC_JSON_BYTES", 32)
+    with pytest.raises(ValueError, match="exceeds 32 bytes"):
+        spec_mod.CaptureBundle.load_json(big)
+    with pytest.raises(ValueError, match="exceeds 32 bytes"):
+        spec_mod.SceneSpec.load_json(big)
+    monkeypatch.undo()
+
+    deep = tmp_path / "deep.json"
+    deep.write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        spec_mod.CaptureBundle.load_json(deep)
