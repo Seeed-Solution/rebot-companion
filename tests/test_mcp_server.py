@@ -61,6 +61,7 @@ TOOLS = {
     "policy_runtime_status",
     "run_onboard_policy",
     "stop_onboard_policy",
+    "real2sim_inspect_bundle",
     "real2sim_scan_asset",
     "real2sim_build_scene",
     "real2sim_verify_scene",
@@ -143,10 +144,10 @@ async def test_tool_sets_across_modes(make_ctrl):
     async with Client(build_server(ctrl, allow_clear_fault=True, allow_safety_config=True)) as c:
         elevated_names = {t.name for t in (await c.list_tools()).tools}
 
-    assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 16
+    assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 17
     assert "e_stop" in ro_names  # --read-only still exposes e_stop
-    assert default_names == TOOLS and len(default_names) == 40
-    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 43
+    assert default_names == TOOLS and len(default_names) == 41
+    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 44
     assert elevated_names - default_names == {"clear_fault", "set_keepout", "set_collision_guard"}
     assert default_names - ro_names == {
         "activate_sandbox",
@@ -849,6 +850,7 @@ def test_map_exception_exposes_structured_workspace_violation_fields():
 @pytest.mark.asyncio
 async def test_move_to_5dof_omitted_orientation_auto_yaw():
     from unittest.mock import MagicMock
+
     from rebot.client import ObservationSchema
     from rebot_companion.mcp_server import Controller
 
@@ -884,7 +886,17 @@ async def test_move_to_5dof_omitted_orientation_auto_yaw():
 
     # When roll, pitch, and yaw are all omitted on 5-DOF arm with auto_yaw: True:
     # preserves current roll and pitch, sets yaw=0.0 and auto_yaw=True
-    ctrl.move_to(0.25, 0.0, 0.20, roll_deg=None, pitch_deg=None, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None)
+    ctrl.move_to(
+        0.25,
+        0.0,
+        0.20,
+        roll_deg=None,
+        pitch_deg=None,
+        yaw_deg=None,
+        quat=None,
+        speed_mps=None,
+        timeout_s=None,
+    )
     _, kwargs = mock_session.move_pose.call_args
     assert kwargs.get("auto_yaw") is True
     assert kwargs.get("rpy")[0] == pytest.approx(0.15)
@@ -1647,6 +1659,7 @@ READ_ONLY_TOOLS = {
     "list_sequences",
     "list_episodes",
     "policy_runtime_status",
+    "real2sim_inspect_bundle",
     "e_stop",
 }
 
@@ -3169,8 +3182,6 @@ async def test_p1_2_codex_r1_fixes_c1_through_c9(armd, make_ctrl, tmp_path, monk
 
     import base64 as _b64
 
-    orig_b64decode = _b64.b64decode
-
     def forbid_big_b64(*_a, **_kw):
         raise AssertionError("b64decode must not run on oversized base64 string")
 
@@ -3187,7 +3198,7 @@ async def test_p1_2_codex_r1_fixes_c1_through_c9(armd, make_ctrl, tmp_path, monk
     monkeypatch.undo()
 
     # C4: Inline <mesh vertex="..."> counts toward 16-mesh limit and 150_000 vertex budget
-    inline_17 = "".join('<mesh name="m{i}" vertex="0 0 0 1 0 0 0 1 0"/>'.format(i=i) for i in range(17))
+    inline_17 = "".join(f'<mesh name="m{i}" vertex="0 0 0 1 0 0 0 1 0"/>' for i in range(17))
     with pytest.raises(ValueError, match="16 mesh"):
         client.upload_scene_pack(
             "c4_mesh_count",

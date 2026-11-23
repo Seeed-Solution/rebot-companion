@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -10,10 +11,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 VALID_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
-VALID_OBJECT_KINDS = frozenset({"box", "cylinder", "bin", "asset"})
+VALID_OBJECT_KINDS = frozenset({"box", "cylinder", "bin", "asset", "composite"})
+VALID_COMPOSITE_SHAPES = frozenset({"box", "cylinder"})
+MAX_COMPOSITE_PARTS = 32
 VALID_POSE_ANCHORS = frozenset({"bottom", "center"})
 VALID_UP_AXES = ("z", "y", "x", "-z", "-y", "-x")
+VALID_DIST_LENGTHS = frozenset({0, 4, 5, 8})
+VALID_MOUNT_KINDS = frozenset({"fixed", "linear_rail"})
+VALID_TIMESTAMP_SOURCES = frozenset({"", "device_ts_ms", "host_rx_ms", "none"})
+DEFAULT_BASE_POSE = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 def validate_id(value: Any, label: str = "id") -> str:
@@ -53,8 +62,27 @@ def _validate_rel_path_str(rel: Any, label: str = "path") -> str:
     return cleaned
 
 
+def _reject_raw_sequence_types(value: Any, name: str) -> None:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be numeric, not bool")
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
+        raise ValueError(f"{name} must be numeric, not {type(value).__name__}")
+    if isinstance(value, (complex, np.complexfloating)):
+        raise ValueError(f"{name} must be real-valued, not complex")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_ or value.dtype.kind in ("b", "S", "U", "c") or np.iscomplexobj(value):
+            raise ValueError(f"{name} must be real-valued numeric, got dtype {value.dtype}")
+        if value.dtype == object:
+            for idx, item in enumerate(value.flat):
+                _reject_raw_sequence_types(item, f"{name}[{idx}]")
+        return
+    if isinstance(value, Sequence):
+        for idx, item in enumerate(value):
+            _reject_raw_sequence_types(item, f"{name}[{idx}]")
+
+
 def _finite_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     f = float(value)
     if not math.isfinite(f):
@@ -71,7 +99,8 @@ def _finite_float_list(
     max_value: float | None = None,
     strictly_positive: bool = False,
 ) -> list[float]:
-    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or len(values) != length:
+    _reject_raw_sequence_types(values, name)
+    if not isinstance(values, Sequence) or len(values) != length:
         raise ValueError(f"{name} must be a sequence of {length} numbers, got {values!r}")
     out: list[float] = []
     for idx, item in enumerate(values):
@@ -91,6 +120,335 @@ def _sanitize_id(raw: str, fallback: str = "item") -> str:
     if not cleaned or not cleaned[0].isalnum():
         cleaned = f"{fallback}_{cleaned}" if cleaned else fallback
     return cleaned[:64]
+
+
+def _pose6_to_matrix(pose: Sequence[float]) -> np.ndarray:
+    """Convert ``[x, y, z, roll, pitch, yaw]`` (metres, rad, extrinsic XYZ) to SE(3) 4x4."""
+    x, y, z, roll, pitch, yaw = (float(v) for v in pose)
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rot = np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ],
+        dtype=np.float64,
+    )
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot
+    mat[:3, 3] = [x, y, z]
+    return mat
+
+
+def validate_se3_matrix(mat: Any, name: str = "matrix") -> np.ndarray:
+    """Validate a 4x4 homogeneous transform and project ``R`` onto ``SO(3)`` within tolerance."""
+    _reject_raw_sequence_types(mat, name)
+    raw_arr = np.asarray(mat)
+    if raw_arr.dtype == np.bool_ or raw_arr.dtype.kind == "b":
+        raise ValueError(f"{name} must be real-valued numeric, got dtype {raw_arr.dtype}")
+    try:
+        arr = np.asarray(raw_arr, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a 4x4 numeric matrix: {exc}") from exc
+    if arr.shape != (4, 4):
+        raise ValueError(f"{name} must have shape (4, 4), got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} must contain only finite entries")
+    if not np.allclose(arr[3, :], [0.0, 0.0, 0.0, 1.0], rtol=0.0, atol=1e-4):
+        raise ValueError(f"{name} bottom row must be [0, 0, 0, 1] within 1e-4, got {arr[3, :].tolist()}")
+
+    rot = arr[:3, :3]
+    ortho_err = float(np.linalg.norm(rot.T @ rot - np.eye(3, dtype=np.float64), ord="fro"))
+    if ortho_err >= 1e-3:
+        raise ValueError(f"{name} rotation orthogonality error ||R^T R - I||_F={ortho_err:.6g} >= 1e-3")
+    det_r = float(np.linalg.det(rot))
+    if abs(det_r - 1.0) >= 1e-3:
+        raise ValueError(f"{name} rotation determinant={det_r:.6g} outside |det - 1| < 1e-3")
+
+    u, _, vt = np.linalg.svd(rot)
+    rot_proj = u @ vt
+    if np.linalg.det(rot_proj) < 0.0:
+        u[:, -1] *= -1.0
+        rot_proj = u @ vt
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = rot_proj
+    out[:3, 3] = arr[:3, 3]
+    return out
+
+
+def _is_default_pose6(pose: Sequence[float]) -> bool:
+    return all(abs(float(v)) <= 1e-12 for v in pose)
+
+
+class CameraIntrinsics:
+    """Pinhole camera intrinsics with OpenCV distortion coefficients."""
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        dist: Sequence[float] = (),
+    ) -> None:
+        if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+            raise ValueError(f"CameraIntrinsics.width must be a positive int, got {width!r}")
+        if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
+            raise ValueError(f"CameraIntrinsics.height must be a positive int, got {height!r}")
+        self.width = width
+        self.height = height
+        self.fx = _finite_float(fx, "fx")
+        if self.fx <= 0.0:
+            raise ValueError(f"CameraIntrinsics.fx must be > 0, got {self.fx}")
+        self.fy = _finite_float(fy, "fy")
+        if self.fy <= 0.0:
+            raise ValueError(f"CameraIntrinsics.fy must be > 0, got {self.fy}")
+        self.cx = _finite_float(cx, "cx")
+        if self.cx < 0.0:
+            raise ValueError(f"CameraIntrinsics.cx must be >= 0, got {self.cx}")
+        self.cy = _finite_float(cy, "cy")
+        if self.cy < 0.0:
+            raise ValueError(f"CameraIntrinsics.cy must be >= 0, got {self.cy}")
+        self._dist: tuple[float, ...] = ()
+        self.dist = dist
+
+    @property
+    def dist(self) -> list[float]:
+        return list(self._dist)
+
+    @dist.setter
+    def dist(self, value: Any) -> None:
+        _reject_raw_sequence_types(value, "CameraIntrinsics.dist")
+        if not isinstance(value, Sequence):
+            raise ValueError(f"CameraIntrinsics.dist must be a sequence of floats, got {value!r}")
+        if len(value) not in VALID_DIST_LENGTHS:
+            raise ValueError(
+                f"CameraIntrinsics.dist length must be in {sorted(VALID_DIST_LENGTHS)}, got {len(value)}"
+            )
+        self._dist = tuple(_finite_float(v, f"dist[{idx}]") for idx, v in enumerate(value))
+
+    @property
+    def fovy_deg(self) -> float:
+        return math.degrees(2.0 * math.atan(self.height / (2.0 * self.fy)))
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CameraIntrinsics:
+        if not isinstance(raw, dict):
+            raise ValueError("CameraIntrinsics must be a JSON object")
+        for req in ("width", "height", "fx", "fy", "cx", "cy"):
+            if req not in raw or raw[req] is None:
+                raise ValueError(f"CameraIntrinsics missing required field {req!r}")
+        raw_dist = raw["dist"] if "dist" in raw else ()
+        _reject_raw_sequence_types(raw_dist, "CameraIntrinsics.dist")
+        if not isinstance(raw_dist, Sequence):
+            raise ValueError(f"CameraIntrinsics.dist must be a list, got {raw_dist!r}")
+        return cls(
+            width=raw["width"],
+            height=raw["height"],
+            fx=raw["fx"],
+            fy=raw["fy"],
+            cx=raw["cx"],
+            cy=raw["cy"],
+            dist=raw_dist,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "width": self.width,
+            "height": self.height,
+            "fx": self.fx,
+            "fy": self.fy,
+            "cx": self.cx,
+            "cy": self.cy,
+            "dist": list(self._dist),
+        }
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CameraIntrinsics):
+            return NotImplemented
+        return (
+            self.width == other.width
+            and self.height == other.height
+            and self.fx == other.fx
+            and self.fy == other.fy
+            and self.cx == other.cx
+            and self.cy == other.cy
+            and self._dist == other._dist
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"CameraIntrinsics(width={self.width!r}, height={self.height!r}, "
+            f"fx={self.fx!r}, fy={self.fy!r}, cx={self.cx!r}, cy={self.cy!r}, dist={self.dist!r})"
+        )
+
+
+class RobotMountSpec:
+    """Mounting geometry of the robot base in world frame (fixed or static linear rail)."""
+
+    def __init__(
+        self,
+        kind: str = "fixed",
+        origin_pose: Sequence[float] = DEFAULT_BASE_POSE,
+        axis: Sequence[float] = (0.0, 1.0, 0.0),
+        range_m: Sequence[float] = (0.0, 0.0),
+        initial_pos_m: float = 0.0,
+    ) -> None:
+        if kind not in VALID_MOUNT_KINDS:
+            raise ValueError(f"RobotMountSpec.kind must be one of {sorted(VALID_MOUNT_KINDS)}, got {kind!r}")
+        self._kind = kind
+        self._origin_pose: tuple[float, ...] = DEFAULT_BASE_POSE
+        self._axis: tuple[float, ...] = (0.0, 1.0, 0.0)
+        self._range_m: tuple[float, ...] = (0.0, 0.0)
+        self._initial_pos_m = _finite_float(initial_pos_m, "initial_pos_m")
+        self.origin_pose = origin_pose
+        self.axis = axis
+        self.range_m = range_m
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    @kind.setter
+    def kind(self, value: str) -> None:
+        if value not in VALID_MOUNT_KINDS:
+            raise ValueError(f"RobotMountSpec.kind must be one of {sorted(VALID_MOUNT_KINDS)}, got {value!r}")
+        prev = self._kind
+        self._kind = value
+        try:
+            self.axis = self._axis
+            self.range_m = self._range_m
+        except Exception:
+            self._kind = prev
+            raise
+
+    @property
+    def origin_pose(self) -> list[float]:
+        return list(self._origin_pose)
+
+    @origin_pose.setter
+    def origin_pose(self, value: Any) -> None:
+        pose = _finite_float_list(value, 6, "origin_pose")
+        if abs(pose[3]) >= 1e-4 or abs(pose[4]) >= 1e-4:
+            raise ValueError(
+                f"RobotMountSpec.origin_pose must be world-vertical (|roll|<1e-4, |pitch|<1e-4), "
+                f"got roll={pose[3]}, pitch={pose[4]}"
+            )
+        self._origin_pose = tuple(pose)
+
+    @property
+    def axis(self) -> list[float]:
+        return list(self._axis)
+
+    @axis.setter
+    def axis(self, value: Any) -> None:
+        raw_axis = _finite_float_list(value, 3, "axis")
+        max_abs = max(abs(v) for v in raw_axis)
+        if max_abs == 0.0:
+            if self._kind == "linear_rail":
+                raise ValueError("RobotMountSpec.axis must be non-zero when kind='linear_rail'")
+            self._axis = tuple(raw_axis)
+        else:
+            scaled = [v / max_abs for v in raw_axis]
+            scaled_norm = math.sqrt(sum(v * v for v in scaled))
+            self._axis = tuple(v / scaled_norm for v in scaled)
+
+    @property
+    def range_m(self) -> list[float]:
+        return list(self._range_m)
+
+    @range_m.setter
+    def range_m(self, value: Any) -> None:
+        r = _finite_float_list(value, 2, "range_m")
+        if self._kind == "linear_rail":
+            if r[0] >= r[1]:
+                raise ValueError(f"RobotMountSpec.range_m must satisfy min < max for linear_rail, got {r}")
+            if not (r[0] <= self._initial_pos_m <= r[1]):
+                raise ValueError(
+                    f"RobotMountSpec.initial_pos_m={self._initial_pos_m} must lie within range_m={r}"
+                )
+        elif r[0] > r[1]:
+            raise ValueError(f"RobotMountSpec.range_m must satisfy min <= max, got {r}")
+        self._range_m = tuple(r)
+
+    @property
+    def initial_pos_m(self) -> float:
+        return self._initial_pos_m
+
+    @initial_pos_m.setter
+    def initial_pos_m(self, value: Any) -> None:
+        pos = _finite_float(value, "initial_pos_m")
+        if self._kind == "linear_rail" and not (self._range_m[0] <= pos <= self._range_m[1]):
+            raise ValueError(
+                f"RobotMountSpec.initial_pos_m={pos} must lie within range_m={list(self._range_m)}"
+            )
+        self._initial_pos_m = pos
+
+    def is_default(self) -> bool:
+        return (
+            self._kind == "fixed"
+            and _is_default_pose6(self._origin_pose)
+            and all(abs(a - b) <= 1e-9 for a, b in zip(self._axis, (0.0, 1.0, 0.0)))
+            and all(abs(v) <= 1e-12 for v in self._range_m)
+            and abs(self._initial_pos_m) <= 1e-12
+        )
+
+    def base_to_world_matrix(self, rail_pos_m: float | None = None) -> np.ndarray:
+        """Compute ``T_base_to_world`` (4x4) at ``rail_pos_m`` (or ``initial_pos_m``)."""
+        if self._kind == "fixed":
+            if rail_pos_m is not None:
+                raise ValueError("rail_pos_m cannot be specified when RobotMountSpec.kind == 'fixed'")
+            return _pose6_to_matrix(self._origin_pose)
+
+        s = self._initial_pos_m if rail_pos_m is None else _finite_float(rail_pos_m, "rail_pos_m")
+        if not (self._range_m[0] <= s <= self._range_m[1]):
+            raise ValueError(f"rail_pos_m={s} outside RobotMountSpec.range_m={list(self._range_m)}")
+        t_origin = _pose6_to_matrix(self._origin_pose)
+        t_slide = np.eye(4, dtype=np.float64)
+        t_slide[:3, 3] = np.asarray(self._axis, dtype=np.float64) * s
+        return t_origin @ t_slide
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> RobotMountSpec:
+        if not isinstance(raw, dict):
+            raise ValueError("RobotMountSpec must be a JSON object")
+        return cls(
+            kind=str(raw.get("kind", "fixed")),
+            origin_pose=raw.get("origin_pose", DEFAULT_BASE_POSE),
+            axis=raw.get("axis", (0.0, 1.0, 0.0)),
+            range_m=raw.get("range_m", (0.0, 0.0)),
+            initial_pos_m=raw.get("initial_pos_m", 0.0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self._kind,
+            "origin_pose": list(self._origin_pose),
+            "axis": list(self._axis),
+            "range_m": list(self._range_m),
+            "initial_pos_m": self._initial_pos_m,
+        }
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, RobotMountSpec):
+            return NotImplemented
+        return (
+            self._kind == other._kind
+            and self._origin_pose == other._origin_pose
+            and self._axis == other._axis
+            and self._range_m == other._range_m
+            and self._initial_pos_m == other._initial_pos_m
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"RobotMountSpec(kind={self._kind!r}, origin_pose={self.origin_pose!r}, "
+            f"axis={self.axis!r}, range_m={self.range_m!r}, initial_pos_m={self._initial_pos_m!r})"
+        )
 
 
 @dataclass
@@ -213,47 +571,193 @@ class AssetMeta:
         return p
 
 
-@dataclass
 class SceneRobotSpec:
     """Robot placement and tool configuration in a scene."""
 
-    id: str = "arm"
-    model: str = "b601dm"
-    base_pose: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-    tool: str = "default"
-    mount_cameras: list[dict[str, Any]] = field(default_factory=list)
+    def __init__(
+        self,
+        id: str = "arm",
+        model: str = "b601dm",
+        base_pose: Sequence[float] = DEFAULT_BASE_POSE,
+        tool: str = "default",
+        mount_cameras: Sequence[dict[str, Any]] | None = None,
+        mount: RobotMountSpec | dict[str, Any] | None = None,
+    ) -> None:
+        self.id = validate_id(id, "robot id")
+        self.model = validate_id(model, "robot model")
+        parsed_base_pose = _finite_float_list(base_pose, 6, "base_pose")
+        self.tool = validate_id(tool, "robot tool")
+        self.mount_cameras = [dict(c) for c in (mount_cameras or [])]
 
-    def __post_init__(self) -> None:
-        self.id = validate_id(self.id, "robot id")
-        self.model = validate_id(self.model, "robot model")
-        self.base_pose = _finite_float_list(self.base_pose, 6, "base_pose")
-        self.tool = validate_id(self.tool, "robot tool")
+        if mount is None:
+            self._mount = RobotMountSpec(origin_pose=parsed_base_pose)
+        else:
+            if isinstance(mount, dict):
+                normalized = RobotMountSpec.from_dict(mount)
+            elif isinstance(mount, RobotMountSpec):
+                normalized = RobotMountSpec.from_dict(mount.to_dict())
+            else:
+                raise ValueError(f"SceneRobotSpec.mount must be RobotMountSpec, got {type(mount).__name__}")
+
+            pose_default = _is_default_pose6(parsed_base_pose)
+            mount_origin_default = _is_default_pose6(normalized.origin_pose)
+            if pose_default and not mount_origin_default:
+                self._mount = normalized
+            elif not pose_default and normalized.is_default():
+                self._mount = RobotMountSpec(
+                    kind=normalized.kind,
+                    origin_pose=parsed_base_pose,
+                    axis=normalized.axis,
+                    range_m=normalized.range_m,
+                    initial_pos_m=normalized.initial_pos_m,
+                )
+            elif not pose_default and not normalized.is_default():
+                if any(abs(a - b) > 1e-6 for a, b in zip(parsed_base_pose, normalized.origin_pose)):
+                    raise ValueError(
+                        f"Conflicting SceneRobotSpec.base_pose {parsed_base_pose} and "
+                        f"mount.origin_pose {normalized.origin_pose}"
+                    )
+                self._mount = normalized
+            else:
+                self._mount = normalized
+
+    @property
+    def mount(self) -> RobotMountSpec:
+        return self._mount
+
+    @mount.setter
+    def mount(self, value: RobotMountSpec | dict[str, Any]) -> None:
+        if isinstance(value, dict):
+            self._mount = RobotMountSpec.from_dict(value)
+        elif isinstance(value, RobotMountSpec):
+            self._mount = RobotMountSpec.from_dict(value.to_dict())
+        else:
+            raise ValueError(f"SceneRobotSpec.mount must be RobotMountSpec, got {type(value).__name__}")
+
+    @property
+    def base_pose(self) -> list[float]:
+        return self._mount.origin_pose
+
+    @base_pose.setter
+    def base_pose(self, value: Sequence[float]) -> None:
+        self._mount.origin_pose = value
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SceneRobotSpec:
         if not isinstance(raw, dict):
             raise ValueError("SceneRobotSpec must be a JSON object")
+        raw_mount = raw.get("mount")
+        mount = RobotMountSpec.from_dict(raw_mount) if raw_mount is not None else None
         return cls(
             id=raw.get("id", "arm"),
             model=raw.get("model", "b601dm"),
-            base_pose=raw.get("base_pose", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            base_pose=raw.get("base_pose", DEFAULT_BASE_POSE),
             tool=raw.get("tool", "default"),
             mount_cameras=[dict(c) for c in raw.get("mount_cameras", [])],
+            mount=mount,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "model": self.model,
-            "base_pose": list(self.base_pose),
+            "base_pose": self.base_pose,
             "tool": self.tool,
             "mount_cameras": [dict(c) for c in self.mount_cameras],
+            "mount": self._mount.to_dict(),
+        }
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SceneRobotSpec):
+            return NotImplemented
+        return (
+            self.id == other.id
+            and self.model == other.model
+            and self.tool == other.tool
+            and self.mount_cameras == other.mount_cameras
+            and self._mount == other._mount
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"SceneRobotSpec(id={self.id!r}, model={self.model!r}, base_pose={self.base_pose!r}, "
+            f"tool={self.tool!r}, mount_cameras={self.mount_cameras!r}, mount={self._mount!r})"
+        )
+
+
+@dataclass
+class CompositePartSpec:
+    """One rigid primitive child geometry inside a ``SceneObjectSpec(kind='composite')``."""
+
+    name: str
+    shape: str = "box"
+    pos: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    euler_rad: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    size_m: list[float] = field(default_factory=lambda: [0.05, 0.05, 0.05])
+    mass_ratio: float | None = None
+    rgba: list[float] | None = None
+
+    def __post_init__(self) -> None:
+        self.name = validate_id(self.name, "composite part name")
+        if not isinstance(self.shape, str) or self.shape not in VALID_COMPOSITE_SHAPES:
+            raise ValueError(
+                f"Composite part {self.name!r} invalid shape {self.shape!r}; "
+                f"expected one of {sorted(VALID_COMPOSITE_SHAPES)}"
+            )
+        self.pos = _finite_float_list(self.pos, 3, f"parts[{self.name!r}].pos")
+        self.euler_rad = _finite_float_list(self.euler_rad, 3, f"parts[{self.name!r}].euler_rad")
+        self.size_m = _finite_float_list(
+            self.size_m, 3, f"parts[{self.name!r}].size_m", strictly_positive=True
+        )
+        if self.shape == "cylinder" and abs(self.size_m[0] - self.size_m[1]) > 1e-6:
+            raise ValueError(
+                f"Composite cylinder part {self.name!r} requires equal XY diameters "
+                f"(|size_m[0] - size_m[1]| <= 1e-6), got size_m={self.size_m}"
+            )
+        if self.mass_ratio is not None:
+            _reject_raw_sequence_types(self.mass_ratio, f"parts[{self.name!r}].mass_ratio")
+            mr = _finite_float(self.mass_ratio, f"parts[{self.name!r}].mass_ratio")
+            if mr <= 0.0:
+                raise ValueError(f"parts[{self.name!r}].mass_ratio must be > 0, got {mr}")
+            self.mass_ratio = mr
+        if self.rgba is not None:
+            self.rgba = _finite_float_list(
+                self.rgba, 4, f"parts[{self.name!r}].rgba", min_value=0.0, max_value=1.0
+            )
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CompositePartSpec:
+        if not isinstance(raw, dict):
+            raise ValueError("CompositePartSpec must be a JSON object")
+        for req in ("name", "shape", "pos", "size_m"):
+            if req not in raw or raw[req] is None:
+                raise ValueError(f"CompositePartSpec missing required field {req!r}")
+        euler_rad = raw["euler_rad"] if "euler_rad" in raw else [0.0, 0.0, 0.0]
+        return cls(
+            name=raw["name"],
+            shape=raw["shape"],
+            pos=raw["pos"],
+            euler_rad=euler_rad,
+            size_m=raw["size_m"],
+            mass_ratio=raw.get("mass_ratio"),
+            rgba=raw.get("rgba"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "shape": self.shape,
+            "pos": list(self.pos),
+            "euler_rad": list(self.euler_rad),
+            "size_m": list(self.size_m),
+            "mass_ratio": self.mass_ratio,
+            "rgba": list(self.rgba) if self.rgba is not None else None,
         }
 
 
 @dataclass
 class SceneObjectSpec:
-    """One primitive or mesh-asset object in a ``SceneSpec``.
+    """One primitive, composite, or mesh-asset object in a ``SceneSpec``.
 
     ``pose`` is ``[x, y, z, roll, pitch, yaw]`` in metres and radians.
     """
@@ -273,6 +777,7 @@ class SceneObjectSpec:
     semantic_label: str = ""
     randomize: dict[str, Any] = field(default_factory=dict)
     measurement_meta: dict[str, Any] = field(default_factory=dict)
+    parts: list[CompositePartSpec] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.id = validate_id(self.id, "object id")
@@ -308,10 +813,51 @@ class SceneObjectSpec:
         self.friction = _finite_float_list(self.friction, 3, "friction", min_value=0.0)
         self.rgba = _finite_float_list(self.rgba, 4, "rgba", min_value=0.0, max_value=1.0)
 
+        _reject_raw_sequence_types(self.parts, "parts")
+        if not isinstance(self.parts, list):
+            raise ValueError(f"Object {self.id!r} parts must be a list, got {type(self.parts).__name__}")
+        normalized_parts: list[CompositePartSpec] = []
+        for item in self.parts:
+            if isinstance(item, CompositePartSpec):
+                normalized_parts.append(CompositePartSpec.from_dict(item.to_dict()))
+            elif isinstance(item, dict):
+                normalized_parts.append(CompositePartSpec.from_dict(item))
+            else:
+                raise ValueError(
+                    f"Object {self.id!r} parts entries must be CompositePartSpec, got {type(item).__name__}"
+                )
+        self.parts = normalized_parts
+
+        if self.kind == "composite":
+            if not (1 <= len(self.parts) <= MAX_COMPOSITE_PARTS):
+                raise ValueError(
+                    f"Composite object {self.id!r} must have 1..{MAX_COMPOSITE_PARTS} parts, "
+                    f"got {len(self.parts)}"
+                )
+            seen_part_names: set[str] = set()
+            for part in self.parts:
+                if part.name in seen_part_names:
+                    raise ValueError(
+                        f"Composite object {self.id!r} has duplicate part name {part.name!r}"
+                    )
+                seen_part_names.add(part.name)
+            has_ratio = [p.mass_ratio is not None for p in self.parts]
+            if any(has_ratio) and not all(has_ratio):
+                raise ValueError(
+                    f"Composite object {self.id!r} parts must either ALL specify mass_ratio "
+                    f"or NONE specify mass_ratio"
+                )
+        elif self.parts:
+            raise ValueError(f"Object {self.id!r} with kind={self.kind!r} cannot specify parts")
+
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SceneObjectSpec:
         if not isinstance(raw, dict):
             raise ValueError("SceneObjectSpec must be a JSON object")
+        raw_parts = raw["parts"] if "parts" in raw else []
+        _reject_raw_sequence_types(raw_parts, "SceneObjectSpec.parts")
+        if not isinstance(raw_parts, list):
+            raise ValueError("SceneObjectSpec 'parts' must be a list")
         return cls(
             id=raw.get("id", ""),
             name=str(raw.get("name") or ""),
@@ -328,6 +874,7 @@ class SceneObjectSpec:
             semantic_label=str(raw.get("semantic_label", "")),
             randomize=dict(raw.get("randomize", {})),
             measurement_meta=dict(raw.get("measurement_meta", {})),
+            parts=[CompositePartSpec.from_dict(p) for p in raw_parts],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -347,6 +894,7 @@ class SceneObjectSpec:
             "semantic_label": self.semantic_label,
             "randomize": dict(self.randomize),
             "measurement_meta": dict(self.measurement_meta),
+            "parts": [p.to_dict() for p in self.parts],
         }
 
 
@@ -481,10 +1029,13 @@ class CaptureEntry:
     def from_dict(cls, raw: dict[str, Any]) -> CaptureEntry:
         if not isinstance(raw, dict):
             raise ValueError("CaptureEntry must be a JSON object")
+        raw_centroid = raw.get("centroid_m")
+        if raw_centroid is not None:
+            _reject_raw_sequence_types(raw_centroid, "CaptureEntry.centroid_m")
         return cls(
             label=str(raw.get("label") or ""),
             score=raw.get("score"),
-            centroid_m=list(raw["centroid_m"]) if raw.get("centroid_m") is not None else None,
+            centroid_m=list(raw_centroid) if raw_centroid is not None else None,
             top_z_m=raw.get("top_z_m"),
             height_m=raw.get("height_m"),
             width_m=raw.get("width_m"),
@@ -511,6 +1062,182 @@ class CaptureEntry:
         }
 
 
+class CaptureFrame:
+    """One calibrated camera frame captured during a real2sim sweep."""
+
+    def __init__(
+        self,
+        id: str,
+        image_path: str = "",
+        t_cam_to_world: Sequence[Sequence[float]] | np.ndarray | None = None,
+        t_base_to_world: Sequence[Sequence[float]] | np.ndarray | None = None,
+        rail_pos_m: float | None = None,
+        intrinsics: CameraIntrinsics | dict[str, Any] | None = None,
+        pose_name: str | None = None,
+        tcp: dict[str, Any] | None = None,
+        joints: Sequence[float] | None = None,
+        pose_valid: bool = True,
+        timestamp_source: str = "",
+    ) -> None:
+        self.id = id
+        self.image_path = image_path
+        self._t_cam_to_world: tuple[tuple[float, ...], ...] | None = None
+        self._t_base_to_world: tuple[tuple[float, ...], ...] | None = None
+        self.t_cam_to_world = t_cam_to_world
+        self.t_base_to_world = t_base_to_world
+        self.rail_pos_m = rail_pos_m
+        self.intrinsics = intrinsics
+        self.pose_name = pose_name
+        self.tcp = tcp
+        self._joints: tuple[float, ...] | None = None
+        self.joints = joints
+        self.pose_valid = pose_valid
+        self.timestamp_source = timestamp_source
+        self.__post_init__()
+
+    @property
+    def t_cam_to_world(self) -> list[list[float]] | None:
+        if self._t_cam_to_world is None:
+            return None
+        return [list(row) for row in self._t_cam_to_world]
+
+    @t_cam_to_world.setter
+    def t_cam_to_world(self, value: Any) -> None:
+        if value is None:
+            self._t_cam_to_world = None
+        else:
+            mat = validate_se3_matrix(value, "t_cam_to_world")
+            self._t_cam_to_world = tuple(tuple(float(x) for x in row) for row in mat.tolist())
+
+    @property
+    def t_base_to_world(self) -> list[list[float]] | None:
+        if self._t_base_to_world is None:
+            return None
+        return [list(row) for row in self._t_base_to_world]
+
+    @t_base_to_world.setter
+    def t_base_to_world(self, value: Any) -> None:
+        if value is None:
+            self._t_base_to_world = None
+        else:
+            mat = validate_se3_matrix(value, "t_base_to_world")
+            self._t_base_to_world = tuple(tuple(float(x) for x in row) for row in mat.tolist())
+
+    @property
+    def joints(self) -> list[float] | None:
+        if self._joints is None:
+            return None
+        return list(self._joints)
+
+    @joints.setter
+    def joints(self, value: Any) -> None:
+        if value is None:
+            self._joints = None
+        else:
+            _reject_raw_sequence_types(value, "CaptureFrame.joints")
+            if not isinstance(value, Sequence):
+                raise ValueError(f"joints must be a sequence of floats, got {type(value).__name__}")
+            self._joints = tuple(_finite_float(v, f"joints[{idx}]") for idx, v in enumerate(value))
+
+    def __post_init__(self) -> None:
+        self.id = validate_id(self.id, "frame id")
+        if self.image_path:
+            self.image_path = _validate_rel_path_str(self.image_path, "image_path")
+        elif not isinstance(self.image_path, str):
+            raise ValueError(f"image_path must be a string, got {type(self.image_path).__name__}")
+        self.rail_pos_m = _opt_float(self.rail_pos_m, "rail_pos_m")
+        if self.intrinsics is not None:
+            if isinstance(self.intrinsics, dict):
+                self.intrinsics = CameraIntrinsics.from_dict(self.intrinsics)
+            elif isinstance(self.intrinsics, CameraIntrinsics):
+                self.intrinsics = CameraIntrinsics.from_dict(self.intrinsics.to_dict())
+            else:
+                raise ValueError(
+                    f"CaptureFrame.intrinsics must be CameraIntrinsics, got {type(self.intrinsics).__name__}"
+                )
+        if self.pose_name is not None and not isinstance(self.pose_name, str):
+            raise ValueError(f"pose_name must be a string or None, got {type(self.pose_name).__name__}")
+        if self.tcp is not None:
+            if not isinstance(self.tcp, dict):
+                raise ValueError(f"tcp must be a dict or None, got {type(self.tcp).__name__}")
+            self.tcp = copy.deepcopy(self.tcp)
+        if not isinstance(self.pose_valid, bool):
+            raise ValueError(f"pose_valid must be a bool, got {self.pose_valid!r}")
+        if self.timestamp_source not in VALID_TIMESTAMP_SOURCES:
+            raise ValueError(
+                f"timestamp_source must be one of {sorted(VALID_TIMESTAMP_SOURCES)}, got {self.timestamp_source!r}"
+            )
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CaptureFrame:
+        if not isinstance(raw, dict):
+            raise ValueError("CaptureFrame must be a JSON object")
+        raw_intrinsics = raw.get("intrinsics")
+        raw_pose_valid = raw.get("pose_valid", True)
+        if not isinstance(raw_pose_valid, bool):
+            raise ValueError(f"CaptureFrame.pose_valid must be a bool, got {raw_pose_valid!r}")
+        raw_image_path = raw.get("image_path", "")
+        if raw_image_path is None:
+            raw_image_path = ""
+        if not isinstance(raw_image_path, str):
+            raise ValueError(f"CaptureFrame.image_path must be a string, got {type(raw_image_path).__name__}")
+        raw_joints = raw.get("joints")
+        if raw_joints is not None:
+            _reject_raw_sequence_types(raw_joints, "CaptureFrame.joints")
+        return cls(
+            id=raw.get("id", ""),
+            image_path=raw_image_path,
+            t_cam_to_world=raw.get("t_cam_to_world"),
+            t_base_to_world=raw.get("t_base_to_world"),
+            rail_pos_m=raw.get("rail_pos_m"),
+            intrinsics=CameraIntrinsics.from_dict(raw_intrinsics) if raw_intrinsics is not None else None,
+            pose_name=raw.get("pose_name"),
+            tcp=raw.get("tcp"),
+            joints=raw_joints,
+            pose_valid=raw_pose_valid,
+            timestamp_source="" if raw.get("timestamp_source") is None else str(raw.get("timestamp_source")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        self.__post_init__()
+        return {
+            "id": self.id,
+            "image_path": self.image_path,
+            "t_cam_to_world": self.t_cam_to_world,
+            "t_base_to_world": self.t_base_to_world,
+            "rail_pos_m": self.rail_pos_m,
+            "intrinsics": self.intrinsics.to_dict() if self.intrinsics is not None else None,
+            "pose_name": self.pose_name,
+            "tcp": copy.deepcopy(self.tcp) if self.tcp is not None else None,
+            "joints": self.joints,
+            "pose_valid": self.pose_valid,
+            "timestamp_source": self.timestamp_source,
+        }
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CaptureFrame):
+            return NotImplemented
+        return (
+            self.id == other.id
+            and self.image_path == other.image_path
+            and self._t_cam_to_world == other._t_cam_to_world
+            and self._t_base_to_world == other._t_base_to_world
+            and self.rail_pos_m == other.rail_pos_m
+            and self.intrinsics == other.intrinsics
+            and self.pose_name == other.pose_name
+            and self.tcp == other.tcp
+            and self._joints == other._joints
+            and self.pose_valid == other.pose_valid
+            and self.timestamp_source == other.timestamp_source
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"CaptureFrame(id={self.id!r}, image_path={self.image_path!r}, "
+            f"pose_name={self.pose_name!r}, pose_valid={self.pose_valid!r})"
+        )
+
+
 @dataclass
 class CaptureBundle:
     """Measured scene capture aligned 1:1 with ``MultiViewResult.to_dict()``."""
@@ -525,25 +1252,121 @@ class CaptureBundle:
     scan_pose: str | None = None
     snapshot_path: str | None = None
     failed_targets: list[dict[str, Any]] = field(default_factory=list)
+    robot_mount: RobotMountSpec | None = None
+    rail_pos_m: float | None = None
+    camera_intrinsics: CameraIntrinsics | None = None
+    frames: list[CaptureFrame] = field(default_factory=list)
+    table_checks: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        _reject_raw_sequence_types(self.table_z, "table_z")
         self.table_z = _finite_float(self.table_z, "table_z")
         self.robot_model = validate_id(self.robot_model, "robot_model")
         if self.scan_pose is not None and not isinstance(self.scan_pose, str):
             raise ValueError(f"scan_pose must be a string or None, got {type(self.scan_pose).__name__}")
         if self.snapshot_path is not None and not isinstance(self.snapshot_path, str):
             raise ValueError(f"snapshot_path must be a string or None, got {type(self.snapshot_path).__name__}")
+        _reject_raw_sequence_types(self.objects, "CaptureBundle.objects")
+        if not isinstance(self.objects, list):
+            raise ValueError("CaptureBundle 'objects' must be a list")
+        _reject_raw_sequence_types(self.views, "CaptureBundle.views")
+        if not isinstance(self.views, list):
+            raise ValueError("CaptureBundle 'views' must be a list")
+        _reject_raw_sequence_types(self.failed_targets, "CaptureBundle.failed_targets")
         if not isinstance(self.failed_targets, list):
             raise ValueError("CaptureBundle 'failed_targets' must be a list")
+        if self.robot_mount is not None:
+            if isinstance(self.robot_mount, dict):
+                self.robot_mount = RobotMountSpec.from_dict(self.robot_mount)
+            elif isinstance(self.robot_mount, RobotMountSpec):
+                self.robot_mount = RobotMountSpec.from_dict(self.robot_mount.to_dict())
+            else:
+                raise ValueError(f"robot_mount must be RobotMountSpec, got {type(self.robot_mount).__name__}")
+        _reject_raw_sequence_types(self.rail_pos_m, "rail_pos_m")
+        self.rail_pos_m = _opt_float(self.rail_pos_m, "rail_pos_m")
+        if self.rail_pos_m is not None:
+            if self.robot_mount is None or self.robot_mount.kind != "linear_rail":
+                raise ValueError("rail_pos_m requires robot_mount with kind='linear_rail'")
+            self.robot_mount.base_to_world_matrix(self.rail_pos_m)
+        if self.camera_intrinsics is not None:
+            if isinstance(self.camera_intrinsics, dict):
+                self.camera_intrinsics = CameraIntrinsics.from_dict(self.camera_intrinsics)
+            elif isinstance(self.camera_intrinsics, CameraIntrinsics):
+                self.camera_intrinsics = CameraIntrinsics.from_dict(self.camera_intrinsics.to_dict())
+            else:
+                raise ValueError(
+                    f"camera_intrinsics must be CameraIntrinsics, got {type(self.camera_intrinsics).__name__}"
+                )
+        _reject_raw_sequence_types(self.frames, "CaptureBundle.frames")
+        if not isinstance(self.frames, list):
+            raise ValueError("CaptureBundle 'frames' must be a list")
+        validated_frames: list[CaptureFrame] = []
+        seen_frame_ids: set[str] = set()
+        for frame in self.frames:
+            if isinstance(frame, dict):
+                validated_frame = CaptureFrame.from_dict(frame)
+            elif isinstance(frame, CaptureFrame):
+                validated_frame = CaptureFrame.from_dict(frame.to_dict())
+            else:
+                raise ValueError(f"CaptureBundle 'frames' entries must be CaptureFrame, got {type(frame).__name__}")
+            if validated_frame.id in seen_frame_ids:
+                raise ValueError(f"Duplicate frame id {validated_frame.id!r} in CaptureBundle")
+            seen_frame_ids.add(validated_frame.id)
+            validated_frames.append(validated_frame)
+
+        expected_b2w: np.ndarray = np.eye(4, dtype=np.float64)
+        expected_rail_pos: float | None = None
+        if self.robot_mount is not None:
+            if self.robot_mount.kind == "linear_rail":
+                expected_rail_pos = (
+                    self.rail_pos_m if self.rail_pos_m is not None else self.robot_mount.initial_pos_m
+                )
+                expected_b2w = self.robot_mount.base_to_world_matrix(expected_rail_pos)
+            else:
+                expected_b2w = self.robot_mount.base_to_world_matrix(None)
+
+        for validated_frame in validated_frames:
+            if self.robot_mount is None or self.robot_mount.kind != "linear_rail":
+                if validated_frame.rail_pos_m is not None:
+                    raise ValueError(
+                        f"Frame {validated_frame.id!r} specifies rail_pos_m={validated_frame.rail_pos_m} "
+                        f"without a linear_rail robot_mount"
+                    )
+            else:
+                if validated_frame.rail_pos_m is not None:
+                    self.robot_mount.base_to_world_matrix(validated_frame.rail_pos_m)
+                    assert expected_rail_pos is not None
+                    if abs(validated_frame.rail_pos_m - expected_rail_pos) > 1e-6:
+                        raise ValueError(
+                            f"Frame {validated_frame.id!r} rail_pos_m={validated_frame.rail_pos_m} "
+                            f"conflicts with bundle rail_pos_m={expected_rail_pos}"
+                        )
+            if validated_frame.t_base_to_world is not None:
+                if not np.allclose(
+                    np.asarray(validated_frame.t_base_to_world, dtype=np.float64),
+                    expected_b2w,
+                    rtol=0.0,
+                    atol=1e-4,
+                ):
+                    raise ValueError(
+                        f"Frame {validated_frame.id!r} t_base_to_world conflicts with bundle robot_mount"
+                    )
+
+        self.frames = validated_frames
+        _reject_raw_sequence_types(self.table_checks, "CaptureBundle.table_checks")
+        if not isinstance(self.table_checks, list) or not all(isinstance(tc, dict) for tc in self.table_checks):
+            raise ValueError("CaptureBundle 'table_checks' must be a list of dicts")
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> CaptureBundle:
         if not isinstance(raw, dict):
             raise ValueError("CaptureBundle must be a JSON object")
         raw_objects = raw.get("objects", [])
+        _reject_raw_sequence_types(raw_objects, "CaptureBundle.objects")
         if not isinstance(raw_objects, list):
             raise ValueError("CaptureBundle 'objects' must be a list")
         raw_views = raw.get("views", [])
+        _reject_raw_sequence_types(raw_views, "CaptureBundle.views")
         if not isinstance(raw_views, list):
             raise ValueError("CaptureBundle 'views' must be a list")
         table_check = raw.get("table_check", {})
@@ -552,10 +1375,29 @@ class CaptureBundle:
         raw_failed = raw.get("failed_targets", [])
         if raw_failed is None:
             raw_failed = []
+        _reject_raw_sequence_types(raw_failed, "CaptureBundle.failed_targets")
         if not isinstance(raw_failed, list):
             raise ValueError("CaptureBundle 'failed_targets' must be a list")
         raw_robot_model = raw.get("robot_model")
         robot_model = "b601dm" if raw_robot_model is None else raw_robot_model
+        raw_mount = raw.get("robot_mount")
+        raw_intrinsics = raw.get("camera_intrinsics")
+        raw_frames = raw.get("frames", [])
+        if raw_frames is None:
+            raw_frames = []
+        _reject_raw_sequence_types(raw_frames, "CaptureBundle.frames")
+        if not isinstance(raw_frames, list):
+            raise ValueError("CaptureBundle 'frames' must be a list")
+        raw_table_checks = raw.get("table_checks", [])
+        if raw_table_checks is None:
+            raw_table_checks = []
+        _reject_raw_sequence_types(raw_table_checks, "CaptureBundle.table_checks")
+        if not isinstance(raw_table_checks, list) or not all(isinstance(tc, dict) for tc in raw_table_checks):
+            raise ValueError("CaptureBundle 'table_checks' must be a list of objects")
+        raw_rail_pos = raw.get("rail_pos_m")
+        _reject_raw_sequence_types(raw_rail_pos, "CaptureBundle.rail_pos_m")
+        raw_table_z = raw.get("table_z", 0.0)
+        _reject_raw_sequence_types(raw_table_z, "CaptureBundle.table_z")
         return cls(
             method=raw.get("method"),
             objects=[CaptureEntry.from_dict(item) for item in raw_objects],
@@ -567,9 +1409,15 @@ class CaptureBundle:
             scan_pose=raw.get("scan_pose"),
             snapshot_path=raw.get("snapshot_path"),
             failed_targets=[dict(item) for item in raw_failed if isinstance(item, dict)],
+            robot_mount=RobotMountSpec.from_dict(raw_mount) if raw_mount is not None else None,
+            rail_pos_m=raw.get("rail_pos_m"),
+            camera_intrinsics=CameraIntrinsics.from_dict(raw_intrinsics) if raw_intrinsics is not None else None,
+            frames=[CaptureFrame.from_dict(f) for f in raw_frames],
+            table_checks=[dict(tc) for tc in raw_table_checks],
         )
 
     def to_dict(self) -> dict[str, Any]:
+        self.__post_init__()
         out: dict[str, Any] = {
             "method": self.method,
             "objects": [o.to_dict() for o in self.objects],
@@ -585,6 +1433,16 @@ class CaptureBundle:
             out["snapshot_path"] = self.snapshot_path
         if self.failed_targets:
             out["failed_targets"] = [dict(item) for item in self.failed_targets]
+        if self.robot_mount is not None:
+            out["robot_mount"] = self.robot_mount.to_dict()
+        if self.rail_pos_m is not None:
+            out["rail_pos_m"] = self.rail_pos_m
+        if self.camera_intrinsics is not None:
+            out["camera_intrinsics"] = self.camera_intrinsics.to_dict()
+        if self.frames:
+            out["frames"] = [f.to_dict() for f in self.frames]
+        if self.table_checks:
+            out["table_checks"] = [dict(tc) for tc in self.table_checks]
         return out
 
     @classmethod
@@ -729,11 +1587,31 @@ def capture_bundle_to_scene_spec(
                 )
             )
 
+    robot_spec: SceneRobotSpec
+    if parsed_bundle.robot_mount is not None:
+        mount = RobotMountSpec.from_dict(parsed_bundle.robot_mount.to_dict())
+        if mount.kind == "linear_rail" and parsed_bundle.rail_pos_m is not None:
+            mount = RobotMountSpec(
+                kind=mount.kind,
+                origin_pose=list(mount.origin_pose),
+                axis=list(mount.axis),
+                range_m=list(mount.range_m),
+                initial_pos_m=parsed_bundle.rail_pos_m,
+            )
+        robot_spec = SceneRobotSpec(
+            id="arm",
+            model=parsed_bundle.robot_model,
+            base_pose=list(mount.origin_pose),
+            mount=mount,
+        )
+    else:
+        robot_spec = SceneRobotSpec(id="arm", model=parsed_bundle.robot_model)
+
     return SceneSpec(
         id=validated_scene_id,
         name=validated_scene_id.replace("_", " ").title(),
         description="Generated from real2sim multi-view capture bundle.",
         table_z=table_z,
-        robots=[SceneRobotSpec(id="arm", model=parsed_bundle.robot_model)],
+        robots=[robot_spec],
         objects=objects,
     )

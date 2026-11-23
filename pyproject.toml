@@ -71,6 +71,7 @@ real2sim = [
     "fast-simplification>=0.1",
     "mujoco>=3.0",
     "pillow>=10",
+    "opencv-python-headless>=4.8,<5",
 ]
 real2sim-coacd = [
     "coacd>=1.0",

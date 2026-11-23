@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -29,6 +31,7 @@ def _cmd_scan2sim(args: argparse.Namespace) -> int:
         coacd_max_hulls=args.max_hulls,
         up_axis=args.up_axis,
         preserve_texture=not args.no_texture,
+        wasm_compat=args.wasm_compat,
     )
     print(json.dumps(meta.to_dict(), indent=2, ensure_ascii=False))
     return 0
@@ -50,7 +53,22 @@ def _cmd_build(args: argparse.Namespace) -> int:
             asset_library_dir=args.assets,
         )
 
-    out_dir = compile_mujoco_scene_pack(spec, args.output, asset_library_dir=args.assets)
+    pre_publish_validator = None
+    if args.wasm_compat:
+        from .adapters.rebot_scene import validate_rebot_scene_pack
+
+        def _validate_wasm(stage_dir: Path) -> None:
+            validate_rebot_scene_pack(stage_dir, wasm_compat=True)
+
+        pre_publish_validator = _validate_wasm
+
+    out_dir = compile_mujoco_scene_pack(
+        spec,
+        args.output,
+        asset_library_dir=args.assets,
+        wasm_compat=args.wasm_compat,
+        pre_publish_validator=pre_publish_validator,
+    )
     print(json.dumps({"output_dir": str(out_dir), "scene_id": spec.id, "objects": len(spec.objects)}, indent=2))
     return 0
 
@@ -61,9 +79,78 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         duration_s=args.duration,
         table_z=args.table_z,
         render_dir=args.render_dir,
+        compare_bundle=args.compare_bundle,
+        robot_xml=args.robot_xml,
+        overlay_alpha=args.overlay_alpha,
     )
     print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     return 0 if report.ok else 1
+
+
+def _validate_grid_step_m(grid_step_m: float) -> float:
+    if (
+        isinstance(grid_step_m, bool)
+        or not isinstance(grid_step_m, (int, float))
+        or not math.isfinite(float(grid_step_m))
+        or not (0.0 < float(grid_step_m) <= 1.0)
+    ):
+        raise ValueError(f"grid_step_m must be in (0.0, 1.0] and finite, got {grid_step_m!r}")
+    return float(grid_step_m)
+
+
+def summarize_capture_bundle(
+    bundle: CaptureBundle,
+    *,
+    bundle_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a structured JSON-serializable summary dictionary for a ``CaptureBundle``."""
+    summary: dict[str, Any] = {}
+    if bundle_path is not None:
+        summary["bundle_path"] = str(bundle_path)
+    summary.update(
+        {
+            "method": bundle.method,
+            "table_z": float(bundle.table_z),
+            "table_check": dict(bundle.table_check),
+            "robot_model": bundle.robot_model,
+            "robot_mount": bundle.robot_mount.to_dict() if bundle.robot_mount is not None else None,
+            "rail_pos_m": bundle.rail_pos_m,
+            "frame_count": len(bundle.frames),
+            "valid_frame_count": sum(
+                1
+                for f in bundle.frames
+                if f.pose_valid and bool(f.image_path) and f.t_cam_to_world is not None
+            ),
+            "object_count": len(bundle.objects),
+            "objects": [o.to_dict() for o in bundle.objects],
+            "failed_targets": [dict(ft) for ft in bundle.failed_targets],
+            "has_intrinsics": (
+                bundle.camera_intrinsics is not None
+                or any(f.intrinsics is not None for f in bundle.frames)
+            ),
+        }
+    )
+    return summary
+
+
+def _cmd_inspect_bundle(args: argparse.Namespace) -> int:
+    grid_step_m = _validate_grid_step_m(args.grid_step_m)
+    bundle_path = Path(args.bundle_json).expanduser().resolve()
+    bundle = CaptureBundle.load_json(bundle_path)
+    summary = summarize_capture_bundle(bundle, bundle_path=bundle_path)
+    if args.bev_out is not None:
+        from .bev import build_metric_bev
+
+        bev_meta = build_metric_bev(
+            bundle_path,
+            bundle_path.parent,
+            args.bev_out,
+            px_per_m=args.px_per_m,
+            grid_step_m=grid_step_m,
+        )
+        summary["bev"] = bev_meta
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
 
 
 def _cmd_deploy(args: argparse.Namespace) -> int:
@@ -96,10 +183,34 @@ def _cmd_capture(args: argparse.Namespace) -> int:
             raise ValueError(f"--extra-targets JSON must be a list, got {type(raw_extra).__name__}")
         extra_targets = raw_extra
 
-    out_dir = Path(args.output).expanduser().resolve()
-    scan_pose = None if args.no_move else args.scan_pose
+    sweep_poses: list[str] | None = None
+    if args.sweep_poses is not None:
+        sweep_poses = []
+        for token in args.sweep_poses:
+            for part in token.split(","):
+                cleaned = part.strip()
+                if not cleaned:
+                    raise ValueError(f"--sweep-poses contains an empty pose name in {token!r}")
+                sweep_poses.append(cleaned)
+
+    robot_mount: dict[str, Any] | None = None
+    if args.robot_mount is not None:
+        mount_path = Path(args.robot_mount).expanduser().resolve()
+        raw_mount = json.loads(mount_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_mount, dict):
+            raise ValueError(f"--robot-mount JSON must be an object, got {type(raw_mount).__name__}")
+        robot_mount = raw_mount
+
+    out_dir = Path(os.path.abspath(Path(args.output).expanduser()))
+    if args.single_view_only and args.scan_pose is not None:
+        raise ValueError("--single-view-only cannot be combined with --scan-pose")
+    if args.no_move or args.single_view_only:
+        scan_pose = None
+    else:
+        scan_pose = "scan" if args.scan_pose is None else args.scan_pose
+
     bundle = capture_scene_bundle(
-        out_dir,
+        args.output,
         host=args.host,
         port=args.port,
         scan_pose=scan_pose,
@@ -116,6 +227,11 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         save_snapshot=args.save_snapshot,
         allow_insecure_operator_auth=True if args.allow_insecure_auth else None,
         table_z=args.table_z,
+        sweep_poses=sweep_poses,
+        hand_eye_path=args.hand_eye,
+        intrinsics_path=args.intrinsics,
+        robot_mount=robot_mount,
+        rail_pos_m=args.rail_pos_m,
     )
 
     result: dict[str, Any] = {
@@ -189,6 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable texture/color extraction and sidecar MTL/image export",
     )
+    p_scan.add_argument(
+        "--wasm-compat",
+        action="store_true",
+        help="Enforce WASM/rebot-sim compatibility (disable mtllib/textures and cap hulls <= 8)",
+    )
     p_scan.set_defaults(func=_cmd_scan2sim)
 
     p_build = sub.add_parser("build", help="Compile a SceneSpec or CaptureBundle into a MuJoCo scene pack")
@@ -198,6 +319,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--output", required=True, help="Destination scene pack directory")
     p_build.add_argument("--assets", default=None, help="Asset library root directory containing <asset_id>/asset.json")
     p_build.add_argument("--id", default=None, help="Override scene id")
+    p_build.add_argument(
+        "--wasm-compat",
+        action="store_true",
+        help="Validate WASM/rebot-sim pack budgets before publishing and strip mtllib/textures",
+    )
     p_build.set_defaults(func=_cmd_build)
 
     p_verify = sub.add_parser("verify", help="Verify a compiled MuJoCo scene pack in headless simulation")
@@ -205,7 +331,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--duration", type=float, default=2.0, help="Simulation duration in seconds")
     p_verify.add_argument("--table-z", type=float, default=0.0, help="Table plane Z height in metres")
     p_verify.add_argument("--render-dir", default=None, help="Optional directory to write top/oblique PNG renders")
+    p_verify.add_argument(
+        "--compare-bundle",
+        default=None,
+        help="Optional CaptureBundle JSON for camera-matched render comparison",
+    )
+    p_verify.add_argument(
+        "--robot-xml",
+        default=None,
+        help="Optional robot MJCF XML for attachment and collision checking",
+    )
+    p_verify.add_argument(
+        "--overlay-alpha",
+        type=float,
+        default=0.45,
+        help="Blend alpha [0..1] for sim/real overlay renders",
+    )
     p_verify.set_defaults(func=_cmd_verify)
+
+    p_inspect = sub.add_parser(
+        "inspect-bundle",
+        help="Inspect a CaptureBundle JSON and optionally stitch a metric BEV PNG",
+    )
+    p_inspect.add_argument("bundle_json", help="Path to CaptureBundle JSON file")
+    p_inspect.add_argument("--bev-out", default=None, help="Optional output path for metric BEV PNG")
+    p_inspect.add_argument("--grid-step-m", type=float, default=0.05, help="Metric grid spacing in metres")
+    p_inspect.add_argument("--px-per-m", type=float, default=1000.0, help="BEV resolution in pixels per metre")
+    p_inspect.set_defaults(func=_cmd_inspect_bundle)
 
     p_deploy = sub.add_parser("deploy", help="Validate, upload, and optionally activate a scene pack on armd")
     p_deploy.add_argument("pack_dir", help="Compiled scene pack directory")
@@ -221,8 +373,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--output", required=True, help="Output directory for capture_bundle.json")
     p_cap.add_argument("--host", default="127.0.0.1", help="armd host")
     p_cap.add_argument("--port", type=int, default=8765, help="armd port")
-    p_cap.add_argument("--scan-pose", default="scan", help="Saved pose name to move to before scanning")
+    p_cap.add_argument("--scan-pose", default=None, help="Saved pose name to move to before scanning (default: scan)")
     p_cap.add_argument("--no-move", action="store_true", help="Do not move to a saved scan pose before measuring")
+    p_cap.add_argument(
+        "--sweep-poses",
+        nargs="+",
+        default=None,
+        help="Saved poses to visit and capture calibrated multi-view frames",
+    )
+    p_cap.add_argument("--hand-eye", default=None, help="Path to hand-eye calibration JSON file")
+    p_cap.add_argument(
+        "--intrinsics",
+        default=None,
+        help="Path to camera intrinsics (.json or /etc/aruco-detector.conf)",
+    )
+    p_cap.add_argument(
+        "--robot-mount",
+        default=None,
+        help="Path to RobotMountSpec JSON file describing fixed or linear_rail mount",
+    )
+    p_cap.add_argument(
+        "--rail-pos-m",
+        type=float,
+        default=None,
+        help="Static measured linear rail position in metres",
+    )
     p_cap.add_argument("--label", default=None, help="Optional detection label filter")
     p_cap.add_argument("--min-score", type=float, default=0.3, help="Minimum detection score (0..1)")
     p_cap.add_argument("--max-objects", type=int, default=10, help="Maximum objects to measure (1..30)")

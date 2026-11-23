@@ -236,6 +236,7 @@ def scan_to_sim_asset(
     preserve_texture: bool = True,
     keep_largest_component: bool = True,
     friction: Sequence[float] = (1.0, 0.01, 0.001),
+    wasm_compat: bool = False,
 ) -> AssetMeta:
     """Convert an input mesh or point cloud into a MuJoCo-ready asset directory."""
     import trimesh
@@ -256,6 +257,8 @@ def scan_to_sim_asset(
         raise ValueError(f"max_visual_faces must be >= 4, got {max_visual_faces}")
     if coacd_max_hulls < 1:
         raise ValueError(f"coacd_max_hulls must be >= 1, got {coacd_max_hulls}")
+    effective_preserve_texture = False if wasm_compat else preserve_texture
+    effective_max_hulls = min(int(coacd_max_hulls), 8) if wasm_compat else int(coacd_max_hulls)
     if mass_kg is not None:
         if isinstance(mass_kg, bool) or not math.isfinite(float(mass_kg)) or float(mass_kg) <= 0.0:
             raise ValueError(f"mass_kg must be > 0, got {mass_kg!r}")
@@ -351,12 +354,12 @@ def scan_to_sim_asset(
 
     mean_rgba: list[float] | None = None
     has_texture_image = False
-    if preserve_texture:
+    if effective_preserve_texture:
         mean_rgba = _extract_mean_rgba(mesh)
         vis = getattr(mesh, "visual", None)
         has_texture_image = _extract_texture_image(vis) is not None and hasattr(vis, "uv")
 
-    if preserve_texture and has_texture_image and len(mesh.faces) > max_visual_faces:
+    if effective_preserve_texture and has_texture_image and len(mesh.faces) > max_visual_faces:
         warnings.warn(
             "Skipping visual mesh decimation to preserve UV texture coordinates",
             stacklevel=2,
@@ -379,11 +382,22 @@ def scan_to_sim_asset(
             parts = coacd.run_coacd(
                 coacd_mesh,
                 threshold=float(coacd_threshold),
-                max_convex_hull=int(coacd_max_hulls),
+                max_convex_hull=effective_max_hulls,
             )
             for vs, fs in parts:
                 if len(vs) >= 4 and len(fs) >= 4:
                     hull_meshes.append(trimesh.Trimesh(vertices=vs, faces=fs, process=False))
+            if len(hull_meshes) > effective_max_hulls:
+                if collision_method == "coacd":
+                    raise ValueError(
+                        f"coacd returned {len(hull_meshes)} hulls exceeding limit {effective_max_hulls}"
+                    )
+                warnings.warn(
+                    f"coacd returned {len(hull_meshes)} hulls (> {effective_max_hulls}); "
+                    f"falling back to single convex_hull",
+                    stacklevel=2,
+                )
+                hull_meshes = []
             if hull_meshes:
                 convex_method_used = "coacd"
         except ImportError as exc:
@@ -431,11 +445,34 @@ def scan_to_sim_asset(
         if stale_hull.is_file():
             stale_hull.unlink()
 
+    prior_meta: AssetMeta | None = None
+    prior_manifest_path = asset_dir / "asset.json"
+    if prior_manifest_path.is_file():
+        try:
+            prior_meta = AssetMeta.load_json(prior_manifest_path)
+        except Exception:
+            prior_meta = None
+
     material_file: str | None = None
     texture_file: str | None = None
-    if preserve_texture and has_texture_image:
+    if effective_preserve_texture and has_texture_image:
         material_file, texture_file = _export_obj_with_texture(visual_mesh_obj, asset_dir / "visual.obj")
     else:
+        if prior_meta is not None:
+            in_resolved = in_path.resolve()
+            cleanup_suffixes = {".mtl", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga"}
+            for prev_rel in (prior_meta.material_file, prior_meta.texture_file):
+                if prev_rel:
+                    try:
+                        prev_path = _resolve_within(asset_dir, prev_rel)
+                        if (
+                            prev_path.suffix.lower() in cleanup_suffixes
+                            and prev_path.resolve() != in_resolved
+                            and prev_path.is_file()
+                        ):
+                            prev_path.unlink()
+                    except Exception:
+                        pass
         stale_mtl = asset_dir / "material.mtl"
         if stale_mtl.is_file():
             stale_mtl.unlink()

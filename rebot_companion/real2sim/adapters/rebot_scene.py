@@ -5,12 +5,28 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rebot_companion.scenes.client import ArmdSandboxClient
+from rebot_companion.scenes.client import ArmdSandboxClient, validate_scene_tool_pack_files
 from rebot_companion.scenes.spec import SceneManifest, validate_scene_dir
 
+from ..compile_mujoco import (
+    _read_pack_files_bounded,
+    assert_obj_no_mtllib,
+    assert_xml_no_inline_mesh,
+)
 
-def validate_rebot_scene_pack(pack_dir: str | Path) -> SceneManifest:
-    """Validate a compiled scene pack against ``rebot_companion.scenes`` manifest and XML rules."""
+
+def validate_rebot_scene_pack(pack_dir: str | Path, *, wasm_compat: bool = False) -> SceneManifest:
+    """Validate a compiled scene pack against ``rebot_companion.scenes`` and optional WASM budgets."""
+    if wasm_compat:
+        root = Path(pack_dir).expanduser().resolve()
+        decoded = _read_pack_files_bounded(root)
+        for rel, data in decoded.items():
+            low = rel.lower()
+            if low.endswith(".obj"):
+                assert_obj_no_mtllib(data, rel)
+            elif low.endswith(".xml"):
+                assert_xml_no_inline_mesh(data, rel)
+        validate_scene_tool_pack_files("scene", decoded)
     return validate_scene_dir(pack_dir)
 
 

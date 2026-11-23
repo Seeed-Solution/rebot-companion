@@ -2031,6 +2031,68 @@ class Controller:
             auto_start_policy=auto_start_policy,
         )
 
+    def _is_within_sandbox_roots(self, resolved: Path) -> bool:
+        return any(resolved == allowed or allowed in resolved.parents for allowed in self._sandbox_pack_roots)
+
+    def _snapshot_missing_sandbox_dirs(self, target_dir: Path) -> list[Path]:
+        """Return non-existent directories from ``target_dir`` up to ``_sandbox_pack_roots`` (deepest first)."""
+        missing: list[Path] = []
+        roots = set(self._sandbox_pack_roots)
+        for cand in (target_dir, *target_dir.parents):
+            if not self._is_within_sandbox_roots(cand):
+                break
+            if not cand.exists() and not cand.is_symlink():
+                missing.append(cand)
+            if cand in roots:
+                break
+        return missing
+
+    @staticmethod
+    def _cleanup_empty_dirs(missing_dirs: Sequence[Path]) -> None:
+        """Best-effort removal of newly created empty directories, deepest first."""
+        for directory in missing_dirs:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _map_real2sim_error(exc: Exception) -> ToolFail:
+        if isinstance(exc, ToolFail):
+            return exc
+        msg = str(exc)
+        if isinstance(exc, PermissionError):
+            return ToolFail("PERMISSION_DENIED", msg)
+        if isinstance(exc, FileNotFoundError):
+            return ToolFail("INVALID_ARGUMENT", msg)
+        lower = msg.lower()
+        security_markers = (
+            "is outside allowed_roots",
+            "outside configured sandbox pack roots",
+            "escapes base directory",
+            "escapes root directory",
+            "escapes container directory",
+            "escapes configured sandbox pack roots",
+            "refusing symlink ",
+            "doctype and entity declarations are forbidden",
+            ": forbidden root element <",
+            ": forbidden <asset> child <",
+            ": forbidden xml element <",
+            ": forbidden attribute ",
+            ": xml namespace declarations (",
+            ": nested <worldbody> is forbidden",
+            ": multiple <worldbody> elements are forbidden",
+            " is forbidden (must be 'false')",
+            " is forbidden on attached robot_xml",
+            ": nul bytes are forbidden in xml",
+            "must not contain '..'",
+            "must be relative without '..'",
+            "must be relative to ",
+        )
+        if any(marker in lower for marker in security_markers):
+            return ToolFail("PERMISSION_DENIED", msg)
+        return ToolFail("INVALID_ARGUMENT", msg)
+
     def _resolve_real2sim_path(
         self,
         raw_path: str,
@@ -2050,14 +2112,54 @@ class Controller:
         if ".." in raw_p.parts:
             raise ToolFail("PERMISSION_DENIED", f"path traversal '..' is not allowed: {raw_path!r}")
         try:
-            resolved = raw_p.expanduser().resolve()
+            expanded = raw_p.expanduser()
+            resolved = expanded.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             raise ToolFail("INVALID_ARGUMENT", f"invalid path {raw_path!r}: {exc}") from None
-        if not any(resolved == allowed or allowed in resolved.parents for allowed in self._sandbox_pack_roots):
+        if ".." in expanded.parts:
+            raise ToolFail("PERMISSION_DENIED", f"path traversal '..' is not allowed: {raw_path!r}")
+        if not self._is_within_sandbox_roots(resolved):
             raise ToolFail(
                 "PERMISSION_DENIED",
                 f"path {resolved} is outside configured sandbox pack roots",
             )
+        abs_expanded = expanded if expanded.is_absolute() else Path(os.path.abspath(expanded))
+        entered_root = False
+        for ancestor in reversed((abs_expanded, *abs_expanded.parents)):
+            if entered_root:
+                if ancestor.is_symlink():
+                    raise ToolFail(
+                        "PERMISSION_DENIED",
+                        f"refusing symlink path inside sandbox pack roots: {ancestor}",
+                    )
+                continue
+            if ancestor.is_symlink():
+                try:
+                    target_res = ancestor.resolve()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ToolFail("INVALID_ARGUMENT", f"invalid symlink {ancestor}: {exc}") from None
+                if not (
+                    self._is_within_sandbox_roots(target_res)
+                    or any(target_res in allowed.parents for allowed in self._sandbox_pack_roots)
+                ):
+                    raise ToolFail(
+                        "PERMISSION_DENIED",
+                        f"symlink {ancestor} escapes configured sandbox pack roots",
+                    )
+                if any(allowed in target_res.parents for allowed in self._sandbox_pack_roots):
+                    raise ToolFail(
+                        "PERMISSION_DENIED",
+                        f"refusing symlink path into sandbox pack roots: {ancestor}",
+                    )
+                if target_res in self._sandbox_pack_roots:
+                    entered_root = True
+            else:
+                try:
+                    anc_res = ancestor.resolve()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ToolFail("INVALID_ARGUMENT", f"invalid path {ancestor}: {exc}") from None
+                if self._is_within_sandbox_roots(anc_res):
+                    entered_root = True
         if must_exist:
             if not resolved.exists():
                 raise ToolFail("INVALID_ARGUMENT", f"path does not exist: {resolved}")
@@ -2066,9 +2168,148 @@ class Controller:
                     raise ToolFail("INVALID_ARGUMENT", f"expected file path, got: {resolved}")
             elif not resolved.is_dir():
                 raise ToolFail("INVALID_ARGUMENT", f"expected directory path, got: {resolved}")
-        elif resolved.exists() and not allow_file and not resolved.is_dir():
-            raise ToolFail("INVALID_ARGUMENT", f"expected directory path, got: {resolved}")
+        else:
+            if expanded.is_symlink():
+                raise ToolFail("PERMISSION_DENIED", f"refusing symlink output path: {raw_path!r}")
+            if resolved.exists():
+                if allow_file:
+                    if resolved.is_dir():
+                        raise ToolFail("INVALID_ARGUMENT", f"expected file path, got existing directory: {resolved}")
+                elif not resolved.is_dir():
+                    raise ToolFail("INVALID_ARGUMENT", f"expected directory path, got: {resolved}")
         return resolved
+
+    def _validate_contained_path(
+        self,
+        raw_path: Path,
+        *,
+        container_dir: Path,
+        label: str,
+    ) -> Path:
+        """Verify ``raw_path`` and any symlinks stay within both ``container_dir`` and ``_sandbox_pack_roots``."""
+        container_res = container_dir.resolve()
+        for anc in (raw_path, *raw_path.parents):
+            if anc == container_res or container_res not in anc.parents:
+                break
+            if anc.is_symlink():
+                try:
+                    anc_res = anc.resolve()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ToolFail("INVALID_ARGUMENT", f"invalid symlink for {label} ({anc}): {exc}") from None
+                if not (
+                    (anc_res == container_res or container_res in anc_res.parents)
+                    and self._is_within_sandbox_roots(anc_res)
+                ):
+                    raise ToolFail(
+                        "PERMISSION_DENIED",
+                        f"{label} symlink {anc} escapes container directory {container_res}",
+                    )
+        try:
+            resolved = raw_path.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ToolFail("INVALID_ARGUMENT", f"invalid {label} ({raw_path}): {exc}") from None
+        if not (resolved == container_res or container_res in resolved.parents):
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                f"{label} ({resolved}) escapes container directory {container_res}",
+            )
+        if not self._is_within_sandbox_roots(resolved):
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                f"{label} ({resolved}) is outside configured sandbox pack roots",
+            )
+        return resolved
+
+    def _validate_real2sim_transitive_inputs(
+        self,
+        *,
+        bundle: Any | None = None,
+        bundle_dir: Path | None = None,
+        xml_checks: Sequence[tuple[Path, Path, bool]] = (),
+        extra_input_paths: Iterable[Path] = (),
+        output_paths: Iterable[Path] = (),
+    ) -> None:
+        """Validate transitive bundle/XML inputs stay within container dirs and ``_sandbox_pack_roots``."""
+        from .real2sim.compile_mujoco import _read_xml_bounded, validate_xml_safe
+        from .real2sim.spec import _resolve_within
+
+        input_paths: set[Path] = {Path(p).resolve() for p in extra_input_paths}
+        if bundle is not None:
+            if bundle_dir is None:
+                raise ToolFail("INVALID_ARGUMENT", "bundle_dir is required when validating a CaptureBundle")
+            bdir = bundle_dir.resolve()
+            if not self._is_within_sandbox_roots(bdir):
+                raise ToolFail(
+                    "PERMISSION_DENIED",
+                    f"bundle_dir ({bdir}) is outside configured sandbox pack roots",
+                )
+            for frame in bundle.frames:
+                if frame.image_path:
+                    label = f"frame[{frame.id!r}].image_path"
+                    rel_p = Path(frame.image_path)
+                    if rel_p.is_absolute():
+                        raise ToolFail(
+                            "PERMISSION_DENIED",
+                            f"{label} ({frame.image_path!r}) must be relative to {bdir}",
+                        )
+                    if ".." in rel_p.parts:
+                        raise ToolFail("PERMISSION_DENIED", f"{label} ({frame.image_path!r}) must not contain '..'")
+                    self._validate_contained_path(bdir / rel_p, container_dir=bdir, label=label)
+                    img_path = _resolve_within(bdir, frame.image_path)
+                    if not self._is_within_sandbox_roots(img_path):
+                        raise ToolFail(
+                            "PERMISSION_DENIED",
+                            f"{label} ({img_path}) is outside configured sandbox pack roots",
+                        )
+                    input_paths.add(img_path)
+            if bundle.snapshot_path:
+                try:
+                    snap = Path(bundle.snapshot_path).expanduser()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ToolFail(
+                        "INVALID_ARGUMENT",
+                        f"invalid snapshot_path {bundle.snapshot_path!r}: {exc}",
+                    ) from None
+                if ".." in snap.parts:
+                    raise ToolFail(
+                        "PERMISSION_DENIED",
+                        f"snapshot_path ({bundle.snapshot_path!r}) must not contain '..'",
+                    )
+                snap_raw = snap if snap.is_absolute() else (bdir / snap)
+                snap_res = self._validate_contained_path(
+                    snap_raw,
+                    container_dir=bdir,
+                    label="snapshot_path",
+                )
+                input_paths.add(snap_res)
+
+        for xml_path, base_dir, forbid_settotalmass in xml_checks:
+            base_resolved = base_dir.resolve()
+            if not self._is_within_sandbox_roots(base_resolved):
+                raise ToolFail(
+                    "PERMISSION_DENIED",
+                    f"{xml_path.name} base directory ({base_resolved}) is outside configured sandbox pack roots",
+                )
+            xml_resolved = self._validate_contained_path(
+                xml_path,
+                container_dir=base_resolved,
+                label=xml_path.name,
+            )
+            if not xml_resolved.is_file():
+                raise FileNotFoundError(f"{xml_resolved.name} not found: {xml_resolved}")
+            input_paths.add(xml_resolved)
+            validate_xml_safe(
+                _read_xml_bounded(xml_resolved),
+                source_name=xml_resolved.name,
+                base_dir=base_resolved,
+                allowed_roots=self._sandbox_pack_roots,
+                forbid_settotalmass=forbid_settotalmass,
+            )
+
+        for out_p in output_paths:
+            out_res = Path(out_p).resolve()
+            if out_res in input_paths:
+                raise ValueError(f"output_path {out_res} cannot overwrite an input file")
 
     def real2sim_scan_asset(
         self,
@@ -2190,12 +2431,91 @@ class Controller:
             "valid": True,
         }
 
+    def real2sim_inspect_bundle(
+        self,
+        bundle_path: str,
+        bev_output_path: str | None = None,
+        grid_step_m: float = 0.05,
+        *,
+        effective_read_only: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect a CaptureBundle JSON and optionally stitch a metric top-down BEV PNG."""
+        if bev_output_path is not None and (effective_read_only or self.read_only):
+            raise ToolFail(
+                "PERMISSION_DENIED",
+                "real2sim_inspect_bundle with bev_output_path is disabled in read-only mode",
+                hint="restart rebot-mcp without --read-only to enable BEV image generation",
+            )
+        if (
+            isinstance(grid_step_m, bool)
+            or not isinstance(grid_step_m, (int, float))
+            or not math.isfinite(float(grid_step_m))
+            or not (0.0 < float(grid_step_m) <= 1.0)
+        ):
+            raise ToolFail(
+                "INVALID_ARGUMENT",
+                f"grid_step_m must be in (0.0, 1.0] and finite, got {grid_step_m!r}",
+            )
+
+        bpath = self._resolve_real2sim_path(bundle_path, must_exist=True, allow_file=True)
+        bev_path = (
+            self._resolve_real2sim_path(bev_output_path, must_exist=False, allow_file=True)
+            if bev_output_path is not None
+            else None
+        )
+        try:
+            from .real2sim.cli import summarize_capture_bundle
+            from .real2sim.spec import CaptureBundle
+        except ImportError as exc:
+            raise ToolFail("UNSUPPORTED", f"real2sim inspect_bundle is unavailable: {exc}") from None
+
+        try:
+            bundle = CaptureBundle.load_json(bpath)
+            self._validate_real2sim_transitive_inputs(
+                bundle=bundle,
+                bundle_dir=bpath.parent,
+                extra_input_paths=(bpath,),
+                output_paths=(bev_path,) if bev_path is not None else (),
+            )
+        except (ValueError, FileNotFoundError, OSError, ET.ParseError) as exc:
+            raise self._map_real2sim_error(exc) from None
+
+        summary = summarize_capture_bundle(bundle, bundle_path=bpath)
+
+        if bev_path is not None:
+            try:
+                from .real2sim.bev import build_metric_bev
+            except ImportError as exc:
+                raise ToolFail("UNSUPPORTED", f"real2sim bev is unavailable: {exc}") from None
+            missing_dirs = self._snapshot_missing_sandbox_dirs(bev_path.parent)
+            try:
+                bev_meta = build_metric_bev(
+                    bundle,
+                    bpath.parent,
+                    bev_path,
+                    grid_step_m=grid_step_m,
+                    allowed_roots=self._sandbox_pack_roots,
+                )
+            except BaseException as exc:
+                self._cleanup_empty_dirs(missing_dirs)
+                if isinstance(exc, ImportError):
+                    raise ToolFail("UNSUPPORTED", str(exc)) from None
+                if isinstance(exc, (ValueError, FileNotFoundError, OSError, RuntimeError)):
+                    raise self._map_real2sim_error(exc) from None
+                raise
+            summary["bev"] = bev_meta
+
+        return summary
+
     def real2sim_verify_scene(
         self,
         pack_dir: str,
         duration_s: float = 2.0,
         table_z: float = 0.0,
         render_dir: str | None = None,
+        compare_bundle: str | None = None,
+        robot_xml: str | None = None,
+        overlay_alpha: float = 0.45,
     ) -> dict[str, Any]:
         """Run headless MuJoCo physics verification on a compiled scene pack."""
         if self.read_only:
@@ -2210,21 +2530,53 @@ class Controller:
             if render_dir is not None
             else None
         )
+        compare_path = (
+            self._resolve_real2sim_path(compare_bundle, must_exist=True, allow_file=True)
+            if compare_bundle is not None
+            else None
+        )
+        robot_xml_path = (
+            self._resolve_real2sim_path(robot_xml, must_exist=True, allow_file=True)
+            if robot_xml is not None
+            else None
+        )
         try:
+            from .real2sim.spec import CaptureBundle
             from .real2sim.verify import verify_scene_pack
         except ImportError as exc:
             raise ToolFail("UNSUPPORTED", f"real2sim verify is unavailable: {exc}") from None
+
+        missing_dirs = self._snapshot_missing_sandbox_dirs(rdir_path) if rdir_path is not None else []
         try:
+            bundle_obj = CaptureBundle.load_json(compare_path) if compare_path is not None else None
+            xml_checks: list[tuple[Path, Path, bool]] = [(pack_path / "world.xml", pack_path, False)]
+            if robot_xml_path is not None:
+                xml_checks.append((robot_xml_path, robot_xml_path.parent, True))
+            self._validate_real2sim_transitive_inputs(
+                bundle=bundle_obj,
+                bundle_dir=compare_path.parent if compare_path is not None else None,
+                xml_checks=xml_checks,
+                extra_input_paths=(compare_path,) if compare_path is not None else (),
+            )
             report = verify_scene_pack(
                 pack_path,
                 duration_s=duration_s,
                 table_z=table_z,
                 render_dir=rdir_path,
+                compare_bundle=compare_path,
+                robot_xml=robot_xml_path,
+                overlay_alpha=overlay_alpha,
+                allowed_roots=self._sandbox_pack_roots,
             )
-        except ImportError as exc:
-            raise ToolFail("UNSUPPORTED", str(exc)) from None
-        except (ValueError, FileNotFoundError, ET.ParseError) as exc:
-            raise ToolFail("INVALID_ARGUMENT", str(exc)) from None
+        except BaseException as exc:
+            self._cleanup_empty_dirs(missing_dirs)
+            if isinstance(exc, ImportError):
+                raise ToolFail("UNSUPPORTED", str(exc)) from None
+            if isinstance(exc, (ValueError, FileNotFoundError, OSError, ET.ParseError)):
+                raise self._map_real2sim_error(exc) from None
+            raise
+        if rdir_path is not None and not report.ok and not (rdir_path / "verify_manifest.json").exists():
+            self._cleanup_empty_dirs(missing_dirs)
         return report.to_dict()
 
 
@@ -2799,6 +3151,23 @@ def build_server(
     async def policy_runtime_status() -> dict:
         return await run(ctrl.policy_runtime_status)
 
+    @tool(
+        "Inspect a CaptureBundle JSON file under --sandbox-pack-root and return structured metadata "
+        "(objects, calibrated frames, table_check, robot_mount, intrinsics). Optionally pass "
+        "bev_output_path (disabled in --read-only mode) to stitch a metric top-down BEV PNG."
+    )
+    async def real2sim_inspect_bundle(
+        bundle_path: str,
+        bev_output_path: str | None = None,
+        grid_step_m: Annotated[float, Field(gt=0.0, le=1.0)] = 0.05,
+    ) -> dict:
+        return await run(
+            functools.partial(ctrl.real2sim_inspect_bundle, effective_read_only=is_read_only),
+            bundle_path,
+            bev_output_path,
+            grid_step_m,
+        )
+
     if not is_read_only:
 
         @tool(
@@ -3249,13 +3618,18 @@ def build_server(
 
         @tool(
             "Run headless MuJoCo physics stability verification on a compiled scene pack directory "
-            "under --sandbox-pack-root, checking NaN/Inf, displacement, speed, and table penetration."
+            "under --sandbox-pack-root, checking NaN/Inf, displacement, speed, table penetration, "
+            "optional camera-matched render comparison (compare_bundle), and optional robot attachment "
+            "collision checking (robot_xml)."
         )
         async def real2sim_verify_scene(
             pack_dir: str,
             duration_s: float = 2.0,
             table_z: float = 0.0,
             render_dir: str | None = None,
+            compare_bundle: str | None = None,
+            robot_xml: str | None = None,
+            overlay_alpha: Annotated[float, Field(ge=0.0, le=1.0)] = 0.45,
         ) -> dict:
             return await run(
                 ctrl.real2sim_verify_scene,
@@ -3263,6 +3637,9 @@ def build_server(
                 duration_s,
                 table_z,
                 render_dir,
+                compare_bundle,
+                robot_xml,
+                overlay_alpha,
             )
 
     return server
