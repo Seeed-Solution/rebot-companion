@@ -32,9 +32,15 @@ from .onnx_policy import (
     SUPPORTED_UNIT_MODES,
     VIDEO_EMBEDDING_SOURCE,
     OnnxPolicyManifest,
+    _is_valid_onnx_batch_dim,
+    _onnx_dim_matches,
     _parse_joint_names,
+    allowed_concrete_action_shapes,
     canonical_robot_id,
     export_pytorch_to_onnx,
+    format_expected_action_shapes,
+    is_compatible_onnx_action_shape,
+    validate_chunking_spec,
     validate_execution_contract,
     validate_normalization_stats,
     validate_policy_dir,
@@ -729,7 +735,8 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
 
     action_spec = manifest.outputs["action"]
     action_name = str(action_spec["name"])
-    expected_action_dim = int(action_spec["shape"][-1])
+    action_dim = int(manifest.action_dim)
+    chunk_size = int(manifest.chunk_size)
     action_out = out_map.get(action_name)
     if action_out is None:
         raise ValueError(f"ONNX model outputs {sorted(out_map)} do not contain declared action output {action_name!r}")
@@ -739,29 +746,18 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
             "expected 'tensor(float)' (float32)"
         )
     action_shape = action_out.shape
-    valid_1d = (
-        len(action_shape) == 1
-        and (not isinstance(action_shape[0], int) or action_shape[0] == expected_action_dim)
-    )
-    valid_2d = (
-        len(action_shape) == 2
-        and _is_valid_batch_dim(action_shape[0])
-        and (not isinstance(action_shape[1], int) or action_shape[1] == expected_action_dim)
-    )
-    if not (valid_1d or valid_2d):
+    shape_desc = format_expected_action_shapes(action_dim, chunk_size)
+    if not is_compatible_onnx_action_shape(action_shape, action_dim, chunk_size):
         raise ValueError(
-            f"ONNX action output {action_name!r} shape {action_shape} is incompatible with "
-            f"({expected_action_dim},) or [1, {expected_action_dim}]"
+            f"ONNX action output {action_name!r} shape {action_shape} is incompatible with {shape_desc}"
         )
 
     # Single-sample batch=1 smoke inference matching OnnxPolicy.select() feed shape
     outs = session.run([action_name], smoke_feed)
     raw_action = np.asarray(outs[0], dtype=np.float32)
-    if raw_action.shape not in ((expected_action_dim,), (1, expected_action_dim)):
-        raise ValueError(
-            f"ONNX smoke inference output shape {raw_action.shape} must be "
-            f"({expected_action_dim},) or (1, {expected_action_dim})"
-        )
+    allowed_shapes = allowed_concrete_action_shapes(action_dim, chunk_size)
+    if raw_action.shape not in allowed_shapes:
+        raise ValueError(f"ONNX smoke inference output shape {raw_action.shape} must be {shape_desc}")
     if not np.all(np.isfinite(raw_action)):
         raise ValueError("ONNX smoke inference output contains non-finite values")
 
@@ -797,6 +793,9 @@ def _verify_onnx_against_reference(
     state_dim = int(manifest.inputs["state"]["shape"][-1])
     action_name = str(manifest.outputs["action"]["name"])
     action_dim = int(manifest.action_dim)
+    chunk_size = int(manifest.chunk_size)
+    allowed_shapes = allowed_concrete_action_shapes(action_dim, chunk_size)
+    shape_desc = format_expected_action_shapes(action_dim, chunk_size)
 
     has_sep_embedding = "embedding" in manifest.inputs
     combined_dim = (
@@ -872,10 +871,10 @@ def _verify_onnx_against_reference(
         ort_arr = np.asarray(ort_outs[0], dtype=np.float32)
         ref_arr = np.asarray(ref_raw, dtype=np.float32)
 
-        if ort_arr.shape not in ((action_dim,), (1, action_dim)):
-            raise ValueError(f"ONNX output shape {ort_arr.shape} must be ({action_dim},) or (1, {action_dim})")
-        if ref_arr.shape not in ((action_dim,), (1, action_dim)):
-            raise ValueError(f"Reference output shape {ref_arr.shape} must be ({action_dim},) or (1, {action_dim})")
+        if ort_arr.shape not in allowed_shapes:
+            raise ValueError(f"ONNX output shape {ort_arr.shape} must be {shape_desc}")
+        if ref_arr.shape not in allowed_shapes:
+            raise ValueError(f"Reference output shape {ref_arr.shape} must be {shape_desc}")
 
         ort_flat = ort_arr.reshape(-1)
         ref_flat = ref_arr.reshape(-1)
@@ -907,6 +906,48 @@ def _compute_export_file_sha256(path: str | Path, label: str, *, require_json_di
     return hashlib.sha256(data).hexdigest()
 
 
+def _infer_action_output_shape(
+    onnx_bytes: bytes,
+    action_output_name: str,
+    action_dim: int,
+    chunk_size: int,
+) -> list[int]:
+    """Choose the manifest ``outputs.action.shape`` matching the ONNX model's output layout."""
+    d = int(action_dim)
+    k = int(chunk_size)
+    if k <= 1:
+        return [1, d]
+    expected_flat = k * d
+    try:
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(onnx_bytes, providers=["CPUExecutionProvider"])
+        out_map = {out.name: out for out in session.get_outputs()}
+        action_out = out_map.get(action_output_name)
+        if action_out is not None:
+            s = action_out.shape
+            if (
+                len(s) == 3
+                and _is_valid_onnx_batch_dim(s[0])
+                and _onnx_dim_matches(s[1], k)
+                and _onnx_dim_matches(s[2], d)
+            ):
+                return [1, k, d]
+            if (
+                len(s) == 2
+                and isinstance(s[0], int)
+                and not isinstance(s[0], bool)
+                and s[0] == k
+                and _onnx_dim_matches(s[1], d)
+            ):
+                return [k, d]
+            if len(s) == 1 and _onnx_dim_matches(s[0], expected_flat):
+                return [expected_flat]
+    except Exception:
+        pass
+    return [1, expected_flat]
+
+
 def export_onnx_policy_package(
     out_dir: str | Path,
     onnx_bytes_or_path: bytes | bytearray | memoryview | str | Path,
@@ -917,6 +958,7 @@ def export_onnx_policy_package(
     action_space: str = "joint_positions",
     image_role: str | None = None,
     vision: dict[str, Any] | None = None,
+    chunking: dict[str, Any] | None = None,
     encoder_path: str | Path | None = None,
     preprocess_path: str | Path | None = None,
     embedding_input_name: str | None = None,
@@ -1035,10 +1077,16 @@ def export_onnx_policy_package(
             "dtype": "float32",
         }
 
+    validated_chunking: dict[str, Any] | None = None
+    if chunking is not None:
+        validated_chunking = validate_chunking_spec(chunking, action_dim=meta.action_dim)
+    chunk_size = int(validated_chunking["chunk_size"]) if validated_chunking is not None else 1
+
+    action_shape = _infer_action_output_shape(onnx_bytes, action_output_name, meta.action_dim, chunk_size)
     outputs: dict[str, dict[str, Any]] = {
         "action": {
             "name": action_output_name,
-            "shape": [1, meta.action_dim],
+            "shape": action_shape,
             "dtype": "float32",
         }
     }
@@ -1063,6 +1111,7 @@ def export_onnx_policy_package(
         action_space=clean_action_space,
         joint_names=meta.joint_names,
         vision=validated_vision,
+        chunking=validated_chunking,
         has_explicit_action_space=True,
         has_explicit_unit_mode=True,
     )
@@ -1152,6 +1201,7 @@ def export_pytorch_policy_from_dataset(
     robot: str | None = None,
     action_space: str = "joint_positions",
     image_role: str | None = None,
+    chunking: dict[str, Any] | None = None,
     sample_states: Sequence[Sequence[float]] | np.ndarray | None = None,
     sample_images: Sequence[Any] | np.ndarray | None = None,
     max_abs_err: float = DEFAULT_MAX_ABS_ERR,
@@ -1254,6 +1304,7 @@ def export_pytorch_policy_from_dataset(
             policy_id=policy_id,
             action_space=action_space,
             image_role=image_role,
+            chunking=chunking,
             reference_fn=_torch_ref,
             sample_states=states_arr,
             sample_images=images_arr,
@@ -1337,6 +1388,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--state-input-name", default="observation.state", help="ONNX state input tensor name")
     parser.add_argument("--action-output-name", default="action", help="ONNX action output tensor name")
+    parser.add_argument("--chunk-size", type=int, default=None, help="Action chunk size in 1..=128")
+    parser.add_argument(
+        "--replan-every",
+        type=int,
+        default=None,
+        help="Control periods between replans in 1..=chunk_size (default: chunk_size)",
+    )
+    parser.add_argument(
+        "--temporal-ensemble-k",
+        type=float,
+        default=None,
+        help="Optional temporal ensemble exponential decay k >= 0",
+    )
     parser.add_argument("--description", default="", help="Optional human-readable policy description")
     parser.add_argument(
         "--min-std",
@@ -1372,6 +1436,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.fps_staleness_budget_ms is not None:
             vision_arg["fps_staleness_budget_ms"] = args.fps_staleness_budget_ms
 
+    chunking_arg: dict[str, Any] | None = None
+    if args.chunk_size is not None or args.replan_every is not None or args.temporal_ensemble_k is not None:
+        chunking_arg = {}
+        if args.chunk_size is not None:
+            chunking_arg["chunk_size"] = args.chunk_size
+        if args.replan_every is not None:
+            chunking_arg["replan_every"] = args.replan_every
+        if args.temporal_ensemble_k is not None:
+            chunking_arg["temporal_ensemble_k"] = args.temporal_ensemble_k
+
     try:
         result = export_onnx_policy_package(
             args.out,
@@ -1382,6 +1456,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             action_space=args.action_space,
             image_role=args.image_role,
             vision=vision_arg,
+            chunking=chunking_arg,
             encoder_path=args.encoder,
             preprocess_path=args.preprocess_config,
             embedding_input_name=args.embedding_input_name,
@@ -1396,7 +1471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"rebot-policy-export: error: {exc}", file=sys.stderr)
         return 1
 
-    summary = {
+    summary: dict[str, Any] = {
         "out_dir": str(result.out_dir),
         "policy_id": result.manifest.name,
         "robot": result.manifest.robot,
@@ -1408,6 +1483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy_sha256": result.policy_sha256,
         "model_sha256": result.model_sha256,
     }
+    if result.manifest.chunking is not None:
+        summary["chunking"] = result.manifest.chunking
     if args.json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
     else:
