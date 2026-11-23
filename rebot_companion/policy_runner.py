@@ -1508,7 +1508,7 @@ class PolicyRunner:
             )
         if policy.image_key and camera is None:
             raise RunnerError(f"policy reads {policy.image_key}: a camera is required")
-        if getattr(policy, "is_video_embedding", False):
+        if getattr(policy, "is_video_embedding", False) is True:
             if embedding_publisher is None:
                 raise RunnerError(f"policy {policy.name} uses video_embedding: an EmbeddingPublisher is required")
             p_enc_sha = getattr(policy, "encoder_artifact_sha256", None)
@@ -3472,7 +3472,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
     try:
         policy = parse_policy(args.policy, device=args.device, task=args.task)
         embedding_publisher: EmbeddingPublisher | None = None
-        if getattr(policy, "is_video_embedding", False):
+        if getattr(policy, "is_video_embedding", False) is True:
             pol_dir = Path(getattr(policy, "policy_dir", "."))
             enc_path = Path(args.encoder).expanduser() if args.encoder else (pol_dir / "encoder.onnx")
             prep_path = Path(args.preprocess).expanduser() if args.preprocess else (pol_dir / "preprocess.json")
