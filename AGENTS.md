@@ -331,12 +331,26 @@ do not add them to `pyproject.toml`.
   `--action-units`/`--state-units` with `--override-unit-mode`.
 - Action chunking in `policy.json`: optional `"chunking"` object with `chunk_size` (int `1..=128`,
   `chunk_size * action_dim <= 1024`), `replan_every` (int `1..=chunk_size`, default `chunk_size`),
-  and optional `temporal_ensemble_k` (finite number `>= 0`). The model outputs `chunk_size * action_dim`
-  values (`outputs.action.shape`: `[N]`, `[1, N]`, `[k, d]`, or `[1, k, d]`). `rebot-policy` advances
-  the chunk index by elapsed control periods at `--fps`, replans every `replan_every` periods, and
-  averages overlapping predictions with weights `exp(-k * age)` (oldest first, weight 1) when
-  `temporal_ensemble_k` is set. Without `"chunking"`, behaviour is unchanged. `rebot-policy-export`
-  accepts `--chunk-size`, `--replan-every`, and `--temporal-ensemble-k` (`export_onnx_policy_package(..., chunking=...)`).
+  and optional `temporal_ensemble_k` (finite `f32` in `0.0..=100.0`). When `chunk_size > 1`, the
+  open-loop horizon `replan_every * (1000 / fps)` must be `<= 1000 ms` (checked at manifest parse
+  when `fps` is declared, at export, and at `rebot-policy` start against effective `--fps`;
+  `chunk_size == 1` is exempt). The model output must be flattened `[1, chunk_size * action_dim]`
+  (or `[chunk_size * action_dim]` in `outputs.action.shape`; unflattened `[K, D]` and `[1, K, D]`
+  are rejected). `rebot-policy` routes both single-step (`chunk_size == 1`) and chunked
+  (`chunk_size > 1`) manifest policies through off-lock `plan_chunk_step` and a single
+  `commit_gate(now)` right before publishing using one monotonic clock read: selects
+  `commit_period = floor((now - origin) / period)`, skips already-committed/passed/missing slots
+  (`chunk_size > 1`), enforces source-age bounds
+  (`max_policy_input_age_ms(fps) = clamp(round(2000/fps), 50, 200)` ms fresh, `+ replan_every * period`
+  cached; same horizon offset for vision/embedding deadlines), matches detector target identity by
+  track ID or label + box `IoU >= 0.5` (no `frame_id`), drops the ring and replans on the next period
+  on expiry or provenance mismatch, and clears the ring on stop/E-stop, fault, lease/epoch/mode
+  change, or vision hold/stop. PC differences vs armd: PC camera streams do not carry detector
+  `model_generation`, stop/lease events come from the SDK session, and `rebot-policy` does not enforce
+  armd's onboard `4 MiB` / `8 MiB + 4 KiB` pack byte caps. Without `"chunking"`, single-step behaviour
+  is unchanged.
+  `rebot-policy-export` accepts `--chunk-size`, `--replan-every`, and `--temporal-ensemble-k`
+  (`export_onnx_policy_package(..., chunking=...)`).
 - On-board policy telemetry (newer armd): the start ACK gives `PolicyHandle.warmup_infer_us` `{p50, max, n}` (µs) and,
   in shadow mode, `too_slow`; the policy action gives `policy_stats` `{steps, overruns, skipped, infer_us: {p50, p99,
   max}, period_us}` (`ActionStatus.policy_stats`, MCP `policy_runtime_status` / `run_onboard_policy`). `overruns` counts

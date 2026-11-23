@@ -1002,11 +1002,23 @@ or other inputs are refused.
 
 `rebot-onnx-policy/v1` packages (`--policy onnx:<dir>`) accept an optional `"chunking"` object in
 `policy.json`: `chunk_size` (integer in `1..=128`, `chunk_size * action_dim <= 1024`), `replan_every`
-(integer in `1..=chunk_size`, default `chunk_size`), and optional `temporal_ensemble_k` (finite number
-`>= 0`). The model outputs `chunk_size * action_dim` values (`outputs.action.shape`: `[N]`, `[1, N]`,
-`[k, d]`, or `[1, k, d]`). The runner indexes the chunk by elapsed control periods at `--fps`, replans
-every `replan_every` periods, and averages overlapping predictions with weights `exp(-k * age)` (oldest
-first, weight `1`) when `temporal_ensemble_k` is set. Without `"chunking"`, behaviour is unchanged.
+(integer in `1..=chunk_size`, default `chunk_size`), and optional `temporal_ensemble_k` (finite `f32`
+in `0.0..=100.0`). When `chunk_size > 1`, `replan_every * (1000 / fps) <= 1000 ms` is enforced at
+manifest parse (when `fps` is declared), at export, and at runner start against effective `--fps`
+(single-step policies `chunk_size == 1` are exempt). Model outputs must be flattened `[1, K*D]` (or
+`[K*D]` in `outputs.action.shape`, row-major); unflattened `[K, D]` and `[1, K, D]` shapes are rejected.
+The PC runner routes both single-step (`chunk_size == 1`) and chunked (`chunk_size > 1`) manifest
+policies through off-lock `plan_chunk_step` and a single `commit_gate(now)` right before publishing with
+one monotonic clock read: selects `commit_period = floor((now - origin) / period)`, skips passed or
+missing slots (`chunk_size > 1`), checks fresh source ages (`clamp(round(2000/fps), 50, 200)` ms joint;
+vision/embedding `+ 0 ms`) and cached ages (`limit + replan_every * period`), matches detector target
+identity by track ID or label + box `IoU >= 0.5` (no `frame_id`), averages overlapping predictions with
+weights `exp(-k * age)` (oldest first, weight `1`) when `temporal_ensemble_k` is set, drops the ring and
+replans next period on expiry or provenance mismatch, and clears the ring on stop/E-stop, fault,
+lease/epoch/mode change, or vision hold/stop. PC differences vs onboard `armd`: PC camera streams have
+no detector `model_generation`, stop/lease events come from the SDK session, and PC loading does not
+enforce armd's onboard `4 MiB` / `8 MiB + 4 KiB` pack byte limits. Without `"chunking"`, single-step
+behaviour is unchanged.
 
 Timing: policy steps run at `--fps`; inference runs on a worker thread and the main loop waits for it
 at most until the deadline or `--stall-s`, then stops, parks and releases the lease (a call that never

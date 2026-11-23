@@ -876,11 +876,19 @@ schema 没有给出 7 个有限且 min < max 的关节限位时，运行器在�
 
 `rebot-onnx-policy/v1` 策略包（`--policy onnx:<dir>`）在 `policy.json` 中支持可选的 `"chunking"` 段：
 `chunk_size`（`1..=128` 整数，`chunk_size * action_dim <= 1024`）、`replan_every`（`1..=chunk_size`
-整数，默认等于 `chunk_size`）以及可选的 `temporal_ensemble_k`（有限数 `>= 0`）。模型输出
-`chunk_size * action_dim` 个值（`outputs.action.shape` 接受 `[N]`、`[1, N]`、`[k, d]` 或 `[1, k, d]`）。
-运行器按 `--fps` 对应的已过控制周期推进块索引，每 `replan_every` 个周期重规划一次；设置
-`temporal_ensemble_k` 时，重叠预测按最早优先、权重 `exp(-k * age)`（最早为 `1`）加权平均。不含
-`"chunking"` 时行为不变。
+整数，默认等于 `chunk_size`）以及可选的 `temporal_ensemble_k`（`0.0..=100.0` 内的有限 `f32`）。当
+`chunk_size > 1` 时，开环时域 `replan_every * (1000 / fps) <= 1000 ms` 在 manifest 解析（声明 `fps` 时）、
+导出以及运行器启动（按实际 `--fps`）均强制校验（`chunk_size == 1` 豁免）。模型输出必须展平为
+`[1, K*D]`（`outputs.action.shape` 仅接受 `[1, K*D]` 或 `[K*D]`，按行优先排列），未展平的 `[K, D]` 与
+`[1, K, D]` 会在解析与导出阶段被拒绝。PC 运行器将单步（`chunk_size == 1`）与分块（`chunk_size > 1`）manifest
+策略统一经锁外 `plan_chunk_step` 与发布前的单次 `commit_gate(now)`（单次单调时钟读数）执行：计算
+`commit_period = floor((now - origin) / period)`，对 `chunk_size > 1` 跳过已提交/已过或缺失的槽位；
+校验新鲜源观测年龄（关节 `clamp(round(2000/fps), 50, 200)` ms，视觉/embedding 截止时间 `+ 0 ms`）与缓存源年龄
+（`limit + replan_every * period`）；检测目标身份按 `track_id` 或 `label` + 框 `IoU >= 0.5`（不含 `frame_id`）
+匹配；设置 `temporal_ensemble_k` 时按最早优先、权重 `exp(-k * age)`（最早为 `1`）加权平均；超期或来源不匹配时
+清空整个块环并跳过本拍（不中止运行，下一周期强制重规划）；在停止/急停、故障、租约/epoch/模式变化或视觉
+`Hold`/`Stop` 时清空整个块环。与机载 `armd` 的差异：PC 端相机流无检测器 `model_generation`，停止与租约事件来自
+SDK 会话，且 PC 加载不强制 `armd` 机载的 `4 MiB` / `8 MiB + 4 KiB` 包体积上限。不含 `"chunking"` 时单步行为不变。
 
 时序：策略步按 `--fps` 运行；推理在工作线程中执行，主循环最多等到截止时间或 `--stall-s`，之后停止、停靠并
 释放租约（不返回的调用被放弃；预热调用最长 120 s）。发送线程按 `--servo-hz` 发送 servo 帧：每个新目标在一个策略周期内
