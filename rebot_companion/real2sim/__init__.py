@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from .compile_mujoco import build_standalone_verify_xml, compile_mujoco_scene_pack
+from .bev import build_metric_bev
+from .compile_mujoco import (
+    build_standalone_verify_xml,
+    compile_mujoco_scene_pack,
+    opencv_cam_to_mujoco_pos_xyaxes,
+    validate_xml_safe,
+)
 from .scan2sim import MATERIAL_DENSITY_KG_M3, scan_to_sim_asset
 from .spec import (
     AssetMeta,
@@ -32,10 +38,13 @@ __all__ = [
     "SceneRobotSpec",
     "SceneSpec",
     "VerifyReport",
+    "build_metric_bev",
     "build_standalone_verify_xml",
     "capture_bundle_to_scene_spec",
     "compile_mujoco_scene_pack",
+    "opencv_cam_to_mujoco_pos_xyaxes",
     "scan_to_sim_asset",
     "validate_se3_matrix",
+    "validate_xml_safe",
     "verify_scene_pack",
 ]

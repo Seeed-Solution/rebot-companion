@@ -1147,3 +1147,1860 @@ def test_r4_spec_fixes_bool_se3_tcp_deepcopy_and_default_mount_b2w():
             robot_mount=None,
             frames=[CaptureFrame(id="f_shifted", t_base_to_world=bad_b2w.tolist())],
         )
+
+
+# ---- Phase B1 tests: XML security, OpenCV->MuJoCo cam, BEV, matched verify, robot collision ----
+
+
+def _make_lookat_c2w(cam_pos: list[float], target_pos: list[float]) -> list[list[float]]:
+    """Build an OpenCV T_cam_to_world (+Z forward, +Y down, +X right) looking at target_pos."""
+    import numpy as np
+
+    eye = np.asarray(cam_pos, dtype=np.float64)
+    tgt = np.asarray(target_pos, dtype=np.float64)
+    z_cv = tgt - eye
+    z_cv /= np.linalg.norm(z_cv)
+    up_world = np.array([0.0, 0.0, 1.0]) if abs(z_cv[2]) < 0.95 else np.array([1.0, 0.0, 0.0])
+    x_cv = np.cross(z_cv, up_world)
+    x_cv /= np.linalg.norm(x_cv)
+    y_cv = np.cross(z_cv, x_cv)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, 0] = x_cv
+    mat[:3, 1] = y_cv
+    mat[:3, 2] = z_cv
+    mat[:3, 3] = eye
+    return mat.tolist()
+
+
+def test_b1_xml_security_whitelist_and_symlink_containment(tmp_path: Path):
+    from rebot_companion.real2sim.compile_mujoco import build_standalone_verify_xml, validate_xml_safe
+
+    # Forbidden DTD / NUL / size
+    with pytest.raises(ValueError, match="NUL"):
+        validate_xml_safe("<mujoco/>\x00")
+    with pytest.raises(ValueError, match="max_bytes"):
+        validate_xml_safe("<mujoco>" + " " * 200 + "</mujoco>", max_bytes=64)
+    with pytest.raises(ValueError, match="DOCTYPE|ENTITY"):
+        validate_xml_safe('<!DOCTYPE foo [<!ENTITY xxe "bar">]><mujoco/>')
+
+    # Forbidden elements anywhere in tree
+    for bad_tag in ("include", "extension", "plugin", "hfield", "skin", "model"):
+        xml = f'<mujoco><worldbody><{bad_tag} name="bad"/></worldbody></mujoco>'
+        with pytest.raises(ValueError, match=f"forbidden.*{bad_tag}"):
+            validate_xml_safe(xml)
+
+    # Disallowed <asset> child
+    with pytest.raises(ValueError, match="forbidden <asset> child"):
+        validate_xml_safe('<mujoco><asset><custom name="x"/></asset><worldbody/></mujoco>')
+
+    # Allowed <asset> children pass
+    ok_dir = tmp_path / "ok_pack"
+    ok_dir.mkdir()
+    root = validate_xml_safe(
+        '<mujoco model="safe"><asset><mesh name="m" file="m.obj"/><texture name="t" type="2d" builtin="flat"/>'
+        '<material name="mat" rgba="1 0 0 1"/></asset><worldbody/></mujoco>',
+        base_dir=ok_dir,
+        allowed_roots=[tmp_path],
+    )
+    assert root.tag == "mujoco"
+
+    # Escaping symlink mesh & escaping compiler meshdir rejected before MuJoCo load
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_mesh = outside / "secret.obj"
+    trimesh.creation.box([0.05, 0.05, 0.05]).export(secret_mesh)
+
+    pack_sym = tmp_path / "pack_symlink"
+    pack_sym.mkdir()
+    (pack_sym / "meshes").mkdir()
+    (pack_sym / "meshes" / "evil.obj").symlink_to(secret_mesh)
+    (pack_sym / "world.xml").write_text(
+        '<mujoco><asset><mesh name="evil" file="meshes/evil.obj"/></asset><worldbody/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes base directory"):
+        build_standalone_verify_xml(pack_sym, allowed_roots=[tmp_path])
+
+    # Compiler meshdir escape
+    with pytest.raises(ValueError, match="escapes base directory"):
+        validate_xml_safe(
+            '<mujoco><compiler meshdir="../outside"/><asset><mesh name="s" file="secret.obj"/></asset></mujoco>',
+            base_dir=pack_sym,
+            allowed_roots=[tmp_path],
+        )
+
+    # Disallowed allowed_roots
+    (pack_sym / "world.xml").write_text("<mujoco><worldbody/></mujoco>", encoding="utf-8")
+    with pytest.raises(ValueError, match="outside allowed_roots"):
+        build_standalone_verify_xml(pack_sym, allowed_roots=[outside])
+
+
+def test_b1_opencv_cam_to_mujoco_pos_xyaxes():
+    import numpy as np
+
+    from rebot_companion.real2sim.compile_mujoco import opencv_cam_to_mujoco_pos_xyaxes
+
+    # Pure downward OpenCV camera at [0.25, 0.0, 0.60]: +X_cv=+X_w, +Y_cv=-Y_w, +Z_cv=-Z_w
+    t_down = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.25],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.60],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    pos, xyaxes = opencv_cam_to_mujoco_pos_xyaxes(t_down)
+    assert pos == pytest.approx([0.25, 0.0, 0.60])
+    assert xyaxes == pytest.approx([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+
+    # Reflection matrix (det=-1) must be rejected
+    t_reflect = t_down.copy()
+    t_reflect[0, 0] = -1.0
+    with pytest.raises(ValueError):
+        opencv_cam_to_mujoco_pos_xyaxes(t_reflect)
+
+
+def test_b1_matched_camera_pinhole_under_2px_and_initial_pose(tmp_path: Path):
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    table_z = 0.04
+    w, h = 640, 360
+    fx, fy, cx, cy = 620.0, 580.0, 345.0, 165.0
+    intr = CameraIntrinsics(width=w, height=h, fx=fx, fy=fy, cx=cx, cy=cy, dist=[])
+
+    # 5 known colored flat marker tiles resting on table_z (center + 4 corners)
+    markers = [
+        ("m_center", [0.25, 0.00, table_z], [1.0, 0.0, 0.0, 1.0], (255, 0, 0)),
+        ("m_tl", [0.34, 0.11, table_z], [0.0, 1.0, 0.0, 1.0], (0, 255, 0)),
+        ("m_tr", [0.34, -0.11, table_z], [0.0, 0.0, 1.0, 1.0], (0, 0, 255)),
+        ("m_bl", [0.16, 0.11, table_z], [1.0, 1.0, 0.0, 1.0], (255, 255, 0)),
+        ("m_br", [0.16, -0.11, table_z], [1.0, 0.0, 1.0, 1.0], (255, 0, 255)),
+    ]
+    spec = SceneSpec(
+        id="pinhole_verify",
+        table_z=table_z,
+        objects=[
+            SceneObjectSpec(
+                id=name,
+                kind="box",
+                size_m=[0.012, 0.012, 0.002],
+                pose=[xyz[0], xyz[1], xyz[2], 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                rgba=rgba,
+                fixed=True,
+            )
+            for name, xyz, rgba, _ in markers
+        ],
+    )
+    pack_dir = compile_mujoco_scene_pack(spec, tmp_path / "pack")
+
+    # Oblique-ish overhead camera pose
+    t_c2w = _make_lookat_c2w([0.05, -0.05, table_z + 0.55], [0.25, 0.0, table_z + 0.001])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    # Synthesize matching real image using exact OpenCV asymmetric intrinsics (fx != fy, off-center cx, cy)
+    real_img = np.full((h, w, 3), 210, dtype=np.uint8)
+    for _name, xyz, _rgba, rgb_u8 in markers:
+        p_w = np.array([xyz[0], xyz[1], xyz[2] + 0.002, 1.0], dtype=np.float64)
+        p_c = (t_w2c @ p_w)[:3]
+        uv = k_mat @ (p_c / p_c[2])
+        cv2.circle(real_img, (int(round(uv[0])), int(round(uv[1]))), 6, rgb_u8, -1)
+
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.fromarray(real_img).save(bundle_dir / "frames" / "f0.png")
+
+    bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr,
+        frames=[
+            CaptureFrame(
+                id="f0",
+                image_path="frames/f0.png",
+                t_cam_to_world=t_c2w,
+                pose_valid=True,
+            )
+        ],
+    )
+    bundle_path = bundle.save_json(bundle_dir / "capture_bundle.json")
+
+    render_dir = tmp_path / "renders"
+    report = verify_scene_pack(
+        pack_dir,
+        duration_s=0.3,
+        table_z=table_z,
+        render_dir=render_dir,
+        compare_bundle=bundle_path,
+        overlay_alpha=0.45,
+        max_render_width=640,
+        allowed_roots=[tmp_path],
+    )
+    assert report.ok is True, f"issues={report.issues}, note={report.render_note}"
+    assert report.render_note == ""
+    assert len(report.matched_renders) == 1
+
+    mr = report.matched_renders[0]
+    sim_arr = np.asarray(Image.open(mr["sim_path"]).convert("RGB"))
+    overlay_arr = np.asarray(Image.open(mr["overlay_path"]).convert("RGB"))
+    compare_arr = np.asarray(Image.open(mr["compare_path"]).convert("RGB"))
+    assert sim_arr.shape == (360, 640, 3)
+    assert overlay_arr.shape == (360, 640, 3)
+    assert compare_arr.shape == (360, 640 * 3, 3)
+
+    vi = mr["virtual_intrinsics"]
+    k_virt = np.array([[vi["fx"], 0.0, vi["cx"]], [0.0, vi["fy"], vi["cy"]], [0.0, 0.0, 1.0]], dtype=np.float64)
+    real_virt_arr = compare_arr[:, :640]
+
+    for name, xyz, _rgba, rgb_u8 in markers:
+        p_w = np.array([xyz[0], xyz[1], xyz[2] + 0.002, 1.0], dtype=np.float64)
+        p_c = (t_w2c @ p_w)[:3]
+        uv_th = (k_virt @ (p_c / p_c[2]))[:2]
+
+        # Color match mask in sim and resampled real
+        target = np.array(rgb_u8, dtype=np.int16)
+        sim_dist = np.linalg.norm(sim_arr.astype(np.int16) - target, axis=2)
+        real_dist = np.linalg.norm(real_virt_arr.astype(np.int16) - target, axis=2)
+        # Exclude gray background (210, 210, 210)
+        ys_s, xs_s = np.where(sim_dist < 80)
+        ys_r, xs_r = np.where(real_dist < 60)
+        assert len(xs_s) > 0, f"Marker {name} not visible in sim render"
+        assert len(xs_r) > 0, f"Marker {name} not visible in resampled real"
+
+        uv_sim = np.array([float(xs_s.mean()), float(ys_s.mean())])
+        uv_real = np.array([float(xs_r.mean()), float(ys_r.mean())])
+        err_sim_th = float(np.linalg.norm(uv_sim - uv_th))
+        err_sim_real = float(np.linalg.norm(uv_sim - uv_real))
+        assert err_sim_th < 2.0, f"{name}: sim vs theory error {err_sim_th:.2f} px >= 2.0 px"
+        assert err_sim_real < 2.0, f"{name}: sim vs real error {err_sim_real:.2f} px >= 2.0 px"
+
+    # Negative checks: compare_bundle requires render_dir, table_z mismatch, bad overlay_alpha, zero valid frames
+    with pytest.raises(ValueError, match="render_dir"):
+        verify_scene_pack(pack_dir, table_z=table_z, compare_bundle=bundle_path)
+    with pytest.raises(ValueError, match="table_z"):
+        verify_scene_pack(pack_dir, table_z=0.0, render_dir=render_dir, compare_bundle=bundle_path)
+    with pytest.raises(ValueError, match="overlay_alpha"):
+        verify_scene_pack(pack_dir, table_z=table_z, overlay_alpha=1.5)
+
+    invalid_bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f_bad", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=False)],
+    )
+    bad_report = verify_scene_pack(
+        pack_dir, duration_s=0.1, table_z=table_z, render_dir=render_dir, compare_bundle=invalid_bundle
+    )
+    assert bad_report.ok is False
+    assert any("zero valid" in iss.lower() for iss in bad_report.issues)
+
+
+def test_b1_matched_render_uses_initial_pose_before_gravity_settle(tmp_path: Path):
+    import numpy as np
+    from PIL import Image
+
+    # Drop a red box from z=0.12 onto table_z=0.0; sim_f0 must show it at z=0.12, not settled z=0.0
+    spec = SceneSpec(
+        id="drop_check",
+        table_z=0.0,
+        objects=[
+            SceneObjectSpec(
+                id="drop_box",
+                kind="box",
+                size_m=[0.02, 0.02, 0.02],
+                pose=[0.25, 0.0, 0.12, 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                rgba=[1.0, 0.0, 0.0, 1.0],
+                fixed=False,
+            )
+        ],
+    )
+    pack_dir = compile_mujoco_scene_pack(spec, tmp_path / "pack_drop")
+    w, h = 320, 240
+    intr = CameraIntrinsics(width=w, height=h, fx=300.0, fy=300.0, cx=160.0, cy=120.0, dist=[])
+    # Side-viewing camera at y=-0.45 looking horizontally at [0.25, 0, 0.07]
+    t_c2w = _make_lookat_c2w([0.25, -0.45, 0.07], [0.25, 0.0, 0.07])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+
+    bundle_dir = tmp_path / "bundle_drop"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.new("RGB", (w, h), (128, 128, 128)).save(bundle_dir / "frames" / "f0.png")
+    bundle = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    bpath = bundle.save_json(bundle_dir / "capture_bundle.json")
+
+    rdir = tmp_path / "renders_drop"
+    report = verify_scene_pack(pack_dir, duration_s=0.6, table_z=0.0, render_dir=rdir, compare_bundle=bpath)
+    assert report.ok is True
+    # Box settled onto the table (final_z ~ 0.01), while initial center was at z=0.13
+    assert report.bodies[0].final_pos[2] < 0.03
+
+    sim_arr = np.asarray(Image.open(report.matched_renders[0]["sim_path"]).convert("RGB"))
+    red_diff = sim_arr[:, :, 0].astype(np.int16) - np.maximum(sim_arr[:, :, 1], sim_arr[:, :, 2]).astype(np.int16)
+    ys, _ = np.where(red_diff > 40)
+    assert len(ys) > 10
+    mean_v = float(ys.mean())
+    p_init_c = (t_w2c @ np.array([0.25, 0.0, 0.13, 1.0]))[:3]
+    v_init_expected = 300.0 * (p_init_c[1] / p_init_c[2]) + h / 2.0
+    assert abs(mean_v - v_init_expected) < 3.0
+
+
+def test_b1_metric_bev_under_3mm_with_distortion_and_masking(tmp_path: Path):
+    import subprocess
+    import sys
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from rebot_companion.real2sim.bev import build_metric_bev
+    from rebot_companion.real2sim.spec import CaptureEntry
+
+    # 1. Lazy import check: importing bev does not load cv2 or PIL
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            f"import sys; sys.path.insert(0, {repo_root!r}); import rebot_companion.real2sim.bev; "
+            f"print('cv2' in sys.modules, 'PIL' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res.stdout.strip() == "False False"
+
+    # 2. Distorted camera + non-zero table_z=0.05 -> BEV < 3.0 mm accuracy
+    table_z = 0.05
+    w, h = 800, 600
+    fx, fy, cx, cy = 720.0, 680.0, 415.0, 285.0
+    dist = [-0.15, 0.05, 0.0, 0.0, 0.0]
+    intr = CameraIntrinsics(width=w, height=h, fx=fx, fy=fy, cx=cx, cy=cy, dist=dist)
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    dist_arr = np.asarray(dist, dtype=np.float64)
+
+    t_c2w = _make_lookat_c2w([0.15, -0.10, table_z + 0.55], [0.25, 0.0, table_z])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+    rvec, _ = cv2.Rodrigues(t_w2c[:3, :3])
+    tvec = t_w2c[:3, 3]
+
+    # Known colored dots on table_z=0.05
+    dots = [
+        ([0.17, 0.06, table_z], (255, 0, 0)),
+        ([0.33, 0.08, table_z], (0, 255, 0)),
+        ([0.22, -0.09, table_z], (0, 0, 255)),
+        ([0.36, -0.07, table_z], (255, 0, 255)),
+    ]
+
+    # Render an accurate distorted synthetic camera image via cv2.projectPoints
+    # Evaluate distortion per pixel in the camera image by projecting dense table grid or inverse undistort:
+    # Draw on an ideal undistorted image then distort using inverse map!
+    ideal_img = np.full((h, w, 3), 60, dtype=np.uint8)
+    for xyz, rgb_u8 in dots:
+        p_c = (t_w2c @ np.array([*xyz, 1.0], dtype=np.float64))[:3]
+        uv = (k_mat @ (p_c / p_c[2]))[:2]
+        cv2.circle(ideal_img, (int(round(uv[0])), int(round(uv[1]))), 7, rgb_u8, -1)
+
+    # Warp ideal_img into distorted camera frame by mapping each distorted pixel -> undistorted pixel
+    grid_u, grid_v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    pts_dist = np.stack([grid_u, grid_v], axis=-1).reshape(-1, 1, 2)
+    pts_undist = cv2.undistortPoints(pts_dist, k_mat, dist_arr, P=k_mat).reshape(h, w, 2)
+    distorted_img = cv2.remap(
+        ideal_img,
+        pts_undist[:, :, 0].astype(np.float32),
+        pts_undist[:, :, 1].astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(60, 60, 60),
+    )
+
+    bundle_dir = tmp_path / "bev_bundle"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.fromarray(distorted_img).save(bundle_dir / "frames" / "f0.png")
+
+    mount = RobotMountSpec(kind="linear_rail", origin_pose=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0], range_m=[-0.2, 0.2])
+    bundle = CaptureBundle(
+        table_z=table_z,
+        robot_mount=mount,
+        rail_pos_m=0.05,
+        camera_intrinsics=intr,
+        objects=[CaptureEntry(label="cup", centroid_m=[0.26, 0.02, table_z + 0.03])],
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+
+    bev_path = tmp_path / "bev.png"
+    res_meta = build_metric_bev(
+        bundle,
+        bundle_dir,
+        bev_path,
+        bounds_xy_m=[0.0, 0.5, -0.25, 0.25],
+        px_per_m=1000,
+        grid_step_m=0.05,
+        draw_som=True,
+        draw_robot_base=True,
+        allowed_roots=[tmp_path],
+    )
+    assert res_meta["undistorted"] is True
+    assert res_meta["frames_used"] == ["f0"]
+    assert res_meta["width_px"] == 500
+    assert res_meta["height_px"] == 500
+    assert len(res_meta["som_objects"]) == 1
+    assert res_meta["som_objects"][0]["mark"] == "[#1]"
+
+    bev_arr = np.asarray(Image.open(bev_path).convert("RGB"))
+    x_min, _x_max, _y_min, y_max = res_meta["bounds_xy_m"]
+    for xyz, rgb_u8 in dots:
+        # Match saturated dot color (preserving color even under subtle grid alpha)
+        target = np.array(rgb_u8, dtype=np.int16)
+        dist_col = np.linalg.norm(bev_arr.astype(np.int16) - target, axis=2)
+        ys, xs = np.where(dist_col < 85)
+        assert len(xs) > 0, f"Dot at {xyz} not found in BEV"
+        u_mean = float(xs.mean())
+        v_mean = float(ys.mean())
+        x_rec = x_min + u_mean / 1000.0
+        y_rec = y_max - v_mean / 1000.0
+        err_m = math.hypot(x_rec - xyz[0], y_rec - xyz[1])
+        assert err_m < 0.003, f"BEV error {err_m * 1000:.2f} mm >= 3.0 mm for {xyz}"
+
+    # Verify unused variable warning doesn't arise
+    assert rvec.shape == (3, 1) and tvec.shape == (3,)
+
+    # Upward-looking / horizon-crossing camera -> ValueError("No valid BEV frames overlap bounds_xy_m")
+    t_up = _make_lookat_c2w([0.25, 0.0, table_z + 0.3], [1.25, 0.0, table_z + 0.8])
+    up_bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f_up", image_path="frames/f0.png", t_cam_to_world=t_up, pose_valid=True)],
+    )
+    with pytest.raises(ValueError, match="No valid BEV frames overlap bounds_xy_m"):
+        build_metric_bev(up_bundle, bundle_dir, tmp_path / "bev_up.png", bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+
+    # Zero valid frames -> ValueError
+    empty_bundle = CaptureBundle(table_z=table_z, camera_intrinsics=intr, frames=[])
+    with pytest.raises(ValueError, match="No valid BEV frames overlap bounds_xy_m"):
+        build_metric_bev(empty_bundle, bundle_dir, tmp_path / "bev_empty.png", bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+
+    # Non-proportional dimension mismatch -> ValueError
+    bad_intr = CameraIntrinsics(width=320, height=180, fx=300.0, fy=300.0, cx=160.0, cy=90.0)
+    mismatch_bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=bad_intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    with pytest.raises(ValueError, match="aspect ratio"):
+        build_metric_bev(mismatch_bundle, bundle_dir, tmp_path / "bev_mm.png", bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+
+    # Symlink output_path rejected
+    sym_out = tmp_path / "bev_sym.png"
+    sym_out.symlink_to(tmp_path / "target.png")
+    with pytest.raises(ValueError, match="symlink"):
+        build_metric_bev(bundle, bundle_dir, sym_out, bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+
+
+def test_b1_robot_collision_check_clean_and_penetrating(tmp_path: Path):
+    spec = SceneSpec(
+        id="robot_col_scene",
+        table_z=0.0,
+        objects=[
+            SceneObjectSpec(
+                id="target_box",
+                kind="box",
+                size_m=[0.08, 0.08, 0.08],
+                pose=[0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                fixed=True,
+            )
+        ],
+    )
+    pack_dir = compile_mujoco_scene_pack(spec, tmp_path / "pack")
+
+    robot_dir = tmp_path / "robot"
+    (robot_dir / "meshes").mkdir(parents=True)
+    trimesh.creation.box([0.04, 0.04, 0.04]).export(robot_dir / "meshes" / "link.stl")
+
+    # Clean robot XML (link at x=0.0, well away from x=0.25; includes default cube which must be stripped)
+    clean_robot_xml = robot_dir / "clean_robot.xml"
+    clean_robot_xml.write_text(
+        '<mujoco model="mini_arm">'
+        '<asset><mesh name="link_mesh" file="meshes/link.stl"/></asset>'
+        "<worldbody>"
+        '<body name="cube" pos="0.25 0 0.04"><geom name="cube" type="box" size="0.03 0.03 0.03"/></body>'
+        '<body name="base_link" pos="0.0 0.0 0.04">'
+        '<geom name="base_geom" type="mesh" mesh="link_mesh"/>'
+        '<body name="arm_link" pos="0.0 0.0 0.06">'
+        '<joint name="j1" type="hinge" axis="0 0 1"/>'
+        '<geom name="arm_geom" type="box" size="0.02 0.02 0.02"/>'
+        "</body>"
+        "</body>"
+        "</worldbody>"
+        "</mujoco>",
+        encoding="utf-8",
+    )
+    clean_report = verify_scene_pack(pack_dir, duration_s=0.1, table_z=0.0, robot_xml=clean_robot_xml)
+    assert clean_report.ok is True, f"issues={clean_report.issues}"
+    assert clean_report.robot_collisions == []
+
+    # Overlapping robot XML (arm_geom overlaps target_box at x=0.25, z=0.04)
+    hit_robot_xml = robot_dir / "hit_robot.xml"
+    hit_robot_xml.write_text(
+        '<mujoco model="mini_arm_hit">'
+        '<asset><mesh name="link_mesh" file="meshes/link.stl"/></asset>'
+        "<worldbody>"
+        '<body name="cube" pos="0.25 0 0.04"><geom name="cube" type="box" size="0.03 0.03 0.03"/></body>'
+        '<body name="base_link" pos="0.0 0.0 0.04">'
+        '<geom name="base_geom" type="mesh" mesh="link_mesh"/>'
+        '<body name="arm_link" pos="0.24 0.0 0.0">'
+        '<joint name="j1" type="hinge" axis="0 0 1"/>'
+        '<geom name="arm_geom" type="box" size="0.03 0.03 0.03"/>'
+        "</body>"
+        "</body>"
+        "</worldbody>"
+        "</mujoco>",
+        encoding="utf-8",
+    )
+    hit_report = verify_scene_pack(pack_dir, duration_s=0.1, table_z=0.0, robot_xml=hit_robot_xml)
+    assert hit_report.ok is False
+    assert len(hit_report.robot_collisions) >= 1
+    assert hit_report.robot_collisions[0]["robot_geom"] == "arm_geom"
+    assert hit_report.robot_collisions[0]["scene_geom"] == "target_box"
+    assert hit_report.robot_collisions[0]["penetration_m"] > 1e-3
+
+
+# ---- Phase B1 R1 Review Fixes Verification Tests ------------------------------------
+
+
+def test_b1_r1_xml_bounded_read_expat_guard_and_file_attr_containment(tmp_path: Path):
+    from rebot_companion.real2sim.compile_mujoco import (
+        DEFAULT_MAX_XML_BYTES,
+        _parse_xml_with_expat_guard,
+        _read_xml_bounded,
+        build_standalone_verify_xml,
+        validate_xml_safe,
+    )
+
+    # M1: verify Expat layer directly (bypassing validate_xml_safe text precheck)
+    with pytest.raises(ValueError, match="DOCTYPE|ENTITY"):
+        _parse_xml_with_expat_guard('<!DOCTYPE foo [<!ENTITY xxe "bar">]><mujoco/>')
+    with pytest.raises(ValueError, match="DOCTYPE|ENTITY"):
+        _parse_xml_with_expat_guard('<!DOCTYPE foo SYSTEM "http://127.0.0.1/evil.dtd"><mujoco/>')
+
+    # M2: bounded read rejects oversized world.xml and robot_xml before UTF-8 decode
+    pack = tmp_path / "pack_bounded"
+    pack.mkdir()
+    oversized_bytes = (
+        b"<mujoco><worldbody><!-- " + (b"\xff" * (DEFAULT_MAX_XML_BYTES + 10)) + b" --></worldbody></mujoco>"
+    )
+    (pack / "world.xml").write_bytes(oversized_bytes)
+    with pytest.raises(ValueError, match="max_bytes"):
+        _read_xml_bounded(pack / "world.xml")
+    with pytest.raises(ValueError, match="max_bytes"):
+        build_standalone_verify_xml(pack)
+
+    (pack / "world.xml").write_text("<mujoco><worldbody/></mujoco>", encoding="utf-8")
+    big_robot = tmp_path / "big_robot.xml"
+    big_robot.write_bytes(oversized_bytes)
+    with pytest.raises(ValueError, match="max_bytes"):
+        build_standalone_verify_xml(pack, robot_xml=big_robot)
+
+    # B1: file / file* attributes outside <asset> mesh/texture rejected
+    for bad_xml in (
+        '<mujoco><worldbody><geom name="g" type="box" size="0.1 0.1 0.1" file="evil.obj"/></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="b" file="evil.txt"/></worldbody></mujoco>',
+        '<mujoco><asset><material name="m" file="evil.png"/></asset><worldbody/></mujoco>',
+        '<mujoco><worldbody><mesh name="m" file="evil.obj"/></worldbody></mujoco>',
+        '<mujoco><worldbody><texture name="t" fileright="evil.png"/></worldbody></mujoco>',
+    ):
+        with pytest.raises(ValueError, match="forbidden attribute"):
+            validate_xml_safe(bad_xml)
+
+    # B1: even when <compiler> is absent in world.xml, asset paths are rewritten to canonical abs paths
+    # and <compiler> in standalone verify XML omits meshdir/texturedir
+    (pack / "meshes").mkdir()
+    mesh_file = pack / "meshes" / "obj.stl"
+    trimesh.creation.box([0.04, 0.04, 0.04]).export(mesh_file)
+    (pack / "world.xml").write_text(
+        '<mujoco><asset><mesh name="m" file="meshes/obj.stl"/></asset>'
+        '<worldbody><body name="b" pos="0.2 0 0.02"><geom name="g" type="mesh" mesh="m"/></body></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+    standalone = build_standalone_verify_xml(pack)
+    st_root = ET.fromstring(standalone)
+    comp = st_root.find("compiler")
+    assert comp is not None
+    assert comp.get("meshdir") is None
+    assert comp.get("texturedir") is None
+    assert comp.get("assetdir") is None
+    assert comp.get("angle") == "degree"
+    mesh_elem = st_root.find("./asset/mesh[@name='m']")
+    assert mesh_elem is not None
+    assert mesh_elem.get("file") == str(mesh_file.resolve())
+
+
+def test_b1_r1_default_isolation_radian_euler_ownership_and_fixed_collision(tmp_path: Path):
+    import mujoco
+    import numpy as np
+
+    from rebot_companion.real2sim.compile_mujoco import build_standalone_verify_xml
+
+    spec = SceneSpec(
+        id="col_and_default_test",
+        table_z=0.0,
+        objects=[
+            SceneObjectSpec(
+                id="scene_box",
+                kind="box",
+                size_m=[0.08, 0.08, 0.08],
+                pose=[0.25, 0.0, 0.0, 0.0, 0.0, math.pi / 4.0],
+                pose_anchor="bottom",
+                rgba=[0.9, 0.2, 0.1, 1.0],
+                fixed=True,
+            )
+        ],
+    )
+    pack_dir = compile_mujoco_scene_pack(spec, tmp_path / "pack")
+
+    # Add an anonymous geom to world.xml to test scene geom ownership without name collisions
+    world_root = ET.fromstring((pack_dir / "world.xml").read_text(encoding="utf-8"))
+    anon_scene_body = ET.SubElement(
+        world_root.find("worldbody"), "body", {"name": "anon_scene_body", "pos": "0.6 0 0.02"}
+    )
+    ET.SubElement(anon_scene_body, "geom", {"type": "box", "size": "0.02 0.02 0.02"})
+    (pack_dir / "world.xml").write_text(ET.tostring(world_root, encoding="unicode"), encoding="utf-8")
+
+    # Radian robot with global <default><geom contype="0" conaffinity="0" rgba="0 0 0 1"/></default>,
+    # geom euler in radians, anonymous visual geom, AND a FIXED robot geom overlapping FIXED scene_box (ncon == 0!)
+    robot_dir = tmp_path / "robot"
+    robot_dir.mkdir()
+    rad_robot_xml = robot_dir / "rad_robot.xml"
+    rad_robot_xml.write_text(
+        '<mujoco model="rad_arm">'
+        '<compiler angle="radian"/>'
+        '<default><geom contype="0" conaffinity="0" rgba="0 0 0 1"/></default>'
+        "<worldbody>"
+        '<body name="cube" pos="0.25 0 0.04"><geom name="cube" type="box" size="0.03 0.03 0.03"/></body>'
+        '<body name="fixed_robot_base" pos="0.24 0.0 0.04">'
+        f'<geom name="robot_hit" type="box" size="0.03 0.03 0.03" '
+        f'euler="0 0 {math.pi / 2.0}" contype="1" conaffinity="1"/>'
+        '<geom type="sphere" size="0.01"/>'
+        "</body>"
+        "</worldbody>"
+        "</mujoco>",
+        encoding="utf-8",
+    )
+
+    xml_str = build_standalone_verify_xml(
+        pack_dir, table_z=0.0, robot_xml=rad_robot_xml, allowed_roots=[tmp_path]
+    )
+    model = mujoco.MjModel.from_xml_string(xml_str)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    geom_names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or "" for gid in range(model.ngeom)]
+    assert "scene_box" in geom_names
+    assert "__robot_robot_hit" in geom_names
+    assert any(n.startswith("__robot_anon_geom_") for n in geom_names)
+
+    # scene_box and verify_table must NOT inherit robot global default contype=0 / rgba=[0,0,0,1]
+    s_id = model.geom("scene_box").id
+    t_id = model.geom("verify_table").id
+    assert int(model.geom_contype[s_id]) == 1
+    assert int(model.geom_conaffinity[s_id]) == 1
+    assert np.allclose(model.geom_rgba[s_id], [0.9, 0.2, 0.1, 1.0], atol=1e-4)
+    assert int(model.geom_contype[t_id]) == 1
+    assert int(model.geom_conaffinity[t_id]) == 1
+
+    # Anonymous robot visual geom inherited contype=0 from robot root default
+    anon_robot_gname = next(n for n in geom_names if n.startswith("__robot_anon_geom_"))
+    assert int(model.geom_contype[model.geom(anon_robot_gname).id]) == 0
+
+    # geom.euler (pi/2 rad) and body.euler (pi/4 rad) both preserved natively by MjSpec.attach
+    r_hit_xmat = data.geom_xmat[model.geom("__robot_robot_hit").id].reshape(3, 3)
+    assert np.allclose(r_hit_xmat[:, 0], [0.0, 1.0, 0.0], atol=1e-5)
+    s_box_xmat = data.geom_xmat[s_id].reshape(3, 3)
+    c45 = math.cos(math.pi / 4.0)
+    assert np.allclose(s_box_xmat[:, 0], [c45, c45, 0.0], atol=1e-5)
+
+    # Both robot_hit and scene_box are FIXED (ncon == 0), yet verify_scene_pack detects collision!
+    assert int(data.ncon) == 0
+    report = verify_scene_pack(pack_dir, duration_s=0.1, table_z=0.0, robot_xml=rad_robot_xml)
+    assert report.ok is False
+    assert len(report.robot_collisions) >= 1
+    assert any(
+        c["robot_geom"] == "robot_hit" and c["scene_geom"] == "scene_box" and c["penetration_m"] > 1e-3
+        for c in report.robot_collisions
+    )
+
+
+def test_b1_r1_overwrite_guards_and_atomic_render_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from PIL import Image
+
+    from rebot_companion.real2sim.bev import build_metric_bev
+
+    # B2 in bev.py: output_path colliding with bundle JSON or frame image must fail before writing
+    bundle_dir = tmp_path / "bev_b2"
+    (bundle_dir / "frames").mkdir(parents=True)
+    frame_img = bundle_dir / "frames" / "f0.png"
+    Image.new("RGB", (160, 120), (100, 100, 100)).save(frame_img)
+    intr = CameraIntrinsics(width=160, height=120, fx=150.0, fy=150.0, cx=80.0, cy=60.0)
+    t_c2w = _make_lookat_c2w([0.25, 0.0, 0.5], [0.25, 0.0, 0.0])
+    bundle = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    bpath = bundle.save_json(bundle_dir / "capture_bundle.json")
+
+    with pytest.raises(ValueError, match="input file"):
+        build_metric_bev(bpath, bundle_dir, bpath, bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+    with pytest.raises(ValueError, match="input file"):
+        build_metric_bev(bpath, bundle_dir, frame_img, bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+    snap_img = bundle_dir / "snapshot.png"
+    Image.new("RGB", (64, 64), (50, 50, 50)).save(snap_img)
+    bundle_with_snap = CaptureBundle(
+        table_z=0.0,
+        snapshot_path="snapshot.png",
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    with pytest.raises(ValueError, match="input file"):
+        build_metric_bev(bundle_with_snap, bundle_dir, snap_img, bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+
+    # B2 + m-01 in verify_scene_pack:
+    # - Input render_dir/top.png is NOT an output target (renders go to run_<hex>/top.png), so it is preserved!
+    # - Actual output target verify_manifest.json colliding with input file or unrelated file is rejected.
+    spec_ok = SceneSpec(
+        id="atomic_ok",
+        table_z=0.0,
+        objects=[SceneObjectSpec(id="box1", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.25, 0, 0, 0, 0, 0])],
+    )
+    pack_ok = compile_mujoco_scene_pack(spec_ok, tmp_path / "pack_ok")
+    top_in = bundle_dir / "top.png"
+    Image.new("RGB", (160, 120), (100, 100, 100)).save(top_in)
+    top_in_bytes = top_in.read_bytes()
+    collide_bundle = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="top.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    collide_bpath = collide_bundle.save_json(bundle_dir / "collide_bundle.json")
+    rep_preserve_top = verify_scene_pack(
+        pack_ok, duration_s=0.1, render_dir=bundle_dir, compare_bundle=collide_bpath
+    )
+    assert rep_preserve_top.ok is True
+    assert top_in.read_bytes() == top_in_bytes
+
+    # Unrelated user verify_manifest.json (non-matching schema or invalid JSON) must not be clobbered
+    unrelated_manifest = bundle_dir / "verify_manifest.json"
+    unrelated_manifest.write_text('{"custom": "user_data"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="unrelated existing"):
+        verify_scene_pack(pack_ok, duration_s=0.1, render_dir=bundle_dir)
+    assert unrelated_manifest.read_text(encoding="utf-8") == '{"custom": "user_data"}\n'
+
+    unrelated_manifest.write_text("not-json\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unrelated existing"):
+        verify_scene_pack(pack_ok, duration_s=0.1, render_dir=bundle_dir)
+    assert unrelated_manifest.read_text(encoding="utf-8") == "not-json\n"
+
+    # Input file collision against verify_manifest.json (robot_xml, snapshot_path, XML-referenced mesh)
+    unrelated_manifest.write_text("<mujoco><worldbody/></mujoco>", encoding="utf-8")
+    with pytest.raises(ValueError, match="collides with an input file"):
+        verify_scene_pack(pack_ok, duration_s=0.1, render_dir=bundle_dir, robot_xml=unrelated_manifest)
+
+    snap_manifest_bundle = CaptureBundle(
+        table_z=0.0,
+        snapshot_path="verify_manifest.json",
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="top.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    with pytest.raises(ValueError, match="collides with an input file"):
+        verify_scene_pack(
+            pack_ok,
+            duration_s=0.1,
+            render_dir=bundle_dir,
+            compare_bundle=snap_manifest_bundle.save_json(bundle_dir / "snap_bundle.json"),
+        )
+
+    mesh_collide_dir = tmp_path / "mesh_collide"
+    mesh_collide_dir.mkdir()
+    trimesh.creation.box([0.04, 0.04, 0.04]).export(mesh_collide_dir / "verify_manifest.json", file_type="stl")
+    (mesh_collide_dir / "world.xml").write_text(
+        '<mujoco><asset><mesh name="m" file="verify_manifest.json"/></asset><worldbody/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="collides with an input file"):
+        verify_scene_pack(mesh_collide_dir, duration_s=0.1, render_dir=mesh_collide_dir)
+
+    # M7 + M8: Passing run commits verify_manifest.json + run_<hex>/*.png;
+    # subsequent failing run leaves old manifest + PNGs + unrelated files 100% untouched!
+    rdir = tmp_path / "renders_atomic"
+    rdir.mkdir()
+    unrelated = rdir / "notes.txt"
+    unrelated.write_text("keep me\n", encoding="utf-8")
+
+    rep1 = verify_scene_pack(pack_ok, duration_s=0.2, table_z=0.0, render_dir=rdir)
+    assert rep1.ok is True
+    manifest_file = rdir / "verify_manifest.json"
+    assert manifest_file.is_file()
+    manifest_before = manifest_file.read_text(encoding="utf-8")
+    m1_data = json.loads(manifest_before)
+    assert m1_data["schema"] == "rebot-real2sim-verify/v1"
+    assert len(rep1.renders) == 2
+    for p in rep1.renders:
+        assert Path(p).is_file()
+        assert Path(p).parent.name == m1_data["run_id"]
+
+    # Now fail verification on a sunken box into the SAME render_dir
+    spec_bad = SceneSpec(
+        id="atomic_bad",
+        table_z=0.0,
+        objects=[
+            SceneObjectSpec(id="sunk", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.25, 0, -0.2, 0, 0, 0])
+        ],
+    )
+    pack_bad = compile_mujoco_scene_pack(spec_bad, tmp_path / "pack_bad")
+    rep2 = verify_scene_pack(pack_bad, duration_s=0.2, table_z=0.0, render_dir=rdir)
+    assert rep2.ok is False
+    assert rep2.renders == []
+    assert rep2.matched_renders == []
+    assert manifest_file.read_text(encoding="utf-8") == manifest_before
+    assert unrelated.read_text(encoding="utf-8") == "keep me\n"
+    run_dirs_after_bad = [p.name for p in rdir.iterdir() if p.is_dir()]
+    assert run_dirs_after_bad == [m1_data["run_id"]]
+
+    # M6: if compare_bundle rendering fails (e.g. cv2 fails), report.ok must be False and manifest untouched
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_cv2(name, *args, **kwargs):
+        if name == "cv2":
+            raise ImportError("blocked cv2")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_cv2)
+    rep3 = verify_scene_pack(pack_ok, duration_s=0.1, table_z=0.0, render_dir=rdir, compare_bundle=bpath)
+    monkeypatch.undo()
+    assert rep3.ok is False
+    assert any("Matched render failed" in iss for iss in rep3.issues)
+    assert rep3.renders == []
+    assert rep3.matched_renders == []
+    assert manifest_file.read_text(encoding="utf-8") == manifest_before
+
+
+def test_b1_r1_bev_valid_mask_proportional_scaling_and_grid_density(tmp_path: Path):
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from rebot_companion.real2sim.bev import build_metric_bev
+
+    table_z = 0.05
+    w, h = 800, 600
+    fx, fy, cx, cy = 720.0, 680.0, 415.0, 285.0
+    # Positive k1=+0.6 pincushion undistortion pulls map_x/map_y outside [0, W-1] x [0, H-1]
+    dist = [0.6, 0.0, 0.0, 0.0, 0.0]
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    dist_arr = np.asarray(dist, dtype=np.float64)
+
+    # Confirm undistortion map_x, map_y actually cross outside [0, W-1] x [0, H-1]
+    check_mx, check_my = cv2.initUndistortRectifyMap(
+        k_mat, dist_arr, np.eye(3, dtype=np.float64), k_mat, (w, h), cv2.CV_32FC1
+    )
+    assert np.any((check_mx < 0) | (check_mx > w - 1)), "Expected map_x to cross outside [0, W-1]"
+    assert np.any((check_my < 0) | (check_my > h - 1)), "Expected map_y to cross outside [0, H-1]"
+
+    t_c2w = _make_lookat_c2w([0.15, -0.10, table_z + 0.55], [0.25, 0.0, table_z])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+
+    dots = [
+        ([0.18, 0.05, table_z], (255, 0, 0)),
+        ([0.30, -0.05, table_z], (0, 255, 0)),
+    ]
+    ideal_img = np.full((h, w, 3), 180, dtype=np.uint8)
+    for xyz, rgb_u8 in dots:
+        p_c = (t_w2c @ np.array([*xyz, 1.0], dtype=np.float64))[:3]
+        uv = (k_mat @ (p_c / p_c[2]))[:2]
+        cv2.circle(ideal_img, (int(round(uv[0])), int(round(uv[1]))), 7, rgb_u8, -1)
+
+    grid_u, grid_v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    pts_dist = np.stack([grid_u, grid_v], axis=-1).reshape(-1, 1, 2)
+    pts_undist = cv2.undistortPoints(pts_dist, k_mat, dist_arr, P=k_mat).reshape(h, w, 2)
+    distorted_img = cv2.remap(
+        ideal_img,
+        pts_undist[:, :, 0].astype(np.float32),
+        pts_undist[:, :, 1].astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(180, 180, 180),
+    )
+
+    bundle_dir = tmp_path / "bev_m9_m10"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.fromarray(distorted_img).save(bundle_dir / "frames" / "f0.png")
+
+    # M10: Intrinsics at 2x resolution (1600x1200) matching 4:3 aspect ratio -> proportional scaling < 3 mm
+    intr_2x = CameraIntrinsics(width=1600, height=1200, fx=fx * 2.0, fy=fy * 2.0, cx=cx * 2.0, cy=cy * 2.0, dist=dist)
+    bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr_2x,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+
+    bev_path = tmp_path / "bev_scaled.png"
+    res_meta = build_metric_bev(
+        bundle,
+        bundle_dir,
+        bev_path,
+        bounds_xy_m=[-0.25, 0.65, -0.45, 0.45],
+        px_per_m=1000,
+        grid_step_m=0.05,
+        draw_som=False,
+        draw_robot_base=False,
+    )
+    bev_arr = np.asarray(Image.open(bev_path).convert("RGB"))
+    x_min, _x_max, _y_min, y_max = res_meta["bounds_xy_m"]
+    for xyz, rgb_u8 in dots:
+        dist_col = np.linalg.norm(bev_arr.astype(np.int16) - np.array(rgb_u8, dtype=np.int16), axis=2)
+        ys, xs = np.where(dist_col < 85)
+        assert len(xs) > 0
+        x_rec = x_min + float(xs.mean()) / 1000.0
+        y_rec = y_max - float(ys.mean()) / 1000.0
+        assert math.hypot(x_rec - xyz[0], y_rec - xyz[1]) < 0.003
+
+    # M-04: Verify the BEV crosses the undistorted source FOV border (both uncovered background and
+    # covered table exist) and ZERO darkened border-bleed pixels (40 <= R == G == B <= 165) appear.
+    uncovered_bg = np.all(bev_arr == np.array([28, 32, 38], dtype=np.uint8), axis=2)
+    covered_table = np.all(bev_arr >= 170, axis=2)
+    assert np.any(uncovered_bg), "Expected uncovered out-of-FOV pixels in BEV"
+    assert np.any(covered_table), "Expected covered table pixels in BEV"
+    r_ch = bev_arr[:, :, 0].astype(np.int16)
+    g_ch = bev_arr[:, :, 1].astype(np.int16)
+    b_ch = bev_arr[:, :, 2].astype(np.int16)
+    neutral_gray = (np.abs(r_ch - g_ch) <= 2) & (np.abs(g_ch - b_ch) <= 2)
+    darkened_bleed = neutral_gray & (r_ch >= 40) & (r_ch <= 165)
+    assert not np.any(darkened_bleed), f"Darkened border bleed detected: count={int(np.sum(darkened_bleed))}"
+
+    # M-04 overlap check: add a clean undistorted overlapping frame f1 (bright 200 gray) covering f0's OOB border;
+    # f0's out-of-FOV pixels get weight 0 and must NOT darken f1 in the overlap.
+    Image.new("RGB", (w, h), (200, 200, 200)).save(bundle_dir / "frames" / "f1.png")
+    t_c2w_wide = _make_lookat_c2w([0.25, 0.0, table_z + 0.90], [0.25, 0.0, table_z])
+    intr_wide = CameraIntrinsics(width=w, height=h, fx=500.0, fy=500.0, cx=w / 2.0, cy=h / 2.0, dist=[])
+    f0_frame = CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)
+    f1_frame = CaptureFrame(
+        id="f1",
+        image_path="frames/f1.png",
+        t_cam_to_world=t_c2w_wide,
+        intrinsics=intr_wide,
+        pose_valid=True,
+    )
+    bev_kwargs = dict(
+        bounds_xy_m=[-0.25, 0.65, -0.45, 0.45],
+        px_per_m=500,
+        grid_step_m=0.10,
+        draw_som=False,
+        draw_robot_base=False,
+    )
+
+    f0_only_path = tmp_path / "bev_f0_only.png"
+    build_metric_bev(
+        CaptureBundle(table_z=table_z, camera_intrinsics=intr_2x, frames=[f0_frame]),
+        bundle_dir,
+        f0_only_path,
+        **bev_kwargs,
+    )
+    f1_only_path = tmp_path / "bev_f1_only.png"
+    build_metric_bev(
+        CaptureBundle(table_z=table_z, camera_intrinsics=intr_2x, frames=[f1_frame]),
+        bundle_dir,
+        f1_only_path,
+        **bev_kwargs,
+    )
+    bev_overlap_path = tmp_path / "bev_overlap.png"
+    build_metric_bev(
+        CaptureBundle(table_z=table_z, camera_intrinsics=intr_2x, frames=[f0_frame, f1_frame]),
+        bundle_dir,
+        bev_overlap_path,
+        **bev_kwargs,
+    )
+
+    f0_arr = np.asarray(Image.open(f0_only_path).convert("RGB"))
+    f1_arr = np.asarray(Image.open(f1_only_path).convert("RGB"))
+    ov_arr = np.asarray(Image.open(bev_overlap_path).convert("RGB"))
+    f0_invalid_mask = np.all(f0_arr == np.array([28, 32, 38], dtype=np.uint8), axis=2)
+    f1_bright_mask = np.all(np.abs(f1_arr.astype(np.int16) - 200) <= 5, axis=2)
+    fill_mask = f0_invalid_mask & f1_bright_mask
+    assert np.any(fill_mask), "Expected non-empty mask where f0 is invalid background and f1 alone is ~200"
+    ov_fill = ov_arr[fill_mask].astype(np.int16)
+    assert np.all(np.abs(ov_fill - 200) <= 5), (
+        f"f1 failed to cleanly fill f0's out-of-FOV region: min={ov_fill.min()}, max={ov_fill.max()}"
+    )
+    ov_r = ov_arr[:, :, 0].astype(np.int16)
+    ov_g = ov_arr[:, :, 1].astype(np.int16)
+    ov_b = ov_arr[:, :, 2].astype(np.int16)
+    ov_neutral = (np.abs(ov_r - ov_g) <= 2) & (np.abs(ov_g - ov_b) <= 2)
+    assert not np.any(ov_neutral & (ov_r >= 40) & (ov_r <= 165)), "Border bleed darkened overlapping frame f1"
+
+    # Low oblique camera (4 cm above table_z pitched down 20 deg) must be included in auto-bounds
+    cam_pos_low = [0.10, 0.0, table_z + 0.04]
+    pitch_rad = math.radians(20.0)
+    target_low = [0.10 + 0.04 / math.tan(pitch_rad), 0.0, table_z]
+    t_low = _make_lookat_c2w(cam_pos_low, target_low)
+    Image.new("RGB", (320, 240), (190, 190, 190)).save(bundle_dir / "frames" / "low.png")
+    low_bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=CameraIntrinsics(width=320, height=240, fx=260.0, fy=260.0, cx=160.0, cy=120.0),
+        frames=[CaptureFrame(id="f_low", image_path="frames/low.png", t_cam_to_world=t_low, pose_valid=True)],
+    )
+    low_res = build_metric_bev(
+        low_bundle,
+        bundle_dir,
+        tmp_path / "bev_low.png",
+        bounds_xy_m=None,
+        px_per_m=400,
+        grid_step_m=0.10,
+        draw_som=False,
+        draw_robot_base=False,
+    )
+    assert low_res["frames_used"] == ["f_low"]
+    # Auto-bounds should center around the projected footprint near x ~ 0.21m (not fallback [-0.5, 0.5])
+    assert low_res["bounds_xy_m"][0] > -0.2
+
+    # m-02: Non-proportional aspect ratio with tiny float difference (2x2000 vs 3x2000) rejected
+    thin_img = bundle_dir / "frames" / "thin.png"
+    Image.new("RGB", (2, 2000), (120, 120, 120)).save(thin_img)
+    thin_intr = CameraIntrinsics(width=3, height=2000, fx=50.0, fy=50.0, cx=1.5, cy=1000.0)
+    thin_bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=thin_intr,
+        frames=[CaptureFrame(id="f_thin", image_path="frames/thin.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    with pytest.raises(ValueError, match="aspect ratio"):
+        build_metric_bev(thin_bundle, bundle_dir, tmp_path / "bev_thin.png", bounds_xy_m=[0.0, 0.5, -0.25, 0.25])
+
+    # m1: grid density > 1 line per 4 px rejected
+    with pytest.raises(ValueError, match="Grid density"):
+        build_metric_bev(bundle, bundle_dir, tmp_path / "bev_dense.png", px_per_m=100, grid_step_m=0.02)
+
+
+def test_b1_r1_matched_render_with_nonzero_dist_and_downsampled_width(tmp_path: Path):
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    table_z = 0.03
+    w, h = 640, 360
+    fx, fy, cx, cy = 620.0, 580.0, 345.0, 165.0
+    dist = [-0.12, 0.04, 0.001, -0.001, 0.0]
+    intr = CameraIntrinsics(width=w, height=h, fx=fx, fy=fy, cx=cx, cy=cy, dist=dist)
+
+    markers = [
+        ("m_center", [0.25, 0.00, table_z], [1.0, 0.0, 0.0, 1.0], (255, 0, 0)),
+        ("m_tl", [0.34, 0.11, table_z], [0.0, 1.0, 0.0, 1.0], (0, 255, 0)),
+        ("m_tr", [0.34, -0.11, table_z], [0.0, 0.0, 1.0, 1.0], (0, 0, 255)),
+        ("m_bl", [0.16, 0.11, table_z], [1.0, 1.0, 0.0, 1.0], (255, 255, 0)),
+        ("m_br", [0.16, -0.11, table_z], [1.0, 0.0, 1.0, 1.0], (255, 0, 255)),
+    ]
+    spec = SceneSpec(
+        id="dist_downsample_verify",
+        table_z=table_z,
+        objects=[
+            SceneObjectSpec(
+                id=name,
+                kind="box",
+                size_m=[0.014, 0.014, 0.002],
+                pose=[xyz[0], xyz[1], xyz[2], 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                rgba=rgba,
+                fixed=True,
+            )
+            for name, xyz, rgba, _ in markers
+        ],
+    )
+    pack_dir = compile_mujoco_scene_pack(spec, tmp_path / "pack_ds")
+
+    t_c2w = _make_lookat_c2w([0.05, -0.05, table_z + 0.55], [0.25, 0.0, table_z + 0.001])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    dist_arr = np.asarray(dist, dtype=np.float64)
+
+    ideal_img = np.full((h, w, 3), 210, dtype=np.uint8)
+    for _name, xyz, _rgba, rgb_u8 in markers:
+        p_w = np.array([xyz[0], xyz[1], xyz[2] + 0.002, 1.0], dtype=np.float64)
+        p_c = (t_w2c @ p_w)[:3]
+        uv = (k_mat @ (p_c / p_c[2]))[:2]
+        cv2.circle(ideal_img, (int(round(uv[0])), int(round(uv[1]))), 7, rgb_u8, -1)
+
+    grid_u, grid_v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    pts_dist = np.stack([grid_u, grid_v], axis=-1).reshape(-1, 1, 2)
+    pts_undist = cv2.undistortPoints(pts_dist, k_mat, dist_arr, P=k_mat).reshape(h, w, 2)
+    distorted_img = cv2.remap(
+        ideal_img,
+        pts_undist[:, :, 0].astype(np.float32),
+        pts_undist[:, :, 1].astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(210, 210, 210),
+    )
+
+    bundle_dir = tmp_path / "bundle_ds"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.fromarray(distorted_img).save(bundle_dir / "frames" / "f0.png")
+    bundle = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    )
+    bpath = bundle.save_json(bundle_dir / "capture_bundle.json")
+
+    rdir = tmp_path / "renders_ds"
+    report = verify_scene_pack(
+        pack_dir,
+        duration_s=0.2,
+        table_z=table_z,
+        render_dir=rdir,
+        compare_bundle=bpath,
+        max_render_width=320,
+        allowed_roots=[tmp_path],
+    )
+    assert report.ok is True, f"issues={report.issues}, note={report.render_note}"
+    mr = report.matched_renders[0]
+    assert mr["width"] == 320 and mr["height"] == 180
+
+    sim_arr = np.asarray(Image.open(mr["sim_path"]).convert("RGB"))
+    compare_arr = np.asarray(Image.open(mr["compare_path"]).convert("RGB"))
+    real_virt_arr = compare_arr[:, :320]
+    vi = mr["virtual_intrinsics"]
+    k_virt = np.array([[vi["fx"], 0.0, vi["cx"]], [0.0, vi["fy"], vi["cy"]], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    for _name, xyz, _rgba, rgb_u8 in markers:
+        p_w = np.array([xyz[0], xyz[1], xyz[2] + 0.002, 1.0], dtype=np.float64)
+        p_c = (t_w2c @ p_w)[:3]
+        uv_th = (k_virt @ (p_c / p_c[2]))[:2]
+        target = np.array(rgb_u8, dtype=np.int16)
+        ys_s, xs_s = np.where(np.linalg.norm(sim_arr.astype(np.int16) - target, axis=2) < 85)
+        ys_r, xs_r = np.where(np.linalg.norm(real_virt_arr.astype(np.int16) - target, axis=2) < 65)
+        assert len(xs_s) > 0 and len(xs_r) > 0
+        uv_sim = np.array([float(xs_s.mean()), float(ys_s.mean())])
+        uv_real = np.array([float(xs_r.mean()), float(ys_r.mean())])
+        assert float(np.linalg.norm(uv_sim - uv_th)) < 2.0
+        assert float(np.linalg.norm(uv_sim - uv_real)) < 2.0
+
+
+# ---- Phase B1 R2 Review Fixes Verification Tests ------------------------------------
+
+
+def test_b1_r2_expat_guards_defaults_compiler_and_renderer_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import mujoco
+    import numpy as np
+
+    from rebot_companion.real2sim import verify as verify_mod
+    from rebot_companion.real2sim.compile_mujoco import (
+        _parse_xml_with_expat_guard,
+        build_standalone_verify_xml,
+        validate_xml_safe,
+    )
+
+    # Pre-ET.fromstring Expat strict whitelist guard:
+    # Rejects non-whitelisted tags (<flexcomp>, <frame>, <replicate>, <sensor>, <tendon>, etc.),
+    # non-<mujoco> root (<configuration/>), 0 or >1 <worldbody>, non-whitelisted <asset> children,
+    # disallowed file* attrs, and out-of-root paths BEFORE ET.fromstring is ever called!
+    def _fail_if_et_called(*_args, **_kwargs):
+        raise AssertionError("ET.fromstring must NOT be called on invalid XML inputs")
+
+    monkeypatch.setattr(ET, "fromstring", _fail_if_et_called)
+    for bad_tag in (
+        "include",
+        "extension",
+        "plugin",
+        "hfield",
+        "skin",
+        "model",
+        "replicate",
+        "flexcomp",
+        "frame",
+        "sensor",
+        "tendon",
+    ):
+        with pytest.raises(ValueError, match=f"forbidden.*{bad_tag}"):
+            validate_xml_safe(f'<mujoco><worldbody><{bad_tag} name="x"/></worldbody></mujoco>')
+
+    with pytest.raises(ValueError, match="root must be <mujoco>"):
+        validate_xml_safe("<configuration/>")
+    with pytest.raises(ValueError, match="must contain a <worldbody>"):
+        validate_xml_safe("<mujoco/>")
+    with pytest.raises(ValueError, match="multiple <worldbody>"):
+        _parse_xml_with_expat_guard("<mujoco><worldbody/><worldbody/></mujoco>")
+    with pytest.raises(ValueError, match="multiple <worldbody>"):
+        validate_xml_safe("<mujoco><worldbody/><worldbody/></mujoco>")
+
+    with pytest.raises(ValueError, match="forbidden <asset> child"):
+        validate_xml_safe('<mujoco><asset><custom name="x"/></asset><worldbody/></mujoco>')
+
+    for bad_attr_xml in (
+        '<mujoco><worldbody><geom name="g" type="box" size="0.1 0.1 0.1" file="evil.obj"/></worldbody></mujoco>',
+        '<mujoco><asset><material name="m" file="evil.png"/></asset><worldbody/></mujoco>',
+        '<mujoco><worldbody><asset><mesh name="m" file="evil.obj"/></asset></worldbody></mujoco>',
+        '<mujoco><worldbody><texture name="t" fileright="evil.png"/></worldbody></mujoco>',
+    ):
+        with pytest.raises(ValueError, match="forbidden attribute"):
+            validate_xml_safe(bad_attr_xml)
+
+    guard_pack = tmp_path / "guard_pack"
+    guard_pack.mkdir()
+    outside_dir = tmp_path / "outside_guard"
+    outside_dir.mkdir()
+    with pytest.raises(ValueError, match="escapes base directory"):
+        validate_xml_safe(
+            '<mujoco><asset><mesh name="m" file="../outside_guard/m.obj"/></asset><worldbody/></mujoco>',
+            base_dir=guard_pack,
+            allowed_roots=[tmp_path],
+        )
+    with pytest.raises(ValueError, match="escapes base directory"):
+        validate_xml_safe(
+            '<mujoco><compiler meshdir="../outside_guard"/>'
+            '<asset><mesh name="m" file="m.obj"/></asset><worldbody/></mujoco>',
+            base_dir=guard_pack,
+            allowed_roots=[tmp_path],
+        )
+    monkeypatch.undo()
+
+    # MjSpec.attach():
+    # (a) Scene global <default><geom contype="0" conaffinity="0"/></default> must NOT disable robot collisions.
+    # (b) Both scene and robot defining <default class="visual"> must merge cleanly without collision.
+    scene_pack = tmp_path / "scene_defaults"
+    scene_pack.mkdir()
+    (scene_pack / "world.xml").write_text(
+        '<mujoco model="scene_def">'
+        "<default>"
+        '<geom contype="0" conaffinity="0"/>'
+        '<default class="visual"><geom rgba="0.1 0.8 0.2 1"/></default>'
+        "</default>"
+        "<worldbody>"
+        '<body name="obstacle" pos="0.25 0 0.04">'
+        '<geom name="obstacle_col" type="box" size="0.04 0.04 0.04" contype="1" conaffinity="1"/>'
+        '<geom name="obstacle_vis" type="box" size="0.02 0.02 0.02" class="visual"/>'
+        "</body>"
+        "</worldbody>"
+        "</mujoco>",
+        encoding="utf-8",
+    )
+    robot_vis_hit = tmp_path / "robot_vis_hit.xml"
+    robot_vis_hit.write_text(
+        '<mujoco model="robot_def">'
+        "<default>"
+        '<default class="visual"><geom rgba="0.9 0.1 0.1 1"/></default>'
+        "</default>"
+        "<worldbody>"
+        '<body name="arm_base" pos="0.24 0.0 0.04">'
+        '<geom name="arm_col" type="box" size="0.03 0.03 0.03"/>'
+        '<geom name="arm_vis" type="box" size="0.01 0.01 0.01" class="visual" contype="0" conaffinity="0"/>'
+        "</body>"
+        "</worldbody>"
+        "</mujoco>",
+        encoding="utf-8",
+    )
+    merged_xml = build_standalone_verify_xml(
+        scene_pack, table_z=0.0, robot_xml=robot_vis_hit, allowed_roots=[tmp_path]
+    )
+    merged_model = mujoco.MjModel.from_xml_string(merged_xml)
+    assert int(merged_model.geom_contype[merged_model.geom("__robot_arm_col").id]) == 1
+    assert int(merged_model.geom_conaffinity[merged_model.geom("__robot_arm_col").id]) == 1
+    assert np.allclose(merged_model.geom_rgba[merged_model.geom("obstacle_vis").id], [0.1, 0.8, 0.2, 1.0], atol=1e-4)
+    assert np.allclose(
+        merged_model.geom_rgba[merged_model.geom("__robot_arm_vis").id], [0.9, 0.1, 0.1, 1.0], atol=1e-4
+    )
+
+    rep_col = verify_scene_pack(scene_pack, duration_s=0.1, table_z=0.0, robot_xml=robot_vis_hit)
+    assert rep_col.ok is False
+    assert any(c["robot_geom"] == "arm_col" and c["scene_geom"] == "obstacle_col" for c in rep_col.robot_collisions)
+
+    # MjSpec.attach() natively handles radian robot (ref=1.0, springref=0.5, range=[-1, 1],
+    # axisangle, eulerseq="zyx") merged with degree scene, preserving exact joint defaults & orientations!
+    rad_complex_robot = tmp_path / "rad_complex_robot.xml"
+    rad_complex_robot.write_text(
+        '<mujoco model="rad_complex">'
+        '<compiler angle="radian" eulerseq="zyx"/>'
+        "<worldbody>"
+        f'<body name="r" pos="0 0 0.1" axisangle="0 0 1 {math.pi / 2.0}">'
+        '<joint name="rj" type="hinge" axis="0 0 1" ref="1.0" springref="0.5" range="-1 1"/>'
+        '<geom name="rg" type="box" size="0.02 0.02 0.02"/>'
+        "</body>"
+        "</worldbody>"
+        "</mujoco>",
+        encoding="utf-8",
+    )
+    rad_merged_xml = build_standalone_verify_xml(scene_pack, robot_xml=rad_complex_robot)
+    rad_model = mujoco.MjModel.from_xml_string(rad_merged_xml)
+    j_id = rad_model.joint("__robot_rj").id
+    q_adr = int(rad_model.jnt_qposadr[j_id])
+    assert rad_model.qpos0[q_adr] == pytest.approx(1.0, abs=1e-6)
+    assert rad_model.qpos_spring[q_adr] == pytest.approx(0.5, abs=1e-6)
+    assert np.allclose(rad_model.jnt_range[j_id], [-1.0, 1.0], atol=1e-6)
+    assert np.allclose(
+        rad_model.body("__robot_r").quat,
+        [math.cos(math.pi / 4.0), 0.0, 0.0, math.sin(math.pi / 4.0)],
+        atol=1e-5,
+    )
+    rep_rad_clean = verify_scene_pack(scene_pack, duration_s=0.1, table_z=0.0, robot_xml=rad_complex_robot)
+    assert rep_rad_clean.ok is True
+
+    # Empty / non-collision robot_xml raises ValueError
+    empty_robot = tmp_path / "empty_robot.xml"
+    empty_robot.write_text("<mujoco><worldbody/></mujoco>", encoding="utf-8")
+    with pytest.raises(ValueError, match="no collision geoms"):
+        verify_scene_pack(scene_pack, duration_s=0.1, table_z=0.0, robot_xml=empty_robot)
+
+    visual_only_robot = tmp_path / "visual_only_robot.xml"
+    visual_only_robot.write_text(
+        '<mujoco><worldbody><body name="v">'
+        '<geom name="vg" type="box" size="0.02 0.02 0.02" contype="0" conaffinity="0"/>'
+        "</body></worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no collision geoms"):
+        verify_scene_pack(scene_pack, duration_s=0.1, table_z=0.0, robot_xml=visual_only_robot)
+
+    # M-05: Renderers are completely closed BEFORE _publish_verify_manifest, and close errors clean up staging dir
+    spec_m5 = SceneSpec(
+        id="m5_lifecycle",
+        table_z=0.0,
+        objects=[SceneObjectSpec(id="b", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.25, 0, 0, 0, 0, 0])],
+    )
+    pack_m5 = compile_mujoco_scene_pack(spec_m5, tmp_path / "pack_m5")
+    rdir_m5 = tmp_path / "renders_m5"
+
+    events: list[str] = []
+    real_renderer_cls = mujoco.Renderer
+    real_publish = verify_mod._publish_verify_manifest
+
+    class _SpyRenderer:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_renderer_cls(*args, **kwargs)
+            events.append("init")
+
+        def update_scene(self, *args, **kwargs):
+            return self._inner.update_scene(*args, **kwargs)
+
+        def render(self, *args, **kwargs):
+            return self._inner.render(*args, **kwargs)
+
+        def close(self):
+            events.append("close")
+            return self._inner.close()
+
+    def _spy_publish(**kwargs):
+        events.append("publish")
+        return real_publish(**kwargs)
+
+    monkeypatch.setattr(mujoco, "Renderer", _SpyRenderer)
+    monkeypatch.setattr(verify_mod, "_publish_verify_manifest", _spy_publish)
+    rep_m5 = verify_scene_pack(pack_m5, duration_s=0.1, table_z=0.0, render_dir=rdir_m5)
+    monkeypatch.undo()
+    assert rep_m5.ok is True
+    assert "close" in events and "publish" in events
+    assert events.index("close") < events.index("publish")
+    assert events.count("init") == events.count("close")
+    manifest_before_fail = (rdir_m5 / "verify_manifest.json").read_text(encoding="utf-8")
+    existing_dirs = [p for p in rdir_m5.iterdir() if p.is_dir()]
+    assert len(existing_dirs) == 1
+
+    # If renderer.close() raises, _publish_verify_manifest is NOT called and staging_run_dir is cleaned up
+    class _FailCloseRenderer:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_renderer_cls(*args, **kwargs)
+
+        def update_scene(self, *args, **kwargs):
+            return self._inner.update_scene(*args, **kwargs)
+
+        def render(self, *args, **kwargs):
+            return self._inner.render(*args, **kwargs)
+
+        def close(self):
+            self._inner.close()
+            raise RuntimeError("simulated close failure")
+
+    publish_called = False
+
+    def _fail_if_publish(**kwargs):
+        nonlocal publish_called
+        publish_called = True
+        return real_publish(**kwargs)
+
+    monkeypatch.setattr(mujoco, "Renderer", _FailCloseRenderer)
+    monkeypatch.setattr(verify_mod, "_publish_verify_manifest", _fail_if_publish)
+    rep_fail_close = verify_scene_pack(pack_m5, duration_s=0.1, table_z=0.0, render_dir=rdir_m5)
+    monkeypatch.undo()
+    assert publish_called is False
+    assert "simulated close failure" in rep_fail_close.render_note
+    assert rep_fail_close.renders == []
+    assert (rdir_m5 / "verify_manifest.json").read_text(encoding="utf-8") == manifest_before_fail
+    assert [p for p in rdir_m5.iterdir() if p.is_dir()] == existing_dirs
+
+
+# ---- Phase B1 R4 Review Fixes Verification Tests ------------------------------------
+
+
+def test_b1_r4_xml_strippath_strict_tags_settotalmass_ortho_override_and_plane_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import cv2
+    import mujoco
+    import numpy as np
+    from PIL import Image
+
+    from rebot_companion.real2sim.compile_mujoco import (
+        build_attached_verify_spec,
+        build_standalone_verify_xml,
+        opencv_cam_to_mujoco_pos_xyaxes,
+        validate_xml_safe,
+    )
+
+    # B-01 & M-01: Reject strippath != "false", uppercase/prefixed tags, and nested <worldbody> BEFORE ET.fromstring
+    def _fail_if_et_called(*_args, **_kwargs):
+        raise AssertionError("ET.fromstring must NOT be called on invalid XML inputs")
+
+    monkeypatch.setattr(ET, "fromstring", _fail_if_et_called)
+    for bad_strippath in ('"true"', '"TRUE"', '"1"', '""'):
+        with pytest.raises(ValueError, match="strippath"):
+            validate_xml_safe(f"<mujoco><compiler strippath={bad_strippath}/><worldbody/></mujoco>")
+
+    with pytest.raises(ValueError, match="root must be <mujoco>"):
+        validate_xml_safe("<MUJOCO><worldbody/></MUJOCO>")
+    with pytest.raises(ValueError, match="root must be <mujoco>"):
+        validate_xml_safe('<ns:mujoco xmlns:ns="urn:test"><ns:worldbody/></ns:mujoco>')
+    with pytest.raises(ValueError, match="forbidden XML element <BODY>"):
+        validate_xml_safe('<mujoco><worldbody><BODY name="x"/></worldbody></mujoco>')
+    with pytest.raises(ValueError, match="forbidden XML element <ns:body>"):
+        validate_xml_safe('<mujoco><worldbody><ns:body name="x"/></worldbody></mujoco>')
+    with pytest.raises(ValueError, match="nested <worldbody>"):
+        validate_xml_safe('<mujoco><worldbody><body name="b"><worldbody/></body></worldbody></mujoco>')
+    monkeypatch.undo()
+
+    # strippath="false" (case-insensitive) is accepted
+    ok_root = validate_xml_safe('<mujoco><compiler strippath="FALSE"/><worldbody/></mujoco>')
+    assert ok_root.tag == "mujoco"
+
+    # M-03: robot_xml with <compiler settotalmass="7"/> is rejected
+    pack_dir = tmp_path / "pack_r4"
+    pack_dir.mkdir()
+    (pack_dir / "world.xml").write_text("<mujoco><worldbody/></mujoco>", encoding="utf-8")
+    (pack_dir / "scene.json").write_text(json.dumps({"id": "pack_r4"}), encoding="utf-8")
+    mass_robot = tmp_path / "mass_robot.xml"
+    mass_robot.write_text(
+        '<mujoco><compiler settotalmass="7"/>'
+        '<worldbody><body name="b"><geom name="g" type="box" size="0.02 0.02 0.02"/></body></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="settotalmass"):
+        build_attached_verify_spec(pack_dir, robot_xml=mass_robot)
+    with pytest.raises(ValueError, match="settotalmass"):
+        verify_scene_pack(pack_dir, duration_s=0.05, robot_xml=mass_robot)
+
+    # M-02: <default><camera projection="orthographic"/></default> in world.xml must NOT make injected cameras
+    # orthographic; injected top, oblique, and matched_f0 must be perspective (cam_projection == 0) and < 2 px holds.
+    table_z = 0.02
+    w, h = 320, 240
+    fx, fy, cx, cy = 310.0, 290.0, 172.0, 112.0
+    intr = CameraIntrinsics(width=w, height=h, fx=fx, fy=fy, cx=cx, cy=cy, dist=[])
+    markers = [
+        ("m_center", [0.25, 0.00, table_z], [1.0, 0.0, 0.0, 1.0], (255, 0, 0)),
+        ("m_corner", [0.32, 0.09, table_z], [0.0, 1.0, 0.0, 1.0], (0, 255, 0)),
+    ]
+    spec_ortho = SceneSpec(
+        id="ortho_override",
+        table_z=table_z,
+        objects=[
+            SceneObjectSpec(
+                id=name,
+                kind="box",
+                size_m=[0.014, 0.014, 0.002],
+                pose=[xyz[0], xyz[1], xyz[2], 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                rgba=rgba,
+                fixed=True,
+            )
+            for name, xyz, rgba, _ in markers
+        ],
+    )
+    ortho_pack = compile_mujoco_scene_pack(spec_ortho, tmp_path / "ortho_pack")
+    world_root = ET.fromstring((ortho_pack / "world.xml").read_text(encoding="utf-8"))
+    default_elem = ET.Element("default")
+    ET.SubElement(default_elem, "camera", {"projection": "orthographic"})
+    world_root.insert(0, default_elem)
+    (ortho_pack / "world.xml").write_text(ET.tostring(world_root, encoding="unicode"), encoding="utf-8")
+
+    t_c2w = _make_lookat_c2w([0.05, -0.05, table_z + 0.50], [0.25, 0.0, table_z + 0.001])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+    pos_mj, xyaxes_mj = opencv_cam_to_mujoco_pos_xyaxes(t_c2w)
+    fovy_v = math.degrees(2.0 * math.atan(float(h) / (2.0 * fy)))
+    standalone_ortho_xml = build_standalone_verify_xml(
+        ortho_pack,
+        table_z=table_z,
+        extra_cameras=[{"name": "matched_f0", "pos": pos_mj, "xyaxes": xyaxes_mj, "fovy": fovy_v}],
+    )
+    ortho_model = mujoco.MjModel.from_xml_string(standalone_ortho_xml)
+    for cam_name in ("top", "oblique", "matched_f0"):
+        cid = ortho_model.camera(cam_name).id
+        assert int(ortho_model.cam_projection[cid]) == int(mujoco.mjtProjection.mjPROJ_PERSPECTIVE)
+
+    real_img = np.full((h, w, 3), 210, dtype=np.uint8)
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    for _name, xyz, _rgba, rgb_u8 in markers:
+        p_c = (t_w2c @ np.array([xyz[0], xyz[1], xyz[2] + 0.002, 1.0], dtype=np.float64))[:3]
+        uv = k_mat @ (p_c / p_c[2])
+        cv2.circle(real_img, (int(round(uv[0])), int(round(uv[1]))), 6, rgb_u8, -1)
+
+    bundle_dir = tmp_path / "ortho_bundle"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.fromarray(real_img).save(bundle_dir / "frames" / "f0.png")
+    bpath = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    ).save_json(bundle_dir / "bundle.json")
+
+    rep_ortho = verify_scene_pack(
+        ortho_pack,
+        duration_s=0.1,
+        table_z=table_z,
+        render_dir=tmp_path / "ortho_renders",
+        compare_bundle=bpath,
+    )
+    assert rep_ortho.ok is True, f"issues={rep_ortho.issues}"
+    mr = rep_ortho.matched_renders[0]
+    sim_arr = np.asarray(Image.open(mr["sim_path"]).convert("RGB"))
+    compare_arr = np.asarray(Image.open(mr["compare_path"]).convert("RGB"))
+    real_virt_arr = compare_arr[:, :w]
+    for name, _xyz, _rgba, rgb_u8 in markers:
+        target = np.array(rgb_u8, dtype=np.int16)
+        ys_s, xs_s = np.where(np.linalg.norm(sim_arr.astype(np.int16) - target, axis=2) < 85)
+        ys_r, xs_r = np.where(np.linalg.norm(real_virt_arr.astype(np.int16) - target, axis=2) < 65)
+        assert len(xs_s) > 0 and len(xs_r) > 0, f"Marker {name} missing"
+        err = float(np.linalg.norm(np.array([xs_s.mean(), ys_s.mean()]) - np.array([xs_r.mean(), ys_r.mean()])))
+        assert err < 2.0, f"{name}: ortho override error {err:.2f} px >= 2.0 px"
+
+    # M-05: Exclude mjGEOM_PLANE geoms from robot_collision_geoms
+    # (a) Plane-only robot_xml must raise ValueError("robot_xml contains no collision geoms")
+    plane_only_robot = tmp_path / "plane_only_robot.xml"
+    plane_only_robot.write_text(
+        '<mujoco><worldbody><geom name="floor" type="plane" size="2 2 0.1" pos="0 0 0"/></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no collision geoms"):
+        verify_scene_pack(ortho_pack, duration_s=0.05, table_z=table_z, robot_xml=plane_only_robot)
+
+    # (b) robot_xml with a floor plane (resting under scene objects at table_z)
+    # AND a non-colliding arm link passes cleanly
+    plane_plus_arm_robot = tmp_path / "plane_plus_arm_robot.xml"
+    plane_plus_arm_robot.write_text(
+        '<mujoco><worldbody>'
+        '<geom name="robot_floor" type="plane" size="2 2 0.1" pos="0 0 0.02"/>'
+        '<body name="arm_link" pos="-0.20 0.0 0.10"><geom name="arm_geom" type="box" size="0.02 0.02 0.02"/></body>'
+        "</worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    rep_plane_arm = verify_scene_pack(
+        ortho_pack, duration_s=0.05, table_z=table_z, robot_xml=plane_plus_arm_robot
+    )
+    assert rep_plane_arm.ok is True, f"Unexpected issues: {rep_plane_arm.issues}"
+    assert rep_plane_arm.robot_collisions == []
+
+
+def test_b1_r5_xml_namespace_cam_default_vertical_plane_far_bev_exif_and_missing_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import cv2
+    import mujoco
+    import numpy as np
+    from PIL import Image
+
+    from rebot_companion.real2sim.bev import build_metric_bev
+    from rebot_companion.real2sim.compile_mujoco import validate_xml_safe
+
+    # 1. Reject default/prefixed XML namespaces BEFORE ET.fromstring
+    def _fail_if_et_called(*_args, **_kwargs):
+        raise AssertionError("ET.fromstring must NOT be called on namespaced XML inputs")
+
+    monkeypatch.setattr(ET, "fromstring", _fail_if_et_called)
+    with pytest.raises(ValueError, match="namespace"):
+        validate_xml_safe('<mujoco xmlns="urn:fixture"><worldbody/></mujoco>')
+    with pytest.raises(ValueError, match="namespace"):
+        validate_xml_safe('<mujoco><worldbody xmlns:x="urn:fixture"/></mujoco>')
+    monkeypatch.undo()
+
+    # 2. Isolate injected matched cameras from <default><camera sensorsize=... focal=... resolution=.../></default>
+    table_z = 0.02
+    w, h = 320, 240
+    fx, fy, cx, cy = 280.0, 260.0, 168.0, 114.0
+    intr = CameraIntrinsics(width=w, height=h, fx=fx, fy=fy, cx=cx, cy=cy, dist=[])
+    expected_fovy = math.degrees(2.0 * math.atan(float(h) / (2.0 * fy)))
+    markers = [
+        ("m_center", [0.25, 0.00, table_z], [1.0, 0.0, 0.0, 1.0], (255, 0, 0)),
+        ("m_corner", [0.36, 0.11, table_z], [0.0, 1.0, 0.0, 1.0], (0, 255, 0)),
+    ]
+    spec_cam = SceneSpec(
+        id="cam_default_iso",
+        table_z=table_z,
+        objects=[
+            SceneObjectSpec(
+                id=name,
+                kind="box",
+                size_m=[0.014, 0.014, 0.002],
+                pose=[xyz[0], xyz[1], xyz[2], 0.0, 0.0, 0.0],
+                pose_anchor="bottom",
+                rgba=rgba,
+                fixed=True,
+            )
+            for name, xyz, rgba, _ in markers
+        ],
+    )
+    cam_pack = compile_mujoco_scene_pack(spec_cam, tmp_path / "cam_pack")
+    world_root = ET.fromstring((cam_pack / "world.xml").read_text(encoding="utf-8"))
+    default_elem = ET.Element("default")
+    ET.SubElement(
+        default_elem,
+        "camera",
+        {"sensorsize": "0.01 0.01", "focal": "0.02 0.02", "resolution": "640 360"},
+    )
+    world_root.insert(0, default_elem)
+    (cam_pack / "world.xml").write_text(ET.tostring(world_root, encoding="unicode"), encoding="utf-8")
+
+    t_c2w = _make_lookat_c2w([0.05, -0.05, table_z + 0.50], [0.25, 0.0, table_z + 0.001])
+    t_w2c = np.linalg.inv(np.asarray(t_c2w, dtype=np.float64))
+    real_img = np.full((h, w, 3), 210, dtype=np.uint8)
+    k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    for _name, xyz, _rgba, rgb_u8 in markers:
+        p_c = (t_w2c @ np.array([xyz[0], xyz[1], xyz[2] + 0.002, 1.0], dtype=np.float64))[:3]
+        uv = k_mat @ (p_c / p_c[2])
+        cv2.circle(real_img, (int(round(uv[0])), int(round(uv[1]))), 6, rgb_u8, -1)
+
+    bundle_dir = tmp_path / "cam_bundle"
+    (bundle_dir / "frames").mkdir(parents=True)
+    Image.fromarray(real_img).save(bundle_dir / "frames" / "f0.png")
+    bpath = CaptureBundle(
+        table_z=table_z,
+        camera_intrinsics=intr,
+        frames=[CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=t_c2w, pose_valid=True)],
+    ).save_json(bundle_dir / "bundle.json")
+
+    seen_models: list[object] = []
+    orig_renderer = mujoco.Renderer
+
+    class _SpyRenderer(orig_renderer):
+        def __init__(self, model, *args, **kwargs):
+            seen_models.append(model)
+            super().__init__(model, *args, **kwargs)
+
+    monkeypatch.setattr(mujoco, "Renderer", _SpyRenderer)
+    rep_cam = verify_scene_pack(
+        cam_pack,
+        duration_s=0.05,
+        table_z=table_z,
+        render_dir=tmp_path / "cam_renders",
+        compare_bundle=bpath,
+    )
+    monkeypatch.undo()
+    assert rep_cam.ok is True, f"issues={rep_cam.issues}"
+    assert seen_models, "Renderer should have been instantiated"
+    m_seen = seen_models[-1]
+    cid_matched = mujoco.mj_name2id(m_seen, mujoco.mjtObj.mjOBJ_CAMERA, "matched_f0")
+    assert cid_matched >= 0
+    assert int(m_seen.cam_projection[cid_matched]) == 0
+    assert float(m_seen.cam_fovy[cid_matched]) == pytest.approx(expected_fovy, abs=1e-6)
+    assert np.allclose(m_seen.cam_sensorsize[cid_matched], [0.0, 0.0])
+    assert np.allclose(m_seen.cam_intrinsic[cid_matched], [0.0, 0.0, 0.0, 0.0])
+    for cname in ("top", "oblique"):
+        cid_c = mujoco.mj_name2id(m_seen, mujoco.mjtObj.mjOBJ_CAMERA, cname)
+        assert float(m_seen.cam_fovy[cid_c]) == pytest.approx(45.0, abs=1e-6)
+        assert np.allclose(m_seen.cam_sensorsize[cid_c], [0.0, 0.0])
+
+    mr = rep_cam.matched_renders[0]
+    sim_arr = np.asarray(Image.open(mr["sim_path"]).convert("RGB"))
+    real_virt_arr = np.asarray(Image.open(mr["compare_path"]).convert("RGB"))[:, :w]
+    for name, _xyz, _rgba, rgb_u8 in markers:
+        target = np.array(rgb_u8, dtype=np.int16)
+        ys_s, xs_s = np.where(np.linalg.norm(sim_arr.astype(np.int16) - target, axis=2) < 85)
+        ys_r, xs_r = np.where(np.linalg.norm(real_virt_arr.astype(np.int16) - target, axis=2) < 65)
+        assert len(xs_s) > 0 and len(xs_r) > 0, f"Marker {name} missing"
+        err = float(np.linalg.norm(np.array([xs_s.mean(), ys_s.mean()]) - np.array([xs_r.mean(), ys_r.mean()])))
+        assert err < 2.0, f"{name}: corner projection error {err:.2f} px >= 2.0 px"
+
+    # 3. Vertical robot plane penetrating a scene sphere by 5 mm is NOT skipped and reports collision
+    sphere_pack = tmp_path / "sphere_pack"
+    sphere_pack.mkdir()
+    (sphere_pack / "world.xml").write_text(
+        '<mujoco><worldbody>'
+        '<body name="obj_sphere" pos="0.115 0.0 0.10">'
+        '<geom name="scene_sphere" type="sphere" size="0.02"/>'
+        "</body>"
+        "</worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    (sphere_pack / "scene.json").write_text(json.dumps({"id": "sphere_pack"}), encoding="utf-8")
+    vplane_robot = tmp_path / "vplane_robot.xml"
+    vplane_robot.write_text(
+        '<mujoco><worldbody>'
+        '<geom name="vert_wall" type="plane" size="1 1 0.1" pos="0.10 0.0 0.10" euler="0 90 0"/>'
+        "</worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    rep_vplane = verify_scene_pack(sphere_pack, duration_s=0.05, table_z=0.0, robot_xml=vplane_robot)
+    assert rep_vplane.ok is False
+    assert len(rep_vplane.robot_collisions) >= 1
+    assert rep_vplane.robot_collisions[0]["robot_geom"] == "vert_wall"
+    assert rep_vplane.robot_collisions[0]["penetration_m"] == pytest.approx(0.005, abs=5e-4)
+
+    # 4. Remove 5.0 m far-clip in bev.py: camera 5.1 m above table produces valid BEV coverage
+    high_dir = tmp_path / "high_bev"
+    (high_dir / "frames").mkdir(parents=True)
+    high_img = np.full((120, 160, 3), (30, 180, 90), dtype=np.uint8)
+    Image.fromarray(high_img).save(high_dir / "frames" / "high.png")
+    high_intr = CameraIntrinsics(width=160, height=120, fx=200.0, fy=200.0, cx=80.0, cy=60.0, dist=[])
+    high_c2w = _make_lookat_c2w([0.0, 0.0, 5.1], [0.0, 0.0, 0.0])
+    high_bundle = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=high_intr,
+        frames=[CaptureFrame(id="high0", image_path="frames/high.png", t_cam_to_world=high_c2w, pose_valid=True)],
+    )
+    high_out = high_dir / "bev_high.png"
+    high_res = build_metric_bev(
+        high_bundle,
+        high_dir,
+        high_out,
+        bounds_xy_m=[-0.4, 0.4, -0.4, 0.4],
+        px_per_m=100,
+    )
+    assert high_res["frames_used"] == ["high0"]
+    assert high_out.is_file()
+
+    # 5. Consistent raw pixel orientation across BEV & verify when JPEG carries EXIF 180° orientation tag
+    exif_dir = tmp_path / "exif_bundle"
+    (exif_dir / "frames").mkdir(parents=True)
+    ew, eh = 160, 120
+    efx, efy, ecx, ecy = 180.0, 180.0, 80.0, 60.0
+    eintr = CameraIntrinsics(width=ew, height=eh, fx=efx, fy=efy, cx=ecx, cy=ecy, dist=[])
+    ec2w = _make_lookat_c2w([0.0, 0.0, 0.5], [0.0, 0.0, 0.0])
+    ew2c = np.linalg.inv(np.asarray(ec2w, dtype=np.float64))
+    # Place a bright red dot at world (0.08, 0.05, 0.0) in raw sensor pixel coordinates
+    p_cam = (ew2c @ np.array([0.08, 0.05, 0.0, 1.0], dtype=np.float64))[:3]
+    u_raw = int(round(efx * p_cam[0] / p_cam[2] + ecx))
+    v_raw = int(round(efy * p_cam[1] / p_cam[2] + ecy))
+    raw_arr = np.full((eh, ew, 3), 20, dtype=np.uint8)
+    cv2.circle(raw_arr, (u_raw, v_raw), 6, (255, 0, 0), -1)
+    exif_im = Image.fromarray(raw_arr)
+    exif_data = exif_im.getexif()
+    exif_data[0x0112] = 3  # EXIF 180° orientation tag
+    exif_jpg = exif_dir / "frames" / "exif180.jpg"
+    exif_im.save(exif_jpg, format="JPEG", exif=exif_data)
+
+    ebundle = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=eintr,
+        frames=[CaptureFrame(id="e0", image_path="frames/exif180.jpg", t_cam_to_world=ec2w, pose_valid=True)],
+    )
+    bev_exif_out = exif_dir / "bev_exif.png"
+    bev_exif = build_metric_bev(
+        ebundle,
+        exif_dir,
+        bev_exif_out,
+        bounds_xy_m=[-0.2, 0.2, -0.2, 0.2],
+        px_per_m=200,
+        draw_som=False,
+        draw_robot_base=False,
+    )
+    bev_arr = np.asarray(Image.open(bev_exif["output_path"]).convert("RGB"))
+    # World (0.08, 0.05) -> BEV pixel u = (0.08 - (-0.2))*200 = 56, v = (0.2 - 0.05)*200 = 30
+    u_bev = int(round((0.08 - (-0.2)) * 200))
+    v_bev = int(round((0.2 - 0.05) * 200))
+    # Verify red peak in BEV matches world (0.08, 0.05) and NOT the 180°-flipped (-0.08, -0.05)
+    patch_pos = bev_arr[v_bev - 1 : v_bev + 2, u_bev - 1 : u_bev + 2]
+    u_flip = int(round((-0.08 - (-0.2)) * 200))
+    v_flip = int(round((0.2 - (-0.05)) * 200))
+    patch_flip = bev_arr[v_flip - 1 : v_flip + 2, u_flip - 1 : u_flip + 2]
+    assert patch_pos[:, :, 0].mean() > 200 and patch_pos[:, :, 1].mean() < 60
+    assert patch_flip[:, :, 0].mean() < 60
+
+    # And verify_scene_pack's resampled real_virt places the red dot at the same raw location (not flipped)
+    exif_pack = compile_mujoco_scene_pack(SceneSpec(id="exif_pack", table_z=0.0, objects=[]), tmp_path / "exif_pack")
+    rep_exif = verify_scene_pack(
+        exif_pack,
+        duration_s=0.05,
+        table_z=0.0,
+        render_dir=tmp_path / "exif_renders",
+        compare_bundle=ebundle.save_json(exif_dir / "bundle.json"),
+    )
+    assert rep_exif.ok is True, f"issues={rep_exif.issues}"
+    real_virt_exif = np.asarray(Image.open(rep_exif.matched_renders[0]["compare_path"]).convert("RGB"))[:, :ew]
+    ys_ex, xs_ex = np.where((real_virt_exif[:, :, 0] > 180) & (real_virt_exif[:, :, 1] < 60))
+    assert len(xs_ex) > 0
+    assert abs(float(xs_ex.mean()) - float(u_raw)) < 2.0
+    assert abs(float(ys_ex.mean()) - float(v_raw)) < 2.0
+
+    # 6. Missing or corrupt compare_bundle frames return VerifyReport(ok=False)
+    # cleanly while keeping traversal ValueError
+    miss_dir = tmp_path / "miss_bundle"
+    (miss_dir / "frames").mkdir(parents=True)
+    miss_bpath = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=eintr,
+        frames=[CaptureFrame(id="m0", image_path="frames/does_not_exist.png", t_cam_to_world=ec2w, pose_valid=True)],
+    ).save_json(miss_dir / "bundle.json")
+    rep_miss = verify_scene_pack(
+        exif_pack,
+        duration_s=0.05,
+        table_z=0.0,
+        render_dir=tmp_path / "miss_renders",
+        compare_bundle=miss_bpath,
+    )
+    assert rep_miss.ok is False
+    assert any("not found" in iss.lower() for iss in rep_miss.issues)
+
+    corrupt_dir = tmp_path / "corrupt_bundle"
+    (corrupt_dir / "frames").mkdir(parents=True)
+    (corrupt_dir / "frames" / "bad.png").write_bytes(b"not-a-valid-png-payload")
+    corrupt_bpath = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=eintr,
+        frames=[CaptureFrame(id="c0", image_path="frames/bad.png", t_cam_to_world=ec2w, pose_valid=True)],
+    ).save_json(corrupt_dir / "bundle.json")
+    rep_corrupt = verify_scene_pack(
+        exif_pack,
+        duration_s=0.05,
+        table_z=0.0,
+        render_dir=tmp_path / "corrupt_renders",
+        compare_bundle=corrupt_bpath,
+    )
+    assert rep_corrupt.ok is False
+    assert any("decode" in iss.lower() for iss in rep_corrupt.issues)
+
+    # Escaping symlink still raises ValueError
+    outside_img = tmp_path / "outside.png"
+    Image.fromarray(raw_arr).save(outside_img)
+    trav_dir = tmp_path / "trav_bundle"
+    (trav_dir / "frames").mkdir(parents=True)
+    (trav_dir / "frames" / "escape.png").symlink_to(outside_img)
+    trav_bpath = CaptureBundle(
+        table_z=0.0,
+        camera_intrinsics=eintr,
+        frames=[CaptureFrame(id="t0", image_path="frames/escape.png", t_cam_to_world=ec2w, pose_valid=True)],
+    ).save_json(trav_dir / "bundle.json")
+    with pytest.raises(ValueError, match="escapes"):
+        verify_scene_pack(
+            exif_pack,
+            duration_s=0.05,
+            table_z=0.0,
+            render_dir=tmp_path / "trav_renders",
+            compare_bundle=trav_bpath,
+        )
+
+
+

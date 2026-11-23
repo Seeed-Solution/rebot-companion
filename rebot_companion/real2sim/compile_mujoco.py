@@ -6,16 +6,367 @@ import json
 import math
 import shutil
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat_mod
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .spec import AssetMeta, SceneObjectSpec, SceneSpec, _resolve_within
+from .spec import AssetMeta, SceneObjectSpec, SceneSpec, _resolve_within, validate_se3_matrix
+
+ALLOWED_XML_ELEMENTS = frozenset(
+    {
+        "mujoco",
+        "compiler",
+        "option",
+        "visual",
+        "size",
+        "default",
+        "asset",
+        "mesh",
+        "texture",
+        "material",
+        "worldbody",
+        "body",
+        "geom",
+        "joint",
+        "freejoint",
+        "inertial",
+        "site",
+        "light",
+        "camera",
+        "contact",
+        "pair",
+        "exclude",
+        "equality",
+        "weld",
+        "connect",
+        "actuator",
+        "motor",
+        "position",
+        "velocity",
+        "general",
+    }
+)
+ALLOWED_ASSET_ELEMENTS = frozenset({"mesh", "texture", "material"})
+TEXTURE_FILE_ATTRS = ("file", "fileright", "fileleft", "fileup", "filedown", "filefront", "fileback")
+COMPILER_DIR_ATTRS = ("assetdir", "meshdir", "texturedir")
+DEFAULT_MAX_XML_BYTES = 512 * 1024
 
 
 def _fmt_floats(vals: list[float]) -> str:
     return " ".join(f"{float(v):.6g}" for v in vals)
+
+
+def _is_within_root(candidate: Path, root: Path) -> bool:
+    root_resolved = root.expanduser().resolve()
+    cand_resolved = candidate.resolve()
+    return cand_resolved == root_resolved or root_resolved in cand_resolved.parents
+
+
+def _ensure_within_roots(
+    candidate: Path,
+    *,
+    base_dir: Path | None,
+    allowed_roots: Sequence[Path] | None,
+    source_name: str,
+    label: str,
+) -> Path:
+    resolved = candidate.resolve()
+    if base_dir is not None and not _is_within_root(resolved, base_dir):
+        raise ValueError(f"{source_name}: {label} escapes base directory {base_dir}")
+    if allowed_roots is not None:
+        roots = [Path(r).expanduser().resolve() for r in allowed_roots]
+        if not roots or not any(_is_within_root(resolved, r) for r in roots):
+            raise ValueError(f"{source_name}: {label} is outside allowed_roots")
+    return resolved
+
+
+def _resolve_xml_path(
+    raw_value: str,
+    *,
+    rel_anchor: Path | None,
+    base_dir: Path | None,
+    allowed_roots: Sequence[Path] | None,
+    source_name: str,
+    label: str,
+) -> Path | None:
+    if not isinstance(raw_value, str) or not raw_value.strip() or "\x00" in raw_value:
+        raise ValueError(f"{source_name}: invalid {label} path {raw_value!r}")
+    cleaned = raw_value.strip()
+    p = Path(cleaned)
+
+    if base_dir is None and allowed_roots is None:
+        if p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"{source_name}: {label} path {raw_value!r} must be relative without '..'")
+        return None
+
+    anchor = rel_anchor.resolve() if rel_anchor is not None else (base_dir.resolve() if base_dir is not None else None)
+    if p.is_absolute():
+        candidate = p
+    elif anchor is not None:
+        candidate = anchor / p
+    else:
+        raise ValueError(f"{source_name}: relative {label} path {raw_value!r} requires base_dir")
+
+    return _ensure_within_roots(
+        candidate,
+        base_dir=base_dir,
+        allowed_roots=allowed_roots,
+        source_name=source_name,
+        label=label,
+    )
+
+
+def _update_compiler_dirs(
+    attrs_lower: dict[str, str],
+    *,
+    eff_asset: Path | None,
+    eff_mesh: Path | None,
+    eff_tex: Path | None,
+    base_resolved: Path | None,
+    allowed_roots: Sequence[Path] | None,
+    source_name: str,
+) -> tuple[Path | None, Path | None, Path | None]:
+    for attr_name, slot in (("assetdir", 0), ("meshdir", 1), ("texturedir", 2)):
+        if attr_name not in attrs_lower:
+            continue
+        resolved = _resolve_xml_path(
+            attrs_lower[attr_name],
+            rel_anchor=base_resolved,
+            base_dir=base_resolved,
+            allowed_roots=allowed_roots,
+            source_name=source_name,
+            label=f"compiler.{attr_name}",
+        )
+        if slot == 0:
+            eff_asset = resolved
+        elif slot == 1:
+            eff_mesh = resolved
+        else:
+            eff_tex = resolved
+    return eff_asset, eff_mesh, eff_tex
+
+
+def _resolve_compiler_dirs(
+    root: ET.Element,
+    *,
+    base_dir: Path | None,
+    allowed_roots: Sequence[Path] | None,
+    source_name: str,
+) -> tuple[Path | None, Path | None]:
+    """Validate `<compiler>` directory attributes and return `(meshdir, texturedir)`."""
+    base_resolved = base_dir.expanduser().resolve() if base_dir is not None else None
+    eff_asset = base_resolved
+    eff_mesh: Path | None = None
+    eff_tex: Path | None = None
+
+    for comp in root.iter("compiler"):
+        eff_asset, eff_mesh, eff_tex = _update_compiler_dirs(
+            {_local_xml_name(k): v for k, v in comp.attrib.items()},
+            eff_asset=eff_asset,
+            eff_mesh=eff_mesh,
+            eff_tex=eff_tex,
+            base_resolved=base_resolved,
+            allowed_roots=allowed_roots,
+            source_name=source_name,
+        )
+
+    return (eff_mesh if eff_mesh is not None else eff_asset), (eff_tex if eff_tex is not None else eff_asset)
+
+
+def _read_xml_bounded(path: Path, max_bytes: int = DEFAULT_MAX_XML_BYTES) -> str:
+    """Read at most ``max_bytes`` bytes from ``path`` before UTF-8 decoding."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"{path.name}: max_bytes must be a positive int, got {max_bytes!r}")
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{path.name}: XML size exceeds max_bytes={max_bytes}")
+    if b"\x00" in raw:
+        raise ValueError(f"{path.name}: NUL bytes are forbidden in XML")
+    return raw.decode("utf-8")
+
+
+def _local_xml_name(name: str) -> str:
+    return name.split("}")[-1].split(":")[-1].lower()
+
+
+def _parse_xml_with_expat_guard(
+    xml_text: str,
+    *,
+    source_name: str = "XML",
+    base_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+    forbid_settotalmass: bool = False,
+) -> None:
+    """Parse XML with Expat directly, enforcing strict element whitelist, DTD/ENTITY ban, and path containment."""
+    stack: list[str] = []
+    worldbody_count = 0
+    base_resolved = Path(base_dir).expanduser().resolve() if base_dir is not None else None
+    eff_asset: Path | None = base_resolved
+    eff_mesh: Path | None = None
+    eff_tex: Path | None = None
+    asset_file_refs: list[tuple[str, str, str]] = []
+    compiler_after_asset = False
+
+    def _reject_dtd(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError(f"{source_name}: DOCTYPE and ENTITY declarations are forbidden")
+
+    def _on_start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal worldbody_count, eff_asset, eff_mesh, eff_tex, compiler_after_asset
+        if not stack and name != "mujoco":
+            raise ValueError(f"{source_name}: forbidden root element <{name}>; root must be <mujoco>")
+
+        parent_tag = stack[-1] if stack else None
+        if parent_tag == "asset" and name not in ALLOWED_ASSET_ELEMENTS:
+            raise ValueError(
+                f"{source_name}: forbidden <asset> child <{name}>; "
+                f"allowed: {sorted(ALLOWED_ASSET_ELEMENTS)}"
+            )
+        if name not in ALLOWED_XML_ELEMENTS:
+            raise ValueError(f"{source_name}: forbidden XML element <{name}>")
+        for attr in attrs:
+            if attr == "xmlns" or attr.startswith("xmlns:"):
+                raise ValueError(f"{source_name}: XML namespace declarations ({attr!r}) are forbidden")
+
+        if name == "worldbody":
+            if len(stack) != 1 or stack[0] != "mujoco":
+                raise ValueError(
+                    f"{source_name}: nested <worldbody> is forbidden; <worldbody> must be a direct child of <mujoco>"
+                )
+            worldbody_count += 1
+            if worldbody_count > 1:
+                raise ValueError(f"{source_name}: multiple <worldbody> elements are forbidden")
+
+        if name == "compiler":
+            if asset_file_refs:
+                compiler_after_asset = True
+            attrs_lower = {_local_xml_name(k): v for k, v in attrs.items()}
+            if "strippath" in attrs_lower and attrs_lower["strippath"].strip().lower() != "false":
+                raise ValueError(
+                    f"{source_name}: <compiler strippath={attrs_lower['strippath']!r}> is forbidden (must be 'false')"
+                )
+            if forbid_settotalmass and "settotalmass" in attrs_lower:
+                raise ValueError(
+                    f"{source_name}: <compiler settotalmass=...> is forbidden on attached robot_xml"
+                )
+            eff_asset, eff_mesh, eff_tex = _update_compiler_dirs(
+                attrs_lower,
+                eff_asset=eff_asset,
+                eff_mesh=eff_mesh,
+                eff_tex=eff_tex,
+                base_resolved=base_resolved,
+                allowed_roots=allowed_roots,
+                source_name=source_name,
+            )
+
+        in_top_asset = len(stack) == 2 and stack[0] == "mujoco" and stack[1] == "asset"
+        is_allowed_file_elem = in_top_asset and name in ("mesh", "texture")
+        mesh_anchor = eff_mesh if eff_mesh is not None else eff_asset
+        tex_anchor = eff_tex if eff_tex is not None else eff_asset
+        for attr, val in attrs.items():
+            attr_l = _local_xml_name(attr)
+            if attr_l == "file" or attr_l.startswith("file"):
+                if not is_allowed_file_elem:
+                    raise ValueError(
+                        f"{source_name}: forbidden attribute {attr!r} on <{name}> outside <asset> mesh/texture"
+                    )
+                anchor = mesh_anchor if name == "mesh" else tex_anchor
+                _resolve_xml_path(
+                    val,
+                    rel_anchor=anchor,
+                    base_dir=base_resolved,
+                    allowed_roots=allowed_roots,
+                    source_name=source_name,
+                    label=f"<{name} {attr}>",
+                )
+                asset_file_refs.append((name, attr, val))
+
+        stack.append(name)
+
+    def _on_end(_name: str) -> None:
+        if stack:
+            stack.pop()
+
+    expat_parser = expat_mod.ParserCreate()
+    expat_parser.StartDoctypeDeclHandler = _reject_dtd
+    expat_parser.EntityDeclHandler = _reject_dtd
+    expat_parser.UnparsedEntityDeclHandler = _reject_dtd
+    expat_parser.NotationDeclHandler = _reject_dtd
+    expat_parser.ExternalEntityRefHandler = _reject_dtd
+    expat_parser.StartElementHandler = _on_start
+    expat_parser.EndElementHandler = _on_end
+    try:
+        expat_parser.Parse(xml_text.encode("utf-8"), True)
+    except expat_mod.ExpatError as exc:
+        raise ValueError(f"{source_name}: invalid XML: {exc}") from exc
+
+    if worldbody_count < 1:
+        raise ValueError(f"{source_name}: XML must contain a <worldbody> element")
+
+    if compiler_after_asset:
+        mesh_anchor = eff_mesh if eff_mesh is not None else eff_asset
+        tex_anchor = eff_tex if eff_tex is not None else eff_asset
+        for tag, attr, val in asset_file_refs:
+            anchor = mesh_anchor if tag == "mesh" else tex_anchor
+            _resolve_xml_path(
+                val,
+                rel_anchor=anchor,
+                base_dir=base_resolved,
+                allowed_roots=allowed_roots,
+                source_name=source_name,
+                label=f"<{tag} {attr}>",
+            )
+
+
+def validate_xml_safe(
+    xml_text: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_XML_BYTES,
+    source_name: str = "XML",
+    base_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+    forbid_settotalmass: bool = False,
+) -> ET.Element:
+    """Validate XML security, element whitelist, and asset path containment before ET/MuJoCo parsing."""
+    if not isinstance(xml_text, str):
+        raise ValueError(f"{source_name}: XML content must be a string")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"{source_name}: max_bytes must be a positive int, got {max_bytes!r}")
+    byte_len = len(xml_text.encode("utf-8"))
+    if byte_len > max_bytes:
+        raise ValueError(f"{source_name}: XML size {byte_len} bytes exceeds max_bytes={max_bytes}")
+    if "\x00" in xml_text:
+        raise ValueError(f"{source_name}: NUL bytes are forbidden in XML")
+
+    lowered = xml_text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        raise ValueError(f"{source_name}: DOCTYPE and ENTITY declarations are forbidden")
+
+    _parse_xml_with_expat_guard(
+        xml_text,
+        source_name=source_name,
+        base_dir=base_dir,
+        allowed_roots=allowed_roots,
+        forbid_settotalmass=forbid_settotalmass,
+    )
+
+    try:
+        return ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError(f"{source_name}: invalid XML: {exc}") from exc
+
+
+def opencv_cam_to_mujoco_pos_xyaxes(t_cam_to_world: Any) -> tuple[list[float], list[float]]:
+    """Convert OpenCV ``T_cam_to_world`` (4x4 SE(3)) to MuJoCo ``(pos, xyaxes)``."""
+    mat = validate_se3_matrix(t_cam_to_world, "t_cam_to_world")
+    r_cv = mat[:3, :3]
+    r_mj = r_cv @ np.diag([1.0, -1.0, -1.0])
+    pos = [float(v) for v in mat[:3, 3].tolist()]
+    xyaxes = [float(v) for v in [*r_mj[:, 0].tolist(), *r_mj[:, 1].tolist()]]
+    return pos, xyaxes
 
 
 def _box_diag_inertia(mass_kg: float, lx: float, ly: float, lz: float) -> list[float]:
@@ -377,57 +728,296 @@ def _camera_xyaxes(cam_pos: list[float], target_pos: list[float]) -> str:
     )
 
 
-def build_standalone_verify_xml(pack_dir: str | Path, table_z: float = 0.0) -> str:
-    """Build a self-contained MJCF XML string for physics verification and rendering."""
+def _rewrite_asset_paths_to_abs(
+    src_root: ET.Element,
+    *,
+    base_dir: Path,
+    allowed_roots: Sequence[Path] | None,
+    source_name: str,
+) -> set[Path]:
+    """Resolve `<mesh>` and `<texture>` file attributes to canonical abs paths and strip compiler dir attrs."""
+    mesh_anchor, tex_anchor = _resolve_compiler_dirs(
+        src_root,
+        base_dir=base_dir,
+        allowed_roots=allowed_roots,
+        source_name=source_name,
+    )
+    for comp in src_root.iter("compiler"):
+        for attr in list(comp.attrib):
+            if _local_xml_name(attr) in COMPILER_DIR_ATTRS:
+                comp.attrib.pop(attr, None)
+
+    resolved_paths: set[Path] = set()
+    for asset_elem in src_root.findall("asset"):
+        for child in asset_elem:
+            tag = _local_xml_name(child.tag) if isinstance(child.tag, str) else ""
+            if tag not in ("mesh", "texture"):
+                continue
+            anchor = mesh_anchor if tag == "mesh" else tex_anchor
+            for attr in list(child.attrib):
+                attr_l = _local_xml_name(attr)
+                if attr_l == "file" or attr_l.startswith("file"):
+                    val = child.get(attr)
+                    if val is not None:
+                        resolved = _resolve_xml_path(
+                            val,
+                            rel_anchor=anchor,
+                            base_dir=base_dir,
+                            allowed_roots=allowed_roots,
+                            source_name=source_name,
+                            label=f"<{tag} {attr}>",
+                        )
+                        if resolved is not None:
+                            child.set(attr, str(resolved))
+                            resolved_paths.add(resolved)
+    return resolved_paths
+
+
+def _validate_extra_camera(cam: dict[str, Any]) -> dict[str, str]:
+    if not isinstance(cam, dict):
+        raise ValueError("Each extra_camera entry must be a dict")
+    name = cam.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"extra_camera requires a non-empty string 'name', got {name!r}")
+    pos = cam.get("pos")
+    xyaxes = cam.get("xyaxes")
+    if not isinstance(pos, Sequence) or isinstance(pos, (str, bytes)) or len(pos) != 3:
+        raise ValueError(f"extra_camera {name!r} 'pos' must be a 3-element sequence")
+    if not isinstance(xyaxes, Sequence) or isinstance(xyaxes, (str, bytes)) or len(xyaxes) != 6:
+        raise ValueError(f"extra_camera {name!r} 'xyaxes' must be a 6-element sequence")
+    pos_vals = [float(v) for v in pos]
+    xy_vals = [float(v) for v in xyaxes]
+    if not all(math.isfinite(v) for v in pos_vals + xy_vals):
+        raise ValueError(f"extra_camera {name!r} has non-finite pose values")
+    attrs = {
+        "name": name.strip(),
+        "pos": _fmt_floats(pos_vals),
+        "xyaxes": _fmt_floats(xy_vals),
+        "projection": "perspective",
+    }
+    fovy = cam.get("fovy")
+    if fovy is not None:
+        if isinstance(fovy, bool):
+            raise ValueError(f"extra_camera {name!r} fovy must be numeric, not bool")
+        fovy_f = float(fovy)
+        if not math.isfinite(fovy_f) or fovy_f <= 0.0 or fovy_f >= 180.0:
+            raise ValueError(f"extra_camera {name!r} fovy must be in (0, 180), got {fovy!r}")
+        attrs["fovy"] = f"{fovy_f:.6g}"
+    return attrs
+
+
+def _build_standalone_scene_xml_and_assets(
+    pack_dir: str | Path,
+    table_z: float = 0.0,
+    *,
+    extra_cameras: Sequence[dict[str, Any]] | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+) -> tuple[str, set[Path]]:
     pack = Path(pack_dir).expanduser().resolve()
+    if allowed_roots is not None:
+        _ensure_within_roots(
+            pack,
+            base_dir=None,
+            allowed_roots=allowed_roots,
+            source_name="pack_dir",
+            label="pack_dir",
+        )
     world_path = _resolve_within(pack, "world.xml")
     if not world_path.is_file():
         raise FileNotFoundError(f"world.xml not found in {pack}")
 
-    src_root = ET.fromstring(world_path.read_text(encoding="utf-8"))
-    model_name = src_root.get("model") or f"{pack.name}_verify"
-
-    root = ET.Element("mujoco", {"model": model_name})
-    ET.SubElement(root, "compiler", {"meshdir": str(pack)})
-    ET.SubElement(root, "option", {"gravity": "0 0 -9.81", "timestep": "0.002"})
-
-    src_asset = src_root.find("asset")
-    if src_asset is not None and len(src_asset) > 0:
-        dst_asset = ET.SubElement(root, "asset")
-        for child in src_asset:
-            dst_asset.append(child)
-
-    wb = ET.SubElement(root, "worldbody")
-    ET.SubElement(
-        wb,
-        "light",
-        {"pos": "0.25 0.0 1.5", "dir": "0 0 -1", "diffuse": "0.9 0.9 0.9", "specular": "0.2 0.2 0.2"},
+    src_root = validate_xml_safe(
+        _read_xml_bounded(world_path),
+        source_name=world_path.name,
+        base_dir=pack,
+        allowed_roots=allowed_roots,
     )
+    asset_paths = _rewrite_asset_paths_to_abs(
+        src_root,
+        base_dir=pack,
+        allowed_roots=allowed_roots,
+        source_name=world_path.name,
+    )
+    if not src_root.get("model"):
+        src_root.set("model", f"{pack.name}_verify")
+
+    comp = src_root.find("compiler")
+    if comp is None:
+        comp = ET.Element("compiler", {"angle": "degree"})
+        src_root.insert(0, comp)
+    elif comp.get("angle") is None:
+        comp.set("angle", "degree")
+
+    opt = src_root.find("option")
+    if opt is None:
+        opt = ET.Element("option", {"gravity": "0 0 -9.81", "timestep": "0.002"})
+        src_root.insert(1, opt)
+    else:
+        opt.set("gravity", "0 0 -9.81")
+        opt.set("timestep", "0.002")
+
+    wb = src_root.find("worldbody")
+    assert wb is not None  # Guaranteed by validate_xml_safe
+    wb_childclass = wb.attrib.pop("childclass", None)
+    if wb_childclass is not None:
+        for child in wb:
+            ctag = _local_xml_name(child.tag) if isinstance(child.tag, str) else ""
+            if ctag == "body" and child.get("childclass") is None:
+                child.set("childclass", wb_childclass)
+            elif ctag in ("geom", "joint", "site", "camera", "light") and child.get("class") is None:
+                child.set("class", wb_childclass)
+
     target = [0.25, 0.0, float(table_z) + 0.04]
     top_pos = [0.25, 0.0, float(table_z) + 0.85]
     oblique_pos = [-0.15, -0.45, float(table_z) + 0.45]
-    ET.SubElement(wb, "camera", {"name": "top", "pos": _fmt_floats(top_pos), "xyaxes": _camera_xyaxes(top_pos, target)})
-    ET.SubElement(
-        wb,
-        "camera",
-        {"name": "oblique", "pos": _fmt_floats(oblique_pos), "xyaxes": _camera_xyaxes(oblique_pos, target)},
+    injected: list[ET.Element] = [
+        ET.Element(
+            "light",
+            {"pos": "0.25 0.0 1.5", "dir": "0 0 -1", "diffuse": "0.9 0.9 0.9", "specular": "0.2 0.2 0.2"},
+        ),
+        ET.Element(
+            "camera",
+            {
+                "name": "top",
+                "pos": _fmt_floats(top_pos),
+                "xyaxes": _camera_xyaxes(top_pos, target),
+                "projection": "perspective",
+            },
+        ),
+        ET.Element(
+            "camera",
+            {
+                "name": "oblique",
+                "pos": _fmt_floats(oblique_pos),
+                "xyaxes": _camera_xyaxes(oblique_pos, target),
+                "projection": "perspective",
+            },
+        ),
+    ]
+    if extra_cameras:
+        seen_cam_names = {"top", "oblique"}
+        for cam in extra_cameras:
+            attrs = _validate_extra_camera(cam)
+            if attrs["name"] in seen_cam_names:
+                raise ValueError(f"Duplicate camera name {attrs['name']!r}")
+            seen_cam_names.add(attrs["name"])
+            injected.append(ET.Element("camera", attrs))
+
+    injected.append(
+        ET.Element(
+            "geom",
+            {
+                "name": "verify_table",
+                "type": "plane",
+                "pos": _fmt_floats([0.0, 0.0, float(table_z)]),
+                "size": "1.5 1.5 0.05",
+                "rgba": "0.82 0.84 0.86 1",
+                "friction": "1.0 0.01 0.001",
+                "contype": "1",
+                "conaffinity": "1",
+                "group": "0",
+            },
+        )
     )
-    ET.SubElement(
-        wb,
-        "geom",
-        {
-            "name": "verify_table",
-            "type": "plane",
-            "pos": _fmt_floats([0.0, 0.0, float(table_z)]),
-            "size": "1.5 1.5 0.05",
-            "rgba": "0.82 0.84 0.86 1",
-            "friction": "1.0 0.01 0.001",
-        },
+    for idx, elem in enumerate(injected):
+        wb.insert(idx, elem)
+
+    return _indent_xml(src_root), asset_paths
+
+
+def build_attached_verify_spec(
+    pack_dir: str | Path,
+    table_z: float = 0.0,
+    *,
+    extra_cameras: Sequence[dict[str, Any]] | None = None,
+    robot_xml: str | Path,
+    allowed_roots: Sequence[Path] | None = None,
+) -> tuple[Any, set[Path]]:
+    """Build a MuJoCo ``MjSpec`` with ``robot_xml`` attached via native ``MjSpec.attach``."""
+    import mujoco
+
+    scene_xml, asset_paths = _build_standalone_scene_xml_and_assets(
+        pack_dir,
+        table_z=table_z,
+        extra_cameras=extra_cameras,
+        allowed_roots=allowed_roots,
     )
 
-    src_wb = src_root.find("worldbody")
-    if src_wb is not None:
-        for child in src_wb:
-            wb.append(child)
+    robot_path = Path(robot_xml).expanduser().resolve()
+    if allowed_roots is not None:
+        _ensure_within_roots(
+            robot_path,
+            base_dir=None,
+            allowed_roots=allowed_roots,
+            source_name=robot_path.name,
+            label="robot_xml",
+        )
+    if not robot_path.is_file():
+        raise FileNotFoundError(f"robot_xml not found: {robot_path}")
 
-    return _indent_xml(root)
+    robot_root = validate_xml_safe(
+        _read_xml_bounded(robot_path),
+        source_name=robot_path.name,
+        base_dir=robot_path.parent,
+        allowed_roots=allowed_roots,
+        forbid_settotalmass=True,
+    )
+    asset_paths.update(
+        _rewrite_asset_paths_to_abs(
+            robot_root,
+            base_dir=robot_path.parent,
+            allowed_roots=allowed_roots,
+            source_name=robot_path.name,
+        )
+    )
+    robot_wb = robot_root.find("worldbody")
+    if robot_wb is not None:
+        for child in list(robot_wb):
+            if _local_xml_name(child.tag) == "body" and child.get("name") == "cube":
+                robot_wb.remove(child)
+
+    base_spec = mujoco.MjSpec.from_string(scene_xml)
+    if any((g.name or "").startswith("__robot_") for g in base_spec.geoms):
+        raise ValueError("world.xml geom names cannot use reserved prefix '__robot_'")
+
+    robot_spec = mujoco.MjSpec.from_string(_indent_xml(robot_root))
+    existing_names = {g.name for g in robot_spec.geoms if g.name}
+    anon_idx = 0
+    for geom in robot_spec.geoms:
+        if not geom.name:
+            while f"anon_geom_{anon_idx}" in existing_names:
+                anon_idx += 1
+            geom.name = f"anon_geom_{anon_idx}"
+            existing_names.add(geom.name)
+            anon_idx += 1
+
+    attach_frame = base_spec.worldbody.add_frame()
+    base_spec.attach(robot_spec, prefix="__robot_", frame=attach_frame)
+    return base_spec, asset_paths
+
+
+def build_standalone_verify_xml(
+    pack_dir: str | Path,
+    table_z: float = 0.0,
+    *,
+    extra_cameras: Sequence[dict[str, Any]] | None = None,
+    robot_xml: str | Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+) -> str:
+    """Build a self-contained MJCF XML string for physics verification and rendering."""
+    if robot_xml is None:
+        xml_str, _ = _build_standalone_scene_xml_and_assets(
+            pack_dir,
+            table_z=table_z,
+            extra_cameras=extra_cameras,
+            allowed_roots=allowed_roots,
+        )
+        return xml_str
+    base_spec, _ = build_attached_verify_spec(
+        pack_dir,
+        table_z=table_z,
+        extra_cameras=extra_cameras,
+        robot_xml=robot_xml,
+        allowed_roots=allowed_roots,
+    )
+    return str(base_spec.to_xml())
