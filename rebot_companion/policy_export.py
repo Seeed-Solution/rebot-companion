@@ -32,14 +32,14 @@ from .onnx_policy import (
     SUPPORTED_UNIT_MODES,
     VIDEO_EMBEDDING_SOURCE,
     OnnxPolicyManifest,
-    _is_valid_onnx_batch_dim,
-    _onnx_dim_matches,
     _parse_joint_names,
     allowed_concrete_action_shapes,
     canonical_robot_id,
     export_pytorch_to_onnx,
     format_expected_action_shapes,
     is_compatible_onnx_action_shape,
+    is_unflattened_chunk_onnx_shape,
+    validate_chunking_horizon,
     validate_chunking_spec,
     validate_execution_contract,
     validate_normalization_stats,
@@ -746,7 +746,13 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
             "expected 'tensor(float)' (float32)"
         )
     action_shape = action_out.shape
+    expected_flat = action_dim * chunk_size
     shape_desc = format_expected_action_shapes(action_dim, chunk_size)
+    if is_unflattened_chunk_onnx_shape(action_shape, action_dim, chunk_size):
+        raise ValueError(
+            f"ONNX action output {action_name!r} shape {action_shape} is not supported; "
+            f"export flattened [1, {expected_flat}] (chunk_size * action_dim)"
+        )
     if not is_compatible_onnx_action_shape(action_shape, action_dim, chunk_size):
         raise ValueError(
             f"ONNX action output {action_name!r} shape {action_shape} is incompatible with {shape_desc}"
@@ -757,6 +763,11 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
     raw_action = np.asarray(outs[0], dtype=np.float32)
     allowed_shapes = allowed_concrete_action_shapes(action_dim, chunk_size)
     if raw_action.shape not in allowed_shapes:
+        if chunk_size > 1 and raw_action.shape in ((chunk_size, action_dim), (1, chunk_size, action_dim)):
+            raise ValueError(
+                f"ONNX smoke inference output shape {raw_action.shape} is not supported; "
+                f"export flattened [1, {expected_flat}] (chunk_size * action_dim)"
+            )
         raise ValueError(f"ONNX smoke inference output shape {raw_action.shape} must be {shape_desc}")
     if not np.all(np.isfinite(raw_action)):
         raise ValueError("ONNX smoke inference output contains non-finite values")
@@ -906,48 +917,6 @@ def _compute_export_file_sha256(path: str | Path, label: str, *, require_json_di
     return hashlib.sha256(data).hexdigest()
 
 
-def _infer_action_output_shape(
-    onnx_bytes: bytes,
-    action_output_name: str,
-    action_dim: int,
-    chunk_size: int,
-) -> list[int]:
-    """Choose the manifest ``outputs.action.shape`` matching the ONNX model's output layout."""
-    d = int(action_dim)
-    k = int(chunk_size)
-    if k <= 1:
-        return [1, d]
-    expected_flat = k * d
-    try:
-        import onnxruntime as ort
-
-        session = ort.InferenceSession(onnx_bytes, providers=["CPUExecutionProvider"])
-        out_map = {out.name: out for out in session.get_outputs()}
-        action_out = out_map.get(action_output_name)
-        if action_out is not None:
-            s = action_out.shape
-            if (
-                len(s) == 3
-                and _is_valid_onnx_batch_dim(s[0])
-                and _onnx_dim_matches(s[1], k)
-                and _onnx_dim_matches(s[2], d)
-            ):
-                return [1, k, d]
-            if (
-                len(s) == 2
-                and isinstance(s[0], int)
-                and not isinstance(s[0], bool)
-                and s[0] == k
-                and _onnx_dim_matches(s[1], d)
-            ):
-                return [k, d]
-            if len(s) == 1 and _onnx_dim_matches(s[0], expected_flat):
-                return [expected_flat]
-    except Exception:
-        pass
-    return [1, expected_flat]
-
-
 def export_onnx_policy_package(
     out_dir: str | Path,
     onnx_bytes_or_path: bytes | bytearray | memoryview | str | Path,
@@ -1080,13 +1049,13 @@ def export_onnx_policy_package(
     validated_chunking: dict[str, Any] | None = None
     if chunking is not None:
         validated_chunking = validate_chunking_spec(chunking, action_dim=meta.action_dim)
+        validate_chunking_horizon(validated_chunking, meta.fps)
     chunk_size = int(validated_chunking["chunk_size"]) if validated_chunking is not None else 1
 
-    action_shape = _infer_action_output_shape(onnx_bytes, action_output_name, meta.action_dim, chunk_size)
     outputs: dict[str, dict[str, Any]] = {
         "action": {
             "name": action_output_name,
-            "shape": action_shape,
+            "shape": [1, meta.action_dim * chunk_size],
             "dtype": "float32",
         }
     }
