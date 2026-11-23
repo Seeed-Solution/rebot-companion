@@ -2328,7 +2328,7 @@ def test_b1_r2_expat_guards_defaults_compiler_and_renderer_lifecycle(
         "replicate",
         "flexcomp",
         "frame",
-        "sensor",
+        "keyframe",
         "tendon",
     ):
         with pytest.raises(ValueError, match=f"forbidden.*{bad_tag}"):

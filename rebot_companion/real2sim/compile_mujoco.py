@@ -26,6 +26,8 @@ ALLOWED_XML_ELEMENTS = frozenset(
         "compiler",
         "option",
         "visual",
+        "global",
+        "headlight",
         "size",
         "default",
         "asset",
@@ -52,6 +54,8 @@ ALLOWED_XML_ELEMENTS = frozenset(
         "position",
         "velocity",
         "general",
+        "sensor",
+        "framepos",
     }
 )
 ALLOWED_ASSET_ELEMENTS = frozenset({"mesh", "texture", "material"})
