@@ -53,6 +53,8 @@ Choose one of three modeling paths per object in `SceneSpec`:
 
 Convert `.ply`, `.stl`, `.obj`, or `.glb` scans into grounded, Z-up, PCA-aligned MuJoCo assets with CoACD convex collision hulls:
 
+Accepted inputs: `.stl`, `.obj`, `.ply`, `.off`, `.glb`, `.gltf`, `.xyz`, up to 256 MiB. Archives (`.zip`, `.3mf`, `.tar.*`) are refused; extract them first. Referenced files (OBJ `mtllib` / textures, glTF buffers) are read only from the input file's directory (64 MiB each).
+
 ```bash
 rebot-real2sim scan2sim ./scans/part_metrox.ply \
   --output-root ./assets \
