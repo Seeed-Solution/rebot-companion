@@ -94,7 +94,10 @@ from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
 from .onnx_policy import (
     TOP1_BOX_NORM_V1_LAYOUT,
     OnnxPolicyManifest,
+    allowed_concrete_action_shapes,
     canonical_robot_id,
+    format_expected_action_shapes,
+    is_compatible_onnx_action_shape,
     validate_execution_contract,
     validate_image_spec,
     validate_normalization_stats,
@@ -468,6 +471,72 @@ def _extract_embedding_from_obs(
     return arr.reshape(-1)
 
 
+class _ActionChunker:
+    """Action-chunk scheduler with replan interval, optional temporal ensemble, and elapsed-period indexing."""
+
+    def __init__(
+        self,
+        *,
+        action_dim: int,
+        chunk_size: int,
+        replan_every: int,
+        temporal_ensemble_k: float | None,
+        control_fps: float,
+    ) -> None:
+        self.action_dim = int(action_dim)
+        self.chunk_size = int(chunk_size)
+        self.replan_every = int(replan_every)
+        self.temporal_ensemble_k = float(temporal_ensemble_k) if temporal_ensemble_k is not None else None
+        self.control_fps = float(control_fps)
+        self._chunks: list[tuple[int, np.ndarray]] = []
+        self._last_plan_period: int | None = None
+
+    def set_control_fps(self, fps: float) -> None:
+        val = float(fps)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"control_fps must be a finite number > 0, got {fps!r}")
+        self.control_fps = val
+
+    def reset(self) -> None:
+        self._chunks.clear()
+        self._last_plan_period = None
+
+    def period_index(self, t: float) -> int:
+        if not math.isfinite(t) or t <= 0.0:
+            return 0
+        return int(math.floor(t * self.control_fps + 1e-6))
+
+    def step(self, t: float, infer_fn: Any) -> np.ndarray:
+        p = self.period_index(t)
+        active = [(plan_p, ch) for plan_p, ch in self._chunks if plan_p <= p < plan_p + self.chunk_size]
+        need_replan = (
+            not active
+            or self._last_plan_period is None
+            or p < self._last_plan_period
+            or (p - self._last_plan_period) >= self.replan_every
+        )
+        if need_replan:
+            new_chunk = infer_fn()
+            if self.temporal_ensemble_k is None:
+                active = [(p, new_chunk)]
+            else:
+                active.append((p, new_chunk))
+            self._last_plan_period = p
+        self._chunks = active
+
+        preds = [ch[p - plan_p] for plan_p, ch in active]
+        if self.temporal_ensemble_k is not None and len(preds) > 1:
+            k = self.temporal_ensemble_k
+            acc = np.zeros(self.action_dim, dtype=np.float64)
+            w_sum = 0.0
+            for age_idx, pred in enumerate(preds):
+                w = math.exp(-k * float(age_idx))
+                w_sum += w
+                acc += w * pred.astype(np.float64)
+            return acc / w_sum if w_sum > 0.0 else preds[-1].astype(np.float64)
+        return preds[-1].astype(np.float64)
+
+
 class _ManifestPolicyBase(Policy):
     """Shared manifest metadata, normalization, and video_embedding assembly for ONNX and RMLP policies."""
 
@@ -484,6 +553,20 @@ class _ManifestPolicyBase(Policy):
         self.source = f"local directory {dir_path}"
         self.fps = manifest.fps
         self.action_dim = manifest.action_dim
+        self.chunk_size = manifest.chunk_size
+        self.replan_every = manifest.replan_every
+        self.temporal_ensemble_k = manifest.temporal_ensemble_k
+        self._chunker: _ActionChunker | None = (
+            _ActionChunker(
+                action_dim=manifest.action_dim,
+                chunk_size=manifest.chunk_size,
+                replan_every=manifest.replan_every,
+                temporal_ensemble_k=manifest.temporal_ensemble_k,
+                control_fps=float(manifest.fps),
+            )
+            if manifest.chunk_size > 1
+            else None
+        )
         self.is_video_embedding = manifest.is_video_embedding
         self.embedding_dim = int(manifest.vision["embedding_dim"]) if manifest.is_video_embedding else 0
         self.history_len = int(manifest.vision["history_len"]) if manifest.is_video_embedding else 0
@@ -530,6 +613,14 @@ class _ManifestPolicyBase(Policy):
             np.asarray(norm["action_std"], dtype=np.float32).reshape(-1) if norm.get("action_std") is not None else None
         )
 
+    def set_control_fps(self, fps: float) -> None:
+        if self._chunker is not None:
+            self._chunker.set_control_fps(fps)
+
+    def reset(self) -> None:
+        if self._chunker is not None:
+            self._chunker.reset()
+
     def _normalize_state(self, obs: dict[str, np.ndarray]) -> np.ndarray:
         raw_state = obs[STATE_KEY] if STATE_KEY in obs else obs[self._state_input_name]
         state = np.asarray(raw_state, dtype=np.float32).reshape(-1)
@@ -541,6 +632,31 @@ class _ManifestPolicyBase(Policy):
                 )
             state = (state - self._state_mean) / self._state_std
         return state
+
+    def _validate_chunk_output(self, raw_action: np.ndarray) -> np.ndarray:
+        allowed = allowed_concrete_action_shapes(self.action_dim, self.chunk_size)
+        if raw_action.shape not in allowed:
+            shape_desc = format_expected_action_shapes(self.action_dim, self.chunk_size)
+            raise ValueError(f"Action output shape {raw_action.shape} must be {shape_desc}")
+        flat = raw_action.reshape(-1)
+        if not np.all(np.isfinite(flat)):
+            raise ValueError(f"Action output contains non-finite values: {flat.tolist()}")
+        return np.ascontiguousarray(flat.reshape(self.chunk_size, self.action_dim), dtype=np.float32)
+
+    def _denormalize_action_step(self, step_action: np.ndarray) -> np.ndarray:
+        action = np.asarray(step_action, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(action)):
+            raise ValueError(f"Action output contains non-finite values: {action.tolist()}")
+        if self._action_mean is not None and self._action_std is not None:
+            if action.shape != self._action_mean.shape:
+                raise ValueError(
+                    f"Action output shape {action.shape} does not match "
+                    f"normalization action_mean shape {self._action_mean.shape}"
+                )
+            action = action * self._action_std.astype(np.float64) + self._action_mean.astype(np.float64)
+            if not np.all(np.isfinite(action)):
+                raise ValueError(f"Denormalized action output contains non-finite values: {action.tolist()}")
+        return action.astype(np.float64)
 
     def _denormalize_action(self, raw_action: np.ndarray) -> np.ndarray:
         if raw_action.shape not in ((self.action_dim,), (1, self.action_dim)):
@@ -610,7 +726,8 @@ class OnnxPolicy(_ManifestPolicyBase):
         sess_inputs = session.get_inputs()
         sess_in_map = {inp.name: inp for inp in sess_inputs}
         sess_in_names = set(sess_in_map)
-        sess_out_names = {out.name for out in session.get_outputs()}
+        sess_out_map = {out.name: out for out in session.get_outputs()}
+        sess_out_names = set(sess_out_map)
         state_name = manifest.inputs["state"]["name"]
         if state_name not in sess_in_names:
             raise ValueError(f"Model inputs {sess_in_names} do not contain declared state input {state_name!r}")
@@ -625,6 +742,12 @@ class OnnxPolicy(_ManifestPolicyBase):
         action_name = manifest.outputs["action"]["name"]
         if action_name not in sess_out_names:
             raise ValueError(f"Model outputs {sess_out_names} do not contain declared action output {action_name!r}")
+        action_out_shape = sess_out_map[action_name].shape
+        if not is_compatible_onnx_action_shape(action_out_shape, manifest.action_dim, manifest.chunk_size):
+            raise ValueError(
+                f"ONNX action output {action_name!r} shape {action_out_shape} is incompatible with "
+                f"{format_expected_action_shapes(manifest.action_dim, manifest.chunk_size)}"
+            )
         if "io" in manifest.outputs:
             io_name = manifest.outputs["io"].get("name")
             if io_name and io_name not in sess_out_names:
@@ -704,11 +827,10 @@ class OnnxPolicy(_ManifestPolicyBase):
         self.last_io_updates: dict[str, Any] = {}
 
     def reset(self) -> None:
+        super().reset()
         self.last_io_updates = {}
 
-    def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
-        state = self._normalize_state(obs)
-
+    def _run_session(self, obs: dict[str, np.ndarray], state: np.ndarray) -> list[Any]:
         if self.is_video_embedding:
             raw_emb = _extract_embedding_from_obs(obs, self.embedding_key, self.embedding_dim, self.history_len)
             if self._embedding_input_name is None:
@@ -767,36 +889,51 @@ class OnnxPolicy(_ManifestPolicyBase):
         output_names = [self._action_output_name]
         if self._io_output_name:
             output_names.append(str(self._io_output_name))
-        outs = self.session.run(output_names, feed)
+        return list(self.session.run(output_names, feed))
 
-        action_out = self._denormalize_action(np.asarray(outs[0], dtype=np.float32))
-
+    def _parse_io_updates(self, outs: list[Any]) -> dict[str, Any]:
         updates: dict[str, Any] = {}
-        if self._io_output_name:
-            if len(outs) <= 1:
-                raise ValueError(f"Model did not return declared IO output {self._io_output_name!r}")
-            raw_io = np.asarray(outs[1], dtype=np.float32)
-            n_io = len(self._io_channels)
-            if raw_io.shape not in ((n_io,), (1, n_io)):
-                raise ValueError(
-                    f"IO output shape {raw_io.shape} must be ({n_io},) or (1, {n_io}) to match declared io channels"
-                )
-            io_vals = raw_io.reshape(-1)
-            if not np.all(np.isfinite(io_vals)):
-                raise ValueError(f"IO output contains non-finite values: {io_vals.tolist()}")
-            for idx, ch in enumerate(self._io_channels):
-                val = float(io_vals[idx])
-                if isinstance(ch, dict):
-                    ch_name = str(ch.get("name", ""))
-                    if ch_name:
-                        updates[ch_name] = bool(val > 0.5) if ch.get("kind") == "bool" else val
-                elif isinstance(ch, str) and ch:
-                    updates[ch] = bool(val > 0.5) if ch == "vacuum" else val
+        if not self._io_output_name:
+            return updates
+        if len(outs) <= 1:
+            raise ValueError(f"Model did not return declared IO output {self._io_output_name!r}")
+        raw_io = np.asarray(outs[1], dtype=np.float32)
+        n_io = len(self._io_channels)
+        if raw_io.shape not in ((n_io,), (1, n_io)):
+            raise ValueError(
+                f"IO output shape {raw_io.shape} must be ({n_io},) or (1, {n_io}) to match declared io channels"
+            )
+        io_vals = raw_io.reshape(-1)
+        if not np.all(np.isfinite(io_vals)):
+            raise ValueError(f"IO output contains non-finite values: {io_vals.tolist()}")
+        for idx, ch in enumerate(self._io_channels):
+            val = float(io_vals[idx])
+            if isinstance(ch, dict):
+                ch_name = str(ch.get("name", ""))
+                if ch_name:
+                    updates[ch_name] = bool(val > 0.5) if ch.get("kind") == "bool" else val
+            elif isinstance(ch, str) and ch:
+                updates[ch] = bool(val > 0.5) if ch == "vacuum" else val
+        return updates
 
-        if self._io_output_name:
-            self.last_io_updates = updates
+    def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
+        state = self._normalize_state(obs)
+        if self._chunker is None:
+            outs = self._run_session(obs, state)
+            action_out = self._denormalize_action(np.asarray(outs[0], dtype=np.float32))
+            if self._io_output_name:
+                self.last_io_updates = self._parse_io_updates(outs)
+            return action_out
 
-        return action_out
+        def _infer_chunk() -> np.ndarray:
+            outs = self._run_session(obs, state)
+            chunk = self._validate_chunk_output(np.asarray(outs[0], dtype=np.float32))
+            if self._io_output_name:
+                self.last_io_updates = self._parse_io_updates(outs)
+            return chunk
+
+        step_norm = self._chunker.step(t, _infer_chunk)
+        return self._denormalize_action_step(step_norm)
 
 
 class RmlpPolicy(_ManifestPolicyBase):
@@ -841,8 +978,7 @@ class RmlpPolicy(_ManifestPolicyBase):
         self.embedding_key = EMBEDDING_KEY
         self.inputs = (STATE_KEY, EMBEDDING_KEY) if self.is_video_embedding else (STATE_KEY,)
 
-    def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
-        state = self._normalize_state(obs)
+    def _eval_model(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
         if self.is_video_embedding:
             raw_emb = _extract_embedding_from_obs(obs, self.embedding_key, self.embedding_dim, self.history_len)
             model_in = assemble_embedding_input(
@@ -862,8 +998,18 @@ class RmlpPolicy(_ManifestPolicyBase):
         else:
             model_in = np.ascontiguousarray(state, dtype=np.float32)
 
-        raw_action = eval_rmlp_numpy(self.layers, model_in.reshape(1, -1))
-        return self._denormalize_action(np.asarray(raw_action, dtype=np.float32))
+        return np.asarray(eval_rmlp_numpy(self.layers, model_in.reshape(1, -1)), dtype=np.float32)
+
+    def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
+        state = self._normalize_state(obs)
+        if self._chunker is None:
+            return self._denormalize_action(self._eval_model(obs, state))
+
+        def _infer_chunk() -> np.ndarray:
+            return self._validate_chunk_output(self._eval_model(obs, state))
+
+        step_norm = self._chunker.step(t, _infer_chunk)
+        return self._denormalize_action_step(step_norm)
 
 
 def _fps_field(container: Any, where: str) -> int | None:
@@ -2851,6 +2997,8 @@ class PolicyRunner:
     def _prepare_shadow(self, stream: _ObservationStream) -> None:
         obs = stream.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
+        if hasattr(self.policy, "set_control_fps") and callable(self.policy.set_control_fps):
+            self.policy.set_control_fps(self.fps)
         self.policy.reset()
         if not self._wait_for_embedding_window():
             return
@@ -2861,6 +3009,7 @@ class PolicyRunner:
     def _shadow_loop(self, stream: _ObservationStream) -> None:
         period = 1.0 / self.fps
         t0 = time.monotonic()
+        t_origin = t0
         k = 0
         while not self._stop.is_set():
             due = t0 + k * period
@@ -2887,8 +3036,9 @@ class PolicyRunner:
             o = self._observation(obs)
             if not self._attach_vision_inputs(o, now, rx):
                 break
+            t_elapsed = 0.0 if k == 0 else max(0.0, max(now, due) - t_origin)
             t_inf = time.perf_counter()
-            ok, action = self._infer((o, k, k * period), min(self._deadline - time.monotonic(), self.stall_s))
+            ok, action = self._infer((o, k, t_elapsed), min(self._deadline - time.monotonic(), self.stall_s))
             inf = time.perf_counter() - t_inf
             if not ok:
                 if time.monotonic() >= self._deadline:
@@ -2910,7 +3060,7 @@ class PolicyRunner:
                 self.request_stop("outside_limits", problem)
                 break
             self.result.steps = k + 1
-            self._write_log_step(k, k * period, now - rx, inf, lag, target, obs.positions)
+            self._write_log_step(k, t_elapsed, now - rx, inf, lag, target, obs.positions)
             k += 1
             if self.max_steps is not None and k >= self.max_steps:
                 self.request_stop("max_steps", f"{k} steps")
@@ -2977,6 +3127,8 @@ class PolicyRunner:
                     raise RunnerError(f"torque on did not arm the arm (state {obs.safety_state})")
                 obs = s.wait_for_observation(self.connect_timeout)
         self._resolve_obs_age()
+        if hasattr(self.policy, "set_control_fps") and callable(self.policy.set_control_fps):
+            self.policy.set_control_fps(self.fps)
         self.policy.reset()
         if not self._wait_for_embedding_window():
             return
@@ -3108,6 +3260,7 @@ class PolicyRunner:
         s = self.session
         period = 1.0 / self.fps
         t0 = time.monotonic() - (period if ramped else 0.0)
+        t_origin = t0
         k = 1
         while not self._stop.is_set():
             due = t0 + k * period
@@ -3138,9 +3291,10 @@ class PolicyRunner:
             o = self._observation(obs)
             if not self._attach_vision_inputs(o, now, rx):
                 break
+            t_elapsed = max(0.0, max(now, due) - t_origin)
             t_inf = time.perf_counter()
             # bounded wait: inference that blocks past the deadline or stall_s does not block the stop
-            ok, action = self._infer((o, k, k * period), min(self._deadline - time.monotonic(), self.stall_s))
+            ok, action = self._infer((o, k, t_elapsed), min(self._deadline - time.monotonic(), self.stall_s))
             inf = time.perf_counter() - t_inf
             if not ok:
                 if time.monotonic() >= self._deadline:
@@ -3169,7 +3323,7 @@ class PolicyRunner:
                 except Exception:
                     break
             self.result.steps = k + 1
-            self._write_log_step(k, k * period, now - rx, inf, lag, target, obs.positions)
+            self._write_log_step(k, t_elapsed, now - rx, inf, lag, target, obs.positions)
             k += 1
             if self.max_steps is not None and k >= self.max_steps:
                 self._end_of_policy("max_steps", f"{k} steps")
