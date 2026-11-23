@@ -24,6 +24,8 @@ SUPPORTED_ACTION_DIMS = (6, 7)
 MAX_POLICY_INPUT_DIM = 1024
 MAX_POLICY_OUTPUT_DIM = 1024
 MAX_CHUNK_SIZE = 128
+MAX_TEMPORAL_ENSEMBLE_K = 100.0
+MAX_OPEN_LOOP_HORIZON_MS = 1000.0
 VIDEO_EMBEDDING_SOURCE = "video_embedding"
 EMBEDDING_V1_LAYOUT = "embedding_v1"
 TOP1_BOX_NORM_V1_LAYOUT = "top1_box_norm_v1"
@@ -336,7 +338,7 @@ def validate_chunking_spec(chunking_spec: Any, *, action_dim: int | None = None)
     Matches armd's ``parse_chunking_section`` limits:
     - ``chunk_size``: integer in ``1..=128`` (default ``1``); ``chunk_size * action_dim <= 1024``.
     - ``replan_every``: integer in ``1..=chunk_size`` (default ``chunk_size``).
-    - ``temporal_ensemble_k``: finite number ``>= 0`` or omitted/``None``.
+    - ``temporal_ensemble_k``: finite ``f32`` in ``0.0..=100.0`` or omitted/``None``.
     """
     if not isinstance(chunking_spec, dict):
         raise ValueError(f"chunking must be a dictionary, got {type(chunking_spec).__name__}")
@@ -381,10 +383,21 @@ def validate_chunking_spec(chunking_spec: Any, *, action_dim: int | None = None)
     temporal_ensemble_k: float | None = None
     if raw_k is not None:
         if isinstance(raw_k, bool) or not isinstance(raw_k, (int, float)):
-            raise ValueError(f"chunking.temporal_ensemble_k must be a finite number >= 0, got {raw_k!r}")
+            raise ValueError(
+                f"chunking.temporal_ensemble_k must be a finite f32 in 0..={MAX_TEMPORAL_ENSEMBLE_K:g}, got {raw_k!r}"
+            )
         fk = float(raw_k)
-        if not math.isfinite(fk) or fk < 0.0:
-            raise ValueError(f"chunking.temporal_ensemble_k must be a finite number >= 0, got {raw_k!r}")
+        with np.errstate(over="ignore", invalid="ignore"):
+            fk32 = float(np.float32(fk))
+        if (
+            not math.isfinite(fk)
+            or not math.isfinite(fk32)
+            or not (0.0 <= fk <= MAX_TEMPORAL_ENSEMBLE_K)
+            or not (0.0 <= fk32 <= MAX_TEMPORAL_ENSEMBLE_K)
+        ):
+            raise ValueError(
+                f"chunking.temporal_ensemble_k must be a finite f32 in 0..={MAX_TEMPORAL_ENSEMBLE_K:g}, got {raw_k!r}"
+            )
         temporal_ensemble_k = fk
 
     normalized: dict[str, Any] = {
@@ -396,13 +409,36 @@ def validate_chunking_spec(chunking_spec: Any, *, action_dim: int | None = None)
     return normalized
 
 
+def validate_chunking_horizon(chunking_spec: dict[str, Any] | None, fps: float | int) -> None:
+    """Validate that open-loop chunk horizon ``replan_every * (1000 / fps) <= 1000 ms``.
+
+    Single-step policies (``chunk_size <= 1`` or ``chunking_spec is None``) are exempt.
+    """
+    if chunking_spec is None:
+        return
+    chunk_size = int(chunking_spec.get("chunk_size", 1))
+    if chunk_size <= 1:
+        return
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)):
+        raise ValueError(f"chunking.replan_every horizon requires positive finite fps, got {fps!r}")
+    fps_f = float(fps)
+    if not math.isfinite(fps_f) or fps_f <= 0.0:
+        raise ValueError(f"chunking.replan_every horizon requires positive finite fps, got {fps!r}")
+    replan_every = int(chunking_spec.get("replan_every", chunk_size))
+    if float(replan_every) * 1000.0 > MAX_OPEN_LOOP_HORIZON_MS * fps_f:
+        horizon_ms = float(replan_every) * (1000.0 / fps_f)
+        raise ValueError(
+            f"chunking.replan_every ({replan_every}) at fps {fps_f:g} yields open-loop horizon "
+            f"{horizon_ms:.1f} ms > {MAX_OPEN_LOOP_HORIZON_MS:g} ms"
+        )
+
+
 def validate_action_output_shape(shape: Any, *, action_dim: int, chunk_size: int = 1) -> tuple[int, ...]:
     """Validate ``outputs.action.shape`` against ``(action_dim, chunk_size)``.
 
-    Accepted shapes (matching armd):
-    - ``chunk_size == 1``: ``[N]`` or ``[1, N]`` where ``N == action_dim``.
-    - ``chunk_size > 1``: ``[N]``, ``[1, N]``, ``[k, d]``, or ``[1, k, d]``
-      where ``N == chunk_size * action_dim``, ``k == chunk_size``, ``d == action_dim``.
+    Matches armd: flattened ``[N]`` or ``[1, N]`` only, where ``N == chunk_size * action_dim``.
+    Unflattened ``[K, D]`` and ``[1, K, D]`` shapes are rejected with instructions to export
+    ``[1, K*D]``.
     """
     if not isinstance(shape, (list, tuple)) or len(shape) == 0:
         raise ValueError(f"outputs.action.shape must be a non-empty list of positive integers, got {shape!r}")
@@ -420,16 +456,18 @@ def validate_action_output_shape(shape: Any, *, action_dim: int, chunk_size: int
     if t_dims in ((expected_flat,), (1, expected_flat)):
         return t_dims
     if k > 1 and t_dims in ((k, d), (1, k, d)):
-        return t_dims
-
+        raise ValueError(
+            f"outputs.action.shape {dims!r} is not supported; "
+            f"export flattened [1, {expected_flat}] (chunk_size * action_dim)"
+        )
     if k <= 1:
         raise ValueError(
             f"outputs.action.shape {dims!r} is incompatible with action_dim={d}; "
             f"expected [{expected_flat}] or [1, {expected_flat}]"
         )
     raise ValueError(
-        f"outputs.action.shape {dims!r} is incompatible with chunk_size={k}, action_dim={d}; "
-        f"expected [{expected_flat}], [1, {expected_flat}], [{k}, {d}], or [1, {k}, {d}]"
+        f"outputs.action.shape {dims!r} is not supported; "
+        f"export flattened [1, {expected_flat}] (or [{expected_flat}])"
     )
 
 
@@ -449,43 +487,46 @@ def _onnx_dim_matches(dim: Any, expected: int) -> bool:
     return dim is None or isinstance(dim, str)
 
 
-def is_compatible_onnx_action_shape(shape: Sequence[Any], action_dim: int, chunk_size: int = 1) -> bool:
-    """Return True if an ONNX Runtime output tensor shape matches ``(action_dim, chunk_size)``."""
+def is_unflattened_chunk_onnx_shape(shape: Sequence[Any], action_dim: int, chunk_size: int) -> bool:
+    """Return True if ``shape`` is an unflattened ``[K, D]`` or ``[1, K, D]`` chunk tensor shape."""
     d = int(action_dim)
     k = int(chunk_size)
-    expected_flat = k * d
-    rank = len(shape)
-    if rank == 1:
-        return _onnx_dim_matches(shape[0], expected_flat)
-    if rank == 2:
-        if _is_valid_onnx_batch_dim(shape[0]) and _onnx_dim_matches(shape[1], expected_flat):
-            return True
-        if k > 1 and _onnx_dim_matches(shape[0], k) and _onnx_dim_matches(shape[1], d):
-            return True
+    if k <= 1:
         return False
-    if rank == 3 and k > 1:
+    rank = len(shape)
+    if rank == 2:
+        return (
+            isinstance(shape[0], int)
+            and not isinstance(shape[0], bool)
+            and shape[0] == k
+            and _onnx_dim_matches(shape[1], d)
+        )
+    if rank == 3:
         return _is_valid_onnx_batch_dim(shape[0]) and _onnx_dim_matches(shape[1], k) and _onnx_dim_matches(shape[2], d)
     return False
 
 
+def is_compatible_onnx_action_shape(shape: Sequence[Any], action_dim: int, chunk_size: int = 1) -> bool:
+    """Return True if an ONNX Runtime output tensor shape is flattened ``[N]`` or ``[1, N]``."""
+    expected_flat = int(action_dim) * int(chunk_size)
+    rank = len(shape)
+    if rank == 1:
+        return _onnx_dim_matches(shape[0], expected_flat)
+    if rank == 2:
+        return _is_valid_onnx_batch_dim(shape[0]) and _onnx_dim_matches(shape[1], expected_flat)
+    return False
+
+
 def allowed_concrete_action_shapes(action_dim: int, chunk_size: int = 1) -> tuple[tuple[int, ...], ...]:
-    """Allowed concrete NumPy output shapes for a single policy step."""
-    d = int(action_dim)
-    k = int(chunk_size)
-    if k <= 1:
-        return ((d,), (1, d))
-    n = k * d
-    return ((n,), (1, n), (k, d), (1, k, d))
+    """Allowed concrete NumPy output shapes for a single policy step: flattened ``(N,)`` or ``(1, N)``."""
+    n = int(action_dim) * int(chunk_size)
+    return ((n,), (1, n))
 
 
 def format_expected_action_shapes(action_dim: int, chunk_size: int = 1) -> str:
     """Human-readable description of accepted concrete action output shapes."""
-    d = int(action_dim)
-    k = int(chunk_size)
-    if k <= 1:
-        return f"({d},) or (1, {d})"
-    n = k * d
-    return f"({n},), (1, {n}), ({k}, {d}), or (1, {k}, {d})"
+    n = int(action_dim) * int(chunk_size)
+    return f"({n},) or (1, {n})"
 
 
 @dataclass
@@ -510,6 +551,7 @@ class OnnxPolicyManifest:
     chunking: dict[str, Any] | None = None
     has_explicit_action_space: bool = field(default=True, repr=False, compare=False)
     has_explicit_unit_mode: bool = field(default=True, repr=False, compare=False)
+    has_explicit_fps: bool = field(default=True, repr=False, compare=False)
 
     @property
     def is_video_embedding(self) -> bool:
@@ -549,11 +591,20 @@ class OnnxPolicyManifest:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert manifest to a plain JSON-serializable dictionary."""
-        excluded = {"has_explicit_action_space", "has_explicit_unit_mode", "joint_names", "vision", "chunking"}
+        excluded = {
+            "has_explicit_action_space",
+            "has_explicit_unit_mode",
+            "has_explicit_fps",
+            "joint_names",
+            "vision",
+            "chunking",
+        }
         if not self.has_explicit_action_space:
             excluded.add("action_space")
         if not self.has_explicit_unit_mode:
             excluded.add("unit_mode")
+        if not self.has_explicit_fps:
+            excluded.add("fps")
         d = {k: v for k, v in asdict(self).items() if k not in excluded}
         if self.joint_names is not None:
             d["joint_names"] = list(self.joint_names)
@@ -581,9 +632,23 @@ class OnnxPolicyManifest:
         if robot not in SUPPORTED_ROBOTS:
             raise ValueError(f"robot must be one of {SUPPORTED_ROBOTS}, got {robot!r}")
 
-        fps = data.get("fps", 30)
-        if isinstance(fps, bool) or not isinstance(fps, int) or fps <= 0:
-            raise ValueError(f"fps must be a positive integer, got {fps!r}")
+        has_explicit_fps = "fps" in data and data["fps"] is not None
+        if has_explicit_fps:
+            raw_fps = data["fps"]
+            if isinstance(raw_fps, bool):
+                raise ValueError(f"fps must be a positive integer, got {raw_fps!r}")
+            if isinstance(raw_fps, int):
+                if raw_fps <= 0:
+                    raise ValueError(f"fps must be a positive integer, got {raw_fps!r}")
+                fps = raw_fps
+            elif isinstance(raw_fps, float):
+                if not math.isfinite(raw_fps) or raw_fps <= 0.0 or not raw_fps.is_integer():
+                    raise ValueError(f"fps must be a positive integer, got {raw_fps!r}")
+                fps = int(raw_fps)
+            else:
+                raise ValueError(f"fps must be a positive integer, got {raw_fps!r}")
+        else:
+            fps = 30
 
         action_dim = data.get("action_dim", 7)
         if action_dim not in SUPPORTED_ACTION_DIMS:
@@ -622,6 +687,8 @@ class OnnxPolicyManifest:
         chunking: dict[str, Any] | None = None
         if chunking_raw is not None:
             chunking = validate_chunking_spec(chunking_raw, action_dim=action_dim)
+            if has_explicit_fps:
+                validate_chunking_horizon(chunking, fps)
         chunk_size = int(chunking["chunk_size"]) if chunking is not None else 1
 
         outputs = data.get("outputs")
@@ -731,6 +798,7 @@ class OnnxPolicyManifest:
             chunking=chunking,
             has_explicit_action_space=has_explicit_action_space,
             has_explicit_unit_mode=has_explicit_unit_mode,
+            has_explicit_fps=has_explicit_fps,
         )
 
     def save(self, path: str | Path) -> Path:
