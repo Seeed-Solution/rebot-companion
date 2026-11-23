@@ -53,6 +53,7 @@ or ``sim`` (``GET /api/v1/safety/describe`` ``device.follower``, unknown on armd
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import logging
@@ -98,6 +99,8 @@ from .onnx_policy import (
     canonical_robot_id,
     format_expected_action_shapes,
     is_compatible_onnx_action_shape,
+    is_unflattened_chunk_onnx_shape,
+    validate_chunking_horizon,
     validate_execution_contract,
     validate_image_spec,
     validate_normalization_stats,
@@ -127,7 +130,32 @@ LIMIT_MARGIN = 1e-3  # rad inside the joint limits
 DEFAULT_MAX_VELOCITY_RAD_S = 0.6  # conservative fallback when schema omits max_velocity
 WARMUP_TIMEOUT_S = 120.0  # first inference (model load, CUDA init) before the stream starts
 SEND_TIMEOUT_S = 1.0  # bound on one blocking WebSocket send (servo frame)
+MIN_POLICY_INPUT_AGE_MS = 50
+MAX_POLICY_INPUT_AGE_MS = 200
 STATE_KEY = "observation.state"
+
+
+def max_policy_input_age_ms(fps: float) -> int:
+    """Largest age (ms) of the joint observation behind a fresh policy step: ``clamp(round(2000/fps), 50, 200)``."""
+    if not math.isfinite(fps) or fps <= 0.0:
+        return MAX_POLICY_INPUT_AGE_MS
+    return max(MIN_POLICY_INPUT_AGE_MS, min(MAX_POLICY_INPUT_AGE_MS, int(round(2000.0 / float(fps)))))
+
+
+def max_cached_chunk_source_age_ms(fps: float, replan_every: int) -> int:
+    """Largest age (ms) of the source observation behind a cached chunk slot."""
+    base = max_policy_input_age_ms(fps)
+    if not math.isfinite(fps) or fps <= 0.0:
+        return base
+    horizon_ms = int(max(0.0, round(float(replan_every) * (1000.0 / float(fps)))))
+    return base + horizon_ms
+
+
+def _elapsed_period(now_s: float, origin_s: float, period_s: float) -> int:
+    """Floor elapsed control periods ``floor((now_s - origin_s) / period_s)`` using nanosecond integer math."""
+    period_ns = max(1, int(round(float(period_s) * 1_000_000_000.0)))
+    elapsed_ns = max(0, int(round((float(now_s) - float(origin_s)) * 1_000_000_000.0)))
+    return elapsed_ns // period_ns
 EMBEDDING_KEY = "observation.embedding"
 VISION_KEY = "observation.vision"
 EXTRA_KEYS = dict(EXTRAS.values())  # dataset key -> ArmStatus attribute, as rebot-record writes them
@@ -471,8 +499,210 @@ def _extract_embedding_from_obs(
     return arr.reshape(-1)
 
 
+DETECTOR_TARGET_SAME_IOU_MIN: float = 0.5
+
+
+def _box_iou_f32(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = (float(np.float32(v)) for v in a)
+    bx1, by1, bx2, by2 = (float(np.float32(v)) for v in b)
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    if union <= 0.0:
+        return 0.0
+    return float(np.float32(inter / union))
+
+
+@dataclass(frozen=True)
+class DetectorTargetIdentity:
+    """Fixed-size identity of the top-1 detector target behind a cached chunk (mirrors armd).
+
+    Uses ``track_id`` when reported; otherwise identifies by 128-bit SHA-256 label digest +
+    normalized bounding box ``[x1, y1, x2, y2]`` matched via ``IoU >= 0.5`` (``frame_id`` is
+    excluded so a stationary target stays identical across new frames), or ``absent``.
+    """
+
+    kind: str  # "absent" | "track_id" | "detection"
+    track_id: int | None = None
+    label_digest: bytes = b""
+    box_norm: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+    @classmethod
+    def absent(cls) -> DetectorTargetIdentity:
+        return cls(kind="absent")
+
+    @classmethod
+    def from_detection(
+        cls,
+        track_id: int | None,
+        label: str,
+        box_norm: Sequence[float],
+    ) -> DetectorTargetIdentity:
+        if track_id is not None:
+            return cls(kind="track_id", track_id=int(track_id))
+        digest = hashlib.sha256(str(label).encode("utf-8")).digest()[:16]
+        coords = tuple(float(np.float32(min(1.0, max(0.0, float(v))))) for v in box_norm[:4])
+        if len(coords) != 4:
+            raise ValueError(f"box_norm must have 4 elements, got {box_norm!r}")
+        return cls(
+            kind="detection",
+            label_digest=digest,
+            box_norm=(coords[0], coords[1], coords[2], coords[3]),
+        )
+
+    def matches(self, other: DetectorTargetIdentity) -> bool:
+        """Return True when ``self`` and ``other`` refer to the same target."""
+        if self.kind != other.kind:
+            return False
+        if self.kind == "absent":
+            return True
+        if self.kind == "track_id":
+            return self.track_id == other.track_id
+        if self.kind == "detection":
+            return (
+                self.label_digest == other.label_digest
+                and _box_iou_f32(self.box_norm, other.box_norm) >= DETECTOR_TARGET_SAME_IOU_MIN
+            )
+        return False
+
+
+@dataclass(frozen=True)
+class ChunkEmbeddingLiveContext:
+    """Live embedding publisher state verified against cached chunk embedding provenance."""
+
+    encoder_artifact_sha256: str | None = None
+    preprocess_config_sha256: str | None = None
+    invalidation_generation: int = 0
+    now_ms: float | None = None  # When None inside commit_gate, derived from commit_gate's single `now_s * 1000.0`.
+
+
+@dataclass(frozen=True)
+class ChunkEmbeddingProvenance:
+    """PC-side equivalent of armd's ``InferenceTicket`` for video-embedding chunk provenance."""
+
+    encoder_artifact_sha256: str | None = None
+    preprocess_config_sha256: str | None = None
+    invalidation_generation: int = 0
+    window_newest_deadline_ms: float | None = None
+    window_oldest_deadline_ms: float | None = None
+
+    def is_hard_mismatch(self, live: ChunkEmbeddingLiveContext) -> bool:
+        if (
+            self.encoder_artifact_sha256 is not None
+            and live.encoder_artifact_sha256 is not None
+            and self.encoder_artifact_sha256 != live.encoder_artifact_sha256
+        ):
+            return True
+        if (
+            self.preprocess_config_sha256 is not None
+            and live.preprocess_config_sha256 is not None
+            and self.preprocess_config_sha256 != live.preprocess_config_sha256
+        ):
+            return True
+        return self.invalidation_generation != live.invalidation_generation
+
+    def verify_identity_and_horizon(
+        self,
+        live: ChunkEmbeddingLiveContext,
+        horizon_ms: float,
+        *,
+        fallback_now_ms: float | None = None,
+    ) -> bool:
+        if self.is_hard_mismatch(live):
+            return False
+        now_ms = live.now_ms if live.now_ms is not None else fallback_now_ms
+        if now_ms is not None:
+            if (
+                self.window_newest_deadline_ms is not None
+                and now_ms > self.window_newest_deadline_ms + float(horizon_ms)
+            ):
+                return False
+            if (
+                self.window_oldest_deadline_ms is not None
+                and now_ms > self.window_oldest_deadline_ms + float(horizon_ms)
+            ):
+                return False
+        return True
+
+
+@dataclass(frozen=True)
+class ChunkSource:
+    """Provenance metadata for the observation behind an inferred action chunk."""
+
+    joint_captured_at: float
+    joint_base_age_ms: float = 0.0
+    vision_captured_at: float | None = None
+    vision_generation: int | None = None
+    vision_target: DetectorTargetIdentity | None = None
+    embedding_provenance: ChunkEmbeddingProvenance | None = None
+    infer_seq: int = 0
+
+    def joint_age_ms(self, now_s: float) -> float:
+        return self.joint_base_age_ms + max(0.0, float(now_s) - self.joint_captured_at) * 1000.0
+
+    def vision_age_ms(self, now_s: float) -> float | None:
+        if self.vision_captured_at is None:
+            return None
+        return max(0.0, float(now_s) - self.vision_captured_at) * 1000.0
+
+
+@dataclass(frozen=True)
+class ChunkRunContext:
+    """Execution-state snapshot used to clear the chunk ring on stop/E-stop, fault, lease, epoch, or mode switch."""
+
+    mode: str  # "shadow" | "live"
+    epoch_id: int
+    lease_generation: int | None
+    active_ok: bool
+
+
+@dataclass(frozen=True)
+class ChunkFreshnessLimits:
+    """Freshness and provenance bounds enforced when pruning cached chunk entries."""
+
+    now_s: float
+    max_source_joint_age_ms: float
+    max_source_vision_age_ms: float | None = None
+    horizon_ms: float = 0.0
+    vision_generation: int | None = None
+    vision_target: DetectorTargetIdentity | None = None
+    live_embedding_ctx: ChunkEmbeddingLiveContext | None = None
+
+
+@dataclass(frozen=True)
+class CommitGateParams:
+    """Parameters for the single final ``commit_gate(now)`` check immediately before target submission."""
+
+    max_fresh_joint_age_ms: float
+    max_cached_joint_age_ms: float
+    max_fresh_vision_age_ms: float | None = None
+    max_cached_vision_age_ms: float | None = None
+    horizon_ms: float = 0.0
+    vision_generation: int | None = None
+    vision_target: DetectorTargetIdentity | None = None
+    live_embedding_ctx: ChunkEmbeddingLiveContext | None = None
+
+
+@dataclass(frozen=True)
+class CommitGateDecision:
+    """Decision returned by ``commit_gate`` / ``commit_gate_now``."""
+
+    submit: bool
+    commit_period: int
+    target: np.ndarray | None = None
+
+
 class _ActionChunker:
-    """Action-chunk scheduler with replan interval, optional temporal ensemble, and elapsed-period indexing."""
+    """Action-chunk ring, temporal ensemble, provenance pruning, and single final commit gate."""
 
     def __init__(
         self,
@@ -488,53 +718,452 @@ class _ActionChunker:
         self.replan_every = int(replan_every)
         self.temporal_ensemble_k = float(temporal_ensemble_k) if temporal_ensemble_k is not None else None
         self.control_fps = float(control_fps)
-        self._chunks: list[tuple[int, np.ndarray]] = []
-        self._last_plan_period: int | None = None
+        self._lock = threading.RLock()
+        self._slots: collections.deque[list[tuple[np.ndarray, ChunkSource]]] = collections.deque()
+        self._front_period: int | None = None
+        self._next_infer_seq: int = 1
+        self._last_replan_period: int | None = None
+        self._staged_period: int | None = None
+        self._staged_infer_seq: int | None = None
+        self._staged_target_norm: np.ndarray | None = None
+        self._staged_ready: bool = False
+        self._single_step_source: ChunkSource | None = None
+        self._single_step_seq: int = 1
+        self._last_step_sources: list[ChunkSource] = []
+        self._last_run_ctx: ChunkRunContext | None = None
 
     def set_control_fps(self, fps: float) -> None:
         val = float(fps)
         if not math.isfinite(val) or val <= 0.0:
             raise ValueError(f"control_fps must be a finite number > 0, got {fps!r}")
-        self.control_fps = val
+        with self._lock:
+            self.control_fps = val
+
+    def clear(self) -> None:
+        with self._lock:
+            self._slots.clear()
+            self._front_period = None
+            self._last_replan_period = None
+            self._staged_period = None
+            self._staged_infer_seq = None
+            self._staged_target_norm = None
+            self._staged_ready = False
+            self._single_step_source = None
+            self._last_step_sources.clear()
 
     def reset(self) -> None:
-        self._chunks.clear()
-        self._last_plan_period = None
+        with self._lock:
+            self.clear()
+            self._last_run_ctx = None
+
+    def buffer_len(self) -> int:
+        with self._lock:
+            return len(self._slots)
+
+    def last_step_sources(self) -> list[ChunkSource]:
+        with self._lock:
+            return list(self._last_step_sources)
+
+    def sync_run_context(self, ctx: ChunkRunContext) -> bool:
+        with self._lock:
+            must_clear = (
+                not ctx.active_ok
+                or ctx.lease_generation is None
+                or (
+                    self._last_run_ctx is not None
+                    and (
+                        self._last_run_ctx.mode != ctx.mode
+                        or self._last_run_ctx.epoch_id != ctx.epoch_id
+                        or self._last_run_ctx.lease_generation != ctx.lease_generation
+                    )
+                )
+            )
+            self._last_run_ctx = ctx
+            if must_clear:
+                self.clear()
+                return True
+            return False
 
     def period_index(self, t: float) -> int:
         if not math.isfinite(t) or t <= 0.0:
             return 0
         return int(math.floor(t * self.control_fps + 1e-6))
 
-    def step(self, t: float, infer_fn: Any) -> np.ndarray:
-        p = self.period_index(t)
-        active = [(plan_p, ch) for plan_p, ch in self._chunks if plan_p <= p < plan_p + self.chunk_size]
-        need_replan = (
-            not active
-            or self._last_plan_period is None
-            or p < self._last_plan_period
-            or (p - self._last_plan_period) >= self.replan_every
-        )
-        if need_replan:
-            new_chunk = infer_fn()
-            if self.temporal_ensemble_k is None:
-                active = [(p, new_chunk)]
-            else:
-                active.append((p, new_chunk))
-            self._last_plan_period = p
-        self._chunks = active
+    def _discard_front(self, count: int) -> None:
+        drop_n = min(count, len(self._slots))
+        for _ in range(drop_n):
+            self._slots.popleft()
+        if not self._slots:
+            self._front_period = None
+        elif self._front_period is not None:
+            self._front_period += drop_n
 
-        preds = [ch[p - plan_p] for plan_p, ch in active]
-        if self.temporal_ensemble_k is not None and len(preds) > 1:
+    def _advance_to_period(self, target_period: int) -> None:
+        if self._front_period is not None and target_period > self._front_period:
+            self._discard_front(target_period - self._front_period)
+
+    def prune_invalid_or_stale(self, limits: ChunkFreshnessLimits) -> bool:
+        with self._lock:
+            if not self._slots:
+                return False
+            # Pass 1: hard invalidation clears the entire ring immediately.
+            for slot in self._slots:
+                for _, src in slot:
+                    if limits.vision_generation is not None and src.vision_generation != limits.vision_generation:
+                        self.clear()
+                        return True
+                    if limits.vision_target is not None and (
+                        src.vision_target is None or not src.vision_target.matches(limits.vision_target)
+                    ):
+                        self.clear()
+                        return True
+                    if (
+                        src.embedding_provenance is not None
+                        and limits.live_embedding_ctx is not None
+                        and src.embedding_provenance.is_hard_mismatch(limits.live_embedding_ctx)
+                    ):
+                        self.clear()
+                        return True
+
+            # Pass 2: drop predictions whose source age or embedding horizon expired.
+            dropped_any = False
+            fallback_now_ms = limits.now_s * 1000.0
+            for slot in self._slots:
+                kept: list[tuple[np.ndarray, ChunkSource]] = []
+                for pred, src in slot:
+                    fresh = True
+                    if src.joint_age_ms(limits.now_s) > limits.max_source_joint_age_ms:
+                        fresh = False
+                    elif limits.max_source_vision_age_ms is not None:
+                        v_age = src.vision_age_ms(limits.now_s)
+                        if v_age is not None and v_age > limits.max_source_vision_age_ms:
+                            fresh = False
+                    if fresh and src.embedding_provenance is not None and limits.live_embedding_ctx is not None:
+                        if not src.embedding_provenance.verify_identity_and_horizon(
+                            limits.live_embedding_ctx,
+                            limits.horizon_ms,
+                            fallback_now_ms=fallback_now_ms,
+                        ):
+                            fresh = False
+                    if fresh:
+                        kept.append((pred, src))
+                    else:
+                        dropped_any = True
+                slot[:] = kept
+
+            if not self._slots[0]:
+                self.clear()
+                return True
+            while self._slots and not self._slots[-1]:
+                self._slots.pop()
+            if not self._slots:
+                self.clear()
+                return True
+            return dropped_any
+
+    def _push_chunk(
+        self,
+        chunk_2d: np.ndarray,
+        chunk_start_period: int,
+        source: ChunkSource,
+        *,
+        clear_existing: bool,
+    ) -> int:
+        seq = self._next_infer_seq
+        self._next_infer_seq += 1
+        stamped = ChunkSource(
+            joint_captured_at=source.joint_captured_at,
+            joint_base_age_ms=source.joint_base_age_ms,
+            vision_captured_at=source.vision_captured_at,
+            vision_generation=source.vision_generation,
+            vision_target=source.vision_target,
+            embedding_provenance=source.embedding_provenance,
+            infer_seq=seq,
+        )
+        if clear_existing or not self._slots:
+            self._slots.clear()
+            self._front_period = chunk_start_period
+        else:
+            self._advance_to_period(chunk_start_period)
+            if self._slots and self._front_period != chunk_start_period:
+                self._slots.clear()
+            if not self._slots:
+                self._front_period = chunk_start_period
+        while len(self._slots) < self.chunk_size:
+            self._slots.append([])
+        for offset in range(self.chunk_size):
+            self._slots[offset].append((chunk_2d[offset].copy(), stamped))
+        return seq
+
+    def _collect_front_sources(self) -> list[ChunkSource]:
+        if not self._slots or not self._slots[0]:
+            return []
+        slot = self._slots[0]
+        if self.temporal_ensemble_k is not None and len(slot) > 1:
+            return [src for _, src in slot]
+        return [slot[-1][1]]
+
+    def _reduce_front(self) -> tuple[np.ndarray, list[ChunkSource]]:
+        if not self._slots or not self._slots[0]:
+            raise RuntimeError("action chunk buffer unexpectedly empty")
+        slot = self._slots[0]
+        if self.temporal_ensemble_k is not None and len(slot) > 1:
             k = self.temporal_ensemble_k
             acc = np.zeros(self.action_dim, dtype=np.float64)
             w_sum = 0.0
-            for age_idx, pred in enumerate(preds):
+            sources: list[ChunkSource] = []
+            for age_idx, (pred, src) in enumerate(slot):
                 w = math.exp(-k * float(age_idx))
                 w_sum += w
                 acc += w * pred.astype(np.float64)
-            return acc / w_sum if w_sum > 0.0 else preds[-1].astype(np.float64)
-        return preds[-1].astype(np.float64)
+                sources.append(src)
+            out = acc / w_sum if w_sum > 0.0 else slot[-1][0].astype(np.float64)
+            return out, sources
+        pred, src = slot[-1]
+        return pred.astype(np.float64), [src]
+
+    def plan_step(
+        self,
+        sample_period: int,
+        infer_fn: Any,
+        *,
+        source: ChunkSource,
+        freshness: ChunkFreshnessLimits | None = None,
+    ) -> tuple[int | None, np.ndarray]:
+        """Stage the candidate normalized action for ``sample_period`` without consuming the ring slot."""
+        p = max(0, int(sample_period))
+        if self.chunk_size <= 1:
+            new_chunk = infer_fn()
+            step_norm = new_chunk[0].astype(np.float64, copy=True)
+            with self._lock:
+                seq = self._single_step_seq
+                self._single_step_seq += 1
+                stamped = ChunkSource(
+                    joint_captured_at=source.joint_captured_at,
+                    joint_base_age_ms=source.joint_base_age_ms,
+                    vision_captured_at=source.vision_captured_at,
+                    vision_generation=source.vision_generation,
+                    vision_target=source.vision_target,
+                    embedding_provenance=source.embedding_provenance,
+                    infer_seq=seq,
+                )
+                self._single_step_source = stamped
+                self._last_step_sources = [stamped]
+                self._staged_period = p
+                self._staged_infer_seq = seq
+                self._staged_target_norm = step_norm
+                self._staged_ready = True
+                return seq, step_norm
+
+        with self._lock:
+            if freshness is not None:
+                self.prune_invalid_or_stale(freshness)
+            front_after = self._front_period
+            remaining = len(self._slots)
+            if front_after is not None and p > front_after:
+                drop_n = min(p - front_after, remaining)
+                remaining -= drop_n
+                front_after = None if remaining == 0 else front_after + drop_n
+            need_replan = (
+                remaining == 0
+                or front_after != p
+                or self._last_replan_period is None
+                or p < self._last_replan_period
+                or (p - self._last_replan_period) >= self.replan_every
+            )
+
+        # Run inference outside lock so stop/ring-clear callers never block on slow inference.
+        new_chunk = infer_fn() if need_replan else None
+
+        with self._lock:
+            if freshness is not None:
+                self.prune_invalid_or_stale(freshness)
+            self._advance_to_period(p)
+            fresh_seq: int | None = None
+            if new_chunk is not None:
+                fresh_seq = self._push_chunk(
+                    new_chunk,
+                    p,
+                    source,
+                    clear_existing=(self.temporal_ensemble_k is None),
+                )
+                self._last_replan_period = p
+            elif not self._slots or self._front_period != p:
+                # Ring was cleared concurrently while inference wasn't run; do not stage.
+                self._staged_ready = False
+                self._staged_period = None
+                self._staged_infer_seq = None
+                self._staged_target_norm = None
+                return None, np.zeros(self.action_dim, dtype=np.float64)
+
+            step_norm, sources = self._reduce_front()
+            self._last_step_sources = sources
+            self._staged_period = p
+            self._staged_infer_seq = fresh_seq
+            self._staged_target_norm = step_norm
+            self._staged_ready = True
+            return fresh_seq, step_norm
+
+    def commit_gate(
+        self,
+        now_s: float,
+        interval_origin_s: float,
+        period_s: float,
+        last_committed_period: int | None,
+        params: CommitGateParams,
+        denorm_fn: Any,
+    ) -> CommitGateDecision:
+        """Single final commit gate right before submission using one monotonic clock reading ``now_s``."""
+        with self._lock:
+            commit_period = _elapsed_period(now_s, interval_origin_s, period_s)
+
+            if self.chunk_size <= 1:
+                if (
+                    not self._staged_ready
+                    or self._single_step_source is None
+                    or self._staged_target_norm is None
+                ):
+                    self._staged_ready = False
+                    return CommitGateDecision(submit=False, commit_period=commit_period)
+                src = self._single_step_source
+                now_ms = now_s * 1000.0
+                if params.vision_generation is not None and src.vision_generation != params.vision_generation:
+                    self.clear()
+                    return CommitGateDecision(submit=False, commit_period=commit_period)
+                if src.embedding_provenance is not None and params.live_embedding_ctx is not None:
+                    if not src.embedding_provenance.verify_identity_and_horizon(
+                        params.live_embedding_ctx,
+                        0.0,
+                        fallback_now_ms=now_ms,
+                    ):
+                        self.clear()
+                        return CommitGateDecision(submit=False, commit_period=commit_period)
+                step_norm = self._staged_target_norm
+                self._staged_ready = False
+                self._staged_period = None
+                self._staged_infer_seq = None
+                self._staged_target_norm = None
+                self._single_step_source = None
+                target = denorm_fn(step_norm)
+                return CommitGateDecision(submit=True, commit_period=commit_period, target=target)
+
+            # (a) Select the slot for commit_period; skip if already committed/passed or missing.
+            if last_committed_period is not None and commit_period <= last_committed_period:
+                self._staged_ready = False
+                return CommitGateDecision(submit=False, commit_period=commit_period)
+            if not self._slots or self._front_period is None:
+                self._staged_ready = False
+                return CommitGateDecision(submit=False, commit_period=commit_period)
+            if commit_period < self._front_period:
+                self._staged_ready = False
+                return CommitGateDecision(submit=False, commit_period=commit_period)
+            offset = commit_period - self._front_period
+            if offset >= len(self._slots):
+                self.clear()
+                return CommitGateDecision(submit=False, commit_period=commit_period)
+            if offset > 0:
+                self._discard_front(offset)
+                self._staged_ready = False
+
+            # (b) & (c) Enforce source freshness and provenance on every contributing source at `now_s`.
+            sources = self._collect_front_sources()
+            self._last_step_sources = list(sources)
+            if not sources:
+                self.clear()
+                return CommitGateDecision(submit=False, commit_period=commit_period)
+
+            fresh_seq = self._staged_infer_seq
+            now_ms = now_s * 1000.0
+            for src in sources:
+                if params.vision_generation is not None and src.vision_generation != params.vision_generation:
+                    self.clear()
+                    return CommitGateDecision(submit=False, commit_period=commit_period)
+                if params.vision_target is not None and (
+                    src.vision_target is None or not src.vision_target.matches(params.vision_target)
+                ):
+                    self.clear()
+                    return CommitGateDecision(submit=False, commit_period=commit_period)
+                is_fresh = fresh_seq is not None and src.infer_seq == fresh_seq
+                joint_limit = params.max_fresh_joint_age_ms if is_fresh else params.max_cached_joint_age_ms
+                if src.joint_age_ms(now_s) > joint_limit:
+                    self.clear()
+                    return CommitGateDecision(submit=False, commit_period=commit_period)
+                vision_limit = params.max_fresh_vision_age_ms if is_fresh else params.max_cached_vision_age_ms
+                if vision_limit is not None:
+                    v_age = src.vision_age_ms(now_s)
+                    if v_age is not None and v_age > vision_limit:
+                        self.clear()
+                        return CommitGateDecision(submit=False, commit_period=commit_period)
+                if src.embedding_provenance is not None and params.live_embedding_ctx is not None:
+                    ticket_horizon = 0.0 if is_fresh else params.horizon_ms
+                    if not src.embedding_provenance.verify_identity_and_horizon(
+                        params.live_embedding_ctx,
+                        ticket_horizon,
+                        fallback_now_ms=now_ms,
+                    ):
+                        self.clear()
+                        return CommitGateDecision(submit=False, commit_period=commit_period)
+
+            if self._staged_ready and self._staged_period == commit_period and self._staged_target_norm is not None:
+                step_norm = self._staged_target_norm
+                self._discard_front(1)
+            else:
+                step_norm, used_sources = self._reduce_front()
+                self._last_step_sources = used_sources
+                self._discard_front(1)
+
+            self._staged_ready = False
+            self._staged_period = None
+            self._staged_infer_seq = None
+            self._staged_target_norm = None
+            target = denorm_fn(step_norm)
+            return CommitGateDecision(submit=True, commit_period=commit_period, target=target)
+
+    def step(
+        self,
+        t: float,
+        infer_fn: Any,
+        *,
+        source: ChunkSource | None = None,
+        freshness: ChunkFreshnessLimits | None = None,
+    ) -> np.ndarray:
+        """Direct single-call step (used by ``Policy.select``): plan and consume ``period_index(t)``."""
+        p = self.period_index(t)
+        src = source if source is not None else ChunkSource(joint_captured_at=time.monotonic())
+        with self._lock:
+            if freshness is not None:
+                self.prune_invalid_or_stale(freshness)
+            front_after = self._front_period
+            remaining = len(self._slots)
+            if front_after is not None and p > front_after:
+                drop_n = min(p - front_after, remaining)
+                remaining -= drop_n
+                front_after = None if remaining == 0 else front_after + drop_n
+            need_replan = (
+                remaining == 0
+                or front_after != p
+                or self._last_replan_period is None
+                or p < self._last_replan_period
+                or (p - self._last_replan_period) >= self.replan_every
+            )
+            if need_replan:
+                new_chunk = infer_fn()
+                self._advance_to_period(p)
+                self._push_chunk(
+                    new_chunk,
+                    p,
+                    src,
+                    clear_existing=(self.temporal_ensemble_k is None),
+                )
+                self._last_replan_period = p
+            else:
+                self._advance_to_period(p)
+            step_norm, sources = self._reduce_front()
+            self._last_step_sources = sources
+            # Note: do NOT pop if called repeatedly at same period? Wait: direct select() advances t each call;
+            # popping matches armd's step_infer_with_source and keeps chunk_buffer_len() accurate!
+            self._discard_front(1)
+            return step_norm
 
 
 class _ManifestPolicyBase(Policy):
@@ -556,16 +1185,12 @@ class _ManifestPolicyBase(Policy):
         self.chunk_size = manifest.chunk_size
         self.replan_every = manifest.replan_every
         self.temporal_ensemble_k = manifest.temporal_ensemble_k
-        self._chunker: _ActionChunker | None = (
-            _ActionChunker(
-                action_dim=manifest.action_dim,
-                chunk_size=manifest.chunk_size,
-                replan_every=manifest.replan_every,
-                temporal_ensemble_k=manifest.temporal_ensemble_k,
-                control_fps=float(manifest.fps),
-            )
-            if manifest.chunk_size > 1
-            else None
+        self._chunker: _ActionChunker = _ActionChunker(
+            action_dim=manifest.action_dim,
+            chunk_size=manifest.chunk_size,
+            replan_every=manifest.replan_every,
+            temporal_ensemble_k=manifest.temporal_ensemble_k,
+            control_fps=float(manifest.fps),
         )
         self.is_video_embedding = manifest.is_video_embedding
         self.embedding_dim = int(manifest.vision["embedding_dim"]) if manifest.is_video_embedding else 0
@@ -616,6 +1241,78 @@ class _ManifestPolicyBase(Policy):
     def set_control_fps(self, fps: float) -> None:
         if self._chunker is not None:
             self._chunker.set_control_fps(fps)
+
+    def clear_chunk_buffer(self) -> None:
+        if self._chunker is not None:
+            self._chunker.clear()
+
+    def chunk_buffer_len(self) -> int:
+        return self._chunker.buffer_len() if self._chunker is not None else 0
+
+    def last_step_sources(self) -> list[ChunkSource]:
+        return self._chunker.last_step_sources() if self._chunker is not None else []
+
+    def sync_run_context(self, ctx: ChunkRunContext) -> bool:
+        if self._chunker is None:
+            return False
+        return self._chunker.sync_run_context(ctx)
+
+    def prune_chunk_buffer(self, limits: ChunkFreshnessLimits) -> bool:
+        if self._chunker is None:
+            return False
+        return self._chunker.prune_invalid_or_stale(limits)
+
+    def _infer_chunk_for_obs(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def plan_chunk_step(
+        self,
+        obs: dict[str, np.ndarray],
+        sample_period: int,
+        *,
+        source: ChunkSource | None = None,
+        freshness: ChunkFreshnessLimits | None = None,
+    ) -> int | None:
+        """Off-lock planning stage for both single-step (``chunk_size == 1``) and chunked policies."""
+        state = self._normalize_state(obs)
+        src = source if source is not None else ChunkSource(joint_captured_at=time.monotonic())
+        fresh_seq, _ = self._chunker.plan_step(
+            sample_period,
+            lambda: self._infer_chunk_for_obs(obs, state),
+            source=src,
+            freshness=freshness,
+        )
+        return fresh_seq
+
+    def commit_gate(
+        self,
+        now_s: float,
+        interval_origin_s: float,
+        period_s: float,
+        last_committed_period: int | None,
+        params: CommitGateParams,
+    ) -> CommitGateDecision:
+        """Single final commit gate for both single-step and chunked policies using one clock read ``now_s``."""
+        return self._chunker.commit_gate(
+            now_s,
+            interval_origin_s,
+            period_s,
+            last_committed_period,
+            params,
+            self._denormalize_action_step,
+        )
+
+    def commit_gate_now(
+        self,
+        interval_origin_s: float,
+        period_s: float,
+        last_committed_period: int | None,
+        params: CommitGateParams,
+    ) -> tuple[CommitGateDecision, float]:
+        """Read monotonic clock once and evaluate ``commit_gate``."""
+        now_s = time.monotonic()
+        decision = self.commit_gate(now_s, interval_origin_s, period_s, last_committed_period, params)
+        return decision, now_s
 
     def reset(self) -> None:
         if self._chunker is not None:
@@ -743,6 +1440,12 @@ class OnnxPolicy(_ManifestPolicyBase):
         if action_name not in sess_out_names:
             raise ValueError(f"Model outputs {sess_out_names} do not contain declared action output {action_name!r}")
         action_out_shape = sess_out_map[action_name].shape
+        if is_unflattened_chunk_onnx_shape(action_out_shape, manifest.action_dim, manifest.chunk_size):
+            expected_flat = manifest.action_dim * manifest.chunk_size
+            raise ValueError(
+                f"ONNX action output {action_name!r} shape {action_out_shape} is not supported; "
+                f"export flattened [1, {expected_flat}] (chunk_size * action_dim)"
+            )
         if not is_compatible_onnx_action_shape(action_out_shape, manifest.action_dim, manifest.chunk_size):
             raise ValueError(
                 f"ONNX action output {action_name!r} shape {action_out_shape} is incompatible with "
@@ -916,23 +1619,23 @@ class OnnxPolicy(_ManifestPolicyBase):
                 updates[ch] = bool(val > 0.5) if ch == "vacuum" else val
         return updates
 
+    def _infer_chunk_for_obs(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        outs = self._run_session(obs, state)
+        chunk = self._validate_chunk_output(np.asarray(outs[0], dtype=np.float32))
+        if self._io_output_name:
+            self.last_io_updates = self._parse_io_updates(outs)
+        return chunk
+
     def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
         state = self._normalize_state(obs)
-        if self._chunker is None:
+        if self.chunk_size <= 1:
             outs = self._run_session(obs, state)
             action_out = self._denormalize_action(np.asarray(outs[0], dtype=np.float32))
             if self._io_output_name:
                 self.last_io_updates = self._parse_io_updates(outs)
             return action_out
 
-        def _infer_chunk() -> np.ndarray:
-            outs = self._run_session(obs, state)
-            chunk = self._validate_chunk_output(np.asarray(outs[0], dtype=np.float32))
-            if self._io_output_name:
-                self.last_io_updates = self._parse_io_updates(outs)
-            return chunk
-
-        step_norm = self._chunker.step(t, _infer_chunk)
+        step_norm = self._chunker.step(t, lambda: self._infer_chunk_for_obs(obs, state))
         return self._denormalize_action_step(step_norm)
 
 
@@ -1000,15 +1703,15 @@ class RmlpPolicy(_ManifestPolicyBase):
 
         return np.asarray(eval_rmlp_numpy(self.layers, model_in.reshape(1, -1)), dtype=np.float32)
 
+    def _infer_chunk_for_obs(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        return self._validate_chunk_output(self._eval_model(obs, state))
+
     def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
         state = self._normalize_state(obs)
-        if self._chunker is None:
+        if self.chunk_size <= 1:
             return self._denormalize_action(self._eval_model(obs, state))
 
-        def _infer_chunk() -> np.ndarray:
-            return self._validate_chunk_output(self._eval_model(obs, state))
-
-        step_norm = self._chunker.step(t, _infer_chunk)
+        step_norm = self._chunker.step(t, lambda: self._infer_chunk_for_obs(obs, state))
         return self._denormalize_action_step(step_norm)
 
 
@@ -1461,11 +2164,12 @@ class _InferenceWorker:
 
     def _run(self) -> None:
         while True:
-            args = self._req.get()
-            if args is None:
+            item = self._req.get()
+            if item is None:
                 return
+            fn, args, kwargs = item
             try:
-                self._out = (self.policy.select(*args), None)
+                self._out = (fn(*args, **kwargs), None)
             except BaseException as exc:
                 self._out = (None, exc)
             self._done.set()
@@ -1473,11 +2177,15 @@ class _InferenceWorker:
 
     def call(self, args: tuple, timeout: float) -> tuple[bool, Any]:
         """``(True, action)`` or ``(False, None)`` on timeout / wake-up by a stop; re-raises the policy's error."""
+        return self.call_fn(self.policy.select, args, {}, timeout)
+
+    def call_fn(self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float) -> tuple[bool, Any]:
+        """Run ``fn(*args, **kwargs)`` on the worker thread with a bounded wait."""
         if self.busy:
             return False, None  # a previous call is still running
         self._done.clear()
         self.busy = True
-        self._req.put(args)
+        self._req.put((fn, args, kwargs))
         end = time.monotonic() + max(0.0, timeout)
         while not self._done.is_set():
             left = end - time.monotonic()
@@ -1570,6 +2278,23 @@ class PolicyRunner:
         if fps_v != int(fps_v):
             raise ValueError(f"fps must be a whole number, got {fps!r}")
         self.fps = int(fps_v)
+        p_manifest = getattr(policy, "manifest", None)
+        if isinstance(p_manifest, OnnxPolicyManifest) and p_manifest.chunk_size > 1:
+            try:
+                validate_chunking_horizon(p_manifest.chunking, self.fps)
+            except ValueError as exc:
+                raise RunnerError(str(exc)) from exc
+        elif getattr(policy, "chunk_size", 1) > 1:
+            try:
+                validate_chunking_horizon(
+                    {
+                        "chunk_size": int(getattr(policy, "chunk_size", 1)),
+                        "replan_every": int(getattr(policy, "replan_every", getattr(policy, "chunk_size", 1))),
+                    },
+                    self.fps,
+                )
+            except ValueError as exc:
+                raise RunnerError(str(exc)) from exc
         self.servo_hz = _positive("servo_hz", servo_hz)
         if self.servo_hz < 10:
             raise ValueError("servo_hz must be >= 10 (armd drops a stream 200 ms after its last frame)")
@@ -1607,6 +2332,12 @@ class PolicyRunner:
         self._last_emb_cam_rx: float | None = None
         self._emb_max_staleness_ms: float | None = None
         self._emb_max_window_span_ms: float | None = None
+        self._last_step_vision_rx: float | None = None
+        self._last_step_embedding_prov: ChunkEmbeddingProvenance | None = None
+        self._step0_origin: float = 0.0
+        self._step0_committed_period: int | None = None
+        self._run_epoch_id: int = 1
+        self._lease_gen: int = 1
         self.park = park
         self.operator_present = operator_present
         self.log_path = Path(log_path) if log_path else None
@@ -1777,6 +2508,8 @@ class PolicyRunner:
         """First reason wins. Cancels the stream first; returns after any in-flight frame has been written."""
         self._stop.set()
         self._wake.set()
+        if hasattr(self.policy, "clear_chunk_buffer") and callable(self.policy.clear_chunk_buffer):
+            self.policy.clear_chunk_buffer()
         # Wait for an in-flight frame (bounded by the send timeout). If the lock is not free within
         # sender_join_s the sender is stuck; _stop_sender then fails closed.
         locked = self._send_lock.acquire(timeout=self.sender_join_s)
@@ -2306,6 +3039,7 @@ class PolicyRunner:
         if item is None:
             raise RunnerError("no camera frame")
         rx, frame = item
+        self._last_step_vision_rx = rx
         age = now - rx
         self._lat["camera_age"].append(age)
         if self._camera_stale(now, age):
@@ -2386,6 +3120,8 @@ class PolicyRunner:
         now: float,
         obs_rx: float,
     ) -> bool:
+        self._last_step_vision_rx = None
+        self._last_step_embedding_prov = None
         if self.policy.image_key:
             image = self._camera_image(now)
             if image is None:
@@ -2393,16 +3129,42 @@ class PolicyRunner:
             o[self.policy.image_key] = image
         if getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None:
             emb_key = getattr(self.policy, "embedding_key", EMBEDDING_KEY)
+            pub = self.embedding_publisher
             try:
                 self._feed_embedding_camera_frame()
                 # Re-sample monotonic clock after encoding finishes so encoding latency counts against staleness.
                 post_now_ms = time.monotonic() * 1000.0
-                emb = self.embedding_publisher.get_window(
-                    now_ms=post_now_ms,
-                    state_captured_at_ms=obs_rx * 1000.0,
-                    max_staleness_ms=self._emb_max_staleness_ms,
-                    max_window_span_ms=self._emb_max_window_span_ms,
-                )
+                if hasattr(pub, "get_window_with_meta") and callable(pub.get_window_with_meta):
+                    emb, meta = pub.get_window_with_meta(
+                        now_ms=post_now_ms,
+                        state_captured_at_ms=obs_rx * 1000.0,
+                        max_staleness_ms=self._emb_max_staleness_ms,
+                        max_window_span_ms=self._emb_max_window_span_ms,
+                    )
+                    eff_stale = (
+                        float(self._emb_max_staleness_ms)
+                        if self._emb_max_staleness_ms is not None
+                        else float(pub.ring_buffer.max_staleness_ms)
+                    )
+                    eff_span = (
+                        float(self._emb_max_window_span_ms)
+                        if self._emb_max_window_span_ms is not None
+                        else float(pub.ring_buffer.max_window_span_ms)
+                    )
+                    self._last_step_embedding_prov = ChunkEmbeddingProvenance(
+                        encoder_artifact_sha256=getattr(pub, "encoder_artifact_sha256", None),
+                        preprocess_config_sha256=getattr(pub, "preprocess_config_sha256", None),
+                        invalidation_generation=int(meta.get("invalidation_generation", 0)),
+                        window_newest_deadline_ms=float(meta["newest_ms"]) + eff_stale,
+                        window_oldest_deadline_ms=float(meta["oldest_ms"]) + eff_span,
+                    )
+                else:
+                    emb = pub.get_window(
+                        now_ms=post_now_ms,
+                        state_captured_at_ms=obs_rx * 1000.0,
+                        max_staleness_ms=self._emb_max_staleness_ms,
+                        max_window_span_ms=self._emb_max_window_span_ms,
+                    )
             except EmbeddingError as exc:
                 self.request_stop("embedding_stale", str(exc))
                 return False
@@ -2537,13 +3299,13 @@ class PolicyRunner:
         except Exception as exc:  # pragma: no cover - defensive
             self.request_stop("sender_error", f"{type(exc).__name__}: {exc}")
 
-    def _publish(self, target: np.ndarray) -> None:
-        now = time.monotonic()
+    def _publish(self, target: np.ndarray, *, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
         with self._lock:
             # start from what armd last received (after clipping), not from the nominal path;
             # _prepare sets _last_sent to the measured position before the first step
-            self._segment = _Segment(self._last_sent.copy(), target, now, 1.0 / self.fps)
-            self._last_target_t = now
+            self._segment = _Segment(self._last_sent.copy(), target, ts, 1.0 / self.fps)
+            self._last_target_t = ts
 
     def _policy_has_io(self) -> bool:
         if getattr(self.policy, "io", None):
@@ -3010,9 +3772,13 @@ class PolicyRunner:
         period = 1.0 / self.fps
         t0 = time.monotonic()
         t_origin = t0
+        uses_gate = self._uses_commit_gate()
+        is_chunked = getattr(self.policy, "chunk_size", 1) > 1
+        last_committed_period: int | None = None
+        tick_k = 0
         k = 0
         while not self._stop.is_set():
-            due = t0 + k * period
+            due = t0 + tick_k * period
             now = time.monotonic()
             if due > now:
                 if self._stop.wait(due - now):
@@ -3022,10 +3788,14 @@ class PolicyRunner:
             self._lat["step_lag"].append(lag)
             if lag > period:
                 self.result.late_steps += 1
-                t0 = now - k * period
+                t0 = now - tick_k * period
             if now >= self._deadline:
                 self.request_stop("max_seconds", f"{self.max_seconds:g} s")
                 break
+            cur_period = _elapsed_period(max(now, due), t_origin, period)
+            if is_chunked and last_committed_period is not None and cur_period <= last_committed_period:
+                tick_k += 1
+                continue
             timed = stream.latest_observation_timed()
             stop = self._check_telemetry(timed, time.monotonic())
             if stop:
@@ -3036,20 +3806,57 @@ class PolicyRunner:
             o = self._observation(obs)
             if not self._attach_vision_inputs(o, now, rx):
                 break
-            t_elapsed = 0.0 if k == 0 else max(0.0, max(now, due) - t_origin)
-            t_inf = time.perf_counter()
-            ok, action = self._infer((o, k, t_elapsed), min(self._deadline - time.monotonic(), self.stall_s))
-            inf = time.perf_counter() - t_inf
-            if not ok:
-                if time.monotonic() >= self._deadline:
-                    self.request_stop("max_seconds", f"{self.max_seconds:g} s")
-                else:
-                    self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
-                break
-            self._lat["inference"].append(inf)
-            if action is None:
-                self.request_stop("policy_done", f"{k} steps")
-                break
+            if uses_gate:
+                self.policy.sync_run_context(
+                    ChunkRunContext(
+                        mode="shadow",
+                        epoch_id=self._run_epoch_id,
+                        lease_generation=0,
+                        active_ok=not self._stop.is_set(),
+                    )
+                )
+                source = self._make_chunk_source(rx)
+                freshness = self._make_chunk_freshness_limits(now)
+                t_inf = time.perf_counter()
+                ok, _ = self._infer_call(
+                    self.policy.plan_chunk_step,
+                    (o, cur_period),
+                    {"source": source, "freshness": freshness},
+                    min(self._deadline - time.monotonic(), self.stall_s),
+                )
+                inf = time.perf_counter() - t_inf
+                if not ok:
+                    if time.monotonic() >= self._deadline:
+                        self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                    else:
+                        self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                    break
+                self._lat["inference"].append(inf)
+                gate_params = self._make_commit_gate_params()
+                decision, gate_now = self.policy.commit_gate_now(
+                    t_origin, period, last_committed_period, gate_params
+                )
+                if not decision.submit or decision.target is None:
+                    tick_k += 1
+                    continue
+                last_committed_period = decision.commit_period
+                action = decision.target
+                t_elapsed = max(0.0, gate_now - t_origin)
+            else:
+                t_elapsed = 0.0 if k == 0 else max(0.0, max(now, due) - t_origin)
+                t_inf = time.perf_counter()
+                ok, action = self._infer((o, k, t_elapsed), min(self._deadline - time.monotonic(), self.stall_s))
+                inf = time.perf_counter() - t_inf
+                if not ok:
+                    if time.monotonic() >= self._deadline:
+                        self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                    else:
+                        self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                    break
+                self._lat["inference"].append(inf)
+                if action is None:
+                    self.request_stop("policy_done", f"{k} steps")
+                    break
             action_rad, bad_detail = self._validate_and_convert_action(action)
             if action_rad is None:
                 self.request_stop("bad_action", bad_detail)
@@ -3062,6 +3869,7 @@ class PolicyRunner:
             self.result.steps = k + 1
             self._write_log_step(k, t_elapsed, now - rx, inf, lag, target, obs.positions)
             k += 1
+            tick_k += 1
             if self.max_steps is not None and k >= self.max_steps:
                 self.request_stop("max_steps", f"{k} steps")
                 break
@@ -3085,10 +3893,78 @@ class PolicyRunner:
         self.max_obs_age_s = max(0.1, 3.0 / hz)
         log.info("observations at %.1f Hz; max observation age %.0f ms", hz, self.max_obs_age_s * 1000)
 
+    def _uses_commit_gate(self) -> bool:
+        """True for manifest policies (both single-step ``chunk_size == 1`` and chunked ``chunk_size > 1``)."""
+        return hasattr(self.policy, "plan_chunk_step") and hasattr(self.policy, "commit_gate_now")
+
+    def _chunk_horizon_ms(self) -> float:
+        replan_every = int(getattr(self.policy, "replan_every", getattr(self.policy, "chunk_size", 1)))
+        return float(max(0, round(float(replan_every) * (1000.0 / float(self.fps)))))
+
+    def _make_live_embedding_ctx(self, *, now_ms: float | None = None) -> ChunkEmbeddingLiveContext | None:
+        pub = self.embedding_publisher
+        if pub is None:
+            return None
+        inv_gen = int(getattr(pub.ring_buffer, "invalidation_generation", 0))
+        return ChunkEmbeddingLiveContext(
+            encoder_artifact_sha256=getattr(pub, "encoder_artifact_sha256", None),
+            preprocess_config_sha256=getattr(pub, "preprocess_config_sha256", None),
+            invalidation_generation=inv_gen,
+            now_ms=now_ms,
+        )
+
+    def _make_chunk_source(self, obs_rx: float) -> ChunkSource:
+        return ChunkSource(
+            joint_captured_at=obs_rx,
+            vision_captured_at=self._last_step_vision_rx,
+            embedding_provenance=self._last_step_embedding_prov,
+        )
+
+    def _make_chunk_vision_age_limits_ms(self) -> tuple[float | None, float | None]:
+        horizon_ms = self._chunk_horizon_ms()
+        manifest_vis = getattr(getattr(self.policy, "manifest", None), "vision", None)
+        if isinstance(manifest_vis, dict) and manifest_vis.get("max_staleness_ms") is not None:
+            fresh_ms = float(manifest_vis["max_staleness_ms"])
+            return fresh_ms, fresh_ms + horizon_ms
+        if self.policy.image_key:
+            fresh_ms = float(self.max_frame_age_s) * 1000.0
+            return fresh_ms, fresh_ms + horizon_ms
+        return None, None
+
+    def _make_chunk_freshness_limits(self, now_s: float) -> ChunkFreshnessLimits:
+        replan_every = int(getattr(self.policy, "replan_every", getattr(self.policy, "chunk_size", 1)))
+        _, cached_vis_ms = self._make_chunk_vision_age_limits_ms()
+        return ChunkFreshnessLimits(
+            now_s=now_s,
+            max_source_joint_age_ms=float(max_cached_chunk_source_age_ms(self.fps, replan_every)),
+            max_source_vision_age_ms=cached_vis_ms,
+            horizon_ms=self._chunk_horizon_ms(),
+            live_embedding_ctx=self._make_live_embedding_ctx(now_ms=now_s * 1000.0),
+        )
+
+    def _make_commit_gate_params(self) -> CommitGateParams:
+        replan_every = int(getattr(self.policy, "replan_every", getattr(self.policy, "chunk_size", 1)))
+        fresh_vis_ms, cached_vis_ms = self._make_chunk_vision_age_limits_ms()
+        return CommitGateParams(
+            max_fresh_joint_age_ms=float(max_policy_input_age_ms(self.fps)),
+            max_cached_joint_age_ms=float(max_cached_chunk_source_age_ms(self.fps, replan_every)),
+            max_fresh_vision_age_ms=fresh_vis_ms,
+            max_cached_vision_age_ms=cached_vis_ms,
+            horizon_ms=self._chunk_horizon_ms(),
+            live_embedding_ctx=self._make_live_embedding_ctx(now_ms=None),
+        )
+
     def _infer(self, args: tuple, timeout: float) -> tuple[bool, Any]:
         if self._worker is None:
             self._worker = _InferenceWorker(self.policy, self._wake)
         return self._worker.call(args, timeout)
+
+    def _infer_call(
+        self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float
+    ) -> tuple[bool, Any]:
+        if self._worker is None:
+            self._worker = _InferenceWorker(self.policy, self._wake)
+        return self._worker.call_fn(fn, args, kwargs, timeout)
 
     def _stop_sender(self) -> bool:
         """Wait for the sender thread; True when it has ended. A sender still alive after ``sender_join_s``
@@ -3136,39 +4012,117 @@ class PolicyRunner:
             return
 
         # First-frame inference & unclipped start-alignment gate before starting the servo stream.
-        now = time.monotonic()
-        timed = s.latest_observation_timed()
-        stop = self._check_telemetry(timed, now)
-        if stop:
-            self.request_stop(*stop)
-            return
-        rx, obs = timed
-        stop = self._check(obs)
-        if stop:
-            self.request_stop(*stop)
-            return
-        o = self._observation(obs)
-        if not self._attach_vision_inputs(o, now, rx):
-            return
-
+        uses_gate = self._uses_commit_gate()
+        period = 1.0 / self.fps
         self._deadline = time.monotonic() + self.max_seconds
-        t_inf = time.perf_counter()
-        try:
-            ok, raw_action = self._infer((o, 0, 0.0), min(self._deadline - time.monotonic(), self.stall_s))
-        except Exception as exc:
-            self.request_stop("error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}")
-            return
-        inf = time.perf_counter() - t_inf
-        if not ok:
-            if time.monotonic() >= self._deadline:
-                self.request_stop("max_seconds", f"{self.max_seconds:g} s")
-            else:
-                self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
-            return
-        self._lat["inference"].append(inf)
-        if raw_action is None:
-            self.request_stop("policy_done", "0 steps")
-            return
+        self._step0_origin = 0.0
+        self._step0_committed_period = None
+        if uses_gate:
+            raw_action = None
+            inf = 0.0
+            step0_start = time.monotonic()
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now >= self._deadline:
+                    self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                    return
+                if now - step0_start > self.stall_s:
+                    self.request_stop("policy_stall", f"no fresh chunk committed within {self.stall_s:g} s")
+                    return
+                timed = s.latest_observation_timed()
+                stop = self._check_telemetry(timed, now)
+                if stop:
+                    self.request_stop(*stop)
+                    return
+                rx, obs = timed
+                stop = self._check(obs)
+                if stop:
+                    self.request_stop(*stop)
+                    return
+                o = self._observation(obs)
+                if not self._attach_vision_inputs(o, now, rx):
+                    return
+                step0_origin = now
+                self.policy.sync_run_context(
+                    ChunkRunContext(
+                        mode="live",
+                        epoch_id=self._run_epoch_id,
+                        lease_generation=self._lease_gen if (s.has_lease and s.lease_lost is None) else None,
+                        active_ok=not self._stop.is_set() and obs.is_operational and obs.is_torqued,
+                    )
+                )
+                source = self._make_chunk_source(rx)
+                freshness = self._make_chunk_freshness_limits(now)
+                t_inf = time.perf_counter()
+                try:
+                    ok, _ = self._infer_call(
+                        self.policy.plan_chunk_step,
+                        (o, 0),
+                        {"source": source, "freshness": freshness},
+                        min(self._deadline - time.monotonic(), self.stall_s),
+                    )
+                except Exception as exc:
+                    self.request_stop(
+                        "error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}"
+                    )
+                    return
+                inf = time.perf_counter() - t_inf
+                if not ok:
+                    if time.monotonic() >= self._deadline:
+                        self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                    else:
+                        self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                    return
+                self._lat["inference"].append(inf)
+                if self._verify_live_control_state() is None:
+                    return
+                decision, _gate_now = self.policy.commit_gate_now(
+                    step0_origin, period, None, self._make_commit_gate_params()
+                )
+                if decision.submit and decision.target is not None:
+                    raw_action = decision.target
+                    self._step0_origin = step0_origin
+                    self._step0_committed_period = decision.commit_period
+                    break
+                # Expired or overrun before commit: wait briefly and replan on next period without failing.
+                left = min(period, max(0.0, self._deadline - time.monotonic()))
+                if left > 0 and self._stop.wait(left):
+                    return
+            if raw_action is None:
+                return
+        else:
+            now = time.monotonic()
+            timed = s.latest_observation_timed()
+            stop = self._check_telemetry(timed, now)
+            if stop:
+                self.request_stop(*stop)
+                return
+            rx, obs = timed
+            stop = self._check(obs)
+            if stop:
+                self.request_stop(*stop)
+                return
+            o = self._observation(obs)
+            if not self._attach_vision_inputs(o, now, rx):
+                return
+
+            t_inf = time.perf_counter()
+            try:
+                ok, raw_action = self._infer((o, 0, 0.0), min(self._deadline - time.monotonic(), self.stall_s))
+            except Exception as exc:
+                self.request_stop("error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}")
+                return
+            inf = time.perf_counter() - t_inf
+            if not ok:
+                if time.monotonic() >= self._deadline:
+                    self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                else:
+                    self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                return
+            self._lat["inference"].append(inf)
+            if raw_action is None:
+                self.request_stop("policy_done", "0 steps")
+                return
         first_target, bad_detail = self._validate_and_convert_action(raw_action)
         if first_target is None:
             self.request_stop("bad_action", bad_detail)
@@ -3259,11 +4213,29 @@ class PolicyRunner:
 
         s = self.session
         period = 1.0 / self.fps
-        t0 = time.monotonic() - (period if ramped else 0.0)
-        t_origin = t0
+        uses_gate = self._uses_commit_gate()
+        is_chunked = getattr(self.policy, "chunk_size", 1) > 1
+        if uses_gate:
+            if ramped:
+                # Quintic ramp-in lasted across multiple periods; drop step-0 cached chunk so _loop replans fresh.
+                self.policy.clear_chunk_buffer()
+                t_origin = time.monotonic()
+                t0 = t_origin
+                last_committed_period: int | None = None
+                tick_k = 0
+            else:
+                t_origin = self._step0_origin if self._step0_origin > 0.0 else time.monotonic()
+                t0 = t_origin
+                last_committed_period = self._step0_committed_period
+                tick_k = (last_committed_period + 1) if last_committed_period is not None else 1
+        else:
+            t0 = time.monotonic() - (period if ramped else 0.0)
+            t_origin = t0
+            last_committed_period = None
+            tick_k = 1
         k = 1
         while not self._stop.is_set():
-            due = t0 + k * period
+            due = t0 + tick_k * period
             now = time.monotonic()
             if due > now:
                 if self._stop.wait(due - now):
@@ -3273,10 +4245,14 @@ class PolicyRunner:
             self._lat["step_lag"].append(lag)
             if lag > period:
                 self.result.late_steps += 1
-                t0 = now - k * period  # re-anchor: one step per tick, never a burst of catch-up steps
+                t0 = now - tick_k * period  # re-anchor: one step per tick, never a burst of catch-up steps
             if now >= self._deadline:
                 self.request_stop("max_seconds", f"{self.max_seconds:g} s")
                 break
+            cur_period = _elapsed_period(max(now, due), t_origin, period)
+            if is_chunked and last_committed_period is not None and cur_period <= last_committed_period:
+                tick_k += 1
+                continue
             timed = s.latest_observation_timed()
             stop = self._check_telemetry(timed, time.monotonic())
             if stop:
@@ -3291,29 +4267,75 @@ class PolicyRunner:
             o = self._observation(obs)
             if not self._attach_vision_inputs(o, now, rx):
                 break
-            t_elapsed = max(0.0, max(now, due) - t_origin)
-            t_inf = time.perf_counter()
-            # bounded wait: inference that blocks past the deadline or stall_s does not block the stop
-            ok, action = self._infer((o, k, t_elapsed), min(self._deadline - time.monotonic(), self.stall_s))
-            inf = time.perf_counter() - t_inf
-            if not ok:
-                if time.monotonic() >= self._deadline:
-                    self.request_stop("max_seconds", f"{self.max_seconds:g} s")
-                else:
-                    self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
-                break
-            self._lat["inference"].append(inf)
-            if action is None:
-                self._end_of_policy("policy_done", f"{k} steps")
-                break
+            publish_now: float | None = None
+            if uses_gate:
+                self.policy.sync_run_context(
+                    ChunkRunContext(
+                        mode="live",
+                        epoch_id=self._run_epoch_id,
+                        lease_generation=self._lease_gen if (s.has_lease and s.lease_lost is None) else None,
+                        active_ok=(
+                            not self._stop.is_set()
+                            and obs.is_operational
+                            and obs.is_torqued
+                            and not (obs.collision and obs.collision.get("active"))
+                        ),
+                    )
+                )
+                source = self._make_chunk_source(rx)
+                freshness = self._make_chunk_freshness_limits(now)
+                t_inf = time.perf_counter()
+                ok, _ = self._infer_call(
+                    self.policy.plan_chunk_step,
+                    (o, cur_period),
+                    {"source": source, "freshness": freshness},
+                    min(self._deadline - time.monotonic(), self.stall_s),
+                )
+                inf = time.perf_counter() - t_inf
+                if not ok:
+                    if time.monotonic() >= self._deadline:
+                        self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                    else:
+                        self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                    break
+                self._lat["inference"].append(inf)
+                if self._verify_live_control_state() is None:
+                    break
+                gate_params = self._make_commit_gate_params()
+                decision, gate_now = self.policy.commit_gate_now(
+                    t_origin, period, last_committed_period, gate_params
+                )
+                if not decision.submit or decision.target is None:
+                    tick_k += 1
+                    continue
+                last_committed_period = decision.commit_period
+                action = decision.target
+                publish_now = gate_now
+                t_elapsed = max(0.0, gate_now - t_origin)
+            else:
+                t_elapsed = max(0.0, max(now, due) - t_origin)
+                t_inf = time.perf_counter()
+                # bounded wait: inference that blocks past the deadline or stall_s does not block the stop
+                ok, action = self._infer((o, k, t_elapsed), min(self._deadline - time.monotonic(), self.stall_s))
+                inf = time.perf_counter() - t_inf
+                if not ok:
+                    if time.monotonic() >= self._deadline:
+                        self.request_stop("max_seconds", f"{self.max_seconds:g} s")
+                    else:
+                        self.request_stop("policy_stall", f"inference took longer than {self.stall_s:g} s")
+                    break
+                self._lat["inference"].append(inf)
+                if action is None:
+                    self._end_of_policy("policy_done", f"{k} steps")
+                    break
+                if self._verify_live_control_state() is None:
+                    break
             action_rad, bad_detail = self._validate_and_convert_action(action)
             if action_rad is None:
                 self.request_stop("bad_action", bad_detail)
                 break
-            if self._verify_live_control_state() is None:
-                break
             target = self._apply_ema(action_rad, step=k)
-            self._publish(target)
+            self._publish(target, now=publish_now)
             io_updates = getattr(self.policy, "last_io_updates", None)
             if io_updates:
                 if self._verify_live_control_state() is None:
@@ -3325,6 +4347,7 @@ class PolicyRunner:
             self.result.steps = k + 1
             self._write_log_step(k, t_elapsed, now - rx, inf, lag, target, obs.positions)
             k += 1
+            tick_k += 1
             if self.max_steps is not None and k >= self.max_steps:
                 self._end_of_policy("max_steps", f"{k} steps")
                 break

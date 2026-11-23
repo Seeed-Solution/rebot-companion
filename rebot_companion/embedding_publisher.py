@@ -377,6 +377,12 @@ class EmbeddingRingBuffer:
         self._buf: collections.deque[TimedEmbedding] = collections.deque(maxlen=self.history_len)
         self._last_frame_id = 0
         self._last_captured_at_ms = -math.inf
+        self._invalidation_generation = 0
+
+    @property
+    def invalidation_generation(self) -> int:
+        with self._lock:
+            return self._invalidation_generation
 
     def __len__(self) -> int:
         with self._lock:
@@ -385,6 +391,7 @@ class EmbeddingRingBuffer:
     def clear(self) -> None:
         with self._lock:
             self._buf.clear()
+            self._invalidation_generation += 1
 
     def _validate_candidate(
         self,
@@ -523,6 +530,7 @@ class EmbeddingRingBuffer:
                     f"Embedding ring buffer incomplete: {len(self._buf)}/{self.history_len} frames"
                 )
             entries = list(self._buf)
+            inv_gen = self._invalidation_generation
 
         oldest_ms = min(e.window_start_ms if e.window_start_ms is not None else e.captured_at_ms for e in entries)
         newest_ms = max(e.window_end_ms if e.window_end_ms is not None else e.captured_at_ms for e in entries)
@@ -568,6 +576,7 @@ class EmbeddingRingBuffer:
             "age_ms": age_ms,
             "oldest_age_ms": oldest_age_ms,
             "span_ms": span_ms,
+            "invalidation_generation": inv_gen,
         }
         return concat, meta
 
