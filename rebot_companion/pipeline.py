@@ -47,7 +47,9 @@ class PipelineConfig:
     kinematics_sign: tuple[float, ...] = kinematics.DEFAULT_SIGN
     kinematics_offset: tuple[float, ...] = kinematics.DEFAULT_OFFSET
     # Motor -> URDF map of J1..J6 (armd schema model_joint_map; kinematics.JointMap.from_schema).
-    kinematics_joint_map: kinematics.JointMap = kinematics.B601DM_JOINT_MAP
+    # None prefers armd's observation schema model_joint_map, falling back to B601DM_JOINT_MAP
+    # only for legacy schemas that omit model_joint_map.
+    kinematics_joint_map: kinematics.JointMap | None = None
 
 
 @dataclass
@@ -201,11 +203,28 @@ class DeterministicPickPlacePipeline:
                         stage="frame_transform",
                         error_message=f"Arm moved during eye_in_hand detection (max joint change {drift:.4f} rad)",
                     )
+            eff_joint_map: kinematics.JointMap | None = cfg.kinematics_joint_map
+            if eff_joint_map is None and eye_in_hand:
+                schema_jm = kinematics.JointMap.from_schema(schema) if schema is not None else None
+                if schema_jm is not None:
+                    eff_joint_map = schema_jm
+                else:
+                    has_map_key = (
+                        (
+                            "model_joint_map" in schema
+                            if isinstance(schema, dict)
+                            else getattr(schema, "_has_model_joint_map", bool(getattr(schema, "model_joint_map", None)))
+                        )
+                        if schema is not None
+                        else False
+                    )
+                    if not has_map_key:
+                        eff_joint_map = self.hand_eye.joint_map or kinematics.B601DM_JOINT_MAP
             cam_to_base = self.hand_eye.cam_to_base(
                 arm_status.positions,
                 cfg.kinematics_sign,
                 cfg.kinematics_offset,
-                cfg.kinematics_joint_map,
+                eff_joint_map,
                 schema=schema,
             )
         except Exception as e:

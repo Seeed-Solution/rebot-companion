@@ -1711,7 +1711,7 @@ class FakeArmd:
                                 "profile_id": "b601dm",
                                 "model_joint_map": [
                                     {"sign": 1.0, "offset_rad": o}
-                                    for o in (0.0, 0.0, 0.0, 0.0, 0.0, -math.pi / 2)
+                                    for o in (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                                 ],
                                 "active_tool": {
                                     "schema_version": 1,

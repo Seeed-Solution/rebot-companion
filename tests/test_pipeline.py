@@ -297,6 +297,53 @@ def test_eye_in_hand_uses_arm_pose_at_detection():
     assert not np.allclose(res.target_pose_base.matrix, (X_EIH @ marker).matrix)
 
 
+def test_eye_in_hand_prefers_schema_model_joint_map():
+    schema_with_map = ObservationSchema.from_dict({
+        "dof": 7,
+        "arm_dof": 6,
+        "gripper_joint": 6,
+        "profile_id": "rebot-b601dm",
+        "model_joint_map": [{"sign": 1.0, "offset_rad": 0.0}] * 5 + [{"sign": 1.0, "offset_rad": 0.5}],
+        "limits": [
+            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
+            for i in range(7)
+        ],
+    })
+    arm = MagicMock(spec=ArmdClient)
+    arm.get_schema.return_value = schema_with_map
+    arm.get_observation.return_value = status("Armed", torqued=True, positions=Q_DET)
+    camera = marker_scene()
+    res = DeterministicPickPlacePipeline(
+        camera, arm, HandEyeResult("eye_in_hand", X_EIH), PipelineConfig(max_allowed_distance=5.0)
+    ).run_cycle()
+    assert res.stage in ("dry_run", "safety_check")
+    marker = camera.trigger.return_value[0].pose
+    schema_jm = K.JointMap.from_schema(schema_with_map)
+    assert schema_jm is not None
+    expected = K.tcp_pose_from_joints(Q_DET, joint_map=schema_jm) @ X_EIH @ marker
+    default_res = K.tcp_pose_from_joints(Q_DET, joint_map=K.B601DM_JOINT_MAP) @ X_EIH @ marker
+    np.testing.assert_allclose(res.target_pose_base.matrix, expected.matrix, atol=1e-12)
+    assert not np.allclose(res.target_pose_base.matrix, default_res.matrix, atol=1e-4)
+
+    # Malformed model_joint_map in schema fails closed rather than falling back to default.
+    bad_schema = ObservationSchema.from_dict({
+        "dof": 7,
+        "arm_dof": 6,
+        "gripper_joint": 6,
+        "profile_id": "rebot-b601dm",
+        "model_joint_map": [{"sign": 2.0, "offset_rad": 0.0}] * 6,
+        "limits": [
+            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
+            for i in range(7)
+        ],
+    })
+    arm.get_schema.return_value = bad_schema
+    bad_res = DeterministicPickPlacePipeline(
+        marker_scene(), arm, HandEyeResult("eye_in_hand", X_EIH), PipelineConfig(max_allowed_distance=5.0)
+    ).run_cycle()
+    assert bad_res.success is False and bad_res.stage == "frame_transform"
+
+
 def test_eye_in_hand_rejects_arm_motion_during_detection():
     arm = MagicMock(spec=ArmdClient)
     arm.get_schema.return_value = B601_SCHEMA

@@ -15,12 +15,12 @@ Two models, both in the URDF base frame (metres, radians, x forward / y left / z
 
 Motor -> URDF mapping (armd joint vector index 0..6), armd's ``model_joint_map``
 (``GET /api/v1/observation/schema``): URDF angle = ``sign * motor + offset_rad`` per joint
-(:class:`JointMap`). B601-DM (:data:`B601DM_JOINT_MAP`): J1..J5 motor = URDF angle, J6 URDF angle =
-motor - pi/2. Directions checked on the arm 2026-11-09 (+0.2 rad on index 4 swings the wrist sideways,
-on index 5 rolls the tool); the J6 zero from photos of the arm at the rest pose 2026-11-12 (motor J6 =
-pi/2: jaws open left-right, camera holder on top, which FK gives at URDF J6 = 0). J1..J4 can also go
-through the Web ``CFG.cart.sign`` / ``CFG.cart.off`` overrides (``model = (motor - offset) / sign``,
-defaults 1 / 0). Index 6 is the gripper and is not part of the FK.
+(:class:`JointMap`). B601-DM (:data:`B601DM_JOINT_MAP`): J1..J6 motor = URDF angle (all offsets 0,
+matching armd ``kits/recamera-b601dm/profile/rebot-b601dm.json``: zero at the folded rest pose, jaws
+opening sideways, camera holder on top). Callers connected to armd should prefer the live
+``model_joint_map`` from ``GET /api/v1/observation/schema``. J1..J4 can also go through the Web
+``CFG.cart.sign`` / ``CFG.cart.off`` overrides (``model = (motor - offset) / sign``, defaults 1 / 0).
+Index 6 is the gripper and is not part of the FK.
 """
 
 from __future__ import annotations
@@ -123,8 +123,8 @@ _CHAIN = tuple(
 DEFAULT_SIGN = (1.0, 1.0, 1.0, 1.0)
 DEFAULT_OFFSET = (0.0, 0.0, 0.0, 0.0)
 
-# armd kinematics::B601DM_MODEL_OFFSETS_RAD: URDF angle = motor angle + offset, J1..J6.
-B601DM_MODEL_OFFSETS_RAD = (0.0, 0.0, 0.0, 0.0, 0.0, -math.pi / 2)
+# armd profile model_offsets_rad (rebot-b601dm.json): URDF angle = motor angle + offset, J1..J6.
+B601DM_MODEL_OFFSETS_RAD = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -378,7 +378,7 @@ def tcp_pose_from_joints(
 
     Requires at least 6 joint positions (J1..J6): J1..J4 go through ``joint_map`` and then the Web
     ``sign`` / ``offset`` overrides (:func:`to_model`; defaults leave them unchanged); J5 / J6
-    (indices 4, 5) go through ``joint_map`` (B601-DM: URDF joint6 = motor - pi/2); the gripper
+    (indices 4, 5) go through ``joint_map`` (B601-DM default: all offsets 0); the gripper
     (index 6) is ignored. ``tcp_offset`` translates the TCP in the ``end_link`` frame; ``correction``
     is armd's kinematic correction (:func:`tcp_pose`), applied to the URDF angles.
     """
