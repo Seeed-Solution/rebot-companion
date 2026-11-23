@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from functools import lru_cache
@@ -43,6 +44,14 @@ def _make_jpeg_bytes(width: int = 1280, height: int = 720, color: tuple[int, int
     buf = BytesIO()
     Image.new("RGB", (width, height), color).save(buf, format="JPEG")
     return buf.getvalue()
+
+
+_OBS_TS = itertools.count(1)
+
+
+def _fresh_fields() -> dict:
+    """Advancing armd sample timestamp and valid joint feedback, as ``ArmStatus`` carries them."""
+    return {"timestamp": float(next(_OBS_TS)), "feedback_valid": True}
 
 
 def _setup_capture_armd(armd, *, with_scan_pose: bool = True) -> None:
@@ -1118,6 +1127,7 @@ def test_sweep_validation_mutated_specs_resolution_mismatch_and_pose_valid(armd,
                 velocities=np.zeros(len(HOME), dtype=np.float64),
                 tcp=None,
                 is_moving=np.bool_(False),
+                **_fresh_fields(),
             ),
         )
         bundle_ndarray = capture_scene_bundle(
@@ -1616,7 +1626,11 @@ def test_r3_symlink_bundle_dir_fault_mid_and_final_sweep_and_monotonic_ts(armd, 
         ),
     )
     with open_arm(armd) as arm:
-        monkeypatch.setattr(arm, "state", lambda: SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False))
+        monkeypatch.setattr(
+            arm,
+            "state",
+            lambda: SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, **_fresh_fields()),
+        )
         bundle_ts = capture_scene_bundle(
             tmp_path / "nonmono_ts",
             arm=arm,
@@ -1910,11 +1924,11 @@ def test_r5_hand_eye_raw_se3_complex_vel_mapping_joints_and_obs_freshness(armd, 
         )
         assert bundle_nonadv_obs.frames[0].pose_valid is False
 
-        # Distinct objects with advancing ts_ms -> pose_valid is True
+        # Distinct objects with advancing ts_ms and valid feedback -> pose_valid is True
         adv_seq = iter(
             [
-                SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, ts_ms=1000),
-                SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, ts_ms=1020),
+                SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, ts_ms=1000, feedback_valid=True),
+                SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, ts_ms=1020, feedback_valid=True),
             ]
         )
         monkeypatch.setattr(arm, "state", lambda: next(adv_seq))
@@ -1925,5 +1939,43 @@ def test_r5_hand_eye_raw_se3_complex_vel_mapping_joints_and_obs_freshness(armd, 
             sweep_poses=["view_a"],
         )
         assert bundle_adv_obs.frames[0].pose_valid is True
+
+        # Advancing ArmStatus.timestamp but feedback_valid False (or missing) -> pose_valid is False
+        for fv_before, fv_after in ((True, False), (False, True), (None, None)):
+            extra_b = {} if fv_before is None else {"feedback_valid": fv_before}
+            extra_a = {} if fv_after is None else {"feedback_valid": fv_after}
+            fv_seq = iter(
+                [
+                    SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, timestamp=5.0, **extra_b),
+                    SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, timestamp=5.1, **extra_a),
+                ]
+            )
+            monkeypatch.setattr(arm, "state", lambda seq=fv_seq: next(seq))
+            bundle_fv = capture_scene_bundle(
+                tmp_path / f"fv_{fv_before}_{fv_after}",
+                arm=arm,
+                scan_pose=None,
+                sweep_poses=["view_a"],
+            )
+            assert bundle_fv.frames[0].pose_valid is False
+
+        # Valid feedback but ArmStatus.timestamp not advancing, or no timestamp at all -> pose_valid is False
+        for ts_before, ts_after in ((5.0, 5.0), (5.0, 4.9), (None, None)):
+            extra_b = {} if ts_before is None else {"timestamp": ts_before}
+            extra_a = {} if ts_after is None else {"timestamp": ts_after}
+            ts_seq = iter(
+                [
+                    SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, feedback_valid=True, **extra_b),
+                    SimpleNamespace(positions=list(HOME), tcp=None, is_moving=False, feedback_valid=True, **extra_a),
+                ]
+            )
+            monkeypatch.setattr(arm, "state", lambda seq=ts_seq: next(seq))
+            bundle_ts_stale = capture_scene_bundle(
+                tmp_path / f"ts_{ts_before}_{ts_after}",
+                arm=arm,
+                scan_pose=None,
+                sweep_poses=["view_a"],
+            )
+            assert bundle_ts_stale.frames[0].pose_valid is False
 
 

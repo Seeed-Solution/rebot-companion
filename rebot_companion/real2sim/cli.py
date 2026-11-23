@@ -232,6 +232,7 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         intrinsics_path=args.intrinsics,
         robot_mount=robot_mount,
         rail_pos_m=args.rail_pos_m,
+        operator_present=bool(args.i_am_at_the_arm),
     )
 
     result: dict[str, Any] = {
@@ -427,6 +428,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-insecure-auth",
         action="store_true",
         help="Allow sending operator PIN/token over plain HTTP to non-loopback hosts",
+    )
+    p_cap.add_argument(
+        "--i-am-at-the-arm",
+        action="store_true",
+        help="required when armd drives a real arm (follower not mock/sim): you watch it and can cut power",
     )
     p_cap.add_argument("--build-pack", default=None, help="Immediately compile captured bundle into this pack dir")
     p_cap.add_argument("--assets", default=None, help="Asset library root directory used with --build-pack")

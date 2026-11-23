@@ -70,6 +70,70 @@ WASM_MAX_TOTAL_VERTICES = 150_000
 WASM_MAX_FILES = 64
 WASM_MESH_EXTENSIONS = frozenset({".stl", ".obj", ".msh"})
 _MANAGED_PACK_FILES = frozenset({"scene.json", "world.xml", "scene_spec.json"})
+# Offscreen framebuffer bounds (``<visual><global offwidth/offheight>`` and verification renders).
+MAX_OFFSCREEN_DIM = 4096
+MAX_OFFSCREEN_PIXELS = 4096 * 2160
+# Builtin/procedural texture bounds (``<texture width/height>``) and ``<size memory>`` arena bound.
+MAX_TEXTURE_DIM = 4096
+MAX_TEXTURE_PIXELS = 4096 * 4096
+MAX_SIZE_MEMORY_BYTES = 256 * 1024 * 1024
+_MEMORY_SUFFIXES = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4, "p": 1024**5}
+
+
+def check_offscreen_size(width: int, height: int, source_name: str = "offscreen buffer") -> None:
+    """Raise ``ValueError`` when an offscreen framebuffer exceeds the per-dimension or total-pixel bound."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{source_name}: offscreen size must be positive, got {width}x{height}")
+    if width > MAX_OFFSCREEN_DIM or height > MAX_OFFSCREEN_DIM:
+        raise ValueError(
+            f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_DIM} px per dimension"
+        )
+    if width * height > MAX_OFFSCREEN_PIXELS:
+        raise ValueError(
+            f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_PIXELS} total pixels"
+        )
+
+
+def _parse_xml_int_attr(raw: str, *, source_name: str, label: str) -> int:
+    try:
+        val = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"{source_name}: {label}={raw!r} must be an integer") from exc
+    return val
+
+
+def _parse_memory_attr(raw: str, *, source_name: str) -> int:
+    text = str(raw).strip().lower()
+    if text in ("-1", ""):
+        return -1
+    suffix = text[-1] if text and text[-1].isalpha() else ""
+    digits = text[:-1] if suffix else text
+    if suffix not in _MEMORY_SUFFIXES or not digits.isdigit():
+        raise ValueError(f"{source_name}: <size memory={raw!r}> is not a valid memory size")
+    return int(digits) * _MEMORY_SUFFIXES[suffix]
+
+
+def _check_allocation_attrs(name: str, parent_tag: str | None, attrs: dict[str, str], source_name: str) -> None:
+    """Bound XML attributes that make MuJoCo allocate memory proportional to their value."""
+    attrs_lower = {_local_xml_name(k): v for k, v in attrs.items()}
+    if name == "global" and parent_tag == "visual":
+        w = _parse_xml_int_attr(attrs_lower.get("offwidth", "640"), source_name=source_name, label="offwidth")
+        h = _parse_xml_int_attr(attrs_lower.get("offheight", "480"), source_name=source_name, label="offheight")
+        check_offscreen_size(w, h, source_name=f"{source_name}: <visual><global>")
+    elif name == "texture" and ("width" in attrs_lower or "height" in attrs_lower):
+        w = _parse_xml_int_attr(attrs_lower.get("width", "0"), source_name=source_name, label="texture width")
+        h = _parse_xml_int_attr(attrs_lower.get("height", "0"), source_name=source_name, label="texture height")
+        if w < 0 or h < 0 or w > MAX_TEXTURE_DIM or h > MAX_TEXTURE_DIM or w * h > MAX_TEXTURE_PIXELS:
+            raise ValueError(
+                f"{source_name}: <texture> size {w}x{h} exceeds {MAX_TEXTURE_DIM} px per dimension "
+                f"or {MAX_TEXTURE_PIXELS} total pixels"
+            )
+    elif name == "size" and "memory" in attrs_lower:
+        mem = _parse_memory_attr(attrs_lower["memory"], source_name=source_name)
+        if mem > MAX_SIZE_MEMORY_BYTES:
+            raise ValueError(
+                f"{source_name}: <size memory={attrs_lower['memory']!r}> exceeds {MAX_SIZE_MEMORY_BYTES} bytes"
+            )
 
 
 def _fmt_floats(vals: Sequence[float]) -> str:
@@ -247,6 +311,7 @@ def _parse_xml_with_expat_guard(
         for attr in attrs:
             if attr == "xmlns" or attr.startswith("xmlns:"):
                 raise ValueError(f"{source_name}: XML namespace declarations ({attr!r}) are forbidden")
+        _check_allocation_attrs(name, parent_tag, attrs, source_name)
 
         if name == "worldbody":
             if len(stack) != 1 or stack[0] != "mujoco":
@@ -513,6 +578,38 @@ def _count_obj_vertices(source_name: str, data: bytes) -> int:
     return v_count
 
 
+def _count_msh_vertices(source_name: str, data: bytes) -> int:
+    """Validate a MuJoCo binary ``.msh`` payload and return its vertex count.
+
+    Same checks as ``rebot_companion.scenes.client.validate_msh_bytes`` (real2sim core does not import
+    the scenes package). Layout: int32 ``nvertex, nnormal, ntexcoord, nface``, then float32 vertices
+    (3 each), normals (3 each), texcoords (2 each) and int32 faces (3 indices each).
+    """
+    if len(data) < 16:
+        raise ValueError(f"{source_name}: MSH file is truncated ({len(data)} bytes, header needs 16)")
+    nvert, nnorm, ntex, nface = struct.unpack_from("<4i", data, 0)
+    if nvert <= 0 or nnorm < 0 or ntex < 0 or nface < 0:
+        raise ValueError(
+            f"{source_name}: MSH header has invalid counts (vertex={nvert}, normal={nnorm}, "
+            f"texcoord={ntex}, face={nface})"
+        )
+    if nnorm not in (0, nvert) or ntex not in (0, nvert):
+        raise ValueError(f"{source_name}: MSH normal/texcoord counts must be 0 or equal to the vertex count")
+    expected_len = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex + 3 * nface)
+    if len(data) != expected_len:
+        raise ValueError(
+            f"{source_name}: MSH size {len(data)} bytes does not match its header ({expected_len} bytes)"
+        )
+    float_end = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex)
+    floats = np.frombuffer(data, dtype="<f4", count=(float_end - 16) // 4, offset=16)
+    if not np.all(np.isfinite(floats)):
+        raise ValueError(f"{source_name}: MSH contains non-finite coordinates")
+    faces = np.frombuffer(data, dtype="<i4", offset=float_end)
+    if faces.size and (int(faces.min()) < 0 or int(faces.max()) >= nvert):
+        raise ValueError(f"{source_name}: MSH face index out of range 0..{nvert - 1}")
+    return nvert
+
+
 def _count_stl_vertices(source_name: str, data: bytes) -> int:
     if not data:
         raise ValueError(f"{source_name}: STL file is empty")
@@ -648,6 +745,8 @@ def _validate_wasm_pack_dir(pack_dir: Path) -> None:
                 total_vertices += _count_obj_vertices(rel, data)
             elif ext == ".stl":
                 total_vertices += _count_stl_vertices(rel, data)
+            elif ext == ".msh":
+                total_vertices += _count_msh_vertices(rel, data)
         elif ext == ".xml":
             try:
                 xml_text = data.decode("utf-8")
@@ -1721,6 +1820,22 @@ def _build_standalone_scene_xml_and_assets(
     return _indent_xml(src_root), asset_paths
 
 
+def pack_robot_base_to_world(pack_dir: str | Path) -> np.ndarray:
+    """``T_base_to_world`` of the first robot in ``<pack>/scene_spec.json`` (mount and rail position).
+
+    Returns identity when the pack has no ``scene_spec.json`` or no robot.
+    """
+    spec_path = Path(pack_dir).expanduser() / "scene_spec.json"
+    if not spec_path.exists():
+        return np.eye(4, dtype=np.float64)
+    if spec_path.is_symlink() or not spec_path.is_file():
+        raise ValueError(f"scene_spec.json must be a regular file: {spec_path}")
+    spec = SceneSpec.load_json(spec_path)  # bounded read
+    if not spec.robots:
+        return np.eye(4, dtype=np.float64)
+    return spec.robots[0].mount.base_to_world_matrix()
+
+
 def build_attached_verify_spec(
     pack_dir: str | Path,
     table_z: float = 0.0,
@@ -1728,9 +1843,19 @@ def build_attached_verify_spec(
     extra_cameras: Sequence[dict[str, Any]] | None = None,
     robot_xml: str | Path,
     allowed_roots: Sequence[Path] | None = None,
+    robot_base_to_world: Any | None = None,
 ) -> tuple[Any, set[Path]]:
-    """Build a MuJoCo ``MjSpec`` with ``robot_xml`` attached via native ``MjSpec.attach``."""
+    """Build a MuJoCo ``MjSpec`` with ``robot_xml`` attached via native ``MjSpec.attach``.
+
+    The robot is attached at ``robot_base_to_world`` (4x4 SE(3)); when it is None, at the mount and rail
+    position recorded for the first robot in the pack's ``scene_spec.json`` (identity without one).
+    """
     import mujoco
+
+    t_b2w = validate_se3_matrix(
+        pack_robot_base_to_world(pack_dir) if robot_base_to_world is None else robot_base_to_world,
+        "robot_base_to_world",
+    )
 
     scene_xml, asset_paths = _build_standalone_scene_xml_and_assets(
         pack_dir,
@@ -1788,6 +1913,10 @@ def build_attached_verify_spec(
             anon_idx += 1
 
     attach_frame = base_spec.worldbody.add_frame()
+    attach_frame.pos = [float(v) for v in t_b2w[:3, 3]]
+    quat = np.zeros(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(quat, np.ascontiguousarray(t_b2w[:3, :3], dtype=np.float64).reshape(9))
+    attach_frame.quat = [float(v) for v in quat]
     base_spec.attach(robot_spec, prefix="__robot_", frame=attach_frame)
     return base_spec, asset_paths
 
@@ -1799,6 +1928,7 @@ def build_standalone_verify_xml(
     extra_cameras: Sequence[dict[str, Any]] | None = None,
     robot_xml: str | Path | None = None,
     allowed_roots: Sequence[Path] | None = None,
+    robot_base_to_world: Any | None = None,
 ) -> str:
     """Build a self-contained MJCF XML string for physics verification and rendering."""
     if robot_xml is None:
@@ -1815,5 +1945,6 @@ def build_standalone_verify_xml(
         extra_cameras=extra_cameras,
         robot_xml=robot_xml,
         allowed_roots=allowed_roots,
+        robot_base_to_world=robot_base_to_world,
     )
     return str(base_spec.to_xml())

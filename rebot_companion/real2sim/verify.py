@@ -17,10 +17,13 @@ from typing import Any
 import numpy as np
 
 from .compile_mujoco import (
+    MAX_OFFSCREEN_DIM,
     build_attached_verify_spec,
     build_standalone_verify_xml,
+    check_offscreen_size,
     opencv_cam_to_mujoco_pos_xyaxes,
 )
+from .images import MAX_COMPARE_FRAMES, DecodeBudget, probe_image_size
 from .spec import CaptureBundle, CaptureFrame, _resolve_within
 
 VERIFY_MANIFEST_SCHEMA = "rebot-real2sim-verify/v1"
@@ -137,6 +140,13 @@ def _prepare_matched_frames(
     valid_frames: list[CaptureFrame] = [
         f for f in bundle.frames if f.pose_valid and f.t_cam_to_world is not None and bool(f.image_path)
     ]
+    if len(valid_frames) > MAX_COMPARE_FRAMES:
+        raise ValueError(
+            f"compare_bundle has {len(valid_frames)} renderable frames, above the {MAX_COMPARE_FRAMES} frame limit"
+        )
+    budget = DecodeBudget()
+    # Frames sharing one image file share one decoded (and downscaled) copy.
+    decoded_by_path: dict[Path, np.ndarray] = {}
     for frame in valid_frames:
         intr = frame.intrinsics or bundle.camera_intrinsics
         if intr is None:
@@ -148,12 +158,10 @@ def _prepare_matched_frames(
             continue
 
         try:
-            with Image.open(img_path) as im:
-                real_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-        except Exception as exc:
-            frame_issues.append(f"Frame {frame.id!r} failed to decode image {img_path}: {exc}")
+            actual_w, actual_h = probe_image_size(img_path, f"Frame {frame.id!r}")
+        except ValueError as exc:
+            frame_issues.append(str(exc))
             continue
-        actual_h, actual_w = int(real_rgb.shape[0]), int(real_rgb.shape[1])
         if (actual_w, actual_h) != (intr.width, intr.height):
             raise ValueError(
                 f"Frame {frame.id!r} image dimensions {(actual_w, actual_h)} do not match "
@@ -167,6 +175,31 @@ def _prepare_matched_frames(
         else:
             w_r = int(intr.width)
             h_r = int(intr.height)
+        check_offscreen_size(w_r, h_r, source_name=f"Frame {frame.id!r} matched render")
+
+        img_key = img_path.resolve()
+        real_rgb = decoded_by_path.get(img_key)
+        if real_rgb is None:
+            budget.reserve(actual_w, actual_h, f"Frame {frame.id!r}")
+            try:
+                with Image.open(img_path) as im:
+                    if (w_r, h_r) != (actual_w, actual_h):
+                        im.draft("RGB", (w_r, h_r))  # JPEG: decode at a reduced scale when possible
+                    rgb_im = im.convert("RGB")
+                    if rgb_im.size != (w_r, h_r):
+                        rgb_im = rgb_im.resize((w_r, h_r), Image.BILINEAR)
+                    real_rgb = np.asarray(rgb_im, dtype=np.uint8)
+            except Exception as exc:
+                frame_issues.append(f"Frame {frame.id!r} failed to decode image {img_path}: {exc}")
+                continue
+            decoded_by_path[img_key] = real_rgb
+        # Source intrinsics at the stored (possibly downscaled) image resolution.
+        sx = float(w_r) / float(intr.width)
+        sy = float(h_r) / float(intr.height)
+        k_src = np.array(
+            [[intr.fx * sx, 0.0, intr.cx * sx], [0.0, intr.fy * sy, intr.cy * sy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
 
         fy_v = float(intr.fy) * (float(h_r) / float(intr.height))
         fx_v = fy_v
@@ -182,6 +215,7 @@ def _prepare_matched_frames(
                 "frame": frame,
                 "intr": intr,
                 "real_rgb": real_rgb,
+                "k_src": k_src,
                 "w_r": w_r,
                 "h_r": h_r,
                 "fx_v": fx_v,
@@ -264,8 +298,13 @@ def verify_scene_pack(
     overlay_alpha: float = 0.45,
     max_render_width: int = 640,
     allowed_roots: Sequence[Path] | None = None,
+    robot_base_to_world: Any | None = None,
 ) -> VerifyReport:
-    """Simulate a compiled scene pack in MuJoCo, check stability, matched renders, and robot collisions."""
+    """Simulate a compiled scene pack in MuJoCo, check stability, matched renders, and robot collisions.
+
+    ``robot_xml`` is attached at ``robot_base_to_world`` (4x4); by default at the robot mount and rail
+    position saved in the pack's ``scene_spec.json`` (from the capture bundle's ``robot_mount``).
+    """
     import mujoco
 
     if isinstance(duration_s, bool) or duration_s < 0.0 or not math.isfinite(duration_s):
@@ -280,6 +319,8 @@ def verify_scene_pack(
         raise ValueError(f"overlay_alpha must be in [0.0, 1.0], got {overlay_alpha!r}")
     if isinstance(max_render_width, bool) or not isinstance(max_render_width, int) or max_render_width <= 0:
         raise ValueError(f"max_render_width must be a positive int, got {max_render_width!r}")
+    if max_render_width > MAX_OFFSCREEN_DIM:
+        raise ValueError(f"max_render_width={max_render_width} exceeds {MAX_OFFSCREEN_DIM} px")
 
     if compare_bundle is not None and render_dir is None:
         raise ValueError("compare_bundle requires render_dir")
@@ -288,6 +329,7 @@ def verify_scene_pack(
     input_paths: set[Path] = {
         (pack / "world.xml").resolve(),
         (pack / "scene.json").resolve(),
+        (pack / "scene_spec.json").resolve(),
     }
     if robot_xml is not None:
         input_paths.add(Path(robot_xml).expanduser().resolve())
@@ -308,6 +350,11 @@ def verify_scene_pack(
         all_issues.extend(frame_issues)
         if not matched_specs:
             all_issues.append("compare_bundle contains zero valid renderable frames")
+
+    # Offscreen framebuffer size used by every renderer below; bounded before any renderer exists.
+    offscreen_w = max([640, *(spec["w_r"] for spec in matched_specs)])
+    offscreen_h = max([480, *(spec["h_r"] for spec in matched_specs)])
+    check_offscreen_size(offscreen_w, offscreen_h, source_name="verification renders")
 
     rdir: Path | None = None
     manifest_path: Path | None = None
@@ -357,6 +404,7 @@ def verify_scene_pack(
             extra_cameras=extra_cameras,
             robot_xml=robot_xml,
             allowed_roots=allowed_roots,
+            robot_base_to_world=robot_base_to_world,
         )
         input_paths.update(asset_paths)
         xml_str = None
@@ -561,10 +609,10 @@ def verify_scene_pack(
                 if matched_specs:
                     import cv2
 
-                max_w = max([640, *(spec["w_r"] for spec in matched_specs)])
-                max_h = max([480, *(spec["h_r"] for spec in matched_specs)])
-                model.vis.global_.offwidth = max(int(model.vis.global_.offwidth), int(max_w))
-                model.vis.global_.offheight = max(int(model.vis.global_.offheight), int(max_h))
+                # The XML's own <visual><global offwidth/offheight> is replaced, not enlarged: the
+                # framebuffer only needs to fit the renders made here (bounded above).
+                model.vis.global_.offwidth = int(offscreen_w)
+                model.vis.global_.offheight = int(offscreen_h)
 
                 def _get_renderer(w: int, h: int) -> Any:
                     key = (w, h)
@@ -586,10 +634,7 @@ def verify_scene_pack(
                     intr = spec["intr"]
                     w_r = spec["w_r"]
                     h_r = spec["h_r"]
-                    k_src = np.array(
-                        [[intr.fx, 0.0, intr.cx], [0.0, intr.fy, intr.cy], [0.0, 0.0, 1.0]],
-                        dtype=np.float64,
-                    )
+                    k_src = spec["k_src"]
                     dist_arr = (
                         np.asarray(intr.dist, dtype=np.float64) if intr.dist else np.zeros(5, dtype=np.float64)
                     )

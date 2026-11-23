@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from .images import DecodeBudget, probe_image_size
 from .spec import CameraIntrinsics, CaptureBundle, CaptureFrame, _resolve_within, validate_se3_matrix
 
 _MIN_DEPTH_M = 0.05
@@ -325,6 +326,9 @@ def build_metric_bev(
 
     frame_records: list[dict[str, Any]] = []
     any_undistorted = False
+    budget = DecodeBudget()
+    # Frames with the same image file and intrinsics share one decoded/undistorted copy.
+    image_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray | None, CameraIntrinsics, np.ndarray]] = {}
 
     for frame in valid_frames:
         intr = frame.intrinsics or parsed_bundle.camera_intrinsics
@@ -336,16 +340,7 @@ def build_metric_bev(
         if not img_path.is_file():
             raise FileNotFoundError(f"Frame {frame.id!r} image not found: {img_path}")
 
-        if cv2 is not None:
-            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-            if bgr is None:
-                raise ValueError(f"Failed to decode image for frame {frame.id!r}: {img_path}")
-            img_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        else:
-            with Image.open(img_path) as im:
-                img_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-
-        actual_h, actual_w = int(img_rgb.shape[0]), int(img_rgb.shape[1])
+        actual_w, actual_h = probe_image_size(img_path, f"Frame {frame.id!r}")
         if (actual_w, actual_h) != (intr.width, intr.height):
             if actual_w * intr.height != actual_h * intr.width:
                 aspect_actual = float(actual_w) / float(actual_h)
@@ -368,43 +363,76 @@ def build_metric_bev(
         else:
             eff_intr = intr
 
-        k_mat = np.array(
-            [[eff_intr.fx, 0.0, eff_intr.cx], [0.0, eff_intr.fy, eff_intr.cy], [0.0, 0.0, 1.0]],
-            dtype=np.float64,
+        cache_key = (
+            img_path.resolve(),
+            eff_intr.width,
+            eff_intr.height,
+            eff_intr.fx,
+            eff_intr.fy,
+            eff_intr.cx,
+            eff_intr.cy,
+            tuple(eff_intr.dist or ()),
         )
-        valid_mask: np.ndarray | None = None
-        if eff_intr.dist:
-            if cv2 is None:
-                raise RuntimeError(
-                    f"Frame {frame.id!r} has distortion coefficients {eff_intr.dist}, "
-                    f"but OpenCV (cv2) is unavailable for undistortion"
+        cached = image_cache.get(cache_key)
+        if cached is not None:
+            img_rgb, valid_mask, eff_intr, k_mat = cached
+            if valid_mask is not None:
+                any_undistorted = True
+        else:
+            # Undistortion keeps a second full-size copy plus a mask: count it against the budget too.
+            budget.reserve(actual_w, actual_h * (2 if eff_intr.dist else 1), f"Frame {frame.id!r}")
+            if cv2 is not None:
+                bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+                if bgr is None:
+                    raise ValueError(f"Failed to decode image for frame {frame.id!r}: {img_path}")
+                img_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            else:
+                with Image.open(img_path) as im:
+                    img_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            if (int(img_rgb.shape[1]), int(img_rgb.shape[0])) != (actual_w, actual_h):
+                raise ValueError(
+                    f"Frame {frame.id!r} decoded size {img_rgb.shape[1]}x{img_rgb.shape[0]} differs from "
+                    f"its header size {actual_w}x{actual_h}"
                 )
-            dist_arr = np.asarray(eff_intr.dist, dtype=np.float64)
-            map_x, map_y = cv2.initUndistortRectifyMap(
-                k_mat,
-                dist_arr,
-                np.eye(3, dtype=np.float64),
-                k_mat,
-                (actual_w, actual_h),
-                cv2.CV_32FC1,
+
+            k_mat = np.array(
+                [[eff_intr.fx, 0.0, eff_intr.cx], [0.0, eff_intr.fy, eff_intr.cy], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
             )
-            img_rgb = cv2.remap(
-                img_rgb,
-                map_x,
-                map_y,
-                interpolation=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=(0, 0, 0),
-            )
-            valid_mask = cv2.remap(
-                np.ones((actual_h, actual_w), dtype=np.float32),
-                map_x,
-                map_y,
-                interpolation=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0.0,
-            )
-            any_undistorted = True
+            valid_mask = None
+            if eff_intr.dist:
+                if cv2 is None:
+                    raise RuntimeError(
+                        f"Frame {frame.id!r} has distortion coefficients {eff_intr.dist}, "
+                        f"but OpenCV (cv2) is unavailable for undistortion"
+                    )
+                dist_arr = np.asarray(eff_intr.dist, dtype=np.float64)
+                map_x, map_y = cv2.initUndistortRectifyMap(
+                    k_mat,
+                    dist_arr,
+                    np.eye(3, dtype=np.float64),
+                    k_mat,
+                    (actual_w, actual_h),
+                    cv2.CV_32FC1,
+                )
+                img_rgb = cv2.remap(
+                    img_rgb,
+                    map_x,
+                    map_y,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(0, 0, 0),
+                )
+                valid_mask = cv2.remap(
+                    np.ones((actual_h, actual_w), dtype=np.float32),
+                    map_x,
+                    map_y,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
+                any_undistorted = True
+            image_cache[cache_key] = (img_rgb, valid_mask, eff_intr, k_mat)
 
         t_c2w = validate_se3_matrix(frame.t_cam_to_world, f"frame[{frame.id!r}].t_cam_to_world")
         frame_records.append(
