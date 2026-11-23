@@ -17,11 +17,27 @@ rebot-real2sim capture \
   --output ./captures/workcell_01 \
   --host 192.168.42.1 \
   --sweep-poses scan,view_left,view_right \
-  --hand-eye ./calib/hand_eye.json \
-  --intrinsics ./calib/camera_intrinsics.json \
-  --table-z 0.0 \
+  --calibration-from-armd \
   --i-am-at-the-arm
 ```
+
+`--calibration-from-armd` (default choice) reads the camera calibration armd already holds (`GET /api/v1/calibration` and `/api/v1/observation/schema`, read-only, no lease):
+
+- intrinsics `fx, fy, cx, cy` and distortion `[k1, k2, p1, p2, k3]` (OpenCV order) for 640x360 frames;
+- the camera mount `T_end_cam` (`camera_mount.q_end_cam` `[w, x, y, z]`, `offset_m` in `end_link`);
+- the kinematic correction (`kinematics_correction`) and joint map (`model_joint_map`) armd's FK uses.
+
+Each sweep frame gets `T_base_cam = FK_corrected(q) @ T_end_cam`, the camera pose armd itself computes (checked against armd's `measure_multiview` debug bundles: < 1e-6 mm, < 1e-6 deg; without the correction the same views are off by 13 mm / 3.1 deg on the B601-DM office unit). `--table-z` defaults to armd's `table_z_m` (arm base frame) unless `--robot-mount` is given. It cannot be combined with `--hand-eye` / `--intrinsics`.
+
+To inspect the values or reuse them offline:
+
+```bash
+rebot-real2sim export-calibration --host 192.168.42.1 --output ./calib
+# ./calib/hand_eye.json   eye_in_hand, T_cam_to_gripper = T_end_cam, tcp_offset_m 0, kinematics_correction, model_joint_map
+# ./calib/intrinsics.json width, height, fx, fy, cx, cy, dist
+```
+
+The exported files work with `--hand-eye ./calib/hand_eye.json --intrinsics ./calib/intrinsics.json` and give the same frame poses. A hand-eye file from another source (`--hand-eye` / `--intrinsics`) is used with companion's URDF FK; it carries a kinematic correction only when it has a `kinematics_correction` field.
 
 Options for mounted setups:
 - Pass `--robot-mount ./calib/mount.json` (`kind="fixed"` or `"linear_rail"`) and `--rail-pos-m <metres>` when the robot base is offset or on a linear rail.
