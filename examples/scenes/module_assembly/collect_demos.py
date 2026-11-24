@@ -95,26 +95,67 @@ def set_arm_to_scan(env: SimEnv, q_scan_7: np.ndarray) -> dict[str, Any]:
     return obs
 
 
+def r_down_yaw(yaw_rad: float) -> np.ndarray:
+    """Top-down gripper orientation rotated by yaw_rad around world Z so fingers align with shell yaw."""
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return rz @ R_DOWN
+
+
+def randomize_contoured_shells(env: SimEnv, seed: int) -> float:
+    """Randomize target shell XY + yaw (+/-35 deg) and mirror distractor shell with guaranteed clearance."""
+    rng = np.random.default_rng(seed * 7919 + 17)
+    tx = float(0.242 + rng.uniform(-0.020, 0.020))
+    ty = float(-0.082 + rng.uniform(-0.018, 0.018))
+    tyaw = float(rng.uniform(-math.radians(35.0), math.radians(35.0)))
+
+    # Place mirror distractor in same tray bay with >= 48 mm center-to-center clearance
+    dx, dy = 0.285, -0.145
+    for _ in range(30):
+        cx = float(0.265 + rng.uniform(-0.032, 0.032))
+        cy = float(-0.132 + rng.uniform(-0.028, 0.028))
+        if math.hypot(cx - tx, cy - ty) >= 0.052:
+            dx, dy = cx, cy
+            break
+    dyaw = float(rng.uniform(-math.radians(55.0), math.radians(55.0)))
+
+    def _set_free(jname: str, x: float, y: float, z: float, yaw: float) -> None:
+        jid = mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        if jid < 0:
+            return
+        adr = int(env.model.jnt_qposadr[jid])
+        env.data.qpos[adr : adr + 3] = [x, y, z]
+        env.data.qpos[adr + 3 : adr + 7] = [math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)]
+
+    _set_free("joint_bracket_joint", tx, ty, 0.017, tyaw)
+    _set_free("distractor_shell_joint", dx, dy, 0.017, dyaw)
+    env.data.qvel[:] = 0.0
+    mujoco.mj_forward(env.model, env.data)
+    return tyaw
+
+
 def run_expert_episode(env: SimEnv, seed: int) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     obs, _ = env.reset(seed=seed)
+    target_yaw = randomize_contoured_shells(env, seed)
     arm_qpos_idx = env.indexer.qpos[:6]
     arm_dof_idx = env.indexer.qvel[:6]
 
-    q_scan6 = solve_ik_tcp(env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([0.25, -0.09, 0.21]))
+    q_scan6 = solve_ik_tcp(env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([0.25, -0.095, 0.21]))
     q_scan = np.concatenate([q_scan6, [GRIP_OPEN]])
     obs = set_arm_to_scan(env, q_scan)
 
     mod_pos = np.asarray(obs["objects"]["joint_bracket"]["pos"], dtype=np.float64)
     ox, oy, oz = float(mod_pos[0]), float(mod_pos[1]), float(mod_pos[2])
+    r_pick = r_down_yaw(target_yaw)
 
     q_above6 = solve_ik_tcp(
-        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, 0.088]), q_init=q_scan6
+        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, 0.088]), target_mat=r_pick, q_init=q_scan6
     )
     q_pick6 = solve_ik_tcp(
-        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, oz - 0.007]), q_init=q_above6
+        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, oz - 0.007]), target_mat=r_pick, q_init=q_above6
     )
     q_lift6 = solve_ik_tcp(
-        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, 0.115]), q_init=q_pick6
+        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, 0.115]), target_mat=r_pick, q_init=q_pick6
     )
     q_mate_above6 = solve_ik_tcp(
         env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([0.26, 0.07, 0.115]), q_init=q_lift6

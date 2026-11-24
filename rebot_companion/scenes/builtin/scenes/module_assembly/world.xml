@@ -9,57 +9,66 @@
     <geom name="esd_border_s" type="box" pos="0.098 -0.015 0.001" size="0.003 0.215 0.0004"
           rgba="0.30 0.56 0.72 0.8" contype="0" conaffinity="0"/>
 
-    <!-- Central assembly fixture with real physical hinged locking cover -->
+    <!-- Contoured assembly fixture with curved mating saddle & physical hinged curved cowl -->
     <body name="base_fixture" pos="0.26 0.07 0">
       <!-- Machined dark aluminum base block -->
       <geom name="jig_subbase" type="box" pos="0 0 0.004" size="0.044 0.036 0.004"
             rgba="0.24 0.26 0.30 1" friction="1.0 0.01 0.001"/>
       <geom name="jig_base" type="box" pos="0 0 0.009" size="0.038 0.028 0.003"
             rgba="0.82 0.84 0.87 1" friction="1.0 0.01 0.001"/>
-      <!-- White modular baseplate deck (57 x 36 x 3 mm) -->
-      <geom name="baseplate_deck" type="box" pos="0 0 0.0135" size="0.0285 0.018 0.0015"
+      <!-- White contoured mating deck -->
+      <geom name="baseplate_deck" type="box" pos="0 0 0.0135" size="0.029 0.019 0.0015"
             rgba="0.96 0.96 0.98 1" friction="1.0 0.01 0.001"/>
-      <!-- Front/back guide rails (X +/- 0.027 m) leaving Y open for parallel gripper fingers -->
-      <geom name="guide_rail_front" type="box" pos="0.027 0 0.018" size="0.004 0.020 0.006"
-            rgba="0.24 0.27 0.33 1" friction="0.4 0.005 0.001"/>
-      <geom name="guide_rail_back" type="box" pos="-0.027 0 0.018" size="0.004 0.020 0.006"
-            rgba="0.24 0.27 0.33 1" friction="0.4 0.005 0.001"/>
+      <!-- Curved contoured saddle guide walls (front/back arches, leaving Y open for thin fingers) -->
+      <geom name="guide_rail_front" type="capsule" pos="0.027 0 0.0185" euler="1.5708 0 0" size="0.0042 0.016"
+            rgba="0.24 0.28 0.35 1" friction="0.4 0.005 0.001"/>
+      <geom name="guide_rail_back" type="capsule" pos="-0.027 0 0.0185" euler="1.5708 0 0" size="0.0042 0.016"
+            rgba="0.24 0.28 0.35 1" friction="0.4 0.005 0.001"/>
+      <!-- Contoured saddle chamfer ribs & cyan keyway indicator on +X/+Y -->
+      <geom name="saddle_rib_f" type="ellipsoid" pos="0.023 0 0.0155" size="0.005 0.019 0.004"
+            rgba="0.32 0.37 0.45 1" contype="0" conaffinity="0"/>
+      <geom name="saddle_rib_b" type="ellipsoid" pos="-0.023 0 0.0155" size="0.005 0.019 0.004"
+            rgba="0.32 0.37 0.45 1" contype="0" conaffinity="0"/>
+      <geom name="slot_keyway" type="box" pos="0.018 0.008 0.0154" size="0.005 0.005 0.0006"
+            rgba="0.16 0.82 0.78 0.95" contype="0" conaffinity="0"/>
       <!-- 4 corner metallic alignment pins -->
       <geom name="pin_1" type="cylinder" pos="0.024 0.015 0.017" size="0.0018 0.003" rgba="0.72 0.74 0.78 1" contype="0" conaffinity="0"/>
       <geom name="pin_2" type="cylinder" pos="0.024 -0.015 0.017" size="0.0018 0.003" rgba="0.72 0.74 0.78 1" contype="0" conaffinity="0"/>
       <geom name="pin_3" type="cylinder" pos="-0.024 0.015 0.017" size="0.0018 0.003" rgba="0.72 0.74 0.78 1" contype="0" conaffinity="0"/>
       <geom name="pin_4" type="cylinder" pos="-0.024 -0.015 0.017" size="0.0018 0.003" rgba="0.72 0.74 0.78 1" contype="0" conaffinity="0"/>
       <!-- Green target slot indicator strip -->
-      <geom name="slot_indicator" type="box" pos="0 0 0.0152" size="0.016 0.010 0.0004"
+      <geom name="slot_indicator" type="ellipsoid" pos="0 0 0.0152" size="0.016 0.010 0.0005"
             rgba="0.20 0.75 0.45 0.85" contype="0" conaffinity="0"/>
       <!-- Status LED on rear-left fixture corner (red open -> green latched) -->
       <geom name="latch_led" type="sphere" pos="-0.036 0.028 0.012" size="0.0045"
             rgba="0.85 0.20 0.20 1.0" contype="0" conaffinity="0"/>
 
       <!-- Hinge knuckle block on +X edge of fixture (x = +0.036, z = 0.044) -->
-      <geom name="hinge_post_l" type="box" pos="0.036 0.022 0.026" size="0.004 0.004 0.018"
+      <geom name="hinge_post_l" type="capsule" pos="0.036 0.022 0.026" size="0.004 0.016"
             rgba="0.30 0.34 0.40 1"/>
-      <geom name="hinge_post_r" type="box" pos="0.036 -0.022 0.026" size="0.004 0.004 0.018"
+      <geom name="hinge_post_r" type="capsule" pos="0.036 -0.022 0.026" size="0.004 0.016"
             rgba="0.30 0.34 0.40 1"/>
       <geom name="hinge_axle" type="cylinder" pos="0.036 0 0.044" euler="1.5707963 0 0" size="0.0022 0.026"
             rgba="0.75 0.78 0.82 1" contype="0" conaffinity="0"/>
 
-      <!-- Physical hinged locking cover (angle=radian):
-           XML pose euler="0 1.7453293 0" is OPEN (100 deg tilted back, gravity rests on +5 deg back-stop).
-           Sweeping forward rotates latch_hinge from 0 -> -1.745 rad (-100 deg, flat closed over bracket). -->
+      <!-- Physical hinged curved locking cowl (angle=radian):
+           XML pose euler="0 1.7453293 0" is OPEN (100 deg tilted back).
+           Sweeping forward rotates latch_hinge from 0 -> -1.745 rad (closed over contoured shell). -->
       <body name="latch_lid" pos="0.036 0 0.044" euler="0 1.7453293 0">
         <joint name="latch_hinge" type="hinge" axis="0 1 0" range="-1.8325957 0.0872665"
                damping="0.18" frictionloss="0.02" armature="0.002"/>
         <inertial pos="-0.028 0 0" mass="0.028" diaginertia="8e-6 1.5e-5 1.5e-5"/>
-        <!-- Main clamping lid frame (leaves center window so mated orange bracket remains visible) -->
-        <geom name="lid_plate" type="box" pos="-0.032 0 0.002" size="0.026 0.019 0.0025"
+        <!-- Contoured curved cowl shell -->
+        <geom name="lid_plate" type="box" pos="-0.032 0 0.002" size="0.025 0.018 0.0025"
               rgba="0.28 0.34 0.42 0.88" friction="0.5 0.005 0.001"/>
-        <!-- Orange accent handle bar on free edge of lid for clear visual tracking -->
-        <geom name="lid_handle" type="box" pos="-0.056 0 0.005" size="0.004 0.019 0.003"
+        <geom name="lid_dome" type="ellipsoid" pos="-0.032 0 0.0045" size="0.024 0.017 0.0045"
+              rgba="0.34 0.42 0.52 0.92" contype="0" conaffinity="0"/>
+        <!-- Curved orange grip lip on free edge of cowl -->
+        <geom name="lid_handle" type="capsule" pos="-0.056 0 0.005" euler="1.5707963 0 0" size="0.0038 0.016"
               rgba="0.95 0.62 0.16 1" friction="0.6 0.005 0.001"/>
-        <geom name="lid_arm_l" type="box" pos="-0.014 0.018 0" size="0.016 0.0025 0.0025"
+        <geom name="lid_arm_l" type="capsule" pos="-0.014 0.018 0" euler="0 1.5707963 0" size="0.0026 0.015"
               rgba="0.34 0.40 0.48 1" contype="0" conaffinity="0"/>
-        <geom name="lid_arm_r" type="box" pos="-0.014 -0.018 0" size="0.016 0.0025 0.0025"
+        <geom name="lid_arm_r" type="capsule" pos="-0.014 -0.018 0" euler="0 1.5707963 0" size="0.0026 0.015"
               rgba="0.34 0.40 0.48 1" contype="0" conaffinity="0"/>
       </body>
     </body>
@@ -76,63 +85,63 @@
             rgba="0.12 0.36 0.52 1" contype="0" conaffinity="0"/>
       <geom name="tray_rim_w" type="box" pos="0 -0.085 0.005" size="0.095 0.003 0.005"
             rgba="0.12 0.36 0.52 1" contype="0" conaffinity="0"/>
-      <!-- Compartment divider strip separating active pick bay from spare parts -->
-      <geom name="tray_div_x" type="box" pos="0.036 0 0.0035" size="0.0018 0.082 0.002"
+      <!-- Compartment divider strip -->
+      <geom name="tray_div_x" type="box" pos="0.044 0 0.0035" size="0.0018 0.082 0.002"
             rgba="0.12 0.34 0.48 1" contype="0" conaffinity="0"/>
 
-      <!-- Original parametric spare robotics parts on far compartment (non-colliding) -->
-      <geom name="dec_l_base" type="box" pos="0.064 -0.045 0.006" size="0.014 0.012 0.003"
-            rgba="0.93 0.52 0.14 1" contype="0" conaffinity="0"/>
-      <geom name="dec_l_wall" type="box" pos="0.075 -0.045 0.015" size="0.003 0.012 0.010"
-            rgba="0.93 0.52 0.14 1" contype="0" conaffinity="0"/>
-      <geom name="dec_l_boss" type="cylinder" pos="0.062 -0.045 0.0095" size="0.005 0.001"
-            rgba="0.80 0.42 0.10 1" contype="0" conaffinity="0"/>
-      <geom name="dec_link_main" type="box" pos="0.064 0.025 0.006" size="0.022 0.008 0.003"
-            rgba="0.93 0.52 0.14 1" contype="0" conaffinity="0"/>
-      <geom name="dec_link_hub" type="cylinder" pos="0.046 0.025 0.006" size="0.0085 0.0032"
-            rgba="0.93 0.52 0.14 1" contype="0" conaffinity="0"/>
-      <geom name="dec_link_hole" type="cylinder" pos="0.046 0.025 0.0065" size="0.0038 0.0033"
-            rgba="0.16 0.44 0.62 1" contype="0" conaffinity="0"/>
-      <!-- Two black micro-servo blocks with white horn discs -->
-      <geom name="dec_servo_1" type="box" pos="-0.062 -0.055 0.012" size="0.014 0.011 0.011"
+      <!-- Spare micro-servos in rear-left corner (non-colliding context) -->
+      <geom name="dec_servo_1" type="box" pos="-0.068 -0.055 0.012" size="0.013 0.010 0.010"
             rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0"/>
-      <geom name="dec_horn_1" type="cylinder" pos="-0.056 -0.055 0.0235" size="0.006 0.001"
+      <geom name="dec_horn_1" type="cylinder" pos="-0.062 -0.055 0.0225" size="0.0055 0.001"
             rgba="0.88 0.90 0.92 1" contype="0" conaffinity="0"/>
-      <geom name="dec_servo_2" type="box" pos="-0.062 -0.025 0.012" size="0.014 0.011 0.011"
+      <geom name="dec_servo_2" type="box" pos="-0.068 -0.025 0.012" size="0.013 0.010 0.010"
             rgba="0.14 0.15 0.17 1" contype="0" conaffinity="0"/>
-      <geom name="dec_horn_2" type="cylinder" pos="-0.056 -0.025 0.0235" size="0.006 0.001"
+      <geom name="dec_horn_2" type="cylinder" pos="-0.062 -0.025 0.0225" size="0.0055 0.001"
             rgba="0.88 0.90 0.92 1" contype="0" conaffinity="0"/>
     </body>
 
-    <!-- Active manipulable orange parametric U-bracket module (35 x 20 x 27.6 mm) -->
-    <body name="joint_bracket" pos="0.25 -0.09 0.017">
+    <!-- TARGET: Contoured curved right-hand shell module (amber-orange dome + cyan key fin) -->
+    <body name="joint_bracket" pos="0.24 -0.08 0.017">
       <freejoint name="joint_bracket_joint"/>
       <inertial pos="0 0 0" mass="0.045" diaginertia="1.2e-5 1.2e-5 1.2e-5"/>
       <geom name="joint_bracket_col" type="box" size="0.0175 0.010 0.0138"
             rgba="0.95 0.50 0.10 0" priority="1" friction="1.4 0.015 0.001" condim="4"/>
-      <!-- Original parametric U-bracket visual geometry (MIT, zero external STL) -->
-      <geom name="jb_top" type="box" pos="0 0 0.0098" size="0.0175 0.010 0.0040"
-            rgba="0.95 0.50 0.10 1" contype="0" conaffinity="0"/>
-      <geom name="jb_flange_l" type="box" pos="-0.0145 0 -0.0020" size="0.0030 0.010 0.0118"
-            rgba="0.95 0.50 0.10 1" contype="0" conaffinity="0"/>
-      <geom name="jb_flange_r" type="box" pos="0.0145 0 -0.0020" size="0.0030 0.010 0.0118"
-            rgba="0.95 0.50 0.10 1" contype="0" conaffinity="0"/>
-      <!-- Asymmetric alignment key tab on +X edge for yaw visibility -->
-      <geom name="jb_key_tab" type="box" pos="0.017 0 0.011" size="0.0035 0.0045 0.0025"
-            rgba="0.96 0.96 0.98 1" contype="0" conaffinity="0"/>
-      <!-- Top rotary hub boss + dark center bore + 4 bolt holes -->
-      <geom name="jb_boss" type="cylinder" pos="0 0 0.0142" size="0.0075 0.0012"
-            rgba="0.98 0.58 0.16 1" contype="0" conaffinity="0"/>
-      <geom name="jb_bore" type="cylinder" pos="0 0 0.0146" size="0.0030 0.0010"
+      <!-- Organic curved shell body (100% original MIT parametric primitives) -->
+      <geom name="jb_dome" type="ellipsoid" pos="0 0 0.004" size="0.020 0.0115 0.011"
+            rgba="0.95 0.52 0.12 1" contype="0" conaffinity="0"/>
+      <geom name="jb_skirt_l" type="capsule" pos="-0.012 0 -0.003" euler="1.5707963 0 0" size="0.0065 0.0045"
+            rgba="0.92 0.46 0.10 1" contype="0" conaffinity="0"/>
+      <geom name="jb_skirt_r" type="capsule" pos="0.012 0 -0.003" euler="1.5707963 0 0" size="0.0065 0.0045"
+            rgba="0.92 0.46 0.10 1" contype="0" conaffinity="0"/>
+      <!-- Contoured dorsal ridge + cyan/teal chirality key fin on +X/+Y (matches fixture slot_keyway) -->
+      <geom name="jb_ridge" type="capsule" pos="0 0 0.012" euler="0 1.5707963 0" size="0.0042 0.011"
+            rgba="0.98 0.60 0.18 1" contype="0" conaffinity="0"/>
+      <geom name="jb_key_fin" type="ellipsoid" pos="0.016 0.0065 0.009" size="0.0055 0.0035 0.0045"
+            rgba="0.16 0.85 0.80 1" contype="0" conaffinity="0"/>
+      <!-- Rotary bearing recess on top -->
+      <geom name="jb_bore" type="cylinder" pos="-0.003 0 0.0152" size="0.0036 0.0010"
             rgba="0.18 0.22 0.28 1" contype="0" conaffinity="0"/>
-      <geom name="jb_bolt_1" type="cylinder" pos="0.0055 0 0.0146" size="0.0010 0.0010"
-            rgba="0.20 0.24 0.30 1" contype="0" conaffinity="0"/>
-      <geom name="jb_bolt_2" type="cylinder" pos="-0.0055 0 0.0146" size="0.0010 0.0010"
-            rgba="0.20 0.24 0.30 1" contype="0" conaffinity="0"/>
-      <geom name="jb_bolt_3" type="cylinder" pos="0 0.0055 0.0146" size="0.0010 0.0010"
-            rgba="0.20 0.24 0.30 1" contype="0" conaffinity="0"/>
-      <geom name="jb_bolt_4" type="cylinder" pos="0 -0.0055 0.0146" size="0.0010 0.0010"
-            rgba="0.20 0.24 0.30 1" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- DISTRACTOR: Similar curved mirror/left-hand shell in same tray bay (dark slate notch instead of cyan key) -->
+    <body name="distractor_shell" pos="0.285 -0.145 0.017" euler="0 0 0.55">
+      <freejoint name="distractor_shell_joint"/>
+      <inertial pos="0 0 0" mass="0.045" diaginertia="1.2e-5 1.2e-5 1.2e-5"/>
+      <geom name="distractor_shell_col" type="box" size="0.0175 0.010 0.0138"
+            rgba="0.90 0.48 0.14 0" priority="1" friction="1.4 0.015 0.001" condim="4"/>
+      <geom name="ds_dome" type="ellipsoid" pos="0 0 0.004" size="0.020 0.0115 0.011"
+            rgba="0.90 0.46 0.14 1" contype="0" conaffinity="0"/>
+      <geom name="ds_skirt_l" type="capsule" pos="-0.012 0 -0.003" euler="1.5707963 0 0" size="0.0065 0.0045"
+            rgba="0.86 0.42 0.12 1" contype="0" conaffinity="0"/>
+      <geom name="ds_skirt_r" type="capsule" pos="0.012 0 -0.003" euler="1.5707963 0 0" size="0.0065 0.0045"
+            rgba="0.86 0.42 0.12 1" contype="0" conaffinity="0"/>
+      <geom name="ds_ridge" type="capsule" pos="0 0 0.012" euler="0 1.5707963 0" size="0.0042 0.011"
+            rgba="0.92 0.52 0.18 1" contype="0" conaffinity="0"/>
+      <!-- Mirrored dark crimson tab on -X/-Y (wrong chirality distractor) -->
+      <geom name="ds_wrong_fin" type="ellipsoid" pos="-0.016 -0.0065 0.009" size="0.0055 0.0035 0.0045"
+            rgba="0.72 0.22 0.24 1" contype="0" conaffinity="0"/>
+      <geom name="ds_bore" type="cylinder" pos="0.003 0 0.0152" size="0.0036 0.0010"
+            rgba="0.18 0.22 0.28 1" contype="0" conaffinity="0"/>
     </body>
   </worldbody>
 </mujoco>
