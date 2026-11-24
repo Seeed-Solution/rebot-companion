@@ -2287,6 +2287,14 @@ class ArmSession:
                 pending = self._pending.pop(("command", msg.get("request_id")), None)
             elif kind in ("lease_granted", "lease_rejected"):
                 pending = self._pending.pop(("lease", msg.get("seq")), None)
+                gen = msg.get("generation")
+                if kind == "lease_granted" and pending is not None and isinstance(gen, int) and gen >= self._last_generation:
+                    # Install the generation here, under _state, before the acquire caller wakes:
+                    # a lease_lost for this generation can arrive right after the grant, and the
+                    # reader must already hold it to apply the loss.
+                    self._generation = self._last_generation = gen
+                    self._lease_lost = None
+                    self._servo_seq = 0
             elif kind == "lease_released":
                 pending = self._pending.pop(("lease_released", 0), None)
             elif kind == "auth_ack":
@@ -2379,11 +2387,16 @@ class ArmSession:
             extra = f" (retry in {reply['remaining_ms']} ms)" if "remaining_ms" in reply else ""
             raise LeaseError(f"armd rejected the lease: {reason}{extra}", reason=reason, raw=reply)
         with self._state:
-            if reply["generation"] < self._last_generation:  # armd's lease generations only increase
+            gen = reply["generation"]
+            if gen < self._last_generation:  # armd's lease generations only increase
                 raise LeaseError("armd answered with an older lease generation", reason="stale", raw=reply)
-            self._generation = self._last_generation = reply["generation"]
-            self._lease_lost = None
-            self._servo_seq = 0
+            if gen == self._last_generation and self._generation != gen:
+                # The reader installed this generation and a lease_lost for it arrived since: keep the loss.
+                raise LeaseError("Control lease was lost right after it was granted", reason="lost", raw=self._lease_lost or reply)
+            if gen > self._last_generation:  # not installed by the reader (older armd reply shape)
+                self._generation = self._last_generation = gen
+                self._lease_lost = None
+                self._servo_seq = 0
 
     def _check_lease(self) -> int:
         if self._lease_lost is not None:

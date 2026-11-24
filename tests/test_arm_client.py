@@ -193,6 +193,18 @@ def test_preemption_surfaces_lease_lost(armd):
         a.close()
 
 
+def test_lease_lost_right_after_grant_is_not_lost(armd):
+    armd.lose_after_grant = True
+    s = armd.client.session(client_id="race")
+    with pytest.raises(LeaseError):
+        s.open()
+        # if open() returned, the loss must already be visible
+        if s.has_lease:
+            pytest.fail("lease_lost right after lease_granted was dropped")
+        raise LeaseError("lost", reason="lost")
+    s.close()
+
+
 def test_soft_limit_and_servo_reject(armd):
     with armd.client.session(client_id="lim") as s:
         s.torque(True)
