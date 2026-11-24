@@ -1,4 +1,5 @@
 <mujoco model="module_assembly_world">
+  <compiler angle="radian"/>
   <worldbody>
     <!-- Anti-static ESD assembly workstation mat -->
     <geom name="esd_mat" type="box" pos="0.26 -0.015 0.0005" size="0.165 0.215 0.0005"
@@ -40,14 +41,14 @@
             rgba="0.30 0.34 0.40 1"/>
       <geom name="hinge_post_r" type="box" pos="0.036 -0.022 0.026" size="0.004 0.004 0.018"
             rgba="0.30 0.34 0.40 1"/>
-      <geom name="hinge_axle" type="cylinder" pos="0.036 0 0.044" euler="90 0 0" size="0.0022 0.026"
+      <geom name="hinge_axle" type="cylinder" pos="0.036 0 0.044" euler="1.5707963 0 0" size="0.0022 0.026"
             rgba="0.75 0.78 0.82 1" contype="0" conaffinity="0"/>
 
-      <!-- Physical hinged locking cover (MuJoCo default angle=degree):
-           XML pose euler="0 100 0" is OPEN (100 deg tilted back, gravity rests on +5 deg back-stop).
-           Sweeping forward rotates latch_hinge from 0 -> -100 deg (-1.75 rad, flat closed over bracket). -->
-      <body name="latch_lid" pos="0.036 0 0.044" euler="0 100 0">
-        <joint name="latch_hinge" type="hinge" axis="0 1 0" range="-105 5"
+      <!-- Physical hinged locking cover (angle=radian):
+           XML pose euler="0 1.7453293 0" is OPEN (100 deg tilted back, gravity rests on +5 deg back-stop).
+           Sweeping forward rotates latch_hinge from 0 -> -1.745 rad (-100 deg, flat closed over bracket). -->
+      <body name="latch_lid" pos="0.036 0 0.044" euler="0 1.7453293 0">
+        <joint name="latch_hinge" type="hinge" axis="0 1 0" range="-1.8325957 0.0872665"
                damping="0.18" frictionloss="0.02" armature="0.002"/>
         <inertial pos="-0.028 0 0" mass="0.028" diaginertia="8e-6 1.5e-5 1.5e-5"/>
         <!-- Main clamping lid frame (leaves center window so mated orange bracket remains visible) -->
