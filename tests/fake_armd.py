@@ -203,6 +203,7 @@ def q(*first: float) -> list[float]:
 
 class FakeArmd:
     def __init__(self, lease_timeout: float = 0.6, operator_pin: str | None = None) -> None:
+        self.lose_after_grant = False
         self.lock = threading.RLock()
         self.lease_timeout = lease_timeout
         self.operator_pin = operator_pin
@@ -903,6 +904,11 @@ class FakeArmd:
                     threading.Timer(delay, self.send, (conn, json.dumps(reply))).start()
                 elif reply is not None:
                     self.send(conn, json.dumps(reply))
+                    if reply.get("type") == "lease_granted" and self.lose_after_grant:
+                        # armd may revoke a lease right after granting it (preempt, expiry): the
+                        # loss for the same generation then follows the grant on the wire.
+                        self.lose_after_grant = False
+                        self.send(conn, json.dumps({"type": "lease_lost", "generation": reply["generation"], "reason": "preempted"}))
         except ConnectionClosed:
             pass
         finally:
