@@ -61,6 +61,7 @@ from .errors import (
     ArmCommandRejected,
     ArmConnectionError,
     ArmdError,
+    ArmdRestarted,
     ArmFaultError,
     LeaseError,
     MotionTimeout,
@@ -638,6 +639,7 @@ class ArmStatus:
     tcp: TcpPose | None = None
     gripper: GripperStatus | None = None
     policy: Optional[dict] = None
+    boot_id: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> ArmStatus:
@@ -698,6 +700,9 @@ class ArmStatus:
             tcp=tcp,
             gripper=gripper,
             policy=dict(d["policy"]) if isinstance(d.get("policy"), dict) else None,
+            boot_id=(
+                d["boot_id"] if isinstance(d.get("boot_id"), str) and d["boot_id"] else None
+            ),
         )
 
     @property
@@ -1111,6 +1116,7 @@ class ArmdClient:
         )
         if operator_token:
             self.auth.token = operator_token
+        self._boot_id: str | None = None
 
     @property
     def operator_token(self) -> str | None:
@@ -1994,12 +2000,19 @@ class ArmSession:
             raise
         except Exception as exc:
             raise ArmConnectionError(f"Cannot open {ws_url}: {exc}") from exc
+        with self._state:
+            self._closed_reason = None
+            self._obs = None
+            self._obs_rx = None
+            self._lease_lost = None
+            self._servo_error = None
         self._stop.clear()
         reader = threading.Thread(target=self._reader, name="armd-ws-reader", daemon=True)
         reader.start()
         self._threads = [reader]
         try:
-            self.wait_for_observation(timeout=self.connect_timeout)
+            obs = self.wait_for_observation(timeout=self.connect_timeout)
+            self._check_boot_id(getattr(obs, "boot_id", None))
             if self._schema is None and self._gripper_joint is _GRIPPER_UNSET:
                 try:
                     self.schema(timeout=min(self.connect_timeout, 1.5))
@@ -2013,6 +2026,16 @@ class ArmSession:
             self._shutdown()
             raise
         return self
+
+    def _check_boot_id(self, boot_id: str | None) -> None:
+        if boot_id is None:
+            return
+        prev = getattr(self.client, "_boot_id", None)
+        if prev is None:
+            self.client._boot_id = boot_id
+            return
+        if boot_id != prev:
+            raise ArmdRestarted()
 
     def close(self, release: bool = True) -> None:
         """Release the lease (armd stops motion) and close the socket.

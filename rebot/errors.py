@@ -260,10 +260,26 @@ class GuardTimeout(RebotError):
     code = "GUARD_TIMEOUT"
 
 
+class ArmdRestarted(RebotError):
+    """armd restarted since this client last connected; control was released."""
+
+    code = "ARMD_RESTARTED"
+
+    def __init__(
+        self,
+        message: str = (
+            "armd restarted since this client last connected; control was released. "
+            "Check the arm, then open a new control session."
+        ),
+    ) -> None:
+        super().__init__(message, self.code)
+
+
 __all__ = [
     "RebotError",
     "ArmdError",
     "ArmConnectionError",
+    "ArmdRestarted",
     "UnsupportedError",
     "LeaseError",
     "ArmCommandRejected",
