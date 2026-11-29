@@ -146,8 +146,13 @@ class ArmCommandRejected(_ViolationDetailsMixin, RebotError):
         self.status = raw.get("status")
         self.safety_state = raw.get("safety_state")
         self.epoch_id = raw.get("epoch_id")
+        raw_repair = raw.get("repair")
+        self.repair: Optional[str] = raw_repair.strip() if isinstance(raw_repair, str) and raw_repair.strip() else None
         code = str(raw.get("code") or raw.get("error") or raw.get("reason") or "REJECTED")
-        super().__init__(str(raw.get("message") or raw.get("reason") or code), code)
+        message = str(raw.get("message") or raw.get("reason") or code)
+        if self.repair and self.repair not in message:
+            message = f"{message} Repair: {self.repair}"
+        super().__init__(message, code)
         self._append_violation_context()
 
 
@@ -255,10 +260,26 @@ class GuardTimeout(RebotError):
     code = "GUARD_TIMEOUT"
 
 
+class ArmdRestarted(RebotError):
+    """armd restarted since this client last connected; control was released."""
+
+    code = "ARMD_RESTARTED"
+
+    def __init__(
+        self,
+        message: str = (
+            "armd restarted since this client last connected; control was released. "
+            "Check the arm, then open a new control session."
+        ),
+    ) -> None:
+        super().__init__(message, self.code)
+
+
 __all__ = [
     "RebotError",
     "ArmdError",
     "ArmConnectionError",
+    "ArmdRestarted",
     "UnsupportedError",
     "LeaseError",
     "ArmCommandRejected",

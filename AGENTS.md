@@ -280,6 +280,8 @@ enforces it.
 | `FEEDBACK_SLOW` (`measure_multiview`) | too few fresh joint-feedback updates arrived within the settle window to confirm the arm is still | stop; check CAN/arm power and connections, then retry once after the arm reports fresh state |
 | `CALIBRATION_OBSTRUCTED` (`gripper_calibrate`) | a calibration stroke stopped short, stalled, hit the torque cap, moved too slowly, or exceeded the free-motion torque limit; the stored baseline is unchanged | empty the jaws and clear any obstruction, then run again with the user at the arm |
 | `POLICY_TOO_SLOW` | armd refused a live policy start: inference is slower than the requested fps | use a smaller model or a lower fps; the message gives the highest fps the model holds |
+| `MOTOR_TIMEOUT_UNSET` | a motor lost power and its TIMEOUT watchdog register reads 0; armd refused enable without sending any torque frame | follow the repair text in the error (power-cycle check, restart armd so it restores TIMEOUT at rest); do not retry enable in a loop |
+| `ARMD_RESTARTED` | armd restarted (device reboot or service restart) since this program connected | check the arm in the cockpit, then restart the program; do not loop |
 
 ## MCP tools for interactive work
 
