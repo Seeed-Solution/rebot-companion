@@ -72,6 +72,7 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
+from ._grasp_wire import TASK_UNSUPPORTED, _dry_run_tuple, build_grasp_body
 from .measure import (
     MEASURE_PATH,
     MULTIVIEW_CAPABILITY,
@@ -89,7 +90,6 @@ SERVO_MIN_RATE_HZ = 10.0  # armd motion_frame_timeout is 200 ms
 GRIPPER_INDEX = 6  # 7-DOF B601-DM: joints 0..5 arm, 6 gripper
 SAFE_EXIT_POLICIES = ("off", "error", "always")
 ACTION_MAX_TIMEOUT_S = 60.0
-TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: arm planner or vision model/depth cannot serve task
 CAPABILITIES_DEVPLAT = 6  # capabilities.version with obs_rate / fault_codes / poses / keepout / ...
 TEACH_VERSION = 1  # capabilities.teach.version with episodes / sequences / recording (teach contract v1)
 SEQUENCE_MAX_REPEAT = 100
@@ -1241,23 +1241,10 @@ class ArmdClient:
         """
         if task is not None:
             self.get_schema().require_grasp_tasks()
-        body: dict = {
-            "label": str(label),
-            "box_norm": [float(v) for v in box_norm],
-            "dry_run": True,
-        }
-        if frame_id is not None:
-            body["frame_id"] = int(frame_id)
-        if ts_ms is not None:
-            body["ts_ms"] = float(ts_ms)
-        if overrides is not None:
-            body["overrides"] = dict(overrides)
-        if tag is not None:
-            body["tag"] = str(tag)
-        if task is not None:
-            body["task"] = str(task)
-        if evidence:
-            body["evidence"] = dict(evidence)
+        body = build_grasp_body(
+            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
+            tag=tag, task=task, evidence=evidence, dry_run=True, include_empty_overrides=True,
+        )
         try:
             data = self._post("/api/v1/action/grasp", json=body, timeout=timeout)
         except _http.HttpStatusError as exc:
@@ -1713,21 +1700,6 @@ class ArmdClient:
     def session(self, client_id: str | None = None, **kwargs: Any) -> ArmSession:
         """Create (not yet opened) control session. Use as a context manager."""
         return ArmSession(self, client_id=client_id, **kwargs)
-
-
-def _dry_run_tuple(data: dict) -> tuple[bool, str | None, str | None]:
-    """``(reachable, code, message)`` from a dry-run reply.
-
-    Preserves an explicit server refusal ``code`` when ``reachable`` is false
-    (e.g. ``DETECTION_UNAVAILABLE``, ``WORKSPACE_VIOLATION``); maps ``task_supported: false``
-    to ``TASK_UNSUPPORTED`` only when the server reported no other refusal code (pinned
-    1.6.3 top-down dry-run contract).
-    """
-    if data.get("reachable") is False and data.get("code"):
-        return False, data["code"], data.get("message") or data.get("task_reason")
-    if data.get("task_supported") is False:
-        return False, TASK_UNSUPPORTED, data.get("task_reason") or data.get("message")
-    return bool(data.get("reachable", False)), data.get("code"), data.get("message")
 
 
 def _path_id(value: str) -> str:
@@ -2958,19 +2930,10 @@ class ArmSession:
         """
         if task is not None:
             self.schema().require_grasp_tasks()
-        body: dict = {"label": str(label), "box_norm": _vec(box_norm, 4, "box_norm")}
-        if frame_id is not None:
-            body["frame_id"] = int(frame_id)
-        if ts_ms is not None:
-            body["ts_ms"] = ts_ms
-        if overrides:
-            body["overrides"] = dict(overrides)
-        if tag is not None:
-            body["tag"] = str(tag)
-        if task is not None:
-            body["task"] = str(task)
-        if evidence:
-            body["evidence"] = dict(evidence)
+        body = build_grasp_body(
+            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
+            tag=tag, task=task, evidence=evidence, vec_fn=_vec,
+        )
         return self._action("/api/v1/action/grasp", body, 120.0 if timeout is None else timeout, legacy_wait=None)
 
     def grasp_dry_run(
@@ -2999,23 +2962,10 @@ class ArmSession:
         """
         if task is not None:
             self.schema().require_grasp_tasks()
-        body: dict = {
-            "label": str(label),
-            "box_norm": _vec(box_norm, 4, "box_norm"),
-            "dry_run": True,
-        }
-        if frame_id is not None:
-            body["frame_id"] = int(frame_id)
-        if ts_ms is not None:
-            body["ts_ms"] = float(ts_ms)
-        if overrides:
-            body["overrides"] = dict(overrides)
-        if tag is not None:
-            body["tag"] = str(tag)
-        if task is not None:
-            body["task"] = str(task)
-        if evidence:
-            body["evidence"] = dict(evidence)
+        body = build_grasp_body(
+            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
+            tag=tag, task=task, evidence=evidence, dry_run=True, vec_fn=_vec,
+        )
         try:
             ack = self.command("/api/v1/action/grasp", body, timeout=timeout)
         except ArmCommandRejected as exc:

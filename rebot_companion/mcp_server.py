@@ -35,6 +35,7 @@ Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 from __future__ import annotations
 
 import argparse
+from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
 import errno
 import functools
 import inspect
@@ -3048,14 +3049,7 @@ def build_server(
     ) -> dict:
         return await run(ctrl.detect, wait_ms, min_score, pipelines)
 
-    @tool(
-        "Check grasp reachability for a detected box [x0, y0, x1, y1] (normalised 0..1) without moving "
-        "or acquiring a control lease (REST POST /api/v1/action/grasp with dry_run=true). "
-        "Returns {reachable, code, message}. Optional task (capability 'grasp_tasks') selects the "
-        "stored task's grasp planner ('top_down' default, or 'adaptive' on 6-DOF arms; see "
-        "capabilities.grasp_backends) and returns TASK_UNSUPPORTED when the arm or loaded vision model "
-        "cannot serve it."
-    )
+    @tool(GRASP_DRY_RUN_TOOL_DESC)
     async def grasp_dry_run(
         label: str,
         box_norm: Annotated[list[float], Field(min_length=4, max_length=4)],

@@ -63,6 +63,8 @@ High-level actions follow the contract in rebot-armd
 
 from __future__ import annotations
 
+from _fake_armd_grasp import apply_grasp_caps, maybe_grasp_rest_reply
+
 import base64
 import binascii
 import hashlib
@@ -540,10 +542,7 @@ class FakeArmd:
             caps.update(place=self.place_cap, collision_guard=self.collision_cap)
             caps.update(safety_describe=self.describe_cap)
             caps.update(speed_cap=False, residual_torques=True, tick_stats=False)
-        if self.grasp_tasks_cap:
-            caps["grasp_tasks"] = True
-        if self.grasp_backends_cap is not None:
-            caps["grasp_backends"] = list(self.grasp_backends_cap)
+        apply_grasp_caps(caps, self)
         if self.yaw_outward_cap:
             caps["yaw_outward"] = True
         if self.move_path_joint_cap:
@@ -1813,25 +1812,9 @@ class FakeArmd:
                         "detections": self.detections,
                     },
                 )
-            if method == "POST" and path == "/api/v1/grasp/measure" and self.measure_route:
-                self.measure_bodies.append(json.loads(request.content) if request.content else None)
-                if self.measure_error is not None:
-                    status, code = self.measure_error
-                    return Response(status, json={"error": code.lower(), "code": code, "message": code})
-                req = self.measure_bodies[-1] or {}
-                label, min_score = req.get("label"), req.get("min_score", 0.3)
-                reply = dict(self.measure_reply)
-                reply["detections"] = [  # armd filters by score and label (case-insensitive)
-                    d
-                    for d in self.measure_reply.get("detections") or []
-                    if d["score"] >= min_score and (label is None or d["label"].lower() == label.lower())
-                ]
-                return Response(200, json=reply)
-            if method == "POST" and path == "/api/v1/action/grasp":
-                body = json.loads(request.content or b"{}")
-                if body.get("dry_run"):
-                    reply = dict(self.dry_run_reply) if self.dry_run_reply is not None else {"reachable": True, "code": None, "message": None}
-                    return Response(200, json=reply)
+            grasp_reply = maybe_grasp_rest_reply(self, method, path, request.content)
+            if grasp_reply is not None:
+                return Response(grasp_reply[0], json=grasp_reply[1])
             if method == "POST" and path == "/api/v1/safety/e_stop":
                 self.do_estop()
                 return Response(200, json={"safety_state": self.state, "epoch_id": self.epoch})
