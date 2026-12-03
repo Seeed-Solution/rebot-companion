@@ -65,12 +65,12 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `move_joints(positions)` | 7 values in radians |
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale)` | capability `poses` |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | exactly one of `pose` / `position`; capability `place` |
-| `detect(label=None, pipelines=("yolo",), min_score=0.3)` | list of `Detection` (`label`, `score`, `box_norm`, `center_norm`, `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `mask_focus`) |
-| `grasp(detection, task=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) |
+| `detect(label=None, pipelines=("yolo",), min_score=0.3)` | list of `Detection` (`label`, `score`, `box_norm`, `center_norm`, `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `contour_norm`, `mask_focus`) |
+| `grasp(detection, task=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) and selects the grasp planner (`top_down` default, or `adaptive` on 6-DOF; check `capabilities["grasp_backends"]`); when `grasp_backends` is advertised, detection evidence (`contour`, `obb_corners_norm`, `angle_deg`, `angle_conf`, `height_m`) is forwarded |
 | `measure(label=None, min_score=0.3)` | single-view depth-model estimate, no motion, no lease: `MeasureResult` (`objects` of `MeasuredObject` with `label`, `score`, `box_norm`, `height_m`, `width_m`, `length_m`, `depth_m`, `why`; `table_fit`, `why`, `raw`); see "Measuring objects" |
 | `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, motion=None, axes=None)` | MOVES THE ARM; triangulates from 2..5 views; `motion` `"orbit"` (default) or `"translate"`, `axes` `"x"` or `"xy"` (see "Measuring objects"): `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`); capability `measure_multiview`, else `UnsupportedError` |
-| `grasp_dry_run(detection, task=None)` | `(reachable, code, message)` without moving or lease; an unsupported task gives `(False, "TASK_UNSUPPORTED", reason)` |
-| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task`, the first dry-run decides and `TASK_UNSUPPORTED` is raised once |
+| `grasp_dry_run(detection, task=None)` | `(reachable, code, message)` without moving or lease; `task` selects the planner (`top_down` / `adaptive`) and forwards detection evidence when `grasp_backends` is advertised; an unsupported planner or vision model/depth gives `(False, "TASK_UNSUPPORTED", reason)` |
+| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task` (planner `top_down` / `adaptive`), the first dry-run decides and `TASK_UNSUPPORTED` stops candidate iteration at once |
 | `gripper_open()`, `gripper_close(grasp=True)`, `gripper_move(fraction)` | 0 closed .. 1 open |
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | mechanical zero check; result has `stop_rad`, `offset_rad`, `pass_` (`.passed`) |
 | `gripper_calibration()`, `set_gripper_calibration(points, offset_rad=None)` | read calibration (GET); write opening table and/or offset (WS) |
@@ -80,7 +80,7 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `wait_until_clear(timeout_s=10)` | after `COLLISION`: blocks until the arm has resumed; raises `ArmFaultError` (code `COLLISION`) after repeated collisions; capability `collision_guard` |
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the guard / set `"low"`, `"medium"`, `"high"`; read the configuration; capability `collision_guard` |
 | `guard(timeout_s)`, `feed()` | release control if `feed()` is not called for `timeout_s`; call `feed()` once per loop cycle |
-| `capabilities` | dict of armd capabilities; version 6 has `poses`, `place`, `fault_codes`, `keepout` |
+| `capabilities` | dict of armd capabilities; version 6 has `poses`, `place`, `fault_codes`, `keepout`; version 12 adds `grasp_backends` (`[{name, available, reason}]` for `top_down` and `adaptive`) |
 | `sequences()`, `sequence(name_or_id)` | stored sequences `{id, name, description, steps, rev}`; capability `teach` (version 1, `sequences`) |
 | `save_sequence(name, steps, description=None, overwrite=False)` | steps from `rebot.teach`: `pose_step(pose, speed_scale=0.3, gripper="keep")`, `gripper_step("open"\|"close"\|"move", fraction)`, `wait_step(s)`, `replay_step(episode_id, speed=1.0, gripper=True)`; pose names are sent as `pose_id`; at most 200 steps |
 | `delete_sequence(name_or_id)` | configuration change |
@@ -240,7 +240,7 @@ enforces it.
 | `IK_UNREACHABLE` | target out of reach | move the object or the pose closer; do not loop on the same target. When the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`) |
 | `IK_BRANCH_FLIP` | the straight line to the target needs a joint jump | use `yaw="outward"` or `path="joint"`: when the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`); when it says `try path: "joint"`, retry once with `move_to(..., path="joint", speed_scale=0.3)` (MCP: `path="joint"`); the gripper then does not move in a straight line, so keep the space between start and target clear. Otherwise move the target closer; do not loop on the same target |
 | `WORKSPACE_VIOLATION` | target outside the workspace or inside a keep-out box | change the target or the box |
-| `TASK_UNSUPPORTED` | the loaded vision model or depth cannot serve this grasp task | load the model the task requires or use another task; do not retry the same task |
+| `TASK_UNSUPPORTED` | this arm cannot serve the task's grasp planner (e.g. `adaptive` on 5-DOF; check `capabilities["grasp_backends"]`) or the loaded vision model/depth cannot serve the task | pick a task with an available planner (such as `top_down`), load the required model, or omit `task`; do not retry the same task |
 | `POSE_NOT_FOUND` | pose name not saved | `list_poses`; teach the pose |
 | `TRACKING_STALL` | the arm did not follow, possibly blocked | stop, ask the user to check the scene |
 | `PLACE_TIMEOUT`, `GRIPPER_TIMEOUT`, `MOTION_TIMEOUT` | action did not finish | stop; check the scene before retrying |
