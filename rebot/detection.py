@@ -198,11 +198,11 @@ def _obb_corners(item: dict) -> list[tuple[float, float]] | None:
     return None
 
 
-def _contour(item: dict) -> list[tuple[float, float]] | None:
-    """Exterior segmentation contour points from ``contour`` / ``contour_norm`` (also under ``detail``)."""
+def _contour(item: dict) -> tuple[list[tuple[float, float]], bool] | None:
+    """Exterior segmentation contour ``(points, declared_norm)`` from ``contour_norm`` / ``contour``."""
     det = item.get("detail") if isinstance(item.get("detail"), dict) else {}
     for src in (item, det):
-        for k in ("contour", "contour_norm"):
+        for k in ("contour_norm", "contour"):
             raw = src.get(k)
             if not isinstance(raw, list) or len(raw) < 3:
                 continue
@@ -220,7 +220,7 @@ def _contour(item: dict) -> list[tuple[float, float]] | None:
                     break
                 pts.append((u, v))
             if ok and len(pts) >= 3:
-                return pts
+                return pts, (k == "contour_norm")
     return None
 
 
@@ -521,12 +521,11 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
 
         contour_norm = None
         if contour:
-            c_pixel = any(max(abs(u), abs(v)) > PIXEL_UNIT_THRESHOLD for u, v in contour)
-            if c_pixel:
-                if has_ref:
-                    contour_norm = [(u / ref_w, v / ref_h) for u, v in contour]  # type: ignore[operator]
-            else:
-                contour_norm = contour
+            c_pts, c_declared_norm = contour
+            if c_declared_norm or not pixel:
+                contour_norm = [(clamp(u), clamp(v)) for u, v in c_pts]
+            elif has_ref:
+                contour_norm = [(clamp(u / ref_w), clamp(v / ref_h)) for u, v in c_pts]  # type: ignore[operator]
 
         out.append(
             Detection(

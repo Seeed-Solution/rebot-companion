@@ -679,6 +679,75 @@ def test_grasp_dry_run_preserves_detection_unavailable_when_task_supported_false
         )
 
 
+def test_contour_normalization_preserves_box_units_and_clamps_slightly_out_of_range():
+    from rebot.detection import parse_detections
+
+    # Normalized box near right edge with slightly out-of-range contour vertex (x=1.06):
+    # must NOT divide by (640, 480); clamps to [0, 1] instead.
+    dets = parse_detections(
+        {
+            "width": 640,
+            "height": 480,
+            "detections": [
+                {
+                    "format": "xywh_center",
+                    "class_name": "banana",
+                    "confidence": 0.9,
+                    "x": 0.90,
+                    "y": 0.40,
+                    "w": 0.20,
+                    "h": 0.40,
+                    "contour": [[0.82, 0.25], [1.06, 0.25], [1.06, 0.55], [0.82, 0.55]],
+                }
+            ],
+        }
+    )
+    assert len(dets) == 1
+    assert dets[0].contour_norm == [(0.82, 0.25), (1.0, 0.25), (1.0, 0.55), (0.82, 0.55)]
+
+    # Declared `contour_norm` on a pixel-unit box still preserves normalized units and clamps to [0, 1].
+    dets_declared = parse_detections(
+        {
+            "width": 640,
+            "height": 480,
+            "detections": [
+                {
+                    "format": "xywh_center",
+                    "class_name": "banana",
+                    "confidence": 0.9,
+                    "x": 576.0,
+                    "y": 192.0,
+                    "w": 128.0,
+                    "h": 192.0,
+                    "contour_norm": [[0.82, 0.25], [1.06, 0.25], [1.06, 0.55], [0.82, 0.55]],
+                }
+            ],
+        }
+    )
+    assert dets_declared[0].contour_norm == [(0.82, 0.25), (1.0, 0.25), (1.0, 0.55), (0.82, 0.55)]
+
+    # Raw pixel `contour` on a pixel-unit box divides by image dimensions and clamps to [0, 1].
+    dets_px = parse_detections(
+        {
+            "width": 640,
+            "height": 480,
+            "detections": [
+                {
+                    "format": "xywh_center",
+                    "class_name": "banana",
+                    "confidence": 0.9,
+                    "x": 400.0,
+                    "y": 180.0,
+                    "w": 160.0,
+                    "h": 120.0,
+                    "contour": [[320.0, 120.0], [480.0, 120.0], [480.0, 240.0], [320.0, 240.0]],
+                }
+            ],
+        }
+    )
+    assert dets_px[0].contour_norm == [(0.5, 0.25), (0.75, 0.25), (0.75, 0.5), (0.5, 0.5)]
+
+
 def test_arm_methods_forward_optional_tag(armd):
     armd.devplat = True
     armd.detections = [_cup()]
