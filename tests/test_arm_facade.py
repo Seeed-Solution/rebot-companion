@@ -630,6 +630,55 @@ def test_grasp_any_stops_on_first_candidate_for_unsupported_planner(armd):
         assert len(dry_runs) == 1, f"must stop after first candidate, got {len(dry_runs)}"
 
 
+def test_grasp_dry_run_preserves_detection_unavailable_when_task_supported_false(armd):
+    armd.grasp_tasks_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+    ]
+    armd.dry_run_reply = {
+        "reachable": False,
+        "code": "DETECTION_UNAVAILABLE",
+        "message": "vision provider unreachable: connection refused",
+        "planner": "adaptive",
+        "task_supported": False,
+        "task_reason": "vision provider unreachable: connection refused",
+    }
+    armd.detections = [_cup(0.95), _cup(0.85)]
+    with open_arm(armd) as arm:
+        det = arm.detect("cup")[0]
+        # WS dry-run preserves DETECTION_UNAVAILABLE instead of rewriting to TASK_UNSUPPORTED.
+        assert arm.grasp_dry_run(det, task="oblique") == (
+            False,
+            "DETECTION_UNAVAILABLE",
+            "vision provider unreachable: connection refused",
+        )
+        # REST dry-run preserves DETECTION_UNAVAILABLE as well.
+        assert arm.client.grasp_dry_run("cup", det.box_norm, task="oblique") == (
+            False,
+            "DETECTION_UNAVAILABLE",
+            "vision provider unreachable: connection refused",
+        )
+        # grasp_any does NOT misclassify DETECTION_UNAVAILABLE as TASK_UNSUPPORTED.
+        with pytest.raises(ActionFailed) as exc:
+            arm.grasp_any("cup", task="oblique")
+        assert exc.value.code == "DETECTION_UNAVAILABLE"
+
+        # Pinned 1.6.3 top-down mapping (reachable=True, code=None, task_supported=False) still maps to TASK_UNSUPPORTED.
+        armd.dry_run_reply = {
+            "reachable": True,
+            "code": None,
+            "message": None,
+            "task_supported": False,
+            "task_reason": "task cup needs model_kind segment, provider has detect",
+        }
+        assert arm.client.grasp_dry_run("cup", det.box_norm, task="cup") == (
+            False,
+            "TASK_UNSUPPORTED",
+            "task cup needs model_kind segment, provider has detect",
+        )
+
+
 def test_arm_methods_forward_optional_tag(armd):
     armd.devplat = True
     armd.detections = [_cup()]

@@ -1827,6 +1827,11 @@ class FakeArmd:
                     if d["score"] >= min_score and (label is None or d["label"].lower() == label.lower())
                 ]
                 return Response(200, json=reply)
+            if method == "POST" and path == "/api/v1/action/grasp":
+                body = json.loads(request.content or b"{}")
+                if body.get("dry_run"):
+                    reply = dict(self.dry_run_reply) if self.dry_run_reply is not None else {"reachable": True, "code": None, "message": None}
+                    return Response(200, json=reply)
             if method == "POST" and path == "/api/v1/safety/e_stop":
                 self.do_estop()
                 return Response(200, json={"safety_state": self.state, "epoch_id": self.epoch})

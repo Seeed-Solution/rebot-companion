@@ -1711,7 +1711,15 @@ class ArmdClient:
 
 
 def _dry_run_tuple(data: dict) -> tuple[bool, str | None, str | None]:
-    """``(reachable, code, message)`` from a dry-run reply; ``task_supported: false`` -> TASK_UNSUPPORTED."""
+    """``(reachable, code, message)`` from a dry-run reply.
+
+    Preserves an explicit server refusal ``code`` when ``reachable`` is false
+    (e.g. ``DETECTION_UNAVAILABLE``, ``WORKSPACE_VIOLATION``); maps ``task_supported: false``
+    to ``TASK_UNSUPPORTED`` only when the server reported no other refusal code (pinned
+    1.6.3 top-down dry-run contract).
+    """
+    if data.get("reachable") is False and data.get("code"):
+        return False, data["code"], data.get("message") or data.get("task_reason")
     if data.get("task_supported") is False:
         return False, TASK_UNSUPPORTED, data.get("task_reason") or data.get("message")
     return bool(data.get("reachable", False)), data.get("code"), data.get("message")
