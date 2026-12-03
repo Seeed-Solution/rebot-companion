@@ -579,14 +579,25 @@ def test_grasp_forwards_detection_evidence_when_grasp_backends_advertised(armd):
         assert arm.grasp(det, task="oblique").holding is True
         assert armd.action_bodies[-1][1]["evidence"] == ev_dry
 
-        # Out-of-frame OBB corner (u=1.08) is omitted from evidence while angle fields still pass.
+        # Out-of-frame OBB corner (u=1.08), degenerate zero-area OBB, and >128-vertex contour
+        # are omitted from evidence so default grasps never fail with INVALID_COMMAND.
         det_edge = arm.detect("banana")[0]
         det_edge.obb_corners_norm = [(0.9, 0.45), (1.08, 0.45), (1.08, 0.55), (0.9, 0.55)]
+        det_edge.contour_norm = [(0.4 + 0.001 * (i % 10), 0.4 + 0.001 * (i // 10)) for i in range(129)]
         arm.grasp_dry_run(det_edge, task="oblique")
         ev_edge = armd.action_bodies[-1][1]["evidence"]
         assert "obb_corners_norm" not in ev_edge
+        assert "contour" not in ev_edge
         assert ev_edge["angle_deg"] == pytest.approx(15.0)
         assert ev_edge["angle_conf"] == pytest.approx(0.88)
+
+        det_degen = arm.detect("banana")[0]
+        det_degen.obb_corners_norm = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]
+        det_degen.contour_norm = [(0.2, 0.2), (0.3, 0.3), (0.4, 0.4)]
+        arm.grasp_dry_run(det_degen, task="oblique")
+        ev_degen = armd.action_bodies[-1][1]["evidence"]
+        assert "obb_corners_norm" not in ev_degen
+        assert "contour" not in ev_degen
 
     # Without grasp_backends advertised, older armd gets no evidence field.
     armd.grasp_backends_cap = None

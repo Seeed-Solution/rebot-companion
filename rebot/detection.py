@@ -224,19 +224,40 @@ def _contour(item: dict) -> list[tuple[float, float]] | None:
     return None
 
 
+MAX_CONTOUR_VERTICES = 128  # armd src/grasp/perception/frames.rs
+
+
+def _clamped_polygon_area2(pts: Sequence[tuple[float, float]]) -> float:
+    """Twice the signed area of ``pts`` after clamping each coordinate to ``[0, 1]``."""
+    clamped = [(max(0.0, min(1.0, u)), max(0.0, min(1.0, v))) for u, v in pts]
+    n = len(clamped)
+    area2 = 0.0
+    for i in range(n):
+        x0, y0 = clamped[i]
+        x1, y1 = clamped[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+    return area2
+
+
 def detection_evidence(det: Detection) -> dict[str, Any] | None:
     """Build armd grasp ``evidence`` from a :class:`Detection` (only valid, in-range fields)."""
     ev: dict[str, Any] = {}
-    if det.contour_norm and len(det.contour_norm) >= 3:
-        if all(
-            math.isfinite(u) and math.isfinite(v) and -0.01 <= u <= 1.01 and -0.01 <= v <= 1.01
-            for u, v in det.contour_norm
+    if det.contour_norm and 3 <= len(det.contour_norm) <= MAX_CONTOUR_VERTICES:
+        if (
+            all(
+                math.isfinite(u) and math.isfinite(v) and -0.01 <= u <= 1.01 and -0.01 <= v <= 1.01
+                for u, v in det.contour_norm
+            )
+            and abs(_clamped_polygon_area2(det.contour_norm)) >= 1e-9
         ):
             ev["contour"] = [[float(u), float(v)] for u, v in det.contour_norm]
     if det.obb_corners_norm and len(det.obb_corners_norm) == 4:
-        if all(
-            math.isfinite(u) and math.isfinite(v) and -0.01 <= u <= 1.01 and -0.01 <= v <= 1.01
-            for u, v in det.obb_corners_norm
+        if (
+            all(
+                math.isfinite(u) and math.isfinite(v) and -0.01 <= u <= 1.01 and -0.01 <= v <= 1.01
+                for u, v in det.obb_corners_norm
+            )
+            and abs(_clamped_polygon_area2(det.obb_corners_norm)) >= 2e-8
         ):
             ev["obb_corners_norm"] = [[float(u), float(v)] for u, v in det.obb_corners_norm]
     if det.angle_deg is not None and math.isfinite(det.angle_deg):
