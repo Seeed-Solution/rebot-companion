@@ -757,11 +757,18 @@ class Arm:
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """Check reachability of a detection without moving the arm.
 
-        Returns (reachable, code, message). With ``task`` (capability ``grasp_tasks``, else
-        :class:`UnsupportedError`) the task selects the planner (``top_down`` default, or ``adaptive``
-        on 6-DOF arms; see ``capabilities["grasp_backends"]``); a task whose planner or vision
-        model/depth cannot be served returns ``(False, "TASK_UNSUPPORTED", reason)``. When armd reports
-        ``grasp_backends`` and ``target`` is a :class:`Detection`, its evidence fields are forwarded.
+        Returns (reachable, code, message). Dry-run predicts refusals following from the stored
+        task, setup, arm, target geometry, and provider capability reported by ``mode_info()``
+        and the provider catalogue at the time of the call; it does not predict transient
+        conditions (provider outages after the call, live model-swap admission ``VISION_BUSY``,
+        or model properties not declared in the provider catalogue).
+
+        With ``task`` (capability ``grasp_tasks``, else :class:`UnsupportedError`) the task
+        selects the planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
+        ``capabilities["grasp_backends"]``); a task whose planner or vision model/depth cannot
+        be served returns ``(False, "TASK_UNSUPPORTED", reason)``. When armd reports
+        ``grasp_backends`` and ``target`` is a :class:`Detection`, its evidence fields are
+        forwarded.
         """
         if isinstance(target, Detection):
             label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms

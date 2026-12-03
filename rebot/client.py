@@ -1228,6 +1228,11 @@ class ArmdClient:
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required).
 
+        Dry-run predicts refusals following from the stored task, setup, arm, target geometry,
+        and provider capability reported by ``mode_info()`` and the provider catalogue at the
+        time of the call; it does not predict transient conditions (later provider outages,
+        live model-swap admission ``VISION_BUSY``, or undeclared catalogue model properties).
+
         ``task`` names a stored grasp task (capability ``grasp_tasks``, else :class:`UnsupportedError`),
         which may select the grasp planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
         ``capabilities["grasp_backends"]``). An unsupported planner or vision model/depth returns
@@ -2981,6 +2986,11 @@ class ArmSession:
         evidence: dict | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message)).
+
+        Dry-run predicts refusals following from the stored task, setup, arm, target geometry,
+        and provider capability reported by ``mode_info()`` and the provider catalogue at the
+        time of the call; it does not predict transient conditions (later provider outages,
+        live model-swap admission ``VISION_BUSY``, or undeclared catalogue model properties).
 
         With ``task`` (capability ``grasp_tasks``, else :class:`UnsupportedError`) the task selects the
         grasp planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
