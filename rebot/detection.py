@@ -44,6 +44,7 @@ class Detection:
     grasp_width_px: float | None = None  # gripper grasp width in pixels (> 0)
     mask_focus: bool | None = None  # segmentation mask focus flag
     obb_corners_norm: list[tuple[float, float]] | None = None  # 4 oriented box corners (not clamped)
+    contour_norm: list[tuple[float, float]] | None = None  # segmentation exterior contour (normalised)
 
     def to_dict(self) -> dict:
         d = {
@@ -57,6 +58,8 @@ class Detection:
             d["corners_norm"] = [[round(u, 4), round(v, 4)] for u, v in self.corners_norm]
         if self.obb_corners_norm is not None:
             d["obb_corners_norm"] = [[round(u, 4), round(v, 4)] for u, v in self.obb_corners_norm]
+        if self.contour_norm is not None:
+            d["contour"] = [[round(u, 4), round(v, 4)] for u, v in self.contour_norm]
         for k in (
             "length_px",
             "disp_fg",
@@ -193,6 +196,56 @@ def _obb_corners(item: dict) -> list[tuple[float, float]] | None:
             if all(n is not None for n in nums):
                 return [(nums[i], nums[i + 1]) for i in range(0, 8, 2)]  # type: ignore[misc]
     return None
+
+
+def _contour(item: dict) -> list[tuple[float, float]] | None:
+    """Exterior segmentation contour points from ``contour`` / ``contour_norm`` (also under ``detail``)."""
+    det = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+    for src in (item, det):
+        for k in ("contour", "contour_norm"):
+            raw = src.get(k)
+            if not isinstance(raw, list) or len(raw) < 3:
+                continue
+            pts: list[tuple[float, float]] = []
+            ok = True
+            for p in raw:
+                if isinstance(p, (list, tuple)) and len(p) == 2:
+                    u, v = _opt_float(p[0]), _opt_float(p[1])
+                elif isinstance(p, dict):
+                    u, v = _opt_float(p.get("x")), _opt_float(p.get("y"))
+                else:
+                    u, v = None, None
+                if u is None or v is None:
+                    ok = False
+                    break
+                pts.append((u, v))
+            if ok and len(pts) >= 3:
+                return pts
+    return None
+
+
+def detection_evidence(det: Detection) -> dict[str, Any] | None:
+    """Build armd grasp ``evidence`` from a :class:`Detection` (only valid, in-range fields)."""
+    ev: dict[str, Any] = {}
+    if det.contour_norm and len(det.contour_norm) >= 3:
+        if all(
+            math.isfinite(u) and math.isfinite(v) and -0.01 <= u <= 1.01 and -0.01 <= v <= 1.01
+            for u, v in det.contour_norm
+        ):
+            ev["contour"] = [[float(u), float(v)] for u, v in det.contour_norm]
+    if det.obb_corners_norm and len(det.obb_corners_norm) == 4:
+        if all(
+            math.isfinite(u) and math.isfinite(v) and -0.01 <= u <= 1.01 and -0.01 <= v <= 1.01
+            for u, v in det.obb_corners_norm
+        ):
+            ev["obb_corners_norm"] = [[float(u), float(v)] for u, v in det.obb_corners_norm]
+    if det.angle_deg is not None and math.isfinite(det.angle_deg):
+        ev["angle_deg"] = float(det.angle_deg)
+    if det.angle_conf is not None and math.isfinite(det.angle_conf):
+        ev["angle_conf"] = float(det.angle_conf)
+    if det.height_m is not None and math.isfinite(det.height_m) and 0.0 < det.height_m <= 0.5:
+        ev["height_m"] = float(det.height_m)
+    return ev or None
 
 
 def _obb_geometry(item: Any, raw_fmt: str | None = None) -> tuple[list[tuple[float, float]], float] | None:
@@ -418,6 +471,7 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
     for item in items:
         corners = _corners(item) if isinstance(item, dict) else None
         obb_corners = _obb_corners(item) if isinstance(item, dict) else None
+        contour = _contour(item) if isinstance(item, dict) else None
         derived_obb = _obb_geometry(item, raw_fmt)
         if obb_corners is None and derived_obb is not None:
             obb_corners = derived_obb[0]
@@ -444,6 +498,15 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
         if (angle_deg is None or item_fmt in ("obb", "rbox")) and derived_obb is not None:
             angle_deg = derived_obb[1]
 
+        contour_norm = None
+        if contour:
+            c_pixel = any(max(abs(u), abs(v)) > PIXEL_UNIT_THRESHOLD for u, v in contour)
+            if c_pixel:
+                if has_ref:
+                    contour_norm = [(u / ref_w, v / ref_h) for u, v in contour]  # type: ignore[operator]
+            else:
+                contour_norm = contour
+
         out.append(
             Detection(
                 label=label,
@@ -453,6 +516,7 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
                 center_norm=(clamp(cx / sx), clamp(cy / sy)),
                 corners_norm=[(u / sx, v / sy) for u, v in corners] if corners else None,
                 obb_corners_norm=[(u / sx, v / sy) for u, v in obb_corners] if obb_corners else None,
+                contour_norm=contour_norm,
                 angle_deg=angle_deg,
                 angle_conf=_find_field(item, "angle_conf", _opt_unit_float) if isinstance(item, dict) else None,
                 grasp_width_px=_find_field(item, "grasp_width_px", _opt_pos_float) if isinstance(item, dict) else None,

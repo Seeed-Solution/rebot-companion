@@ -543,6 +543,82 @@ def test_grasp_any_with_task_grasps_first_reachable(armd):
         assert armd.action_bodies[-1][1]["task"] == "cup"
 
 
+def test_grasp_forwards_detection_evidence_when_grasp_backends_advertised(armd):
+    armd.grasp_tasks_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+    ]
+    armd.detections = [
+        {
+            "format": "xywh_center",
+            "class_name": "banana",
+            "confidence": 0.92,
+            "x": 0.5,
+            "y": 0.5,
+            "w": 0.2,
+            "h": 0.1,
+            "obb_corners": [[0.4, 0.45], [0.6, 0.45], [0.6, 0.55], [0.4, 0.55]],
+            "angle_deg": 15.0,
+            "angle_conf": 0.88,
+            "height_m": 0.035,
+            "contour": [[0.4, 0.45], [0.6, 0.45], [0.6, 0.55], [0.4, 0.55]],
+        }
+    ]
+    with open_arm(armd) as arm:
+        det = arm.detect("banana")[0]
+        assert det.contour_norm == [(0.4, 0.45), (0.6, 0.45), (0.6, 0.55), (0.4, 0.55)]
+        assert arm.grasp_dry_run(det, task="oblique") == (True, None, None)
+        ev_dry = armd.action_bodies[-1][1]["evidence"]
+        assert ev_dry["obb_corners_norm"] == [[0.4, 0.45], [0.6, 0.45], [0.6, 0.55], [0.4, 0.55]]
+        assert ev_dry["angle_deg"] == pytest.approx(15.0)
+        assert ev_dry["angle_conf"] == pytest.approx(0.88)
+        assert ev_dry["height_m"] == pytest.approx(0.035)
+        assert ev_dry["contour"] == [[0.4, 0.45], [0.6, 0.45], [0.6, 0.55], [0.4, 0.55]]
+
+        assert arm.grasp(det, task="oblique").holding is True
+        assert armd.action_bodies[-1][1]["evidence"] == ev_dry
+
+        # Out-of-frame OBB corner (u=1.08) is omitted from evidence while angle fields still pass.
+        det_edge = arm.detect("banana")[0]
+        det_edge.obb_corners_norm = [(0.9, 0.45), (1.08, 0.45), (1.08, 0.55), (0.9, 0.55)]
+        arm.grasp_dry_run(det_edge, task="oblique")
+        ev_edge = armd.action_bodies[-1][1]["evidence"]
+        assert "obb_corners_norm" not in ev_edge
+        assert ev_edge["angle_deg"] == pytest.approx(15.0)
+        assert ev_edge["angle_conf"] == pytest.approx(0.88)
+
+    # Without grasp_backends advertised, older armd gets no evidence field.
+    armd.grasp_backends_cap = None
+    with open_arm(armd) as arm:
+        det = arm.detect("banana")[0]
+        arm.grasp(det, task="oblique")
+        assert "evidence" not in armd.action_bodies[-1][1]
+
+
+def test_grasp_any_stops_on_first_candidate_for_unsupported_planner(armd):
+    armd.grasp_tasks_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": False, "reason": "needs a 6-DOF arm"},
+    ]
+    armd.dry_run_reply = {
+        "reachable": False,
+        "code": "TASK_UNSUPPORTED",
+        "planner": "adaptive",
+        "task_supported": False,
+        "task_reason": "task oblique needs planner adaptive: needs a 6-DOF arm",
+    }
+    armd.detections = [_cup(0.95), _cup(0.85), _cup(0.75)]
+    with open_arm(armd) as arm:
+        with pytest.raises(ActionFailed) as exc:
+            arm.grasp_any("cup", task="oblique")
+        assert exc.value.code == "TASK_UNSUPPORTED"
+        assert "planner adaptive" in exc.value.message
+        dry_runs = [b for _, b in armd.action_bodies if b.get("dry_run")]
+        assert len(dry_runs) == 1, f"must stop after first candidate, got {len(dry_runs)}"
+
+
 def test_arm_methods_forward_optional_tag(armd):
     armd.devplat = True
     armd.detections = [_cup()]

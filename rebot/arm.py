@@ -43,7 +43,7 @@ from .client import (
     check_path_mode,
     check_yaw_mode,
 )
-from .detection import PIPELINES, Detection, DetectionClient, parse_detections
+from .detection import PIPELINES, Detection, DetectionClient, detection_evidence, parse_detections
 from .errors import (
     ActionFailed,
     ArmCommandRejected,
@@ -709,13 +709,17 @@ class Arm:
     ) -> ActionResult:
         """Pick up a detected object: ``arm.grasp(detection)`` or ``arm.grasp("cup", box=(x0, y0, x1, y1))``.
 
-        armd centres the camera on the box, descends, closes and lifts. ``result.holding`` is True
-        when the object is in the gripper. A lost target raises :class:`ActionFailed`
+        armd plans and executes the grasp using the selected planner (``top_down`` default, or ``adaptive``
+        when chosen by ``task`` on a 6-DOF arm; see ``capabilities["grasp_backends"]``). ``result.holding``
+        is True when the object is in the gripper. A lost target raises :class:`ActionFailed`
         (``TARGET_LOST``, ``NOT_HOLDING``, ...).
 
-        ``task`` names a grasp task stored in armd. Without the ``grasp_tasks`` capability this raises
-        :class:`UnsupportedError`; when the loaded vision model/depth cannot serve the task armd rejects the
-        command with ``TASK_UNSUPPORTED`` (:class:`ArmCommandRejected`) before the arm moves.
+        ``task`` names a grasp task stored in armd and selects its planner and vision requirements.
+        Without the ``grasp_tasks`` capability this raises :class:`UnsupportedError`; when the arm cannot
+        serve the task's planner or the loaded vision model/depth cannot serve the task, armd rejects the
+        command with ``TASK_UNSUPPORTED`` (:class:`ArmCommandRejected`) before the arm moves. When armd
+        reports ``grasp_backends`` and ``target`` is a :class:`Detection`, its evidence fields
+        (``contour``, ``obb_corners_norm``, ``angle_deg``, ``angle_conf``, ``height_m``) are forwarded.
         """
         if isinstance(target, Detection):
             label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
@@ -730,9 +734,15 @@ class Arm:
             )
         if task is not None:
             self.schema.require_grasp_tasks()
+        ev = (
+            detection_evidence(target)
+            if (isinstance(target, Detection) and caps and caps.get("grasp_backends"))
+            else None
+        )
+        ev_kw = {"evidence": ev} if ev else {}
         return self._motion(
             lambda: self.session.grasp(
-                label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **_tag_kw(tag)
+                label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **ev_kw, **_tag_kw(tag)
             ),
             f"grasp of '{label}'",
             timeout,
@@ -748,8 +758,10 @@ class Arm:
         """Check reachability of a detection without moving the arm.
 
         Returns (reachable, code, message). With ``task`` (capability ``grasp_tasks``, else
-        :class:`UnsupportedError`) a task the loaded vision model/depth cannot serve returns
-        ``(False, "TASK_UNSUPPORTED", reason)``.
+        :class:`UnsupportedError`) the task selects the planner (``top_down`` default, or ``adaptive``
+        on 6-DOF arms; see ``capabilities["grasp_backends"]``); a task whose planner or vision
+        model/depth cannot be served returns ``(False, "TASK_UNSUPPORTED", reason)``. When armd reports
+        ``grasp_backends`` and ``target`` is a :class:`Detection`, its evidence fields are forwarded.
         """
         if isinstance(target, Detection):
             label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
@@ -761,9 +773,16 @@ class Arm:
             label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
         if task is not None:
             self.schema.require_grasp_tasks()
+        caps = self.schema.capabilities
+        ev = (
+            detection_evidence(target)
+            if (isinstance(target, Detection) and caps and caps.get("grasp_backends"))
+            else None
+        )
+        ev_kw = {"evidence": ev} if ev else {}
         return self._run(
             lambda: self.session.grasp_dry_run(
-                label=label, box_norm=box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task
+                label=label, box_norm=box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **ev_kw
             )
         )
 
@@ -781,9 +800,11 @@ class Arm:
         grasp the first reachable one; raise ActionFailed with code IK_UNREACHABLE (or
         the last dry-run code) when none is reachable. Bounded loop.
 
-        With ``task`` the requirement is global, so the first candidate's dry-run decides: if armd answers
-        ``TASK_UNSUPPORTED``, :class:`ActionFailed` with that code is raised at once. Without the
-        ``grasp_tasks`` capability :class:`UnsupportedError` is raised before anything is sent.
+        With ``task`` (which selects the planner ``top_down`` or ``adaptive`` and vision requirements),
+        task compatibility is global, so the first candidate's dry-run decides: if armd answers
+        ``TASK_UNSUPPORTED``, :class:`ActionFailed` with that code is raised at once without trying
+        further candidates. Without the ``grasp_tasks`` capability :class:`UnsupportedError` is raised
+        before anything is sent.
         """
         if task is not None:
             self.schema.require_grasp_tasks()
@@ -795,7 +816,7 @@ class Arm:
             self.feed()
             reachable, code, message = self.grasp_dry_run(d, timeout=timeout, task=task)
             if code == "TASK_UNSUPPORTED" and not reachable:
-                raise ActionFailed(code, message or "grasp task not supported by the loaded vision model")
+                raise ActionFailed(code, message or "grasp task not supported by this arm or loaded vision model")
             if reachable:
                 return self.grasp(d, timeout=timeout, task=task)
             last_code = code

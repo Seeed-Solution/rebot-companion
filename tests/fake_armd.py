@@ -252,6 +252,7 @@ class FakeArmd:
         self.action_failure: tuple[str, str] | None = None
         self.action_reject: tuple[int, str] | None = None
         self.grasp_tasks_cap = False  # capabilities.grasp_tasks
+        self.grasp_backends_cap: list[dict] | None = None  # capabilities.grasp_backends
         self.yaw_outward_cap = False  # capabilities.yaw_outward (move_to / move_relative yaw: "outward")
         self.move_path_joint_cap = False  # capabilities.move_path_joint (move_to / move_relative path: "joint")
         self.measure_multiview_cap = False  # capabilities.measure_multiview
@@ -541,6 +542,8 @@ class FakeArmd:
             caps.update(speed_cap=False, residual_torques=True, tick_stats=False)
         if self.grasp_tasks_cap:
             caps["grasp_tasks"] = True
+        if self.grasp_backends_cap is not None:
+            caps["grasp_backends"] = list(self.grasp_backends_cap)
         if self.yaw_outward_cap:
             caps["yaw_outward"] = True
         if self.move_path_joint_cap:

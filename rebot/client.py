@@ -89,7 +89,7 @@ SERVO_MIN_RATE_HZ = 10.0  # armd motion_frame_timeout is 200 ms
 GRIPPER_INDEX = 6  # 7-DOF B601-DM: joints 0..5 arm, 6 gripper
 SAFE_EXIT_POLICIES = ("off", "error", "always")
 ACTION_MAX_TIMEOUT_S = 60.0
-TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: the loaded vision model/depth cannot serve the grasp task
+TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: arm planner or vision model/depth cannot serve task
 CAPABILITIES_DEVPLAT = 6  # capabilities.version with obs_rate / fault_codes / poses / keepout / ...
 TEACH_VERSION = 1  # capabilities.teach.version with episodes / sequences / recording (teach contract v1)
 SEQUENCE_MAX_REPEAT = 100
@@ -1224,11 +1224,15 @@ class ArmdClient:
         tag: str | None = None,
         timeout: float | None = None,
         task: str | None = None,
+        evidence: dict | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required).
 
-        With ``task`` (needs capability ``grasp_tasks``, else :class:`UnsupportedError`) an unsupported task
-        returns ``(False, "TASK_UNSUPPORTED", reason)``.
+        ``task`` names a stored grasp task (capability ``grasp_tasks``, else :class:`UnsupportedError`),
+        which may select the grasp planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
+        ``capabilities["grasp_backends"]``). An unsupported planner or vision model/depth returns
+        ``(False, "TASK_UNSUPPORTED", reason)``. ``evidence`` passes optional detection fields
+        (``contour``, ``obb_corners_norm``, ``angle_deg``, ``angle_conf``, ``height_m``).
         """
         if task is not None:
             self.get_schema().require_grasp_tasks()
@@ -1247,6 +1251,8 @@ class ArmdClient:
             body["tag"] = str(tag)
         if task is not None:
             body["task"] = str(task)
+        if evidence:
+            body["evidence"] = dict(evidence)
         try:
             data = self._post("/api/v1/action/grasp", json=body, timeout=timeout)
         except _http.HttpStatusError as exc:
@@ -2924,13 +2930,18 @@ class ArmSession:
         tag: str | None = None,
         timeout: float | None = None,
         task: str | None = None,
+        evidence: dict | None = None,
     ) -> ActionResult:
-        """``/api/v1/action/grasp``: armd centres on the box, descends, closes and lifts.
+        """``/api/v1/action/grasp``: armd plans and executes the grasp (``top_down`` default, or ``adaptive`` via task).
 
         ``box_norm`` is ``[x0, y0, x1, y1]`` normalised to the detector image. The result's
         ``action.holding`` tells whether an object is in the gripper. Default timeout 120 s.
-        ``task`` names a stored grasp task (capability ``grasp_tasks``, else :class:`UnsupportedError`);
-        armd rejects it with ``TASK_UNSUPPORTED`` when the loaded vision model cannot serve it.
+        ``task`` names a stored grasp task (capability ``grasp_tasks``, else :class:`UnsupportedError`)
+        and selects its planner (``top_down`` or ``adaptive``; see ``capabilities["grasp_backends"]``);
+        armd rejects it with ``TASK_UNSUPPORTED`` when the arm cannot serve the planner or the loaded
+        vision model/depth cannot serve the task. ``evidence`` forwards optional detection fields
+        (``contour``, ``obb_corners_norm``, ``angle_deg``, ``angle_conf``, ``height_m``) so an adaptive
+        task plans from full evidence.
         """
         if task is not None:
             self.schema().require_grasp_tasks()
@@ -2945,6 +2956,8 @@ class ArmSession:
             body["tag"] = str(tag)
         if task is not None:
             body["task"] = str(task)
+        if evidence:
+            body["evidence"] = dict(evidence)
         return self._action("/api/v1/action/grasp", body, 120.0 if timeout is None else timeout, legacy_wait=None)
 
     def grasp_dry_run(
@@ -2957,11 +2970,14 @@ class ArmSession:
         tag: str | None = None,
         timeout: float | None = None,
         task: str | None = None,
+        evidence: dict | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message)).
 
-        With ``task`` (capability ``grasp_tasks``, else :class:`UnsupportedError`) an unsupported task
-        returns ``(False, "TASK_UNSUPPORTED", reason)``.
+        With ``task`` (capability ``grasp_tasks``, else :class:`UnsupportedError`) the task selects the
+        grasp planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
+        ``capabilities["grasp_backends"]``). An unsupported planner or vision model/depth returns
+        ``(False, "TASK_UNSUPPORTED", reason)``. ``evidence`` forwards optional detection fields.
         """
         if task is not None:
             self.schema().require_grasp_tasks()
@@ -2980,6 +2996,8 @@ class ArmSession:
             body["tag"] = str(tag)
         if task is not None:
             body["task"] = str(task)
+        if evidence:
+            body["evidence"] = dict(evidence)
         try:
             ack = self.command("/api/v1/action/grasp", body, timeout=timeout)
         except ArmCommandRejected as exc:
