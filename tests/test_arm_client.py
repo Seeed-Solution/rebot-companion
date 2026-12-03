@@ -798,3 +798,23 @@ def test_observation_unavailable_503_mapped_with_hint(armd):
         armd.client.measure()
     assert m_exc.value.code == "OBSERVATION_UNAVAILABLE"
     assert "observation not ready yet; wait and retry once" in m_exc.value.message
+
+
+def test_server_close_1013_surfaces_code_and_reason_in_arm_connection_error(armd):
+    s = armd.client.session(client_id="timeout-close", safe_exit="off").open()
+    try:
+        assert s.wait_for_observation() is not None
+        with armd.lock:
+            server_ws, _ = next(iter(armd.conns.values()))
+        server_ws.close(1013, "WRITE_TIMEOUT")
+        deadline = time.monotonic() + 2.0
+        while s.closed_reason is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert s.closed_reason is not None
+        with pytest.raises(ArmConnectionError) as info:
+            s.latest_observation()
+        assert "1013" in str(info.value)
+        assert "WRITE_TIMEOUT" in str(info.value)
+        assert "reader failed" not in str(info.value)
+    finally:
+        s.close()

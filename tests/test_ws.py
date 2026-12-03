@@ -364,3 +364,19 @@ def test_close_does_not_wait_out_the_send_timeout_on_a_stuck_peer():
     assert sock.shut
     with pytest.raises(_ws.WebSocketClosed):
         ws.recv(timeout=0.1)
+
+
+@pytest.mark.parametrize("code, reason", [(1012, "RESTART"), (1013, "WRITE_TIMEOUT"), (1014, "BAD_GATEWAY")])
+def test_iana_close_codes_1012_1013_1014_surface_as_websocket_closed(code, reason):
+    frame = struct.pack("!BBH", 0x88, 2 + len(reason), code) + reason.encode("utf-8")
+
+    def script(conn):
+        conn.sendall(frame)
+
+    ws = _ws.connect(_raw_server(script))
+    with pytest.raises(_ws.WebSocketClosed) as info:
+        ws.recv(timeout=2)
+    assert info.value.code == code
+    assert info.value.reason == reason
+    assert str(code) in str(info.value)
+    assert reason in str(info.value)
