@@ -26,27 +26,57 @@ class _Sim:
     def __init__(
         self, u_acc: np.ndarray, y_full: np.ndarray, fresh: np.ndarray, dt_step: np.ndarray,
         causal: list[int | None], s0: int, s1: int, same_tick: bool,
+        t_rel: np.ndarray, t_rx: np.ndarray, eff_dt: float, use_rx: bool,
     ) -> None:
         self.u_acc, self.y_full, self.fresh, self.causal = u_acc, y_full, fresh, causal
-        self.s0, self.s1, self.same_tick = s0, s1, same_tick
+        self.s0, self.s1, self.same_tick, self.t_rel, self.t_rx = s0, s1, same_tick, t_rel, t_rx
+        self.eff_dt, self.use_rx = eff_dt, use_rx
         pre = [i for i in range(s0 + 1) if fresh[i]]
         self.q0 = float(np.median(y_full[pre])) if pre else float(y_full[s0])
-        self.dts = dt_step[s0 + 1 : s1].astype(np.float64, copy=True)
-        self.udt: float | None = (
-            float(self.dts[0]) if self.dts.size and np.allclose(self.dts, self.dts[0], rtol=1e-9, atol=1e-12) else None
-        )
-        base = np.arange(s0 + int(same_tick), s1 - int(not same_tick), dtype=np.int64)
-        self._unp = [
-            u_acc[np.maximum(0, base - d)].astype(np.float64, copy=True) for d in range(T.MAX_FIT_DELAY_TICKS + 1)
-        ]
+        if use_rx:
+            t0 = float(t_rel[s0])
+            rx_ts = sorted({float(t_rx[i]) for i in range(s0 + 1, s1) if fresh[i] and float(t_rx[i]) > t0 + 1e-12})
+            coarse = not rx_ts or max(np.diff(np.asarray([t0, *rx_ts], dtype=np.float64))) > 1.25 * eff_dt
+            pts = sorted(set(rx_ts) | ({float(t) for t in t_rel[s0:s1] if float(t) > t0 + 1e-12} if coarse else set()))
+            self.t_eval = np.asarray([t0, *pts], dtype=np.float64)
+            self.dts = np.diff(self.t_eval)
+            d1 = self.dts[1:]
+            self.udt: float | None = (
+                float(d1[0]) if d1.size and np.allclose(d1, d1[0], rtol=1e-6, atol=1e-9)
+                else (float(self.dts[0]) if self.dts.size == 1 else None)
+            )
+            self._unp, self._uend = [], []
+            for d in range(T.MAX_FIT_DELAY_TICKS + 1):
+                ua = np.interp(self.t_eval - d * eff_dt, t_rel, u_acc).astype(np.float64, copy=False)
+                self._uend.append(ua[1:].copy())
+                self._unp.append((0.5 * (ua[:-1] + ua[1:])).astype(np.float64, copy=False))
+        else:
+            self.t_eval = t_rel[s0:s1]
+            self.dts = dt_step[s0 + 1 : s1].astype(np.float64, copy=True)
+            self.udt = (
+                float(self.dts[0]) if self.dts.size and np.allclose(self.dts, self.dts[0], rtol=1e-9, atol=1e-12)
+                else None
+            )
+            base = np.arange(s0 + int(same_tick), s1 - int(not same_tick), dtype=np.int64)
+            self._unp = [
+                u_acc[np.maximum(0, base - d)].astype(np.float64, copy=True) for d in range(T.MAX_FIT_DELAY_TICKS + 1)
+            ]
+            self._uend = self._unp
         self._ul = [a.tolist() for a in self._unp]
+        self._uel = [a.tolist() for a in self._uend]
 
     def target(self, mask: np.ndarray) -> _Target:
         off, pairs = (0 if self.same_tick else 1), []
         for idx in range(self.s0 + 1, self.s1):
             if self.fresh[idx] and mask[idx]:
-                c = self.causal[idx]
-                rel = min(c + off - self.s0, idx - self.s0) if (c is not None and c + off >= self.s0) else 0
+                if self.use_rx:
+                    tx = float(self.t_rx[idx])
+                    rel = 0 if tx <= float(self.t_eval[0]) + 1e-12 else min(
+                        int(np.searchsorted(self.t_eval, tx, side="left")), int(self.t_eval.shape[0]) - 1
+                    )
+                else:
+                    c = self.causal[idx]
+                    rel = min(c + off - self.s0, idx - self.s0) if (c is not None and c + off >= self.s0) else 0
                 pairs.append((rel, float(self.y_full[idx])))
         if not pairs:
             return _Target(np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), (), (), 0)
@@ -64,10 +94,13 @@ class _Sim:
             if steps:
                 us = self._unp[p.d][:steps]
                 if p.tau <= 1e-9:
-                    qh[1:] = us
+                    qh[1:] = self._uend[p.d][:steps]
                 elif self.udt is not None:
-                    a = 1.0 - math.exp(-self.udt / p.tau)
-                    qh[1:], _ = lfilter([a], [1.0, -(1.0 - a)], us, zi=[self.q0 * (1.0 - a)])
+                    q1 = self.q0 + (1.0 - math.exp(-float(self.dts[0]) / p.tau)) * (float(us[0]) - self.q0)
+                    qh[1] = q1
+                    if steps > 1:
+                        a = 1.0 - math.exp(-self.udt / p.tau)
+                        qh[2:], _ = lfilter([a], [1.0, -(1.0 - a)], us[1:], zi=[q1 * (1.0 - a)])
                 else:
                     al, ul, q = (1.0 - np.exp(-self.dts[:steps] / p.tau)).tolist(), self._ul[p.d], self.q0
                     for i in range(steps):
@@ -76,7 +109,8 @@ class _Sim:
             diff = qh[tgt.r_np] - tgt.y_np
             return float(np.dot(diff, diff)), n
 
-        ul, rt, yt = self._ul[p.d], tgt.r_t, tgt.y_t
+        ul = self._uel[p.d] if p.tau <= 1e-9 else self._ul[p.d]
+        rt, yt = tgt.r_t, tgt.y_t
         db, ndb, st, nst = p.db, -p.db, p.st + _STICK_EPS, -(p.st + _STICK_EPS)
         q, stuck, err_sq, j = self.q0, True, 0.0, 0
         while j < n and rt[j] == 0:
@@ -85,6 +119,7 @@ class _Sim:
         nxt_r = rt[j] - 1 if j < n else -1
         al = None if (p.tau <= 1e-9 or self.udt is not None) else (1.0 - np.exp(-self.dts[:steps] / p.tau)).tolist()
         ac = 1.0 if (p.tau <= 1e-9 or self.udt is None) else (1.0 - math.exp(-self.udt / p.tau))
+        a0 = 1.0 if (p.tau <= 1e-9 or not steps) else (1.0 - math.exp(-float(self.dts[0]) / p.tau))
         for i in range(steps):
             u = ul[i]
             e = u - q
@@ -96,7 +131,7 @@ class _Sim:
                 if p.tau <= 1e-9:
                     stuck, q = True, u - (db if e > 0.0 else (ndb if e < 0.0 else 0.0))
                 else:
-                    q += (ac if al is None else al[i]) * e
+                    q += ((a0 if i == 0 else ac) if al is None else al[i]) * e
                     if ndb <= (u - q) <= db:
                         stuck = True
             if i == nxt_r:
@@ -193,6 +228,11 @@ def _opt_tau(ctx: _Sim, tgt: _Target, d: int, db: float, st: float) -> tuple[flo
 
 def _fric_seeds(ctx: _Sim, segs: list[TrialSegment], d: int, q: float, span: float) -> tuple[float, float]:
     mt, dbs, sts = max(1.5 * q, 1.5e-4), [], []
+    def _u_at(idx: int) -> float:
+        if ctx.use_rx:
+            return float(np.interp(float(ctx.t_rx[idx]) - d * ctx.eff_dt, ctx.t_rel, ctx.u_acc))
+        return float(ctx.u_acc[max(0, (ctx.causal[idx] or 0) - d)])
+
     for seg in segs:
         if seg.end_idx <= seg.start_idx + 4:
             continue
@@ -200,8 +240,7 @@ def _fric_seeds(ctx: _Sim, segs: list[TrialSegment], d: int, q: float, span: flo
         for idx in range(seg.start_idx + 1, seg.end_idx):
             if ctx.fresh[idx]:
                 if abs(float(ctx.y_full[idx]) - y0) > mt:
-                    lo = abs(float(ctx.u_acc[max(0, (ctx.causal[pf] or 0) - d)]) - y0)
-                    hi = abs(float(ctx.u_acc[max(0, (ctx.causal[idx] or 0) - d)]) - y0)
+                    lo, hi = abs(_u_at(pf) - y0), abs(_u_at(idx) - y0)
                     if 0.0 < 0.5 * (lo + hi) < span:
                         sts.append(0.5 * (lo + hi))
                     break
@@ -210,8 +249,10 @@ def _fric_seeds(ctx: _Sim, segs: list[TrialSegment], d: int, q: float, span: flo
         if len(ti) >= 4:
             ty = [float(ctx.y_full[i]) for i in ti]
             if max(ty) - min(ty) <= max(q, 1e-4):
-                ct = ctx.causal[ti[0]]
-                r = abs(float(ctx.u_acc[ct if ct is not None else seg.end_idx - 1]) - ty[0])
+                u_end = _u_at(ti[0]) if ctx.use_rx else float(
+                    ctx.u_acc[ctx.causal[ti[0]] if ctx.causal[ti[0]] is not None else seg.end_idx - 1]
+                )
+                r = abs(u_end - ty[0])
                 if math.isfinite(r) and r < 0.9 * span:
                     dbs.append(r)
     dbs.sort()
@@ -280,7 +321,7 @@ def fit_joint_episode(
     episode_id: str | None = None, same_tick_feedback: bool = False,
 ) -> JointFitResult:
     """Audit, segment, and fit first-order + dead-time + stick-slip dynamics for one joint."""
-    audit, u_acc, y_full, fresh, _trx, dt_step, causal, eff_dt, t_rel, dup_ts = audit_axis_capture(
+    audit, u_acc, y_full, fresh, t_rx, dt_step, causal, eff_dt, t_rel, dup_ts = audit_axis_capture(
         ep, joint_index, tick_period_s, same_tick_feedback=same_tick_feedback
     )
     n = int(u_acc.shape[0])
@@ -316,7 +357,10 @@ def fit_joint_episode(
 
     tr_s = [s for s in segs if s.repeat == 0] if expected_repeats >= 2 else segs[:2]
     ho_s = [s for s in segs if s.repeat >= 1] if expected_repeats >= 2 else segs[2:]
-    ctx = _Sim(u_acc, y_full, fresh, dt_step, causal, segs[0].start_idx, segs[-1].end_idx, same_tick_feedback)
+    ctx = _Sim(
+        u_acc, y_full, fresh, dt_step, causal, segs[0].start_idx, segs[-1].end_idx, same_tick_feedback,
+        t_rel, t_rx, eff_dt, audit.timing_evidence == "strong",
+    )
     tr_t, ho_t, all_t = ctx.target(_seg_mask(tr_s, n)), ctx.target(_seg_mask(ho_s, n)), ctx.target(_seg_mask(segs, n))
     if not tr_t.r_np.size or not ho_t.r_np.size:
         res.quality_codes.append(T.CODE_INSUFFICIENT_EXCITATION)

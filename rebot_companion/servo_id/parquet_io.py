@@ -105,7 +105,7 @@ def audit_axis_capture(
 
     has_rel = ep.release_seq is not None and any(v is not None for v in ep.release_seq)
     has_rx, has_seq = any(v is not None for v in rx_vals), any(v is not None for v in seq_vals)
-    timing_ev = "strong" if (has_rx and has_rel) else "weak"
+    timing_ev = "strong" if (has_rx and has_seq) else "weak"
     if has_rel and ep.release_seq is not None:
         prev_r, bad_rel = None, False
         for s in ep.release_seq:
