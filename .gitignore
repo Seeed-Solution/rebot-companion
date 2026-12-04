@@ -8,3 +8,10 @@ dist/
 build/
 .cache/
 calibration.json
+MUJOCO_LOG.TXT
+*.log
+.orca/
+.playwright-cli/
+examples/scenes/**/bundle*/
+examples/scenes/**/checkpoints*/
+examples/scenes/**/dataset*/
