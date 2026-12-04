@@ -17,6 +17,7 @@ from .proposal import resolve_baseline_from_kinematics
 from .types import AbortError, PreflightError, PreflightPlan, ServoIdConfig
 
 _EPS = 1e-9
+_GRIPPER_CLOSED_EMPTY_RAD = 0.05  # measured within this of closed_rad = closed on nothing
 
 
 def _num(v: Any) -> float | None:
@@ -244,8 +245,10 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
             raise PreflightError("GRIPPER_POLICY_INVALID", "invalid gripper_policy")
         span, sgn = abs(o_r - c_r), (1.0 if o_r >= c_r else -1.0)
         min_o = max(span - max(_num(gp.get("holding_gap_rad")) or 0.0, 0.0), 0.5 * span)  # type: ignore[union-attr]
-        if any((float(v) - c_r) * sgn < min_o - _EPS for v in (obs.positions[gripper], cmd[gripper])):
-            raise PreflightError("GRIPPER_NOT_EMPTY", "empty gripper must be open before starting")
+        # empty = fully open, or closed onto its own stop (an object between the jaws keeps it from closing)
+        closed_empty = all(abs(float(v) - c_r) <= _GRIPPER_CLOSED_EMPTY_RAD for v in (obs.positions[gripper], cmd[gripper]))
+        if not closed_empty and any((float(v) - c_r) * sgn < min_o - _EPS for v in (obs.positions[gripper], cmd[gripper])):
+            raise PreflightError("GRIPPER_NOT_EMPTY", "gripper must be fully open or fully closed on nothing before starting")
 
     tol = _num(sid.get("rest_pose_tolerance_rad")) or _num(raw_schema.get("rest_pose_tolerance_rad")) or 0.12
     rest_t = _pose_vec(rp.get("positions"), dof, arm_j) or _pose_vec(raw_schema.get("home_positions"), dof, arm_j)

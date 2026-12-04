@@ -294,7 +294,8 @@ def test_m1_strict_bounds_and_preflight_safety_gates(tmp_path: Path) -> None:
     with pytest.raises(PreflightError, match="COLLISION_GUARD_REQUIRED"):
         run_preflight(_FakeArm(guard_enabled=False), ServoIdConfig())  # type: ignore[arg-type]
     with pytest.raises(PreflightError, match="GRIPPER_NOT_EMPTY"):
-        run_preflight(_FakeArm(gripper_pos=0.05), ServoIdConfig())  # type: ignore[arg-type]
+        run_preflight(_FakeArm(gripper_pos=0.3), ServoIdConfig())  # type: ignore[arg-type]  # stopped on an object
+    run_preflight(_FakeArm(gripper_pos=0.02), ServoIdConfig())  # type: ignore[arg-type]  # closed on nothing
     arm_pose = _FakeArm()
     arm_pose.obs.positions[0] = 0.4
     with pytest.raises(PreflightError, match="POSE_MISMATCH"):
