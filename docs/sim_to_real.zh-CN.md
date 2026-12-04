@@ -1,0 +1,120 @@
+[English](./sim_to_real.md) | 中文
+
+# Sim-to-Real 策略闭环指南
+
+学习型视觉运动策略（ACT-lite 与 LeRobot ACT）的 Sim-to-Real 工作流：仿真训练 -> 真机部署 -> 真机录数 -> 混合数据微调 -> 重新部署。
+
+相关文档：[lerobot_dataset.md](./lerobot_dataset.md)（LeRobot v3.0 数据集结构）与 [real2sim_quickstart.md](./real2sim_quickstart.md)（场景建模与标定）。
+
+## 1. 闭环总览与当前状态
+
+| 阶段 | 工具 / 路径 | 状态 |
+|---|---|---|
+| 仿真训练 | `collect_demos.py` -> `train_and_export.py` -> ACT-lite 部署包（`model.rmlp`、`vision_encoder_cv181x_int8.cvimodel`、`policy.json`、`preprocess.json`、`browser_policy.onnx`） | **已可用** |
+| 真机录数 | `rebot-record` -> LeRobot v3.0 数据集（30 fps，`observation.images.recamera`） | **已可用** |
+| 第 1 步：格式桥接 | `rebot-s2r convert`（`.npz` <-> LeRobot v3.0） | **已可用** |
+| 第 2 步：混合数据微调 | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **已可用** |
+| 第 3 步：接管干预录制 | `rebot-policy` 主臂接管与干预片段标记录制（真机 DAgger） | **暂未提供** |
+| 第 4 步：真机评测工具 | 固定摆放位姿与仿真等价的真机成功率评分 | **暂未提供** |
+| 第 5 步：相机一致性检查 | `real2sim` 标定渲染与真机画面比对，以及相机链路延迟测量 | **暂未提供** |
+
+## 2. 已可用步骤命令
+
+### 2.1 仿真采数与基础 ACT-Lite 训练
+
+`collect_demos.py` 生成 20 fps、`224x224` RGB、弧度制（`rad`）的 `episodes/ep_XXXX.npz` 以及 `meta/info.json`、`meta/stats.json`。运行该脚本需要已安装 `mujoco` 与 `rebot_sim` 的 Python 环境（例如先执行 `uv sync --extra real2sim` 并在同一虚拟环境中安装 `rebot-sim`，或直接使用 `rebot-sim` 虚拟环境的 Python）：
+
+```bash
+MUJOCO_GL=egl <sim_venv_python> examples/scenes/module_assembly/collect_demos.py \
+  --episodes 200 --out-dir <sim_npz_dir>
+```
+
+训练基础 ACT-lite 模型并导出部署包（本机具备 TPU-MLIR Docker 镜像时省略 `--skip-tpu`，以一并编译 `vision_encoder_cv181x_int8.cvimodel`）：
+
+```bash
+uv run --with torch --with torchvision --with pillow --with onnx --python 3.12 \
+  python examples/scenes/module_assembly/train_and_export.py \
+  --dataset-dir <sim_npz_dir> \
+  --ckpt-dir <base_ckpt_dir> \
+  --bundle-dir <base_bundle_dir> \
+  --skip-tpu
+```
+
+### 2.2 真机录制（`rebot-record`）
+
+`rebot-record` 以无控制权（lease-free）观察者模式订阅 `armd` 状态与 reCamera H.264 视频流，写入 LeRobot v3.0 数据集（默认 30 fps，`observation.images.recamera`）：
+
+```bash
+uv run --extra record rebot-record \
+  --armd 192.168.42.1 \
+  --camera 192.168.42.1 \
+  --repo-id user/real_task \
+  --root <real_lerobot_dir> \
+  --task "pick and place module" \
+  --fps 30 \
+  --episodes 20
+```
+
+### 2.3 LeRobot v3.0 与仿真 `.npz` 互转（`rebot-s2r convert`）
+
+真机 LeRobot v3.0 -> 仿真 `.npz`（供 ACT-lite 混合微调使用）：
+
+```bash
+uv run --extra record rebot-s2r convert \
+  <real_lerobot_dir> <real_npz_dir> \
+  --profile b601dm \
+  --fps 20 \
+  --preprocess <base_bundle_dir>/preprocess.json
+```
+
+仿真 `.npz` -> LeRobot v3.0（供 LeRobot ACT 训练或检查使用）：
+
+```bash
+uv run --extra record rebot-s2r convert \
+  <sim_npz_dir> <sim_lerobot_dir> \
+  --camera-key observation.images.wrist
+```
+
+### 2.4 混合数据微调（ACT-Lite）
+
+从仿真基础权重恢复，按比例混合仿真与真机 `.npz` 数据进行微调，并保持基础模型的归一化统计量冻结（本机具备 TPU-MLIR Docker 镜像时省略 `--skip-tpu`，以一并编译 `vision_encoder_cv181x_int8.cvimodel`）：
+
+```bash
+uv run --with torch --with torchvision --with pillow --with onnx --python 3.12 \
+  python examples/scenes/module_assembly/train_and_export.py \
+  --data <sim_npz_dir>:0.7,<real_npz_dir>:0.3 \
+  --resume <base_ckpt_dir>/module_assembly_act_lite.pt \
+  --ckpt-dir <ft_ckpt_dir> \
+  --bundle-dir <ft_bundle_dir> \
+  --epochs 30 \
+  --lr-scale 0.3 \
+  --skip-tpu
+```
+
+说明：
+- 指定 `--resume` 时，`--stats-from` 默认指向 `--resume`，保持基础模型的归一化统计量冻结。如果向 `--stats-from` 显式传入其他兼容的 `stats.json`、`policy.json`、`.pt` checkpoint 或数据集目录，则训练阶段、保存的 checkpoint 元数据与导出的 `policy.json` 将统一采用该显式指定的统计量。
+- `--ckpt-dir` 与 `--bundle-dir` 不能与 `--resume` 或 `--stats-from` 路径重合（拒绝原地覆盖）。
+- 如需训练完整 LeRobot ACT，用 `rebot-s2r convert` 将仿真 `.npz` 转为 LeRobot v3.0 后直接接入 LeRobot 训练流程。
+
+## 3. 图像预处理与宽高比处理
+
+真机视频转为仿真 `.npz` 时，`rebot-s2r convert` 先按目标宽高比（`224x224` 对应 `1:1`）执行**中心裁剪（center crop）**，再按 `preprocess.json` 的 `resize_method` 执行缩放（默认为 `bilinear`，在 `preprocess.json` 中配置时使用 `nearest`，调用 `rebot_companion.embedding_publisher._resize_hwc_float32`），而不采用黑边填充（letterbox）：
+
+- 仿真腕部相机渲染输出为无黑边的满幅正方形 `224x224`。
+- 对 `16:9`（`1280x720`）或 `4:3`（`640x480`）画面做 letterbox 会引入大面积零值黑边；这些黑边从未在仿真中出现，会偏移 MobileNetV3-Small 与 SpatialSoftmax 的特征激活。
+- 中心裁剪保留原始几何比例，并保持画面中央夹爪与工件区域的像素密度。
+
+**运行时一致性注意：** `rebot_companion/embedding_publisher.py` 中的 `preprocess_rgb_frame` 当前在输入非正方形图像时直接缩放至 `(height, width)`，尚未执行中心裁剪。在线部署若使用非正方形相机流，需采集正方形画面或在调用 `preprocess_rgb_frame` 前施加相同的中心裁剪。端到端相机一致性校验归属第 5 步（暂未提供）。
+
+## 4. 数据转换保证与校验
+
+- **时间重采样**：`observation.state` 与 `action` 按时间戳线性插值；图像在打包视频中按单条 episode 范围选取最近时间戳帧。
+- **单位转换**：依据 `unit_mode`（`rad`、`deg`、`so101_norm`）统一转换为弧度（`rad`）。`--unit-mode auto` 要求 `meta/info.json` 显式声明 `unit_mode`，缺失时直接报错（fail-closed）。
+- **关节顺序校验**：对照机型配置（`b601dm`、`so-arm101`、自定义 JSON 或 `--joint-names`）检查关节顺序；顺序不匹配时默认报错，仅在显式传入 `--reorder-joints` 时重排。
+- **往返一致性**：仿真 `.npz`（20 fps、`224x224`、`rad`、`float32`）-> LeRobot v3.0 -> `.npz` 往返转换后，`states` 与 `actions` 误差保持在 `1e-6` 以内，图像维度 `(T, H, W, 3)` 保持不变（视频帧会经过 MP4 编解码重压）。
+
+## 5. 暂未提供（第 3–5 步）
+
+- **第 3 步 — 接管干预录制（`rebot-policy`）**：策略执行期间支持主臂接管，并录制带标记的人工干预片段用于真机 DAgger 微调。
+- **第 4 步 — 真机评测工具**：在真机上按固定初始摆放位姿评测策略，输出与仿真对齐的任务成功率指标。
+- **第 5 步 — 相机一致性检查**：对比 `real2sim` 标定视角渲染图与真机实拍画面，并测量端到端相机采集与传输延迟。
