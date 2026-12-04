@@ -49,6 +49,7 @@ TOOLS = {
     "recover",
     "collision_guard_status",
     "describe_safety",
+    "motor_scan",
     "sandbox_catalog",
     "sandbox_status",
     "upload_sandbox_pack",
@@ -144,10 +145,10 @@ async def test_tool_sets_across_modes(make_ctrl):
     async with Client(build_server(ctrl, allow_clear_fault=True, allow_safety_config=True)) as c:
         elevated_names = {t.name for t in (await c.list_tools()).tools}
 
-    assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 17
+    assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 18
     assert "e_stop" in ro_names  # --read-only still exposes e_stop
-    assert default_names == TOOLS and len(default_names) == 41
-    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 44
+    assert default_names == TOOLS and len(default_names) == 42
+    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 45
     assert elevated_names - default_names == {"clear_fault", "set_keepout", "set_collision_guard"}
     assert default_names - ro_names == {
         "activate_sandbox",
@@ -1654,6 +1655,7 @@ READ_ONLY_TOOLS = {
     "get_keepout",
     "describe_safety",
     "collision_guard_status",
+    "motor_scan",
     "sandbox_catalog",
     "sandbox_status",
     "list_sequences",
