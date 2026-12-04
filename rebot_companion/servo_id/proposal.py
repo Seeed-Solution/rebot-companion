@@ -10,9 +10,6 @@ from typing import Any
 from . import types as T
 from .types import EffectiveLagBaseline, JointFitResult, ServoIdProposal
 
-_DM_J13_TAU, _DM_J46_TAU = 0.70, 0.185
-_FT_TAU, _FT_DB, _FT_BUS, _SCHED_AGE = 0.12, 0.03, 0.04, 0.03
-
 
 def _fin(v: Any) -> float | None:
     return float(v) if (not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))) else None
@@ -80,46 +77,12 @@ def resolve_baseline_from_kinematics(kin_model: dict[str, Any], *, arm_dof: int)
     return EffectiveLagBaseline("kinematics_model", tau, db, age, per, lead, caps, rev)
 
 
-def resolve_baseline_fallback(
-    *, raw_schema: dict[str, Any], profile_overlay: dict[str, Any] | None,
-    is_damiao: bool, is_feetech: bool, arm_dof: int, tick_period_s: float, servo_max_lead_rad: float,
-) -> EffectiveLagBaseline | None:
-    """Fallback baseline resolution when /api/v1/kinematics/model is unsupported."""
-    tick, lead = _fin(tick_period_s), _fin(servo_max_lead_rad)
-    if arm_dof <= 0 or tick is None or tick <= 0.0 or lead is None or lead <= 0.0:
-        return None
-    per = max(tick, T.FEETECH_SERVED_PERIOD_S) if is_feetech else tick
-    def_age = per + (_FT_BUS if is_feetech else 0.0) + _SCHED_AGE
-    blk = raw_schema.get("jog_lag") if isinstance(raw_schema, dict) else None
-    if not isinstance(blk, dict) and isinstance(profile_overlay, dict):
-        blk = profile_overlay.get("jog_lag")
-    if isinstance(blk, dict):
-        tau = _nonneg_list(blk.get("tau_s"), arm_dof)
-        db = [0.0] * arm_dof if blk.get("dead_band_rad") is None else _nonneg_list(blk.get("dead_band_rad"), arm_dof)
-        age = def_age if blk.get("feedback_age_s") is None else _fin(blk.get("feedback_age_s"))
-        if tau is None or db is None or age is None or age < 0.0:
-            return None
-        src = "profile_jog_lag"
-    elif is_damiao and is_feetech:
-        return None
-    elif is_feetech:
-        tau, db, age, src = [_FT_TAU] * arm_dof, [_FT_DB] * arm_dof, def_age, "feetech_defaults"
-    elif is_damiao:
-        tau = [_DM_J13_TAU if j < 3 else _DM_J46_TAU for j in range(arm_dof)]
-        db, age, src = [0.0] * arm_dof, def_age, "damiao_defaults"
-    else:
-        return None
-    try:
-        return EffectiveLagBaseline(src, tau, db, age, per, lead, _caps(tau, db, age, per, lead), None)
-    except ValueError:
-        return None
-
-
 def build_proposal(
     *, joints: list[JointFitResult], baseline: EffectiveLagBaseline | None, tick_period_s: float,
     arm_dof: int, complete: bool, diagnostic_only: bool = False, arm_joints: Sequence[int] | None = None,
+    baseline_reason: str | None = None,
 ) -> tuple[ServoIdProposal | None, str | None]:
-    """Build a validated jog_lag proposal from per-joint fits and the effective baseline."""
+    """Build a validated jog_lag proposal from per-joint fits and armd's authoritative baseline."""
     if not complete or diagnostic_only:
         return None, None
     res_j = list(range(arm_dof)) if arm_joints is None else list(arm_joints)
@@ -137,7 +100,7 @@ def build_proposal(
     if not ident:
         return None, None
     if baseline is None or len(baseline.tau_s) != arm_dof or len(baseline.dead_band_rad) != arm_dof:
-        return None, "effective jog_lag baseline unavailable or mismatched"
+        return None, baseline_reason or "authoritative armd jog_lag baseline unavailable or mismatched"
 
     ex_t, ex_db = [float(x) for x in baseline.tau_s], [float(x) for x in baseline.dead_band_rad]
     ex_age, per = float(baseline.feedback_age_s), float(baseline.served_period_s)
