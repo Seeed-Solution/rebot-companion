@@ -12,7 +12,7 @@ from rebot.errors import RebotError
 
 from .fit import fit_joint_episode
 from .parquet_io import decode_episode_parquet
-from .preflight import run_preflight
+from .preflight import run_preflight, verify_measured_baseline
 from .proposal import build_proposal
 from .types import AbortError, JointFitResult, PreflightPlan, ServoIdConfig, ServoIdReport
 
@@ -67,6 +67,34 @@ def _jog_leg(arm: Arm, tgt: Sequence[float], spd: float, base: Sequence[float], 
             return
 
 
+def _check_post_state(arm: Arm) -> tuple[bool | None, str | None]:
+    """Re-read arm.state() before building a proposal: require no fault, no collision, lease held."""
+    if getattr(arm.session, "has_lease", True) is not True or getattr(arm, "_guard_tripped", False):
+        return None, "post-run state check failed: control lease lost"
+    try:
+        st = arm.state()
+    except Exception as exc:
+        return None, f"post-run state check failed: {exc}"
+    torqued = bool(getattr(st, "is_torqued", False))
+    s_low = str(getattr(st, "safety_state", "")).lower()
+    if getattr(st, "is_stopped", False) or getattr(st, "fault", None) or getattr(st, "fault_reason", None) or s_low in (
+        "fault", "estop", "e_stop"
+    ):
+        return torqued, f"post-run state check failed: fault/stopped ({getattr(st, 'safety_state', 'unknown')})"
+    if (getattr(st, "collision", None) or {}).get("active"):
+        return torqued, "post-run state check failed: collision active"
+    return (torqued, None) if getattr(arm.session, "has_lease", True) is True else (
+        torqued, "post-run state check failed: control lease lost"
+    )
+
+
+def _stop_quiet(arm: Arm) -> None:
+    try:
+        arm.stop()
+    except Exception:
+        pass
+
+
 def run_servo_id(
     config: ServoIdConfig,
     *,
@@ -74,42 +102,47 @@ def run_servo_id(
     progress_cb: Callable[[str], None] | None = None,
     warn_cb: Callable[[str], None] | None = None,
 ) -> ServoIdReport:
-    """Run host-side servo identification using standard public ``rebot.Arm`` APIs."""
+    """Run host-side servo identification using standard public ``rebot.Arm`` APIs (never parks/recovers)."""
     arm = arm_factory(config) if arm_factory is not None else Arm(
         host=config.host, port=config.port, enable=False, park_on_exit=False, obs_hz=config.obs_hz,
         operator_pin=config.operator_pin, operator_token=config.operator_token,
         allow_insecure_operator_auth=config.allow_insecure_auth,
     )
+    arm.park_on_exit = False
     with arm:
         plan = run_preflight(arm, config)
         if warn_cb:
             for w in plan.warnings:
                 warn_cb(w)
-        arm.park_on_exit = True
         results: list[JointFitResult] = []
+        stopped = False
         try:
             obs = arm.session.latest_observation() or arm.session.wait_for_observation(timeout=2.0)
             if not obs.is_torqued:
                 arm.enable()
             obs = arm.session.wait_for_observation(timeout=2.0)
-            c = obs.commanded_positions
-            base = [float(x) for x in (c if len(c) == plan.dof else obs.positions)]
+            base = verify_measured_baseline(obs, plan, check_cmd_match=True)
             _check_obs(obs, base, None, plan)
             for n_i, j in enumerate(plan.axes, start=1):
                 jname = plan.joint_names[j]
                 if progress_cb is not None:
                     progress_cb(f"[{n_i}/{len(plan.axes)}] exciting {jname} (index {j})")
                 with arm.record(dataset=config.dataset, task=f"servo_id_{jname}") as rec:
-                    _sleep_mon(arm, plan.pre_roll_s, base, j, plan)
-                    for _ in range(plan.repeats):
-                        for sgn in (1.0, -1.0):
-                            tgt = list(base)
-                            tgt[j] = base[j] + sgn * plan.amplitude_rad
-                            _jog_leg(arm, tgt, plan.speed_scale, base, j, plan)
-                            _sleep_mon(arm, plan.settle_s, base, j, plan)
-                            _jog_leg(arm, base, plan.speed_scale, base, j, plan)
-                            _sleep_mon(arm, max(0.5 * plan.settle_s, 0.5), base, j, plan)
-                    _sleep_mon(arm, plan.post_roll_s, base, j, plan)
+                    try:
+                        _sleep_mon(arm, plan.pre_roll_s, base, j, plan)
+                        for _ in range(plan.repeats):
+                            for sgn in (1.0, -1.0):
+                                tgt = list(base)
+                                tgt[j] = base[j] + sgn * plan.amplitude_rad
+                                _jog_leg(arm, tgt, plan.speed_scale, base, j, plan)
+                                _sleep_mon(arm, plan.settle_s, base, j, plan)
+                                _jog_leg(arm, base, plan.speed_scale, base, j, plan)
+                                _sleep_mon(arm, max(0.5 * plan.settle_s, 0.5), base, j, plan)
+                        _sleep_mon(arm, plan.post_roll_s, base, j, plan)
+                    except BaseException:
+                        _stop_quiet(arm)
+                        stopped = True
+                        raise
                 if not rec.episode_id:
                     raise AbortError("ABORT_RECORD_SAVE_FAILED", f"no episode id for {jname}")
                 ep = decode_episode_parquet(arm.client.get_episode_data(rec.episode_id, schema=arm.schema))
@@ -120,20 +153,20 @@ def run_servo_id(
                     same_tick_feedback=(plan.follower == "mock"),
                 ))
             tev = "strong" if results and all(r.timing_evidence == "strong" for r in results) else "weak"
-            prop, lerr = build_proposal(
+            final_torqued, post_err = _check_post_state(arm)
+            prop, lerr = (None, post_err) if post_err is not None else build_proposal(
                 joints=results, baseline=plan.baseline_lag, tick_period_s=plan.tick_period_s,
                 arm_dof=plan.arm_dof, arm_joints=plan.arm_joints, complete=True,
-                diagnostic_only=plan.diagnostic_only,
+                diagnostic_only=plan.diagnostic_only, baseline_reason=plan.baseline_reason,
             )
             return ServoIdReport(
                 True, None, None, tev, plan.profile_id, plan.follower, plan.tick_period_s,
-                plan.diagnostic_only, False, "parked_on_exit", list(plan.warnings), results, lerr, prop,
+                plan.diagnostic_only, final_torqued, f"holding_at_{plan.start_pose}", plan.start_pose,
+                list(plan.warnings), results, lerr, prop,
             )
         except BaseException as exc:
-            try:
-                arm.stop()
-            except Exception:
-                pass
+            if not stopped:
+                _stop_quiet(arm)
             code = (
                 exc.code if isinstance(exc, (AbortError, RebotError)) and getattr(exc, "code", None)
                 else ("ABORT_SIGNAL" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "ABORT_ERROR")
@@ -142,5 +175,5 @@ def run_servo_id(
             return ServoIdReport(
                 False, str(code), str(getattr(exc, "message", None) or exc or type(exc).__name__),
                 tev, plan.profile_id, plan.follower, plan.tick_period_s, plan.diagnostic_only,
-                None, "aborted", list(plan.warnings), results, None, None,
+                None, "aborted", plan.start_pose, list(plan.warnings), results, None, None,
             )

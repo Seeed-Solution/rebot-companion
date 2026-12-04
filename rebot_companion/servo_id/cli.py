@@ -67,6 +67,8 @@ def format_report(report: ServoIdReport) -> str:
             lines.append("  max_velocity: " + ", ".join(parts))
     elif report.lag_validation_error:
         lines.append(f"\nProposal refused: {report.lag_validation_error}")
+    if report.complete:
+        lines.append(f"\narm left holding at {report.start_pose or 'start'}; park it from the cockpit")
     return "\n".join(lines)
 
 
@@ -112,6 +114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.out and report.complete:
         _atomic_write_json(Path(args.out), report.to_dict())
     print(json.dumps(report.to_dict(), indent=2) if args.json else format_report(report))
+    if args.json and report.complete:
+        print(f"arm left holding at {report.start_pose or 'start'}; park it from the cockpit", file=sys.stderr)
     return 2 if not report.complete else (0 if (report.proposal is not None or report.diagnostic_only) else 1)
 
 

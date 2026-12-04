@@ -12,6 +12,10 @@ MIN_SPEED_SCALE, MAX_SPEED_SCALE, DM_MAX_SPEED_SCALE = 0.05, 0.30, 0.10
 MIN_SETTLE_S, MAX_SETTLE_S, DEFAULT_SETTLE_S = 0.2, 5.0, 1.5
 B601DM_DEFAULT_AXES: tuple[int, ...] = (0, 1, 2, 3, 5)
 SO_ARM101_DEFAULT_AXES: tuple[int, ...] = (0, 1, 2, 3, 4)
+HARD_EXCLUDED_AXES: dict[str, dict[int, str]] = {
+    "rebot_b601dm": {4: "J5 cable"},
+    "b601dm": {4: "J5 cable"},
+}
 MAX_FIT_DELAY_TICKS = 10
 DELAY_UNCERTAINTY_MAX_PERIODS = 2.0
 REPEATABILITY_TAU_MAX_SPREAD = 0.25
@@ -67,7 +71,8 @@ PreflightPlan = namedtuple(
     "PreflightPlan",
     "profile_id follower dof arm_dof arm_joints gripper_joint joint_names axes amplitude_rad "
     "repeats diagnostic_only speed_scale settle_s pre_roll_s post_roll_s tick_period_s "
-    "served_period_s following_error_max_rad off_axis_tol_rad baseline_lag warnings",
+    "served_period_s following_error_max_rad off_axis_tol_rad baseline_lag baseline_reason "
+    "start_pose start_target start_tols start_max_total_dev joint_bounds warnings",
 )
 DecodedEpisode = namedtuple(
     "DecodedEpisode",
@@ -148,6 +153,7 @@ class ServoIdReport:
     diagnostic_only: bool = False
     final_torqued: bool | None = None
     exit_state: str | None = None
+    start_pose: str | None = None
     warnings: list[str] = field(default_factory=list)
     joints: list[JointFitResult] = field(default_factory=list)
     lag_validation_error: str | None = None
