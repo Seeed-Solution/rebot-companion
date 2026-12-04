@@ -8,3 +8,13 @@ GRASP_DRY_RUN_TOOL_DESC = (
     "capabilities.grasp_backends) and returns TASK_UNSUPPORTED when the arm or loaded vision model "
     "cannot serve it."
 )
+
+GRASP_SEARCH_TOOL_DESC = (
+    "MOVES THE ARM. Search bounded views (current view if still, saved pose 'inspect' if present, "
+    "then saved 'scan*' poses or explicit poses, deduplicated, <= max_poses; speed_scale 0.1..0.5) "
+    "for label with fresh post-motion detections, rank by full visibility (>2% border margin) then "
+    "score then visit order, revisit and reacquire by IoU >= 0.5 when needed, and run armd's grasp. "
+    "Returns {holding, visited, winner, grasp, code}. Code is null on grasp completion, "
+    "TARGET_NOT_FOUND when no view matched, or TARGET_AMBIGUOUS when reacquisition did not yield "
+    "exactly one matching box. Blocks until done."
+)

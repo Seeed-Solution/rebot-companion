@@ -35,7 +35,6 @@ Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 from __future__ import annotations
 
 import argparse
-from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
 import errno
 import functools
 import inspect
@@ -91,6 +90,8 @@ from rebot.measure import MULTIVIEW_CAPABILITY
 from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
+from ._grasp_search_mcp import bump_stop_epoch, mcp_grasp_search, register_grasp_search_tool
+from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
 from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
@@ -1269,11 +1270,13 @@ class Controller:
         return self._action_dict(self.actuator().park_action())
 
     def stop(self) -> dict:
+        bump_stop_epoch(self)
         s = self.actuator()
         s.stop()
         return {"state": s.wait_for_observation(timeout=1.0).safety_state}
 
     def stop_quiet(self) -> None:
+        bump_stop_epoch(self)
         if self.read_only:
             return
         s = self.session
@@ -1289,6 +1292,7 @@ class Controller:
                 log.warning("stop after cancellation failed: %s", exc)
 
     def e_stop(self) -> dict:
+        bump_stop_epoch(self)
         s = self.session
         res = s.e_stop() if s is not None and not s.closed_reason else self.client.e_stop()
         return {"safety_state": res.get("safety_state"), "epoch_id": res.get("epoch_id")}
@@ -1710,6 +1714,9 @@ class Controller:
             task=task,
         )
         return {"reachable": bool(reachable), "code": code, "message": message}
+
+    def grasp_search(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return mcp_grasp_search(self, *args, **kwargs)
 
     # ---- sandbox tools (lease-free) ----------------------------------------
 
@@ -3306,6 +3313,8 @@ def build_server(
         @tool("Joint-space move to a saved pose; speed_scale 0.1..1.0 of the planned speed. Blocks until done.")
         async def move_to_pose(name: str, speed_scale: Annotated[float, Field(ge=0.1, le=1.0)] = 0.5) -> dict:
             return await motion(ctrl.move_to_pose, name, speed_scale)
+
+        register_grasp_search_tool(tool, ctrl, motion_lock, stop_limiter, ToolFail)
 
         @tool(
             "Run a saved sequence (by name or id) as one action; blocks until it ends. Any failing step, stop, "
