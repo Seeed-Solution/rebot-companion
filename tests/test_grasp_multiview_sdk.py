@@ -174,3 +174,14 @@ def test_rest_grasp_dry_run_capability_gate_and_forwarding():
     assert (ok, code, msg) == (True, None, None)
     assert seen[-1]["measurement_ref"] == "mview-1-1"
     assert seen[-1]["dry_run"] is True
+
+
+def test_grasp_validation_order_matches_legacy_no_ref(armd):
+    with open_arm(armd) as arm:
+        arm.schema.capabilities["grasp"] = False
+        # Missing box raises ValueError before capability UnsupportedError (legacy parity).
+        with pytest.raises(ValueError, match="box="):
+            arm.grasp("cup")
+        with pytest.raises(UnsupportedError, match="no grasp action"):
+            arm.grasp("cup", box=(0.2, 0.2, 0.4, 0.4))
+

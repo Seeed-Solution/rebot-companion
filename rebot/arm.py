@@ -728,12 +728,9 @@ class Arm:
         :class:`MultiViewResult` (or ``measurement_ref`` string) as grasp evidence (capability
         ``grasp_multiview_evidence``). Detection evidence fields are forwarded when ``grasp_backends`` is set.
         """
-        caps = self.schema.capabilities
-        if caps and caps.get("grasp") is False:
-            raise UnsupportedError(
-                "this armd has no grasp action (needs a profile with kinematics, gripper and grasp setup)"
-            )
-        label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call("grasp", target, box, self.schema, task, measure)
+        label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
+            "grasp", target, box, self.schema, task, measure, check_grasp_capability=True
+        )
         return self._motion(
             lambda: self.session.grasp(
                 label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **extra, **_tag_kw(tag)

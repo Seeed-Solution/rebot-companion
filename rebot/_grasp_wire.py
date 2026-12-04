@@ -29,8 +29,10 @@ def unpack_grasp_call(
     schema: Any,
     task: str | None,
     measure: Any,
+    *,
+    check_grasp_capability: bool = False,
 ) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
-    """Unpack ``Arm.grasp`` / ``Arm.grasp_dry_run`` arguments and check capabilities."""
+    """Unpack ``Arm.grasp`` / ``Arm.grasp_dry_run`` arguments and check capabilities in legacy order."""
     if isinstance(target, Detection):
         label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
     else:
@@ -40,6 +42,10 @@ def unpack_grasp_call(
             )
         label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
     caps = getattr(schema, "capabilities", None)
+    if check_grasp_capability and caps and caps.get("grasp") is False:
+        raise UnsupportedError(
+            "this armd has no grasp action (needs a profile with kinematics, gripper and grasp setup)"
+        )
     if task is not None:
         schema.require_grasp_tasks()
     extra: dict[str, Any] = {}
