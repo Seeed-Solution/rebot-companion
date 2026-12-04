@@ -53,6 +53,12 @@ from .errors import (
     RebotError,
     UnsupportedError,
 )
+from .grasp_search import (
+    GraspSearchDryRunResult,
+    GraspSearchResult,
+    run_grasp_search,
+    run_grasp_search_dry_run,
+)
 from .measure import MeasureResult, MultiViewResult
 from .teach import Recording, SequenceResult, check_steps
 
@@ -622,14 +628,21 @@ class Arm:
             timeout,
         )
 
-    def move_joints(self, positions: Sequence[float], duration: Optional[float] = None) -> ArmStatus:
+    def move_joints(
+        self,
+        positions: Sequence[float],
+        duration: Optional[float] = None,
+        timeout: Optional[float] = None,
+    ) -> ArmStatus:
         """Joint-space move to ``positions`` (radians, one per joint including the gripper)."""
 
         def go() -> ArmStatus:
             self._ready()
-            return _call_with_hints(lambda: self.session.move_to(positions, duration=duration), "joint move")
+            return _call_with_hints(
+                lambda: self.session.move_to(positions, duration=duration, timeout=timeout), "joint move"
+            )
 
-        return self._run(go, ArmSession._timeout_for(duration, None))
+        return self._run(go, ArmSession._timeout_for(duration, timeout))
 
     def gripper_open(self, tag: Optional[str] = None) -> ActionResult:
         return self._motion(lambda: self.session.gripper("open", **_tag_kw(tag)), "gripper open")
@@ -831,6 +844,37 @@ class Arm:
         raise ActionFailed(
             last_code or "IK_UNREACHABLE",
             last_message or ("no reachable target found" if bounded_candidates else "no detections found"),
+        )
+
+    def grasp_search(
+        self,
+        label: str,
+        poses: Optional[Sequence[str]] = None,
+        speed_scale: float = 0.3,
+        min_score: float = 0.3,
+        task: Optional[str] = None,
+        max_poses: int = 4,
+        timeout_s: float = 120.0,
+    ) -> GraspSearchResult:
+        """Search bounded views for ``label`` and grasp from the best view."""
+        return run_grasp_search(
+            self, label, poses=poses, speed_scale=speed_scale, min_score=min_score,
+            task=task, max_poses=max_poses, timeout_s=timeout_s,
+        )
+
+    def grasp_search_dry_run(
+        self,
+        label: str,
+        poses: Optional[Sequence[str]] = None,
+        speed_scale: float = 0.3,
+        min_score: float = 0.3,
+        task: Optional[str] = None,
+        max_poses: int = 4,
+    ) -> GraspSearchDryRunResult:
+        """No-motion dry-run of :meth:`grasp_search` on the current view."""
+        return run_grasp_search_dry_run(
+            self, label, poses=poses, speed_scale=speed_scale, min_score=min_score,
+            task=task, max_poses=max_poses,
         )
 
     def place(
