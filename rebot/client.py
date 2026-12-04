@@ -51,7 +51,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 
 from . import _http, _ws
 from ._auth import TOKEN_ENV, OperatorAuth, auth_reply, insecure_from_env, is_loopback_url, is_operator_required
@@ -1457,6 +1457,24 @@ class ArmdClient:
         """``GET /api/v1/diagnostics/tick`` (capability ``tick_stats``): control-loop timing."""
         self.require("tick_stats", "Tick statistics")
         return dict(self._get("/api/v1/diagnostics/tick") or {})
+
+    def motor_scan(self, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """``GET /api/v1/commissioning/motor_scan`` (no lease): read-only motor identity scan."""
+        res = self.request("GET", "/api/v1/commissioning/motor_scan", timeout=timeout)
+        if not res.ok:
+            data = _json_dict(res)
+            code = str(data.get("code") or data.get("error") or "").upper()
+            if res.status in (404, 405, 501) or code == "UNSUPPORTED":
+                msg = str(
+                    data.get("message")
+                    or data.get("error")
+                    or res.text[:200].strip()
+                    or f"armd does not support /api/v1/commissioning/motor_scan (HTTP {res.status}); update rebot-armd"
+                )
+                raise UnsupportedError(msg)
+            _raise_coded(res)
+        data = res.json()
+        return dict(data) if isinstance(data, dict) else {}
 
     # ---- sandbox management (lease-free HTTP endpoints on armd) ------------
 
