@@ -39,6 +39,7 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
+from .grasp_search import GraspSearchDryRunResult, GraspSearchResult
 from .measure import MeasuredObject, MeasureResult, MultiViewObject, MultiViewResult
 from .teach import Recording, SequenceResult
 
@@ -79,6 +80,8 @@ __all__ = [
     "OperatorRequired",
     "SequenceResult",
     "Recording",
+    "GraspSearchResult",
+    "GraspSearchDryRunResult",
     "MeasureResult",
     "MeasuredObject",
     "MultiViewResult",
