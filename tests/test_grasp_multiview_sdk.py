@@ -50,6 +50,10 @@ def test_multiview_result_parses_and_serializes_measurement_ref():
     assert MultiViewResult.from_dict({"measurement_ref": ""}).measurement_ref is None
     assert MultiViewResult.from_dict({"measurement_ref": 123}).measurement_ref is None
 
+    # Positional construction without measurement_ref stays backwards compatible.
+    pos = MultiViewResult([], {}, [], "motion_stereo", None, {"ok": True}, "act")
+    assert (pos.raw, pos.action, pos.measurement_ref) == ({"ok": True}, "act", None)
+
 
 def test_multiview_body_max_height_m_validation_and_passthrough():
     lo, hi = MULTIVIEW_MAX_HEIGHT_M

@@ -227,9 +227,9 @@ class MultiViewResult:
     views: List[dict]
     method: Optional[str] = None
     why: Optional[str] = None
-    measurement_ref: Optional[str] = None
     raw: dict = field(default_factory=dict, repr=False)
     action: Any = field(default=None, repr=False)
+    measurement_ref: Optional[str] = None
 
     @property
     def table_check_mm(self) -> Optional[float]:
