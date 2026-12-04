@@ -29,7 +29,6 @@ TOOLS = {
     "snapshot_annotated",
     "detect",
     "grasp_dry_run",
-    "grasp_search",
     "measure_objects",
     "measure_objects_multiview",
     "move_to",
@@ -147,13 +146,12 @@ async def test_tool_sets_across_modes(make_ctrl):
 
     assert ro_names == READ_ONLY_TOOLS and len(ro_names) == 17
     assert "e_stop" in ro_names  # --read-only still exposes e_stop
-    assert default_names == TOOLS and len(default_names) == 42
-    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 45
+    assert default_names == TOOLS and len(default_names) == 41
+    assert elevated_names == ELEVATED_TOOLS and len(elevated_names) == 44
     assert elevated_names - default_names == {"clear_fault", "set_keepout", "set_collision_guard"}
     assert default_names - ro_names == {
         "activate_sandbox",
         "enable",
-        "grasp_search",
         "gripper",
         "home",
         "measure_objects_multiview",
@@ -1780,7 +1778,6 @@ async def test_read_only_mode_precedence_zero_lease_and_estop(armd, camera_url, 
         lambda: ctrl.release(),
         lambda: ctrl.actuator(),
         lambda: ctrl.move_to(0.25, 0.0, 0.25, None, None, None, None, None, None),
-        lambda: ctrl.grasp_search("cup"),
         lambda: ctrl.enable(),
         lambda: ctrl.save_pose("p1"),
         lambda: ctrl.upload_sandbox_pack("scene", files={"scene.json": "{}"}),
