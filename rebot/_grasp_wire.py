@@ -2,9 +2,55 @@
 
 from __future__ import annotations
 
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
+
+from .detection import Detection, detection_evidence
+from .errors import UnsupportedError
+from .measure import GRASP_MULTIVIEW_CAPABILITY, resolve_measure_ref
 
 TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: arm planner or vision model/depth cannot serve task
+
+
+def require_grasp_multiview_evidence(schema: Any) -> None:
+    """Raise :class:`UnsupportedError` unless armd reports capability ``grasp_multiview_evidence``."""
+    caps = getattr(schema, "capabilities", None)
+    if not (isinstance(caps, dict) and caps.get(GRASP_MULTIVIEW_CAPABILITY) is True):
+        raise UnsupportedError(
+            f"Grasp multiview evidence needs an armd that reports capability '{GRASP_MULTIVIEW_CAPABILITY}'. "
+            "Update rebot-armd.",
+            code="UNSUPPORTED",
+        )
+
+
+def unpack_grasp_call(
+    method_name: str,
+    target: Any,
+    box: Sequence[float] | None,
+    schema: Any,
+    task: str | None,
+    measure: Any,
+) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
+    """Unpack ``Arm.grasp`` / ``Arm.grasp_dry_run`` arguments and check capabilities."""
+    if isinstance(target, Detection):
+        label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
+    else:
+        if box is None:
+            raise ValueError(
+                f"{method_name}(label) needs box=(x0, y0, x1, y1); or pass a detection from arm.detect()"
+            )
+        label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
+    caps = getattr(schema, "capabilities", None)
+    if task is not None:
+        schema.require_grasp_tasks()
+    extra: dict[str, Any] = {}
+    if isinstance(target, Detection) and caps and caps.get("grasp_backends"):
+        ev = detection_evidence(target)
+        if ev:
+            extra["evidence"] = ev
+    if measure is not None:
+        require_grasp_multiview_evidence(schema)
+        extra["measurement_ref"] = resolve_measure_ref(measure)
+    return label, box_norm, frame_id, ts_ms, extra
 
 
 def build_grasp_body(
@@ -17,6 +63,7 @@ def build_grasp_body(
     tag: str | None = None,
     task: str | None = None,
     evidence: dict | None = None,
+    measurement_ref: str | None = None,
     dry_run: bool = False,
     include_empty_overrides: bool = False,
     vec_fn: Callable[[Sequence[float], int, str], list[float]] | None = None,
@@ -40,6 +87,10 @@ def build_grasp_body(
         body["task"] = str(task)
     if evidence:
         body["evidence"] = dict(evidence)
+    if measurement_ref is not None:
+        ref = resolve_measure_ref(measurement_ref)
+        if ref is not None:
+            body["measurement_ref"] = ref
     return body
 
 

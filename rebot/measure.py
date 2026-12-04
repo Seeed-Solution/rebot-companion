@@ -19,11 +19,13 @@ from typing import Any, List, Optional, Tuple
 MEASURE_PATH = "/api/v1/grasp/measure"
 MULTIVIEW_PATH = "/api/v1/action/measure_multiview"
 MULTIVIEW_CAPABILITY = "measure_multiview"
+GRASP_MULTIVIEW_CAPABILITY = "grasp_multiview_evidence"
 MULTIVIEW_VIEWS = (2, 5)  # armd: 3..5 with axes "xy"
 MULTIVIEW_MOTIONS = ("orbit", "translate")
 MULTIVIEW_AXES = ("x", "xy")
 MULTIVIEW_BASELINE_M = (0.03, 0.12)
 MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
+MULTIVIEW_MAX_HEIGHT_M = (0.05, 0.60)
 
 
 def _num(v: Any) -> Optional[float]:
@@ -225,6 +227,7 @@ class MultiViewResult:
     views: List[dict]
     method: Optional[str] = None
     why: Optional[str] = None
+    measurement_ref: Optional[str] = None
     raw: dict = field(default_factory=dict, repr=False)
     action: Any = field(default=None, repr=False)
 
@@ -247,6 +250,7 @@ class MultiViewResult:
             views=views,
             method=_str(d.get("method")),
             why=why,
+            measurement_ref=_str(d.get("measurement_ref")),
             raw=d,
             action=action,
         )
@@ -258,6 +262,7 @@ class MultiViewResult:
             "table_check": dict(self.table_check),
             "views": [dict(v) for v in self.views],
             "why": self.why,
+            "measurement_ref": self.measurement_ref,
         }
 
 
@@ -266,6 +271,25 @@ def check_min_score(min_score: float) -> float:
     if s is None or not 0.0 <= s <= 1.0:
         raise ValueError(f"min_score must be a number within 0..1, got {min_score!r}")
     return s
+
+
+def resolve_measure_ref(measure: Any) -> Optional[str]:
+    """Extract and validate a server-issued ``measurement_ref`` from a :class:`MultiViewResult` or string."""
+    if measure is None:
+        return None
+    if isinstance(measure, MultiViewResult) or hasattr(measure, "measurement_ref"):
+        ref = getattr(measure, "measurement_ref", None)
+        if not isinstance(ref, str) or not ref or len(ref) > 128:
+            raise ValueError(
+                "measure has no valid measurement_ref (measure_multiview must run with return_to_start=True "
+                "and return a unique target measurement)"
+            )
+        return ref
+    if isinstance(measure, str):
+        if not measure or len(measure) > 128:
+            raise ValueError("measurement_ref must be a non-empty string of at most 128 characters")
+        return measure
+    raise TypeError(f"measure must be a MultiViewResult, str, or None, got {type(measure).__name__}")
 
 
 def multiview_body(
@@ -279,6 +303,7 @@ def multiview_body(
     motion: Optional[str] = None,
     axes: Optional[str] = None,
     debug: bool = False,
+    max_height_m: Optional[float] = None,
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
@@ -333,6 +358,12 @@ def multiview_body(
         if f is None or not lo <= f <= hi:
             raise ValueError(f"{name} must be within {lo}..{hi}, got {val!r}")
         body[name] = f
+    if max_height_m is not None:
+        lo, hi = MULTIVIEW_MAX_HEIGHT_M
+        f = _num(max_height_m)
+        if f is None or not lo <= f <= hi:
+            raise ValueError(f"max_height_m must be within {lo}..{hi}, got {max_height_m!r}")
+        body["max_height_m"] = f
     body["return_to_start"] = bool(return_to_start)
     if debug:
         body["debug"] = True
@@ -340,9 +371,12 @@ def multiview_body(
 
 
 __all__ = [
+    "GRASP_MULTIVIEW_CAPABILITY",
+    "MULTIVIEW_MAX_HEIGHT_M",
     "MeasureResult",
     "MeasuredObject",
     "MultiViewObject",
     "MultiViewResult",
     "multiview_body",
+    "resolve_measure_ref",
 ]
