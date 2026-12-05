@@ -226,6 +226,7 @@ def test_missing_evidence_invalidates_trial_and_excludes_from_evaluated_denomina
         "planned": 4,
         "attempted": 3,
         "evaluated": 1,
+        "early_stop": 0,
         "invalid": 1,
         "aborted": 1,
     }
@@ -397,15 +398,50 @@ def test_atomic_write_rejects_nan_and_leaves_no_temp_files(tmp_path: Path) -> No
 
 
 def test_load_rubric_file_formats_and_errors(tmp_path: Path) -> None:
+    sha_a = "a" * 64
     f1 = tmp_path / "rubric_list.json"
-    f1.write_text(json.dumps([{"grasp": True, "mate": False, "latch": False, "final_xy_err_mm": 12.0}]))
+    f1.write_text(
+        json.dumps(
+            [
+                {
+                    "trial_id": "f0#r0",
+                    "evidence_sha256": sha_a,
+                    "grasp": True,
+                    "mate": False,
+                    "latch": False,
+                    "final_xy_err_mm": 12.0,
+                }
+            ]
+        )
+    )
     assert len(load_rubric_file(f1)) == 1
 
     f2 = tmp_path / "rubric_obj.json"
     f2.write_text(
-        json.dumps({"trials": [{"stages": {"grasp": True, "mate": True, "latch": True}, "final_xy_err_mm": 2.1}]})
+        json.dumps(
+            {
+                "trials": [
+                    {
+                        "trial_id": "f0#r0",
+                        "evidence_sha256": sha_a,
+                        "stages": {"grasp": True, "mate": True, "latch": True},
+                        "final_xy_err_mm": 2.1,
+                    }
+                ]
+            }
+        )
     )
     assert len(load_rubric_file(f2)) == 1
+
+    unbound = tmp_path / "rubric_unbound.json"
+    unbound.write_text(json.dumps([{"grasp": True, "mate": True, "latch": True, "final_xy_err_mm": 1.0}]))
+    with pytest.raises(S2REvalError, match="trial_id"):
+        load_rubric_file(unbound)
+
+    missing_sha = tmp_path / "rubric_no_sha.json"
+    missing_sha.write_text(json.dumps([{"trial_id": "f0#r0", "grasp": True}]))
+    with pytest.raises(S2REvalError, match="evidence_sha256"):
+        load_rubric_file(missing_sha)
 
     bad = tmp_path / "rubric_bad.json"
     bad.write_text(json.dumps({"wrong": 123}))

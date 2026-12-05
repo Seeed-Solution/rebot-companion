@@ -168,6 +168,7 @@ def test_eval_real_happy_path_captures_held_evidence_before_park(armd: Any, tmp_
         "planned": 3,
         "attempted": 3,
         "evaluated": 3,
+        "early_stop": 0,
         "invalid": 0,
         "aborted": 0,
     }
@@ -226,7 +227,9 @@ def test_reset_refusal_aborts_before_arming(armd: Any, tmp_path: Path) -> None:
     assert report["completed"] is False
     assert report["aborted"] is True
     assert report["abort_reason"] == "reset_refused"
-    assert report["denominators"] == {"planned": 3, "attempted": 1, "evaluated": 0, "invalid": 0, "aborted": 1}
+    assert report["denominators"] == {
+        "planned": 3, "attempted": 1, "evaluated": 0, "early_stop": 0, "invalid": 0, "aborted": 1
+    }
     assert report["trials"][0]["reset_confirmation"]["confirmed"] is False
     assert report["trials"][0]["safety_fault"] is False
     # Never armed, never moved, never streamed servo frames.
@@ -265,7 +268,9 @@ def test_fault_mid_run_stops_never_clears_and_preserves_partial_results(armd: An
     assert report["completed"] is False
     assert report["aborted"] is True
     assert report["abort_reason"] == "fault"
-    assert report["denominators"] == {"planned": 3, "attempted": 2, "evaluated": 1, "invalid": 0, "aborted": 1}
+    assert report["denominators"] == {
+        "planned": 3, "attempted": 2, "evaluated": 1, "early_stop": 0, "invalid": 0, "aborted": 1
+    }
     assert report["summary"]["latched_count"] == 1
     assert report["summary"]["latch_rate"] == 1.0
     assert report["summary"]["planned_latch_rate"] == round(1 / 3, 4)
@@ -317,7 +322,9 @@ def test_missing_evidence_invalidates_single_trial_without_aborting_run(armd: An
 
     assert report["completed"] is True
     assert report["aborted"] is False
-    assert report["denominators"] == {"planned": 2, "attempted": 2, "evaluated": 1, "invalid": 1, "aborted": 0}
+    assert report["denominators"] == {
+        "planned": 2, "attempted": 2, "evaluated": 1, "early_stop": 0, "invalid": 1, "aborted": 0
+    }
     assert report["trials"][0]["valid"] is True
     assert report["trials"][1]["valid"] is False
     assert report["trials"][1]["status"] == "invalid"
@@ -417,7 +424,7 @@ def test_interactive_prompts_reset_and_operator_rubric(tmp_path: Path) -> None:
     answers = iter(["y", "y", "n", "6.5"])
     rubric = prompt_operator_rubric(
         trial,
-        {"safety_state": "Armed", "is_torqued": True},
+        {"safety_state": "Armed", "is_torqued": True, "target_xy_m": [0.26, 0.07]},
         input_fn=lambda _: next(answers),
         output_fn=lambda _: None,
     )
@@ -426,7 +433,7 @@ def test_interactive_prompts_reset_and_operator_rubric(tmp_path: Path) -> None:
         "mate": {"passed": True, "source": "operator"},
         "latch": {"passed": False, "source": "operator"},
     }
-    assert rubric["final_xy_err_mm"] == {"value_mm": 6.5, "source": "operator"}
+    assert rubric["final_xy_err_mm"] == {"value_mm": 6.5, "source": "operator", "target_xy_m": [0.26, 0.07]}
 
     missing_answers = iter(["y", "", "n", ""])
     rubric_missing = prompt_operator_rubric(
@@ -452,7 +459,7 @@ def _free_port() -> int:
 
 
 @pytest.mark.skipif(not ARMD_BIN, reason="set ARMD_BIN to run live mock-armd CLI e2e test")
-def test_cli_e2e_against_live_mock_armd(tmp_path: Path) -> None:
+def test_cli_e2e_against_live_mock_armd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     profile = Path(os.environ.get("ARMD_PROFILE") or DEFAULT_B601DM_PROFILE)
     if not profile.is_file():
         pytest.skip(f"B601-DM profile not found at {profile}")
@@ -500,11 +507,8 @@ def test_cli_e2e_against_live_mock_armd(tmp_path: Path) -> None:
                     {"id": "f0", "index": 0, "start_pose_base": {"xyz_m": [0.24, -0.08, 0.02]}, "repeats": 1},
                 ],
             )
-            rubric_file = tmp_path / "rubric.json"
-            rubric_file.write_text(
-                json.dumps([{"stages": {"grasp": True, "mate": True, "latch": True}, "final_xy_err_mm": 2.4}]),
-                encoding="utf-8",
-            )
+            answers = iter(["y", "y", "y", "2.4"])
+            monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
             out_path = tmp_path / "live_mock_result.json"
             rc = s2r_main(
                 [
@@ -524,8 +528,6 @@ def test_cli_e2e_against_live_mock_armd(tmp_path: Path) -> None:
                     "--ramp-seconds",
                     "0.0",
                     "--yes",
-                    "--rubric-file",
-                    str(rubric_file),
                 ]
             )
             assert rc == 0, f"CLI exited {rc}; armd log:\n{log_path.read_text(errors='replace')[-1500:]}"
@@ -534,7 +536,9 @@ def test_cli_e2e_against_live_mock_armd(tmp_path: Path) -> None:
             assert report["completed"] is True
             assert report["aborted"] is False
             assert report["device"]["follower"] == "mock"
-            assert report["denominators"] == {"planned": 1, "attempted": 1, "evaluated": 1, "invalid": 0, "aborted": 0}
+            assert report["denominators"] == {
+                "planned": 1, "attempted": 1, "evaluated": 1, "early_stop": 0, "invalid": 0, "aborted": 0
+            }
             assert report["summary"]["latch_rate"] == 1.0
             assert report["summary"]["success_median_xy_err_mm"] == 2.4
             assert report["trials"][0]["evidence"]["held_observation"]["captured_while_held"] is True
