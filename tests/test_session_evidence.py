@@ -324,28 +324,52 @@ def test_unconfirmed_stop_and_restart_recorded(armd):
     assert ev_r.payload == {"previous_boot_id": "boot-1", "boot_id": "boot-2"}
 
 
-def test_command_reject_lease_lost_recorded_in_reader_before_later_notification(armd):
-    """Major 4: LEASE_LOST command_reject is captured in _dispatch using request generation."""
+def test_unmatched_lease_lost_command_reject_does_not_revoke_current_generation(armd):
+    """Unmatched command_reject(LEASE_LOST) must not revoke current generation or record loss."""
     armd.devplat = True
-    from rebot.client import _Pending
-
-    s = ArmSession(armd.client, client_id="ev-order", safe_exit="off").open()
+    s = ArmSession(armd.client, client_id="ev-unmatched", safe_exit="off").open()
     try:
         orig_gen = s.generation
         assert orig_gen is not None
-        # Register a pending command as _request() does, then dispatch command_reject(LEASE_LOST)
-        # followed immediately by a later lease_lost notification before the caller wakes up.
-        p = _Pending()
-        if hasattr(p, "generation"):
-            p.generation = orig_gen
-        with s._state:
-            s._pending[("command", 4242)] = p
         s._dispatch(
             {
                 "type": "command_reject",
-                "request_id": 4242,
+                "request_id": 999999,
                 "code": "LEASE_LOST",
-                "message": "cmd_reject_first",
+                "message": "stale unmatched reject",
+                "epoch_id": s.epoch_id,
+            }
+        )
+        assert s.generation == orig_gen
+        assert s.has_lease is True
+        assert s.lease_lost is None
+        assert s.control_snapshot().first_of(EVIDENCE_LEASE_LOST) is None
+    finally:
+        s.close()
+
+
+def test_lease_lost_notification_after_command_reject_still_wakes_all_pending_commands(armd):
+    """A command_reject(LEASE_LOST) followed by lease_lost must still wake all pending commands with LeaseError."""
+    armd.devplat = True
+    from rebot.client import _Pending
+
+    s = ArmSession(armd.client, client_id="ev-wakeup", safe_exit="off").open()
+    try:
+        orig_gen = s.generation
+        assert orig_gen is not None
+        p1 = _Pending()
+        p2 = _Pending()
+        with s._state:
+            s._pending[("command", 5001)] = p1
+            s._pending[("command", 5002)] = p2
+
+        # First command receives command_reject(LEASE_LOST); second is still pending when lease_lost arrives.
+        s._dispatch(
+            {
+                "type": "command_reject",
+                "request_id": 5001,
+                "code": "LEASE_LOST",
+                "message": "cmd1 rejected",
                 "epoch_id": s.epoch_id,
             }
         )
@@ -353,23 +377,23 @@ def test_command_reject_lease_lost_recorded_in_reader_before_later_notification(
             {
                 "type": "lease_lost",
                 "generation": orig_gen,
-                "reason": "later_notification",
+                "reason": "preempted",
             }
         )
 
+        assert p1.event.is_set()
+        assert p2.event.is_set(), "second pending command must be woken by lease_lost instead of timing out"
+        assert p2.reply is not None and p2.reply.get("code") == "LEASE_LOST"
         ev = s.control_snapshot().first_of(EVIDENCE_LEASE_LOST)
         assert ev is not None
-        assert ev.source == "ws.command_reject"
         assert ev.generation == orig_gen
-        assert ev.payload is not None and ev.payload.get("message") == "cmd_reject_first"
     finally:
         s.close()
 
-    # End-to-end command() still raises LeaseError on LEASE_LOST rejection.
-    s2 = ArmSession(armd.client, client_id="ev-order-e2e", safe_exit="off").open()
+    # End-to-end caller path: command() still raises LeaseError and records LEASE_LOST evidence.
+    s2 = ArmSession(armd.client, client_id="ev-caller-e2e", safe_exit="off").open()
     try:
         gen2 = s2.generation
-        # Expire lease on armd without notifying client so next command gets command_reject(LEASE_LOST).
         with armd.lock:
             armd.lease = None
         with pytest.raises(LeaseError):

@@ -1888,12 +1888,11 @@ class _MotionWatch:
 
 
 class _Pending:
-    __slots__ = ("event", "reply", "generation")
+    __slots__ = ("event", "reply")
 
-    def __init__(self, generation: int | None = None) -> None:
+    def __init__(self) -> None:
         self.event = threading.Event()
         self.reply: dict | None = None
-        self.generation = generation
 
 
 class ArmSession:
@@ -2361,9 +2360,7 @@ class ArmSession:
     def _request(self, kind: str, key: Any, message: dict, timeout: float, id_field: str | None = None) -> dict:
         """Send ``message`` and wait for its reply. With ``id_field``, ``key`` is ignored and the next
         request id is allocated under the send lock and written to ``message[id_field]``."""
-        raw_gen = message.get("generation")
-        req_gen = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
-        p = _Pending(generation=req_gen)
+        p = _Pending()
         with self._send_lock:
             if id_field is not None:
                 key = message[id_field] = next(self._request_ids)

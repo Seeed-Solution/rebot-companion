@@ -4,6 +4,11 @@ Standard library only, Python >= 3.8 syntax. Captures the first occurrence of
 each control/safety failure kind for the lifetime of an ``ArmSession`` so that
 later healthy telemetry, consumed servo rejections, or internal state resets do
 not hide an earlier loss, fault, E-stop, collision, rejection, or unconfirmed stop.
+
+Note on lease-loss ordering: relative ordering between a caller-observed
+``command_reject(LEASE_LOST)`` reply and an asynchronous ``lease_lost``
+notification is not guaranteed; both represent ``LOST`` authority and the first
+observed one is retained in the sticky store.
 """
 
 from __future__ import annotations
@@ -545,16 +550,6 @@ def dispatch_session_message(session: Any, msg: Dict[str, Any], status_cls: Any)
         pending: Any = None
         if kind in ("command_ack", "command_reject"):
             pending = session._pending.pop(("command", msg.get("request_id")), None)
-            if kind == "command_reject" and msg.get("code") == "LEASE_LOST":
-                req_gen = pending.generation if pending is not None else None
-                if req_gen is None:
-                    req_gen = session._generation
-                session._evidence.record_lease_lost(
-                    msg, generation=req_gen, epoch_id=session._epoch, source="ws.command_reject"
-                )
-                session._lease_lost = session._lease_lost or msg
-                if req_gen is None or session._generation == req_gen:
-                    session._generation = None
         elif kind in ("lease_granted", "lease_rejected"):
             pending = session._pending.pop(("lease", msg.get("seq")), None)
             gen = msg.get("generation")
@@ -608,7 +603,11 @@ def record_session_closed(session: Any, reason: str) -> None:
 
 
 def record_command_lease_lost(session: Any, reply: Dict[str, Any], generation: int) -> None:
-    """Record a caller-observed ``LEASE_LOST`` command rejection (idempotent if reader recorded it)."""
+    """Record a caller-observed ``LEASE_LOST`` command rejection when no earlier loss exists.
+
+    Relative ordering between a ``command_reject(LEASE_LOST)`` reply and a
+    ``lease_lost`` notification is not guaranteed; both classify as ``LOST``.
+    """
     with session._state:
         session._evidence.record_lease_lost(
             reply, generation=generation, epoch_id=session._epoch, source="ws.command_reject"
