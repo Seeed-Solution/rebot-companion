@@ -64,43 +64,35 @@ def join_sender_or_estop(
         return True, ""
     log.error("servo sender did not stop within %.1f s; sending e-stop", sender_join_s)
     evidence = getattr(session, "_evidence", None) if session is not None else None
-    try:
-        client.e_stop()
-        detail = "not parked: the servo sender did not stop; e-stop sent"
+    def _record_stuck_unconfirmed(detail: str, sent: bool) -> None:
         if evidence is not None:
             evidence.record_unconfirmed_stop(
                 detail,
                 generation=getattr(session, "generation", None),
                 epoch_id=getattr(session, "epoch_id", None),
                 source="policy_session.sender_stuck",
-                payload={"rest_estop_sent": True},
+                payload={"rest_estop_sent": sent},
             )
+
+    try:
+        client.e_stop()
+        detail = "not parked: the servo sender did not stop; e-stop sent"
+        _record_stuck_unconfirmed(detail, True)
         return False, detail
     except Exception as exc:
         detail = f"not parked: the servo sender did not stop; e-stop failed: {exc}"
-        if evidence is not None:
-            evidence.record_unconfirmed_stop(
-                exc,
-                generation=getattr(session, "generation", None),
-                epoch_id=getattr(session, "epoch_id", None),
-                source="policy_session.sender_stuck",
-                payload={"rest_estop_sent": False},
-            )
+        _record_stuck_unconfirmed(detail, False)
         return False, detail
 
 
 def _drain_servo_error(session: Any) -> dict[str, Any] | None:
     drain = getattr(session, "consume_servo_error", None)
-    if callable(drain):
-        return drain()
-    return None
+    return drain() if callable(drain) else None
 
 
 def _take_snapshot(session: Any, *, baseline_epoch: int | None = None) -> SessionControlSnapshot | None:
     snap_fn = getattr(session, "control_snapshot", None)
-    if callable(snap_fn):
-        return snap_fn(baseline_epoch=baseline_epoch)
-    return None
+    return snap_fn(baseline_epoch=baseline_epoch) if callable(snap_fn) else None
 
 
 def _record_unconfirmed(
@@ -121,26 +113,51 @@ def _record_unconfirmed(
         )
 
 
-def _is_settled_armed(obs: ArmStatus) -> bool:
+def _is_finite_real(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def _is_settled_armed(obs: ArmStatus, *, expected_dof: int | None = None) -> tuple[bool, str]:
     if obs.safety_state != "Armed" or not obs.is_torqued:
-        return False
+        return False, f"state={obs.safety_state}, is_torqued={obs.is_torqued}"
     if obs.collision and obs.collision.get("active"):
-        return False
+        return False, "collision hold active"
     if obs.action is not None and obs.action.state == "running":
-        return False
-    if obs.velocities and any(not math.isfinite(v) or abs(v) > SETTLED_VEL_RAD_S for v in obs.velocities):
-        return False
-    return True
+        return False, "action still running"
+    if getattr(obs, "feedback_valid", None) is not True:
+        return False, f"feedback_valid={getattr(obs, 'feedback_valid', None)!r}"
+    pos = getattr(obs, "positions", None)
+    if not isinstance(pos, (list, tuple)) or not pos:
+        return False, "positions missing"
+    if expected_dof is not None and len(pos) != expected_dof:
+        return False, f"positions length {len(pos)} != expected DOF {expected_dof}"
+    if any(not _is_finite_real(p) for p in pos):
+        return False, "non-finite position feedback"
+    vel = getattr(obs, "velocities", None)
+    if not isinstance(vel, (list, tuple)) or not vel:
+        return False, "velocity feedback missing"
+    if len(vel) != len(pos):
+        return False, f"velocity feedback truncated ({len(vel)} != {len(pos)})"
+    if any(not _is_finite_real(v) for v in vel):
+        return False, "non-finite velocity feedback"
+    if any(abs(float(v)) > SETTLED_VEL_RAD_S for v in vel):
+        return False, "joint velocities exceed settled threshold"
+    return True, ""
 
 
-def _wait_settled_after_stop(session: ArmSession, timeout_s: float = SETTLED_WAIT_S) -> tuple[bool, str]:
+def _wait_settled_after_stop(
+    session: ArmSession,
+    *,
+    expected_dof: int | None = None,
+    timeout_s: float = SETTLED_WAIT_S,
+) -> tuple[bool, str]:
     """Wait for at least one fresh observation after stop ACK showing a settled Armed state."""
     deadline = time.monotonic() + max(0.05, float(timeout_s))
-    last_state: str | None = None
+    last_why = "no post-stop observation"
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
-            return False, f"fresh settled feedback timed out (last state={last_state!r})"
+            return False, f"fresh settled feedback timed out ({last_why})"
         try:
             obs = session.wait_for_observation(min(rem, 0.2))
         except RebotError as exc:
@@ -151,13 +168,14 @@ def _wait_settled_after_stop(session: ArmSession, timeout_s: float = SETTLED_WAI
             or not session.has_lease
         ):
             return False, "control authority lost before post-stop feedback settled"
-        last_state = obs.safety_state
         if obs.is_stopped:
             return False, f"arm entered {obs.safety_state} after stop ACK"
         if obs.collision and obs.collision.get("active"):
             return False, "collision hold active after stop ACK"
-        if _is_settled_armed(obs):
+        ok, why = _is_settled_armed(obs, expected_dof=expected_dof)
+        if ok:
             return True, ""
+        last_why = why
 
 
 def _validate_control_schema(session: ArmSession, runner_schema: ObservationSchema | None) -> None:
@@ -342,9 +360,16 @@ class StandalonePolicySession:
         assert s is not None
         return finish_standalone_session(s, park=self.park)
 
+    def stuck_sender_outcome(self, detail: str) -> StopOutcome:
+        snap = _take_snapshot(self.session)
+        return StopOutcome(parked=False, park_detail=detail, stop_acked=False, confirmed=False, snapshot=snap)
+
     def apply_stop_outcome(self, result: Any, outcome: StopOutcome) -> None:
         result.parked = outcome.parked
         result.park_detail = outcome.park_detail
+        if not outcome.confirmed and (result.ok or result.reason in ("", "stopped")):
+            result.reason = "unconfirmed_stop"
+            result.detail = outcome.park_detail
 
     def close(self, fallback_session: ArmSession | None = None) -> None:
         s = self.session if self.session is not None else fallback_session
@@ -483,18 +508,17 @@ class BorrowedPolicySession:
 
     def can_reset_io(self, *, sender_done: bool, stop_reason: str) -> bool:
         s = self.session
-        if not (
+        ok = (
             sender_done
             and s.has_lease
             and getattr(s, "lease_lost", None) is None
             and getattr(s, "closed_reason", None) is None
             and stop_reason != "lease_lost"
-        ):
+        )
+        if not ok:
             return False
         snap = _take_snapshot(s, baseline_epoch=self._baseline_epoch)
-        if snap is not None and (not snap.has_lease or snap.has_loss or snap.has_fault):
-            return False
-        return True
+        return snap is None or (snap.has_lease and not snap.has_loss and not snap.has_fault)
 
     def end_stream(self) -> StopOutcome:
         """Stop, wait for ACK barrier, drain ``_servo_error``, and require fresh settled feedback.
@@ -535,10 +559,30 @@ class BorrowedPolicySession:
         if stop_acked:
             # Drain _servo_error ONLY after the stop ACK barrier has passed.
             servo_err = _drain_servo_error(s)
-            settled, settle_why = _wait_settled_after_stop(s, timeout_s=SETTLED_WAIT_S)
+            schema_ref = self._schema if self._schema is not None else getattr(s, "_schema", None)
+            expected_dof = getattr(schema_ref, "dof", None)
+            settled, settle_why = _wait_settled_after_stop(s, expected_dof=expected_dof, timeout_s=SETTLED_WAIT_S)
             if settled:
-                confirmed = True
-                park_detail = "borrowed: stopped and settled (owner holds session)"
+                # Inspect the final sticky evidence snapshot BEFORE confirming handoff so
+                # healthy telemetry cannot mask a recorded collision, fault, or epoch change.
+                pre_snap = _take_snapshot(s, baseline_epoch=self._baseline_epoch)
+                snap_problem = ""
+                if pre_snap is not None:
+                    if not pre_snap.has_lease or pre_snap.has_loss:
+                        snap_problem = "control authority lost in final evidence snapshot"
+                    elif pre_snap.has_fault:
+                        reasons = [ev.kind for ev in pre_snap.events if ev.kind in ("estop", "fault", "collision")]
+                        if pre_snap.epoch_changed:
+                            reasons.append("epoch_changed")
+                        snap_problem = f"sticky safety/epoch evidence present ({', '.join(reasons) or 'fault'})"
+                    elif pre_snap.has_unconfirmed_stop:
+                        snap_problem = "prior unconfirmed_stop evidence present"
+                if snap_problem:
+                    confirmed = False
+                    park_detail = f"borrowed: stop ACKed and settled, but {snap_problem}"
+                else:
+                    confirmed = True
+                    park_detail = "borrowed: stopped and settled (owner holds session)"
             else:
                 park_detail = f"borrowed: stop ACKed but {settle_why}"
 
@@ -559,6 +603,10 @@ class BorrowedPolicySession:
             servo_error=servo_err,
             snapshot=snap,
         )
+
+    def stuck_sender_outcome(self, detail: str) -> StopOutcome:
+        snap = _take_snapshot(self.session, baseline_epoch=self._baseline_epoch)
+        return StopOutcome(parked=False, park_detail=detail, stop_acked=False, confirmed=False, snapshot=snap)
 
     def apply_stop_outcome(self, result: Any, outcome: StopOutcome) -> None:
         result.parked = False

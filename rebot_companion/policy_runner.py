@@ -2631,21 +2631,28 @@ class PolicyRunner:
         wait_budget_s = max(self.connect_timeout, float(needed) / max(1, self.fps) + 0.5)
         deadline = time.monotonic() + wait_budget_s
         poll_s = min(0.01, max(0.001, 0.25 / max(1, self.fps)))
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._poll_cancel():
             try:
                 self._feed_embedding_camera_frame()
             except EmbeddingError as exc:
+                if self._poll_cancel():
+                    return False
                 self.request_stop("embedding_stale", str(exc))
+                return False
+            if self._poll_cancel():
                 return False
             if len(pub.ring_buffer) >= needed:
                 return True
             if time.monotonic() >= deadline:
+                if self._poll_cancel():
+                    return False
                 self.request_stop(
                     "embedding_stale",
                     f"Embedding ring buffer warm-up timed out ({len(pub.ring_buffer)}/{needed} frames)",
                 )
                 return False
-            self._stop.wait(poll_s)
+            if self._wait_stop(poll_s):
+                return False
         return False
 
     def _attach_vision_inputs(
@@ -2828,7 +2835,7 @@ class PolicyRunner:
                     self.request_stop("outside_limits", problem)
                     break
                 with self._send_lock:
-                    if self._stop.is_set() or time.monotonic() >= self._deadline:
+                    if self._stop.is_set() or self._poll_cancel() or time.monotonic() >= self._deadline:
                         break
                     step0_deadline_ms: float | None = None
                     if (
@@ -3005,7 +3012,7 @@ class PolicyRunner:
 
     def _verify_live_control_state(self) -> ArmStatus | None:
         """Re-verify stop flag, telemetry freshness, safety state, and lease before actuating or sending IO."""
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return None
         s = self.session
         if s is None:
@@ -3025,7 +3032,7 @@ class PolicyRunner:
 
     def _deadline_ok_at_send(self, deadline_ms: float | None, context: str = "before send") -> bool:
         """Read stop state and monotonic clock immediately before a transport write."""
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return False
         if deadline_ms is None:
             return True
@@ -3594,9 +3601,19 @@ class PolicyRunner:
         if self._lifecycle is not None:
             done, detail = self._lifecycle.join_sender(self._sender)
         else:
-            done, detail = join_sender_or_estop(self._sender, sender_join_s=self.sender_join_s, client=self.client)
+            done, detail = join_sender_or_estop(
+                self._sender, sender_join_s=self.sender_join_s, client=self.client, session=self.session
+            )
         if detail:
             self.result.park_detail = detail
+        if not done:
+            if self._lifecycle is not None:
+                outcome = self._lifecycle.stuck_sender_outcome(detail)
+                self.last_stop_outcome = outcome
+                self._lifecycle.apply_stop_outcome(self.result, outcome)
+            elif self.result.ok or self.result.reason in ("", "stopped"):
+                self.result.reason = "unconfirmed_stop"
+                self.result.detail = detail
         return done
 
     def _prepare(self) -> None:
@@ -3701,7 +3718,7 @@ class PolicyRunner:
                     break
                 # Expired or overrun before commit: wait briefly and replan on next period without failing.
                 left = min(period, max(0.0, self._deadline - time.monotonic()))
-                if left > 0 and self._stop.wait(left):
+                if left > 0 and self._wait_stop(left):
                     return
             if raw_action is None:
                 return
@@ -3836,7 +3853,7 @@ class PolicyRunner:
         self._sender.start()
 
     def _loop(self) -> None:
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return
         ramped = self._ramp_duration > 0.0
         while not self._ramp_done.is_set() and not self._stop.is_set() and not self._poll_cancel():
@@ -3863,7 +3880,7 @@ class PolicyRunner:
                 self._ramp_done.wait(min(0.01, max(0.002, self._deadline - now)))
             else:
                 self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return
         if self.max_steps is not None and 1 >= self.max_steps:
             self._end_of_policy("max_steps", "1 steps")

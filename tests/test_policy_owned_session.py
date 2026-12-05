@@ -713,3 +713,242 @@ def test_standalone_teardown_servo_reject_preserves_exit_code(armd, monkeypatch)
     assert res.reason == "max_steps", res
     assert res.ok is True
 
+
+def test_borrowed_mode_stuck_sender_fails_result_ok_even_after_max_seconds(armd, monkeypatch):
+    """r2 item 1: stuck sender escalating to REST E-stop must produce RunResult.ok == False and sticky evidence."""
+    armd.devplat = True
+    s = _open_armed_owner_session(armd, send_timeout=0.1, obs_hz=50)
+    release_send = threading.Event()
+    entered_send = threading.Event()
+    try:
+        def stuck_servo(_positions):
+            entered_send.set()
+            release_send.wait(5.0)
+
+        monkeypatch.setattr(s, "servo", stuck_servo)
+        runner = PolicyRunner(
+            armd.client,
+            _HoldPolicy(),
+            max_seconds=0.15,
+            send_timeout_s=0.1,
+            sender_join_s=0.2,
+            owned_session=s,
+        )
+        res = runner.run()
+        assert entered_send.is_set()
+        assert armd.state == "EStop"
+        assert "e-stop sent" in res.park_detail
+        assert res.ok is False, f"REST E-stop on stuck sender must not report ok=True: {res}"
+        assert res.reason == "unconfirmed_stop", res
+        assert s.control_snapshot().first_of(EVIDENCE_UNCONFIRMED_STOP) is not None
+    finally:
+        release_send.set()
+        monkeypatch.undo()
+        s.close()
+
+
+def test_request_cancel_interrupts_embedding_warmup_without_embedding_stale(armd, monkeypatch):
+    """r2 item 2a: request_cancel during embedding warmup cancels promptly, not embedding_stale."""
+    armd.devplat = True
+    import rebot_companion.policy_runner as pr
+
+    class _DummyRing:
+        def __len__(self):
+            return 0
+
+    class _DummyPub:
+        history_len = 4
+        ring_buffer = _DummyRing()
+
+    class _EmbPolicy(Policy):
+        name = "dummy_emb"
+        fps = 20
+
+        def select(self, obs, step, t):
+            return np.array(obs["observation.state"], dtype=float)
+
+    runner = PolicyRunner(armd.client, _EmbPolicy(), connect_timeout=5.0, max_seconds=5.0)
+    runner.embedding_publisher = _DummyPub()  # type: ignore[assignment]
+    monkeypatch.setattr(pr, "_is_video_embedding_policy", lambda _p: True)
+
+    entered_feed = threading.Event()
+
+    def noop_feed():
+        entered_feed.set()
+
+    monkeypatch.setattr(runner, "_feed_embedding_camera_frame", noop_feed)
+
+    def cancel_soon():
+        assert entered_feed.wait(2.0)
+        time.sleep(0.02)
+        runner.request_cancel()
+
+    t = threading.Thread(target=cancel_soon, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    ok = runner._wait_for_embedding_window()
+    elapsed = time.monotonic() - t0
+    t.join(timeout=2.0)
+
+    assert ok is False
+    assert elapsed < 1.0, f"embedding warmup did not exit promptly on request_cancel ({elapsed:.2f}s)"
+    assert runner.result.reason != "embedding_stale", runner.result
+    assert runner.result.reason == "interrupted" and runner.result.detail == "cancelled"
+
+
+def test_request_cancel_interrupts_step0_retry_wait(armd, monkeypatch):
+    """r2 item 2b: request_cancel during step-0 commit-gate retry wait cancels promptly."""
+    armd.devplat = True
+    from rebot_companion._policy_chunking import CommitGateDecision
+
+    class _RetryGatePolicy(Policy):
+        name = "retry_gate"
+        fps = 1  # 1 s period so retry wait would block ~1 s without cancel polling
+
+        def plan_chunk_step(self, obs, period_idx, *, source, freshness):
+            return None
+
+        def sync_run_context(self, ctx):
+            return None
+
+        def clear_chunk_buffer(self):
+            return None
+
+        def commit_gate_now(self, t_origin, period, last_committed, params):
+            return CommitGateDecision(submit=False, commit_period=0, target=None), time.monotonic()
+
+    s = _open_armed_owner_session(armd, send_timeout=1.0, obs_hz=50)
+    try:
+        runner = PolicyRunner(
+            armd.client,
+            _RetryGatePolicy(),
+            max_seconds=5.0,
+            stall_s=5.0,
+            owned_session=s,
+        )
+        monkeypatch.setattr(runner, "_uses_commit_gate", lambda: True)
+        entered_gate = threading.Event()
+        orig_commit = runner.policy.commit_gate_now
+
+        def spy_commit(*a, **kw):
+            entered_gate.set()
+            return orig_commit(*a, **kw)
+
+        monkeypatch.setattr(runner.policy, "commit_gate_now", spy_commit)
+
+        def cancel_soon():
+            assert entered_gate.wait(3.0)
+            time.sleep(0.03)
+            runner.request_cancel()
+
+        t = threading.Thread(target=cancel_soon, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        res = runner.run()
+        elapsed = time.monotonic() - t0
+        t.join(timeout=2.0)
+
+        assert elapsed < 0.7, f"step-0 retry wait ignored request_cancel ({elapsed:.2f}s)"
+        assert res.reason == "interrupted" and res.detail == "cancelled"
+    finally:
+        monkeypatch.undo()
+        s.close()
+
+
+def test_borrowed_handoff_rejects_missing_truncated_invalid_velocity_feedback(armd, monkeypatch):
+    """r2 item 3a: missing, truncated, or invalid velocity/feedback_valid must not confirm settled handoff."""
+    armd.devplat = True
+
+    for label, patch_fn in (
+        ("missing_velocities", lambda d: d.update(velocities=[])),
+        ("truncated_velocities", lambda d: d.update(velocities=[0.0, 0.0, 0.0])),
+        ("invalid_feedback_flag", lambda d: d.update(feedback_valid=False)),
+    ):
+        s = _open_armed_owner_session(armd, send_timeout=1.0, obs_hz=50)
+        orig_obs = armd.observation
+        corrupt_flag = [False]
+
+        def maybe_corrupt_obs(orig=orig_obs, fn=patch_fn, flag=corrupt_flag):
+            data = orig()
+            if flag[0]:
+                fn(data)
+            return data
+
+        orig_stop = s.stop
+
+        def stop_then_corrupt(orig=orig_stop, flag=corrupt_flag):
+            ack = orig()
+            flag[0] = True
+            return ack
+
+        monkeypatch.setattr(armd, "observation", maybe_corrupt_obs)
+        monkeypatch.setattr(s, "stop", stop_then_corrupt)
+        try:
+            runner = PolicyRunner(armd.client, _HoldPolicy(), max_seconds=0.15, owned_session=s)
+            res = runner.run()
+            assert runner.last_stop_outcome is not None, label
+            assert runner.last_stop_outcome.stop_acked is True, label
+            assert runner.last_stop_outcome.confirmed is False, f"{label}: must not confirm settled handoff"
+            assert res.ok is False and res.reason == "unconfirmed_stop", (label, res)
+            assert s.control_snapshot().first_of(EVIDENCE_UNCONFIRMED_STOP) is not None, label
+        finally:
+            monkeypatch.undo()
+            s.close()
+
+
+def test_borrowed_handoff_rejects_when_final_snapshot_has_collision_or_epoch_change(armd, monkeypatch):
+    """r2 item 3b: recorded collision or epoch change in final snapshot blocks confirmed handoff."""
+    armd.devplat = True
+
+    # Subcase A: transient collision recorded in sticky evidence while post-stop telemetry is healthy Armed.
+    s1 = _open_armed_owner_session(armd, send_timeout=1.0, obs_hz=50)
+    try:
+        orig_stop1 = s1.stop
+
+        def stop_with_sticky_collision():
+            s1._evidence._record_first(
+                EVIDENCE_COLLISION,
+                "ws.observation",
+                generation=s1.generation,
+                epoch_id=s1.epoch_id,
+                code="COLLISION",
+                detail="transient collision before stop",
+            )
+            return orig_stop1()
+
+        monkeypatch.setattr(s1, "stop", stop_with_sticky_collision)
+        runner1 = PolicyRunner(armd.client, _HoldPolicy(), max_seconds=0.15, owned_session=s1)
+        res1 = runner1.run()
+        assert runner1.last_stop_outcome is not None
+        assert runner1.last_stop_outcome.stop_acked is True
+        assert runner1.last_stop_outcome.confirmed is False
+        assert res1.ok is False and res1.reason == "unconfirmed_stop", res1
+        assert s1.control_snapshot().first_of(EVIDENCE_UNCONFIRMED_STOP) is not None
+    finally:
+        monkeypatch.undo()
+        s1.close()
+
+    # Subcase B: epoch advances between begin_stream and end_stream while telemetry stays healthy Armed.
+    s2 = _open_armed_owner_session(armd, send_timeout=1.0, obs_hz=50)
+    try:
+        orig_stop2 = s2.stop
+
+        def stop_then_advance_epoch():
+            ack = orig_stop2()
+            with armd.lock:
+                armd.epoch += 1
+            return ack
+
+        monkeypatch.setattr(s2, "stop", stop_then_advance_epoch)
+        runner2 = PolicyRunner(armd.client, _HoldPolicy(), max_seconds=0.15, owned_session=s2)
+        res2 = runner2.run()
+        assert runner2.last_stop_outcome is not None
+        assert runner2.last_stop_outcome.stop_acked is True
+        assert runner2.last_stop_outcome.confirmed is False
+        assert res2.ok is False and res2.reason == "unconfirmed_stop", res2
+        assert s2.control_snapshot().first_of(EVIDENCE_UNCONFIRMED_STOP) is not None
+    finally:
+        monkeypatch.undo()
+        s2.close()
+
+
