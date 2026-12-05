@@ -44,6 +44,7 @@ rebot-real2sim = "rebot_companion.real2sim.cli:main"
 rebot-deploy = "rebot_companion.app_deploy:main"
 rebot-dataset = "rebot_companion.dataset_cli:main"
 rebot-s2r = "rebot_companion.s2r.cli:main"
+rebot-servo-id = "rebot_companion.servo_id.cli:main"
 
 [project.optional-dependencies]
 calib = [
