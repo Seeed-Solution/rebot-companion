@@ -15,7 +15,7 @@ See also [lerobot_dataset.md](./lerobot_dataset.md) (LeRobot v3.0 layout) and [r
 | Step 1: Format bridge | `rebot-s2r convert` (`.npz` <-> LeRobot v3.0) | **Available** |
 | Step 2: Mixed-data fine-tuning | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **Available** |
 | Step 3: Intervention recording | Leader-arm takeover and flagged segment recording in `rebot-policy` (real-arm DAgger) | **Not yet available** |
-| Step 4: Real-arm eval harness | Fixed placements and sim-equivalent success scoring on hardware | **Not yet available** |
+| Step 4: Real-arm eval harness | `rebot-s2r eval-real` (fixed placements and sim-equivalent success scoring) | **Available (mock-tested; real-arm run pending)** |
 | Step 5: Camera parity check | `rebot-real2sim camera-parity` calibration render vs real frame comparison, model-input path diff, and host-side latency stats | **Partly available (offline comparison; latency measurement needs a device run)** |
 
 ## 2. Commands for Available Steps
@@ -145,6 +145,27 @@ Minimal input formats (timestamps in seconds on the same host monotonic clock; `
 ```
 
 The command fails closed on invalid camera poses, mismatched intrinsics, missing landmarks, or ambiguous/unbounded latency edge pairings. On-device LED optical-onset capture requires a hardware run and is not part of this offline check.
+
+### 2.6 Evaluate Fixed Placements (`rebot-s2r eval-real`)
+
+Run a policy bundle across indexed fixed placements (`schema: 1` placements JSON with base-frame start poses and a saved `scan_pose`), scoring `grasp`, `mate`, `latch` (`success = latch`), and final bracket XY error (mm) using shared `eval_lite`-equivalent reporting (`rebot_companion/s2r/eval_report.py`):
+
+```bash
+uv run rebot-s2r eval-real \
+  --armd 192.168.42.1 \
+  --placements placements.json \
+  --policy <bundle_dir> \
+  --out eval_result.json \
+  --fps 20 \
+  --horizon-steps 200 \
+  --i-am-at-the-arm
+```
+
+Notes:
+- Before opening any motion session, the harness checks `--i-am-at-the-arm` and live-policy gates on non-`mock`/`sim` followers, enforces a first-run `speed_scale <= 0.5` cap (pass `--allow-fast` to override; recorded in the report), verifies `armd` safety state and `scan_pose`, and writes an initial `completed: false` checkpoint at `--out`.
+- Each trial confirms an independent scene reset (`--yes` is restricted to `mock`/`sim` followers), runs via `PolicyRunner(..., park=False)`, records incomplete horizons separately as `early_stop` (unscored), captures held-pose + fresh camera frame evidence and bounded-timeout (`--rubric-timeout`) operator rubric inputs (`source: "operator"`), rechecks safety and lease (including under `--no-park`), returns to `scan_pose` at the capped speed, then parks and updates `--out` atomically.
+- Missing/stale camera frames, failed image writes, unbound/mismatched `--rubric-file` entries (must bind `trial_id` and `evidence_sha256`), or XY errors mismatched to configured `target_xy_m` invalidate the trial. Known limitation: full time-indexed video recording during eval trials is not yet available (current evidence captures the held-pose PNG frame plus per-trial frame receipt timestamps).
+- On safety faults, `lease_lost` (including late `park_detail` lease loss), park/unload failure, Ctrl+C, or SIGTERM, evaluation stops immediately via a terminal ownership latch (never clears faults; never reacquires a lost lease) and preserves partial results. When zero valid trials latch, `success_median_xy_err_mm` is written as strict JSON `null` (legacy `eval_lite.py` writes `NaN`).
 
 ## 3. Image Preprocessing and Aspect-Ratio Handling
 

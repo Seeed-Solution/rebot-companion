@@ -15,7 +15,7 @@
 | 第 1 步：格式桥接 | `rebot-s2r convert`（`.npz` <-> LeRobot v3.0） | **已可用** |
 | 第 2 步：混合数据微调 | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **已可用** |
 | 第 3 步：接管干预录制 | `rebot-policy` 主臂接管与干预片段标记录制（真机 DAgger） | **暂未提供** |
-| 第 4 步：真机评测工具 | 固定摆放位姿与仿真等价的真机成功率评分 | **暂未提供** |
+| 第 4 步：真机评测工具 | `rebot-s2r eval-real`（固定摆放位姿与仿真等价成功率评分） | **已可用（已完成 mock 测试；待真机实测）** |
 | 第 5 步：相机一致性检查 | `rebot-real2sim camera-parity` 标定渲染与真机画面比对、模型输入路径像素差异及主机侧延迟统计 | **部分可用（离线比对已可用；延迟采集需真机运行）** |
 
 ## 2. 已可用步骤命令
@@ -145,6 +145,27 @@ uv run --extra real2sim --extra policy rebot-real2sim camera-parity \
 ```
 
 遇到无效位姿、内参不匹配、缺失标志点或存在歧义/越界的延迟边沿配对时，命令会直接拒绝执行。端侧 LED 光边沿采集需在真机运行，不包含在此离线检查中。
+
+### 2.6 固定位姿真机评测（`rebot-s2r eval-real`）
+
+按版本化固定摆放清单（`schema: 1` JSON，包含带编号夹具、基座标系起始位姿及已保存的 `scan_pose`）运行策略包，复用与 `eval_lite` 等价的共享评分与报告模块（`rebot_companion/s2r/eval_report.py`），统计 `grasp`、`mate`、`latch`（`success = latch`）及最终支架 XY 误差（mm）：
+
+```bash
+uv run rebot-s2r eval-real \
+  --armd 192.168.42.1 \
+  --placements placements.json \
+  --policy <bundle_dir> \
+  --out eval_result.json \
+  --fps 20 \
+  --horizon-steps 200 \
+  --i-am-at-the-arm
+```
+
+说明：
+- 在打开任何运动会话前，评测工具会先校验非 `mock`/`sim` 从臂的 `--i-am-at-the-arm` 与在线策略门禁、强制 `speed_scale <= 0.5` 上限（超过需显式传 `--allow-fast`，并记录于报告）、校验 `armd` 安全状态与 `scan_pose` 存在性，并先在 `--out` 原子写入 `completed: false` 初始检查点。
+- 每次试验先确认独立场景复位（`--yes` 仅限 `mock`/`sim` 从臂），通过 `PolicyRunner(..., park=False)` 运行策略；未跑满 horizon 的试验不计分并单独记为 `early_stop`；跑满后在保持位姿期间采集位姿/新鲜相机帧与带超时的（`--rubric-timeout`）人工评分（`source: "operator"`），随后复查安全状态与 lease（含 `--no-park` 模式），以限速回到 `scan_pose` 后再归位并原子更新报告。
+- 相机帧缺失/过期、图片写入失败、预置 `--rubric-file` 未绑定或哈希不匹配（须同时匹配 `trial_id` 与 `evidence_sha256`）以及 XY 误差与配置 `target_xy_m` 不一致，均会将该次试验标记为 `invalid`。已知限制：评测期间完整时间索引视频录制暂未提供（当前证据为保持位姿 PNG 帧与单次试验帧接收时间戳索引）。
+- 发生安全故障、`lease_lost`（含晚到的 `park_detail` 丢权）、归位（park/unload）失败、Ctrl+C 或 SIGTERM 时，通过所有权终态锁存立即中止整个运行（绝不自动清故障，失 lease 后绝不重新申请 lease 或动臂）并写入中止报告。当有效锁紧试验数为 0 时，严格 JSON 报告将 `success_median_xy_err_mm` 写为 `null`（区别于旧版 `eval_lite.py` 的 `NaN`）。
 
 ## 3. 图像预处理与宽高比处理
 

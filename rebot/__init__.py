@@ -41,6 +41,7 @@ from .errors import (
 )
 from .grasp_search import GraspSearchDryRunResult, GraspSearchResult
 from .measure import MeasuredObject, MeasureResult, MultiViewObject, MultiViewResult
+from .session_evidence import EvidenceEvent, SessionControlSnapshot, SessionEvidenceStore
 from .teach import Recording, SequenceResult
 
 __all__ = [
@@ -86,4 +87,7 @@ __all__ = [
     "MeasuredObject",
     "MultiViewResult",
     "MultiViewObject",
+    "EvidenceEvent",
+    "SessionControlSnapshot",
+    "SessionEvidenceStore",
 ]

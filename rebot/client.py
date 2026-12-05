@@ -82,6 +82,13 @@ from .measure import (
     check_min_score,
     multiview_body,
 )
+from .session_evidence import (
+    SessionControlSnapshot,
+    SessionEvidenceStore,
+    dispatch_session_message,
+    record_command_lease_lost,
+    record_session_closed,
+)
 
 log = _log
 
@@ -1976,6 +1983,7 @@ class ArmSession:
         self._active_policy_handle: Optional[PolicyHandle] = None
         self._policy_start_in_flight: bool = False
         self._policy_stop_seq: int = 0
+        self._evidence = SessionEvidenceStore()
 
     # ---- lifecycle -----------------------------------------------------------
 
@@ -2013,6 +2021,7 @@ class ArmSession:
             self._obs_rx = None
             self._lease_lost = None
             self._servo_error = None
+            self._evidence.mark_reopened()
         self._stop.clear()
         reader = threading.Thread(target=self._reader, name="armd-ws-reader", daemon=True)
         reader.start()
@@ -2042,6 +2051,7 @@ class ArmSession:
             self.client._boot_id = boot_id
             return
         if boot_id != prev:
+            self._evidence.record_restart(prev, boot_id, generation=self._generation, epoch_id=self._epoch)
             raise ArmdRestarted()
 
     def close(self, release: bool = True) -> None:
@@ -2052,6 +2062,7 @@ class ArmSession:
         """
         if self._ws is None:
             return
+        self._evidence.mark_intentional_close(already_closed=self._closed_reason is not None)
         try:
             if self._unload_pending and self.has_lease:
                 try:
@@ -2180,6 +2191,17 @@ class ArmSession:
         """Why the WebSocket closed, or None while it is open."""
         return self._closed_reason
 
+    def control_snapshot(self, *, baseline_epoch: int | None = None) -> SessionControlSnapshot:
+        """Return an immutable snapshot of control state and sticky first-event evidence."""
+        with self._state:
+            return self._evidence.snapshot_session(self, baseline_epoch=baseline_epoch)
+
+    def consume_servo_error(self) -> dict | None:
+        """Atomically return a copy of the pending ``servo_reject`` payload and clear the slot."""
+        with self._state:
+            err, self._servo_error = self._servo_error, None
+        return dict(err) if err is not None else None
+
     def latest_observation(self) -> ArmStatus | None:
         """Newest observation (None before the first). Raises :class:`ArmConnectionError` once the
         connection has closed: the last frame no longer describes the arm."""
@@ -2287,6 +2309,7 @@ class ArmSession:
             reason = "session closed"
         with self._state:
             self._closed_reason = reason
+            record_session_closed(self, reason)
             self._state.notify_all()
         # The session is dead: stop heartbeats and close the socket so armd's lease watchdog takes over
         # instead of a heartbeat thread renewing a lease nobody reads replies for.
@@ -2298,52 +2321,7 @@ class ArmSession:
         self._fail_pending()
 
     def _dispatch(self, msg: dict) -> None:
-        kind = msg.get("type")
-        with self._state:
-            if kind is None:
-                if "positions" in msg and "safety_state" in msg:
-                    self._obs = ArmStatus.from_dict(msg)
-                    self._obs_rx = time.monotonic()
-                    self._advance_epoch(self._obs.epoch_id)
-                    self._frames += 1
-                    self._state.notify_all()
-                return
-            if isinstance(msg.get("epoch_id"), int):
-                # armd acks persisted commands (poses, keep-out, collision, grasp setup) after the
-                # disk write, so an ack can carry an epoch older than telemetry already received.
-                self._advance_epoch(msg["epoch_id"])
-            pending: _Pending | None = None
-            if kind in ("command_ack", "command_reject"):
-                pending = self._pending.pop(("command", msg.get("request_id")), None)
-            elif kind in ("lease_granted", "lease_rejected"):
-                pending = self._pending.pop(("lease", msg.get("seq")), None)
-                gen = msg.get("generation")
-                if kind == "lease_granted" and pending is not None and isinstance(gen, int) and gen >= self._last_generation:
-                    # Install the generation here, under _state, before the acquire caller wakes:
-                    # a lease_lost for this generation can arrive right after the grant, and the
-                    # reader must already hold it to apply the loss.
-                    self._generation = self._last_generation = gen
-                    self._lease_lost = None
-                    self._servo_seq = 0
-            elif kind == "lease_released":
-                pending = self._pending.pop(("lease_released", 0), None)
-            elif kind == "auth_ack":
-                pending = self._pending.pop(("auth", msg.get("seq")), None)
-            elif kind == "lease_lost":
-                gen = msg.get("generation")
-                if self._generation is not None and (gen is None or gen == self._generation):
-                    self._lease_lost = msg
-                    self._generation = None
-                    for key in [k for k in self._pending if k[0] == "command"]:
-                        p = self._pending.pop(key)
-                        p.reply = {"type": "command_reject", "code": "LEASE_LOST", "message": "lease lost", **msg}
-                        p.event.set()
-            elif kind == "servo_reject":
-                self._servo_error = msg
-            self._state.notify_all()
-        if pending is not None:
-            pending.reply = msg
-            pending.event.set()
+        dispatch_session_message(self, msg, ArmStatus)
 
     def _advance_epoch(self, epoch: int) -> None:
         """Epochs only move forward: a delayed message never lowers the epoch (caller holds _state)."""
@@ -2465,9 +2443,7 @@ class ArmSession:
                 raise auth.required(path, reply, after_unlock=True)
         if reply.get("type") != "command_ack":
             if reply.get("code") == "LEASE_LOST":
-                with self._state:
-                    self._lease_lost = self._lease_lost or reply
-                    self._generation = None
+                record_command_lease_lost(self, reply, generation)
                 raise LeaseError(reply.get("message", "lease lost"), reason="LEASE_LOST", raw=reply)
             raise ArmCommandRejected(reply)
         return reply
@@ -2563,7 +2539,11 @@ class ArmSession:
         Also cancels a pending unload.
         """
         self._unload_pending = False
-        return self.command("/api/v1/motion/stop")
+        try:
+            return self.command("/api/v1/motion/stop")
+        except BaseException as exc:
+            self._evidence.record_unconfirmed_stop(exc, generation=self._generation, epoch_id=self._epoch)
+            raise
 
     def clear_fault(
         self,
@@ -3839,8 +3819,7 @@ class ArmSession:
     # ---- helpers -------------------------------------------------------------
 
     def _raise_servo_error(self) -> None:
-        with self._state:
-            err, self._servo_error = self._servo_error, None
+        err = self.consume_servo_error()
         if err is not None:
             raise ServoRejected(err)
 
@@ -3965,5 +3944,6 @@ __all__ = [
     "ServoJumpError",
     "UnloadFailed",
     "SafeExitOutcome",
+    "SessionControlSnapshot",
     "GRIPPER_INDEX",
 ]

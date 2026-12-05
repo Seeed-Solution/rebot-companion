@@ -74,7 +74,6 @@ from typing import Any
 
 import numpy as np
 
-from rebot import _ws
 from rebot.client import ArmdClient, ArmSession, ArmStatus, ObservationSchema
 from rebot.errors import (
     ArmConnectionError,
@@ -125,6 +124,13 @@ from .onnx_policy import (
     validate_execution_contract,
     validate_image_spec,
     validate_normalization_stats,
+)
+from .policy_session import (
+    StopOutcome,
+    _ObservationStream,
+    create_policy_session,
+    finish_standalone_session,
+    join_sender_or_estop,
 )
 from .release_gate import (
     EMPTY_CALIBRATION_DIGEST,
@@ -1525,131 +1531,18 @@ class RunResult:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
 
 
-class _ObservationStream:
-    """Read-only WebSocket telemetry subscriber for shadow mode (``--dry-run``).
-
-    Connects to ``/api/v1/ws`` and receives pushed :class:`ArmStatus` observations without
-    acquiring a control lease, sending heartbeats, or issuing any actuator commands.
-    """
-
-    def __init__(self, client: ArmdClient, *, obs_hz: int | None = None, connect_timeout: float = 5.0) -> None:
-        self.client = client
-        self.obs_hz = None if obs_hz is None else max(1, int(obs_hz))
-        self.connect_timeout = connect_timeout
-        self._ws = None
-        self._state = threading.Condition()
-        self._obs: ArmStatus | None = None
-        self._obs_rx: float | None = None
-        self._frames = 0
-        self._closed_reason: str | None = None
-        self._stop = threading.Event()
-        self._reader_thread: threading.Thread | None = None
-
-    @property
-    def ws_url(self) -> str:
-        base = self.client.base_url
-        if base.startswith("https://"):
-            base = "wss://" + base[len("https://") :]
-        elif base.startswith("http://"):
-            base = "ws://" + base[len("http://") :]
-        query = f"?obs_hz={self.obs_hz}" if self.obs_hz else ""
-        return f"{base}/api/v1/ws{query}"
-
-    def open(self) -> _ObservationStream:
-        if self._ws is not None:
-            return self
-        ws_url = self.ws_url
-        token = getattr(self.client, "operator_token", None)
-        if token and hasattr(self.client, "_require_secure_operator_auth"):
-            self.client._require_secure_operator_auth(ws_url)
-        connect_kw: dict[str, Any] = {"timeout": self.connect_timeout}
-        if token:
-            connect_kw["headers"] = {"Authorization": f"Bearer {token}"}
-        try:
-            self._ws = _ws.connect(ws_url, **connect_kw)
-        except RebotError:
-            raise
-        except Exception as exc:
-            raise ArmConnectionError(f"Cannot open read-only observation stream {ws_url}: {exc}") from exc
-        self._stop.clear()
-        self._reader_thread = threading.Thread(target=self._reader, name="shadow-obs-reader", daemon=True)
-        self._reader_thread.start()
-        try:
-            self.wait_for_observation(timeout=self.connect_timeout)
-        except BaseException:
-            self.close()
-            raise
-        return self
-
-    def _reader(self) -> None:
-        ws = self._ws
-        try:
-            while not self._stop.is_set():
-                text = ws.recv()
-                try:
-                    msg = json.loads(text)
-                except (TypeError, ValueError):
-                    continue
-                if isinstance(msg, dict) and msg.get("type") is None and "positions" in msg and "safety_state" in msg:
-                    obs = ArmStatus.from_dict(msg)
-                    rx = time.monotonic()
-                    with self._state:
-                        self._obs = obs
-                        self._obs_rx = rx
-                        self._frames += 1
-                        self._state.notify_all()
-        except _ws.WebSocketClosed as exc:
-            reason = f"WebSocket closed ({exc})"
-        except Exception as exc:  # pragma: no cover - defensive
-            reason = f"reader failed: {type(exc).__name__}: {exc}"
-        else:
-            reason = "stream closed"
-        with self._state:
-            self._closed_reason = reason
-            self._state.notify_all()
-
-    def wait_for_observation(self, timeout: float = 2.0) -> ArmStatus:
-        with self._state:
-            start = self._frames
-            if not self._state.wait_for(lambda: self._frames > start or self._closed_reason, timeout):
-                raise ArmConnectionError("No telemetry from armd")
-            if self._closed_reason is not None:
-                raise ArmConnectionError(self._closed_reason)
-            assert self._obs is not None
-            return self._obs
-
-    def latest_observation(self) -> ArmStatus | None:
-        with self._state:
-            if self._closed_reason is not None:
-                raise ArmConnectionError(self._closed_reason)
-            return self._obs
-
-    def latest_observation_timed(self) -> tuple[float, ArmStatus] | None:
-        with self._state:
-            if self._closed_reason is not None:
-                raise ArmConnectionError(self._closed_reason)
-            return None if self._obs is None or self._obs_rx is None else (self._obs_rx, self._obs)
-
-    def close(self) -> None:
-        self._stop.set()
-        ws, self._ws = self._ws, None
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-        t, self._reader_thread = self._reader_thread, None
-        if t is not None and t is not threading.current_thread():
-            t.join(timeout=2.0)
-
-
 class _InferenceWorker:
     """Runs ``policy.select`` on a daemon thread so the main loop can wait with a bound. A call that does
     not return in time is abandoned (the thread stays blocked; the runner stops and cleans up).
     :meth:`close` ends the thread: at once when idle, else when the abandoned call returns."""
 
-    def __init__(self, policy: Policy, wake: threading.Event) -> None:
-        self.policy, self.wake = policy, wake
+    def __init__(
+        self,
+        policy: Policy,
+        wake: threading.Event,
+        cancel_poll: Callable[[], bool] | None = None,
+    ) -> None:
+        self.policy, self.wake, self._cancel_poll = policy, wake, cancel_poll
         self._req: queue.Queue = queue.Queue()
         self._done = threading.Event()
         self._out: tuple[Any, BaseException | None] = (None, None)
@@ -1693,12 +1586,16 @@ class _InferenceWorker:
         self._req.put((fn, args, kwargs))
         end = time.monotonic() + max(0.0, timeout)
         while not self._done.is_set():
-            left = end - time.monotonic()
-            if left <= 0 or not self.wake.wait(left):
+            if self._cancel_poll is not None and self._cancel_poll():
                 return False, None
-            self.wake.clear()
-            if not self._done.is_set():
-                return False, None  # woken by request_stop
+            left = end - time.monotonic()
+            if left <= 0:
+                return False, None
+            step = min(left, 0.02) if self._cancel_poll is not None else left
+            if self.wake.wait(step):
+                self.wake.clear()
+                if not self._done.is_set():
+                    return False, None  # woken by request_stop
         self.busy = False
         value, exc = self._out
         if exc is not None:
@@ -1775,6 +1672,7 @@ class PolicyRunner:
         calibration_digest: str | None = None,
         embedding_publisher: EmbeddingPublisher | None = None,
         camera_clock_mapping: CameraClockMapping | None = None,
+        owned_session: ArmSession | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -1810,6 +1708,8 @@ class PolicyRunner:
             raise ValueError(f"max_steps must be a whole number >= 1, got {max_steps!r}")
         self.max_steps = max_steps
         self.dry_run = bool(dry_run)
+        if owned_session is not None and self.dry_run:
+            raise RunnerError("owned_session cannot be used with dry_run (shadow mode)")
         if write_shadow_evidence is not None and not self.dry_run:
             raise RunnerError("--write-shadow-evidence can only be used with --dry-run")
         self.release_gate = release_gate
@@ -1949,6 +1849,9 @@ class PolicyRunner:
                 self._emb_max_window_span_ms = eff_span
 
         self.session: ArmSession | None = None
+        self._owned_session: ArmSession | None = owned_session
+        self._lifecycle: Any = None
+        self.last_stop_outcome: StopOutcome | None = None
         self._obs_stream: _ObservationStream | None = None
         self.lead = DEFAULT_LEAD_RAD
         self.limits: list[tuple[float, float]] = []
@@ -2007,6 +1910,8 @@ class PolicyRunner:
             self.port = raw_port if isinstance(raw_port, int) else 8765
 
         self._torque_sent = False  # torque-on was sent: the arm may be armed, so cleanup stops and parks
+        self._stream_begun = False
+        self._cancel_requested = False
         self._stopping = False  # stop/cleanup in progress: handle_signal ignores further signals
 
     def _is_learned_policy(self) -> bool:
@@ -2024,6 +1929,32 @@ class PolicyRunner:
             return
         self._stopping = True
         raise KeyboardInterrupt
+
+    def request_cancel(self) -> None:
+        """Async-signal-safe cancellation hook: sets a plain flag without taking locks."""
+        self._cancel_requested = True
+
+    def _poll_cancel(self) -> bool:
+        """Apply a deferred signal cancellation on ordinary execution paths."""
+        if not self._cancel_requested:
+            return False
+        self._stop.set()
+        self._wake.set()
+        with self._reason_lock:
+            if not self.result.reason:
+                self.result.reason, self.result.detail = "interrupted", "cancelled"
+        return True
+
+    def _wait_stop(self, timeout: float) -> bool:
+        end = time.monotonic() + max(0.0, timeout)
+        while not self._stop.is_set():
+            if self._poll_cancel():
+                return True
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return self._stop.is_set()
+            self._stop.wait(min(rem, 0.02))
+        return True
 
     def request_stop(self, reason: str, detail: str = "") -> None:
         """First reason wins. Cancels the stream first; returns after any in-flight frame has been written."""
@@ -2700,21 +2631,28 @@ class PolicyRunner:
         wait_budget_s = max(self.connect_timeout, float(needed) / max(1, self.fps) + 0.5)
         deadline = time.monotonic() + wait_budget_s
         poll_s = min(0.01, max(0.001, 0.25 / max(1, self.fps)))
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._poll_cancel():
             try:
                 self._feed_embedding_camera_frame()
             except EmbeddingError as exc:
+                if self._poll_cancel():
+                    return False
                 self.request_stop("embedding_stale", str(exc))
+                return False
+            if self._poll_cancel():
                 return False
             if len(pub.ring_buffer) >= needed:
                 return True
             if time.monotonic() >= deadline:
+                if self._poll_cancel():
+                    return False
                 self.request_stop(
                     "embedding_stale",
                     f"Embedding ring buffer warm-up timed out ({len(pub.ring_buffer)}/{needed} frames)",
                 )
                 return False
-            self._stop.wait(poll_s)
+            if self._wait_stop(poll_s):
+                return False
         return False
 
     def _attach_vision_inputs(
@@ -2847,7 +2785,7 @@ class PolicyRunner:
         prev_t = next_t - period
         s = self.session
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._poll_cancel():
                 now = time.monotonic()
                 if now >= self._deadline:
                     self.request_stop("max_seconds", f"{self.max_seconds:g} s")
@@ -2897,7 +2835,7 @@ class PolicyRunner:
                     self.request_stop("outside_limits", problem)
                     break
                 with self._send_lock:
-                    if self._stop.is_set() or time.monotonic() >= self._deadline:
+                    if self._stop.is_set() or self._poll_cancel() or time.monotonic() >= self._deadline:
                         break
                     step0_deadline_ms: float | None = None
                     if (
@@ -2930,7 +2868,7 @@ class PolicyRunner:
                 next_t += period
                 delay = next_t - time.monotonic()
                 if delay > 0:
-                    if self._stop.wait(delay):
+                    if self._wait_stop(delay):
                         break
                 elif -delay > period:
                     self.result.late_frames += 1
@@ -3074,7 +3012,7 @@ class PolicyRunner:
 
     def _verify_live_control_state(self) -> ArmStatus | None:
         """Re-verify stop flag, telemetry freshness, safety state, and lease before actuating or sending IO."""
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return None
         s = self.session
         if s is None:
@@ -3094,7 +3032,7 @@ class PolicyRunner:
 
     def _deadline_ok_at_send(self, deadline_ms: float | None, context: str = "before send") -> bool:
         """Read stop state and monotonic clock immediately before a transport write."""
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return False
         if deadline_ms is None:
             return True
@@ -3229,6 +3167,18 @@ class PolicyRunner:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_file = open(self.log_path, "w", encoding="utf-8")
         cam_started = False
+        lifecycle = create_policy_session(
+            owned_session=self._owned_session,
+            client=self.client,
+            client_id=self.client_id,
+            connect_timeout=self.connect_timeout,
+            obs_hz=self.obs_hz,
+            send_timeout_s=self.send_timeout_s,
+            sender_join_s=self.sender_join_s,
+            park=self.park,
+            session_cls=ArmSession,
+        )
+        self._lifecycle = lifecycle
         t_start = time.monotonic()
         try:
             if self.camera is not None and (self.policy.image_key or _is_video_embedding_policy(self.policy)):
@@ -3237,16 +3187,7 @@ class PolicyRunner:
                 cam_started = True
                 if hasattr(self.camera, "wait_first"):
                     self.camera.wait_first(self.connect_timeout)
-            self.session = ArmSession(
-                self.client,
-                client_id=self.client_id or f"rebot-policy-{os.getpid()}",
-                safe_exit="off",
-                connect_timeout=self.connect_timeout,
-                obs_hz=self.obs_hz,
-                send_timeout=self.send_timeout_s,
-            ).open()
-            if self.session._schema is None:
-                self.session.set_schema(self.schema)
+            self.session = lifecycle.open(self.schema)
             try:
                 self._prepare()
                 t_start = time.monotonic()
@@ -3261,32 +3202,27 @@ class PolicyRunner:
                 self.request_stop("error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}")
             finally:
                 self._stopping = True
+                self._poll_cancel()
                 self._stop.set()
                 sender_done = self._stop_sender()
-                s = self.session
-                if (
-                    sender_done
-                    and s is not None
-                    and s.has_lease
-                    and not getattr(s, "lease_lost", None)
-                    and self.result.reason != "lease_lost"
-                ):
+                if lifecycle.can_reset_io(sender_done=sender_done, stop_reason=self.result.reason):
                     self._reset_io_channels()
                 elif self._last_io_sent:
                     log.warning("Skipping boolean IO reset on stop: control lease lost or sender did not stop")
                 self.result.duration_s = round(time.monotonic() - t_start, 3)
-                if (self._streaming or self._torque_sent) and sender_done:
+                if (
+                    lifecycle.needs_end_stream(
+                        begun=self._stream_begun, streaming=self._streaming, torque_sent=self._torque_sent
+                    )
+                    and sender_done
+                ):
                     self._finish()
         finally:
             self._stopping = True
             w, self._worker = self._worker, None
             if w is not None and not w.close(timeout=1.0):
                 log.warning("policy inference is still running (abandoned); its thread ends when it returns")
-            if self.session is not None:
-                try:
-                    self.session.close()
-                except Exception as exc:  # pragma: no cover - defensive
-                    log.warning("closing the session failed: %s", exc)
+            lifecycle.close(self.session)
             if cam_started and hasattr(self.camera, "close"):
                 self.camera.close()
             self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
@@ -3443,6 +3379,8 @@ class PolicyRunner:
         t = time.perf_counter()
         ok, _ = self._infer((o, 0, 0.0), WARMUP_TIMEOUT_S)
         if not ok:
+            if self._poll_cancel():
+                return False
             raise RunnerError(f"warm-up inference did not return within {WARMUP_TIMEOUT_S:g} s")
         log.info("warm-up inference %.1f ms", (time.perf_counter() - t) * 1000)
         self.policy.reset()
@@ -3469,11 +3407,11 @@ class PolicyRunner:
         last_committed_period: int | None = None
         tick_k = 0
         k = 0
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._poll_cancel():
             due = t0 + tick_k * period
             now = time.monotonic()
             if due > now:
-                if self._stop.wait(due - now):
+                if self._wait_stop(due - now):
                     break
                 now = time.monotonic()
             lag = now - due
@@ -3648,52 +3586,40 @@ class PolicyRunner:
 
     def _infer(self, args: tuple, timeout: float) -> tuple[bool, Any]:
         if self._worker is None:
-            self._worker = _InferenceWorker(self.policy, self._wake)
+            self._worker = _InferenceWorker(self.policy, self._wake, cancel_poll=self._poll_cancel)
         return self._worker.call(args, timeout)
 
     def _infer_call(
         self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float
     ) -> tuple[bool, Any]:
         if self._worker is None:
-            self._worker = _InferenceWorker(self.policy, self._wake)
+            self._worker = _InferenceWorker(self.policy, self._wake, cancel_poll=self._poll_cancel)
         return self._worker.call_fn(fn, args, kwargs, timeout)
 
     def _stop_sender(self) -> bool:
-        """Wait for the sender thread; True when it has ended. A sender still alive after ``sender_join_s``
-        is stuck in a socket send, so the WebSocket cannot carry ``motion/stop``: fail closed with the
-        lease-free REST e-stop (latched; a person clears it in the cockpit)."""
-        t = self._sender
-        if t is None:
-            return True
-        t.join(self.sender_join_s)
-        if not t.is_alive():
-            return True
-        log.error("servo sender did not stop within %.1f s; sending e-stop", self.sender_join_s)
-        try:
-            self.client.e_stop()
-            self.result.park_detail = "not parked: the servo sender did not stop; e-stop sent"
-        except Exception as exc:
-            self.result.park_detail = f"not parked: the servo sender did not stop; e-stop failed: {exc}"
-        return False
+        """Wait for the sender thread; escalate to REST e-stop if stuck in a socket send."""
+        if self._lifecycle is not None:
+            done, detail = self._lifecycle.join_sender(self._sender)
+        else:
+            done, detail = join_sender_or_estop(
+                self._sender, sender_join_s=self.sender_join_s, client=self.client, session=self.session
+            )
+        if detail:
+            self.result.park_detail = detail
+        if not done:
+            if self._lifecycle is not None:
+                outcome = self._lifecycle.stuck_sender_outcome(detail)
+                self.last_stop_outcome = outcome
+                self._lifecycle.apply_stop_outcome(self.result, outcome)
+            elif self.result.ok or self.result.reason in ("", "stopped"):
+                self.result.reason = "unconfirmed_stop"
+                self.result.detail = detail
+        return done
 
     def _prepare(self) -> None:
         s = self.session
-        obs = s.wait_for_observation(self.connect_timeout)
-        if obs.is_stopped:
-            raise RunnerError(
-                f"arm is in {obs.safety_state} ({obs.fault_code or obs.fault_reason}); "
-                "check it and clear the fault in the cockpit"
-            )
-        if obs.collision and obs.collision.get("active"):
-            raise RunnerError("arm is holding after a collision; wait until it resumes")
-        if not obs.is_torqued or not obs.is_operational:
-            self._torque_sent = True  # before the call: an interrupt can arrive after armd applied it
-            s.torque(True)
-            deadline = time.monotonic() + self.connect_timeout
-            while not (obs.is_torqued and obs.is_operational):
-                if time.monotonic() > deadline:
-                    raise RunnerError(f"torque on did not arm the arm (state {obs.safety_state})")
-                obs = s.wait_for_observation(self.connect_timeout)
+        obs = self._lifecycle.begin_stream(on_torque_send=lambda: setattr(self, "_torque_sent", True))
+        self._stream_begun = True
         self._resolve_obs_age()
         if isinstance(self.policy, _ManifestPolicyBase):
             self.policy.set_control_fps(self.fps)
@@ -3713,7 +3639,7 @@ class PolicyRunner:
             raw_action = None
             inf = 0.0
             step0_start = time.monotonic()
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._poll_cancel():
                 now = time.monotonic()
                 if now >= self._deadline:
                     self.request_stop("max_seconds", f"{self.max_seconds:g} s")
@@ -3792,7 +3718,7 @@ class PolicyRunner:
                     break
                 # Expired or overrun before commit: wait briefly and replan on next period without failing.
                 left = min(period, max(0.0, self._deadline - time.monotonic()))
-                if left > 0 and self._stop.wait(left):
+                if left > 0 and self._wait_stop(left):
                     return
             if raw_action is None:
                 return
@@ -3927,10 +3853,10 @@ class PolicyRunner:
         self._sender.start()
 
     def _loop(self) -> None:
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return
         ramped = self._ramp_duration > 0.0
-        while not self._ramp_done.is_set() and not self._stop.is_set():
+        while not self._ramp_done.is_set() and not self._stop.is_set() and not self._poll_cancel():
             now = time.monotonic()
             if now >= self._deadline:
                 self.request_stop("max_seconds", f"{self.max_seconds:g} s")
@@ -3954,7 +3880,7 @@ class PolicyRunner:
                 self._ramp_done.wait(min(0.01, max(0.002, self._deadline - now)))
             else:
                 self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
-        if self._stop.is_set():
+        if self._stop.is_set() or self._poll_cancel():
             return
         if self.max_steps is not None and 1 >= self.max_steps:
             self._end_of_policy("max_steps", "1 steps")
@@ -3983,11 +3909,11 @@ class PolicyRunner:
             last_committed_period = None
             tick_k = 1
         k = 1
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._poll_cancel():
             due = t0 + tick_k * period
             now = time.monotonic()
             if due > now:
-                if self._stop.wait(due - now):
+                if self._wait_stop(due - now):
                     break
                 now = time.monotonic()
             lag = now - due
@@ -4109,7 +4035,7 @@ class PolicyRunner:
             seg_end = self._segment.t0 + self._segment.duration
         hold_end = max(seg_end, time.monotonic()) + 1.0 / self.fps
         tick = 1.0 / self.servo_hz
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._poll_cancel():
             now = time.monotonic()
             # the deadline outranks the end of the policy: a hold that reaches it ends as max_seconds
             if now >= self._deadline:
@@ -4120,41 +4046,19 @@ class PolicyRunner:
                 return
             if self.policy.image_key and self._camera_stale(now):  # same freshness rule as a policy step
                 return
-            self._stop.wait(min(hold_end, self._deadline, now + tick) - now)
+            self._wait_stop(min(hold_end, self._deadline, now + tick) - now)
 
     def _finish(self) -> None:
-        s = self.session
         if not self.result.reason:
             self.result.reason = "stopped"
-        try:
-            # a fresh observation: after an interrupt during torque-on the latest one predates the ack
-            obs = s.wait_for_observation(1.0)
-        except RebotError as exc:
-            self.result.park_detail = f"not parked: {exc}"
-            return
-        if obs is None or s.lease_lost is not None or not s.has_lease:
-            self.result.park_detail = "not parked: the control lease is gone"
-            return
-        if obs.is_stopped:
-            self.result.park_detail = f"not parked: arm in {obs.safety_state}; clear it in the cockpit"
-            return
-        if obs.collision and obs.collision.get("active"):
-            self.result.park_detail = "not parked: collision hold"
-            return
-        try:
-            if obs.is_operational:
-                s.stop()
-            if not self.park:
-                self.result.park_detail = "holding (--no-park)"
-                return
-            if not obs.is_torqued:
-                self.result.park_detail = "not parked: torque is off"
-                return
-            s.unload(wait=True, timeout=30.0)
-            self.result.parked = True
-            self.result.park_detail = "parked"
-        except RebotError as exc:
-            self.result.park_detail = f"park failed: {exc}"
+        if self._lifecycle is not None:
+            outcome = self._lifecycle.end_stream()
+            self.last_stop_outcome = outcome
+            self._lifecycle.apply_stop_outcome(self.result, outcome)
+        else:
+            outcome = finish_standalone_session(self.session, park=self.park)
+            self.last_stop_outcome = outcome
+            self.result.parked, self.result.park_detail = outcome.parked, outcome.park_detail
 
 
 # --------------------------------------------------------------------------- CLI
