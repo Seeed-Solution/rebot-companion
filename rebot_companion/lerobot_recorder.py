@@ -498,10 +498,10 @@ class EpisodeSummary:
     camera_age_ms_max: float = 0.0
     armd_timestamp: tuple[float, float] | None = None  # first/last armd clock value (s since armd start)
     camera_device_ms: tuple[int, int] | None = None  # first/last camera unix-ms tail
-    camera_capture_time_source: str | None = None  # "source_au" | "unknown" | "mixed"
-    camera_unknown_ts_frames: int = 0  # sampled frames whose decoded PTS provenance was unknown
     host_start_unix: float = 0.0
     episode_index: int | None = None  # set by save()
+    camera_capture_time_source: str | None = None  # "source_au" | "unknown" | "mixed"
+    camera_unknown_ts_frames: int = 0  # sampled frames whose decoded PTS provenance was unknown
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)

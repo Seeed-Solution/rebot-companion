@@ -26,6 +26,7 @@ from rebot.client import ArmStatus  # noqa: E402
 from rebot_companion.lerobot_recorder import (  # noqa: E402
     CameraFrame,
     CameraStream,
+    EpisodeSummary,
     LeRobotRecorder,
     ObservationStream,
     RecorderError,
@@ -802,3 +803,27 @@ def test_camera_stream_and_recorder_preserve_unknown_provenance_for_missing_pts(
     assert row["camera_device_ms"] is None
     assert row["camera_capture_time_source"] == "unknown"
     assert row["camera_unknown_ts_frames"] == summary.frames
+
+
+def test_episode_summary_positional_compatibility():
+    # Positional construction matching the pre-existing 13-field EpisodeSummary layout must bind
+    # host_start_unix and episode_index in their original slots, with new provenance fields appended at the end.
+    s = EpisodeSummary(
+        10,
+        1.0,
+        "pick",
+        0,
+        0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        (0.0, 1.0),
+        (100, 200),
+        1700000000.0,
+        7,
+    )
+    assert s.host_start_unix == pytest.approx(1700000000.0)
+    assert s.episode_index == 7
+    assert s.camera_capture_time_source is None
+    assert s.camera_unknown_ts_frames == 0
