@@ -2895,42 +2895,33 @@ class PolicyRunner:
                 with self._send_lock:
                     if self._stop.is_set() or time.monotonic() >= self._deadline:
                         break
+                    step0_deadline_ms: float | None = None
                     if (
                         frame_from_step0
                         and _is_video_embedding_policy(self.policy)
                         and self.embedding_publisher is not None
                     ):
-                        now_ms = time.monotonic() * 1000.0
                         with self._lock:
-                            emb_target_deadline_ms = self._emb_ramp_target_deadline_ms
-                        if emb_target_deadline_ms is not None and now_ms > emb_target_deadline_ms:
-                            self.request_stop(
-                                "embedding_stale",
-                                f"Step-0 target embedding window expired before servo send "
-                                f"({now_ms - emb_target_deadline_ms:.1f} ms past deadline)",
-                            )
-                            break
+                            step0_deadline_ms = self._emb_ramp_target_deadline_ms
                         try:
                             _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
-                                now_ms=now_ms,
+                                now_ms=time.monotonic() * 1000.0,
                                 max_staleness_ms=self._emb_max_staleness_ms,
                                 max_window_span_ms=self._emb_max_window_span_ms,
                             )
                         except EmbeddingError as exc:
                             self.request_stop("embedding_stale", str(exc))
                             break
-                        eff_stale = (
-                            float(self._emb_max_staleness_ms)
-                            if self._emb_max_staleness_ms is not None
-                            else float(self.embedding_publisher.ring_buffer.max_staleness_ms)
+                        ring_deadline_ms = self._compute_window_deadline_ms(ring_meta)
+                        step0_deadline_ms = (
+                            ring_deadline_ms
+                            if step0_deadline_ms is None
+                            else min(step0_deadline_ms, ring_deadline_ms)
                         )
-                        if float(ring_meta["newest_clip_oldest_ms"]) + eff_stale < now_ms:
-                            self.request_stop(
-                                "embedding_stale",
-                                "Newest clip oldest capture exceeded staleness budget during ramp",
-                            )
-                            break
-                    s.servo(frame.tolist())
+                    payload = frame.tolist()
+                    if not self._deadline_ok_at_send(step0_deadline_ms, "before servo send"):
+                        break
+                    s.servo(payload)
                 self.result.frames += 1
                 next_t += period
                 delay = next_t - time.monotonic()
@@ -3097,24 +3088,18 @@ class PolicyRunner:
             return None
         return obs
 
-    def _check_embedding_deadline_ms(self, deadline_ms: float | None, context: str) -> bool:
-        """Verify ring freshness and ``deadline_ms`` immediately before an actuation/IO boundary."""
+    def _deadline_ok_at_send(self, deadline_ms: float | None, context: str = "before send") -> bool:
+        """Read stop state and monotonic clock immediately before a transport write."""
+        if self._stop.is_set():
+            return False
         if deadline_ms is None:
             return True
-        try:
-            now_ms = time.monotonic() * 1000.0
-            if self.embedding_publisher is not None:
-                self.embedding_publisher.ring_buffer.assemble(
-                    now_ms=now_ms,
-                    max_staleness_ms=self._emb_max_staleness_ms,
-                    max_window_span_ms=self._emb_max_window_span_ms,
-                )
-            if now_ms > deadline_ms:
-                raise EmbeddingStaleError(
-                    f"Step-0 embedding window expired {context} ({now_ms - deadline_ms:.1f} ms past deadline)"
-                )
-        except EmbeddingError as exc:
-            self.request_stop("embedding_stale", str(exc))
+        now_ms = time.monotonic() * 1000.0
+        if now_ms > deadline_ms:
+            self.request_stop(
+                "embedding_stale",
+                f"Step-0 embedding window expired {context} ({now_ms - deadline_ms:.1f} ms past deadline)",
+            )
             return False
         return True
 
@@ -3132,7 +3117,19 @@ class PolicyRunner:
         changed = {k: v for k, v in updates.items() if self._last_io_sent.get(k) != v}
         if not changed:
             return
-        if not self._check_embedding_deadline_ms(embedding_deadline_ms, "before IO dispatch"):
+        io_deadline_ms = embedding_deadline_ms
+        if io_deadline_ms is not None and self.embedding_publisher is not None:
+            try:
+                _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
+                    now_ms=time.monotonic() * 1000.0,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return
+            io_deadline_ms = min(io_deadline_ms, self._compute_window_deadline_ms(ring_meta))
+        if not self._deadline_ok_at_send(io_deadline_ms, "before IO dispatch"):
             return
 
         try:
@@ -3908,8 +3905,6 @@ class PolicyRunner:
                 return
 
         stream_t0 = time.monotonic()
-        if not self._check_embedding_deadline_ms(emb_target_deadline_ms, "before servo start"):
-            return
 
         self.result.steps = 1
         self._write_log_step(0, 0.0, now - rx, inf, 0.0, first_target, obs.positions)

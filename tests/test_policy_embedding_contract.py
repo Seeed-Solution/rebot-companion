@@ -2273,3 +2273,229 @@ def test_r1_unknown_capture_time_source_frame_rejected_as_embedding_stale(
         assert res.reason == "embedding_stale", f"include_numeric_ts={include_numeric_ts}"
         assert res.steps == 0
         assert res.frames == 0
+
+
+def _make_step0_boundary_runner(tmp_path: Path, *, max_staleness_ms: float = 100.0):
+    """Build a minimal deterministic video_embedding PolicyRunner with a populated ring buffer at t=1000ms."""
+    from unittest.mock import MagicMock
+
+    from rebot_companion.policy_runner import _Segment
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, np.zeros(7, dtype=np.float32))
+    pkg_dir = tmp_path / "boundary_pkg"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="boundary_pkg",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": int(max_staleness_ms),
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": int(max_staleness_ms),
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+    pol = parse_policy(f"onnx:{pkg_dir}")
+    pub = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=max_staleness_ms,
+        max_window_span_ms=500.0,
+    )
+    img = np.zeros((4, 4, 3), dtype=np.uint8)
+    for i in range(4):
+        pub.publish_frame(img, captured_at_ms=1000.0, now_ms=1000.0, mode="inprocess")
+
+    class _DummyCam:
+        def latest(self):
+            return None
+
+    sent_io: list[dict[str, Any]] = []
+    runner = PolicyRunner(
+        MagicMock(),
+        pol,
+        _DummyCam(),
+        embedding_publisher=pub,
+        io_sender=lambda u: sent_io.append(dict(u)),
+        max_steps=5,
+        max_seconds=4.0,
+    )
+    runner._emb_max_staleness_ms = max_staleness_ms
+    runner._emb_max_window_span_ms = 500.0
+    runner.limits = [(-3.0, 3.0)] * 7
+    runner.max_velocities = [2.0] * 7
+    runner.lead_cap = 0.2
+    runner.result.lead_clips_per_joint = [0] * 7
+    zeros = np.zeros(7, dtype=np.float64)
+    runner._segment = _Segment(zeros.copy(), zeros.copy(), 1.0, 0.0)
+    runner._last_sent = zeros.copy()
+    runner._last_target_t = 1.0
+    runner._ramp_done.set()
+    runner._target_from_step0 = True
+    runner._emb_ramp_target_deadline_ms = 1000.0 + max_staleness_ms
+    runner._deadline = 5.0
+    return runner, pub, sent_io
+
+
+def test_r2_step0_io_expiry_inside_assembly_emits_zero_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    import rebot_companion.policy_runner as pr_mod
+
+    runner, pub, sent_io = _make_step0_boundary_runner(tmp_path, max_staleness_ms=100.0)
+    clock_s = [1.05]  # 1050 ms <= 1100 ms deadline before assembly
+    monkeypatch.setattr(pr_mod.time, "monotonic", lambda: clock_s[0])
+
+    orig_assemble = pub.ring_buffer.assemble
+    assembled = 0
+
+    def _advancing_assemble(*args: Any, **kwargs: Any):
+        nonlocal assembled
+        assembled += 1
+        res = orig_assemble(*args, **kwargs)
+        clock_s[0] = 1.20  # 1200 ms > 1100 ms deadline INSIDE assembly
+        return res
+
+    monkeypatch.setattr(pub.ring_buffer, "assemble", _advancing_assemble)
+    runner._send_io_update({"vacuum": True}, embedding_deadline_ms=1100.0)
+
+    assert assembled == 1
+    assert sent_io == []
+    assert runner.result.reason == "embedding_stale"
+    assert runner._stop.is_set()
+
+
+def test_r2_zero_gap_servo_expiry_inside_assembly_emits_zero_servo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    from rebot.client import ArmStatus
+
+    import rebot_companion.policy_runner as pr_mod
+
+    runner, pub, _ = _make_step0_boundary_runner(tmp_path, max_staleness_ms=100.0)
+    clock_s = [1.05]  # 1050 ms <= 1100 ms deadline before assembly
+    monkeypatch.setattr(pr_mod.time, "monotonic", lambda: clock_s[0])
+
+    obs = ArmStatus(
+        timestamp=1.0,
+        positions=[0.0] * 7,
+        commanded_positions=[0.0] * 7,
+        velocities=[0.0] * 7,
+        torques=[0.0] * 7,
+        temperatures=[25.0] * 7,
+        safety_state="Armed",
+        is_torqued=True,
+        epoch_id=1,
+    )
+    servo_calls: list[list[float]] = []
+
+    class _FakeSession:
+        has_lease = True
+        lease_lost = None
+
+        def latest_observation_timed(self):
+            return (clock_s[0], obs)
+
+        def servo(self, frame: list[float]) -> None:
+            servo_calls.append(list(frame))
+            runner._stop.set()  # stop after one frame if the bug allows a send
+
+    runner.session = _FakeSession()  # type: ignore[assignment]
+    orig_assemble = pub.ring_buffer.assemble
+    assembled = 0
+
+    def _advancing_assemble(*args: Any, **kwargs: Any):
+        nonlocal assembled
+        assembled += 1
+        res = orig_assemble(*args, **kwargs)
+        clock_s[0] = 1.20  # 1200 ms > 1100 ms deadline INSIDE assembly
+        return res
+
+    monkeypatch.setattr(pub.ring_buffer, "assemble", _advancing_assemble)
+    runner._send_loop()
+
+    assert assembled == 1
+    assert servo_calls == []
+    assert runner.result.frames == 0
+    assert runner.result.reason == "embedding_stale"
+
+
+def test_r2_step0_expiry_after_write_counts_write_without_false_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    from rebot.client import ArmStatus
+
+    import rebot_companion.policy_runner as pr_mod
+
+    # 1. IO boundary: clock expires only AFTER io_sender writes -> IO counted, no false stop.
+    runner_io, _, sent_io = _make_step0_boundary_runner(tmp_path / "io_ok", max_staleness_ms=100.0)
+    clock_io = [1.05]
+    monkeypatch.setattr(pr_mod.time, "monotonic", lambda: clock_io[0])
+
+    def _io_write_then_advance(u: dict[str, Any]) -> None:
+        sent_io.append(dict(u))
+        clock_io[0] = 1.20  # past 1100 ms deadline AFTER write
+
+    runner_io.io_sender = _io_write_then_advance
+    runner_io._send_io_update({"vacuum": True}, embedding_deadline_ms=1100.0)
+    assert sent_io == [{"vacuum": True}]
+    assert not runner_io._stop.is_set()
+    assert runner_io.result.reason == ""
+
+    # 2. Zero-gap servo boundary: clock expires only AFTER session.servo writes -> frame counted, no false stop.
+    runner_sv, _, _ = _make_step0_boundary_runner(tmp_path / "sv_ok", max_staleness_ms=100.0)
+    clock_sv = [1.05]
+    monkeypatch.setattr(pr_mod.time, "monotonic", lambda: clock_sv[0])
+    obs = ArmStatus(
+        timestamp=1.0,
+        positions=[0.0] * 7,
+        commanded_positions=[0.0] * 7,
+        velocities=[0.0] * 7,
+        torques=[0.0] * 7,
+        temperatures=[25.0] * 7,
+        safety_state="Armed",
+        is_torqued=True,
+        epoch_id=1,
+    )
+    servo_calls: list[list[float]] = []
+
+    class _FakeSessionOk:
+        has_lease = True
+        lease_lost = None
+
+        def latest_observation_timed(self):
+            return (clock_sv[0], obs)
+
+        def servo(self, frame: list[float]) -> None:
+            servo_calls.append(list(frame))
+            clock_sv[0] = 1.20  # past 1100 ms deadline AFTER write
+            runner_sv._deadline = 1.20  # end stream normally on next check
+
+    runner_sv.session = _FakeSessionOk()  # type: ignore[assignment]
+    runner_sv._send_loop()
+    assert len(servo_calls) == 1
+    assert runner_sv.result.frames == 1
+    assert runner_sv.result.reason == "max_seconds"
