@@ -195,6 +195,10 @@ def test_camera_parity_known_geometry_rms_p95_and_outputs(tmp_path: Path):
     assert raw_compare.shape == (480, 640 * 3, 3)
     assert model_sim.shape == (224, 224, 3)
     assert model_compare.shape == (224, 224 * 3, 3)
+    assert report["crop_resize"]["bridge_resize_method"] == "bilinear"
+    assert report["crop_resize"]["runner_resize_method"] == "av_reformat_default"
+    assert Path(report["run_dir"]).parent == out_dir.resolve()
+    assert Path(imgs["raw_sim_path"]).parent == Path(report["run_dir"])
 
     # Rendered MuJoCo colored markers align with projected sim_virtual_uv within 2 px
     for lm_entry, marker_info in zip(report["landmarks"]["per_landmark"], markers):
@@ -342,3 +346,114 @@ def test_camera_parity_refuses_missing_landmarks(tmp_path: Path, capsys: pytest.
     )
     assert rc == 2
     assert "missing landmarks" in capsys.readouterr().err
+
+
+def test_camera_parity_downscaled_highres_alignment(tmp_path: Path):
+    pack_dir, bundle_path, lm_path, markers = _build_synthetic_scene_and_bundle(
+        tmp_path,
+        width=1280,
+        height=720,
+        fx=900.0,
+        fy=910.0,
+        cx=632.0,
+        cy=366.0,
+    )
+    out_dir = tmp_path / "out_hd"
+    report = run_camera_parity(
+        pack_dir,
+        bundle_path,
+        out_dir,
+        landmarks=lm_path,
+        max_render_width=640,
+        allowed_roots=[tmp_path],
+    )
+    assert report["frames"][0]["render_width"] == 640
+    assert report["frames"][0]["render_height"] == 360
+    raw_real = np.asarray(Image.open(report["frames"][0]["images"]["raw_real_path"]).convert("RGB"))
+    raw_sim = np.asarray(Image.open(report["frames"][0]["images"]["raw_sim_path"]).convert("RGB"))
+    for lm_entry, marker_info in zip(report["landmarks"]["per_landmark"], markers):
+        target_rgb = np.array(marker_info["_rgb_u8"], dtype=np.int16)
+        ys_r, xs_r = np.where(np.linalg.norm(raw_real.astype(np.int16) - target_rgb, axis=2) < 70)
+        ys_s, xs_s = np.where(np.linalg.norm(raw_sim.astype(np.int16) - target_rgb, axis=2) < 80)
+        assert len(xs_r) > 0 and len(xs_s) > 0
+        uv_r = np.array([float(xs_r.mean()), float(ys_r.mean())])
+        uv_s = np.array([float(xs_s.mean()), float(ys_s.mean())])
+        uv_th = np.array(lm_entry["sim_virtual_uv"], dtype=np.float64)
+        assert float(np.linalg.norm(uv_r - uv_th)) < 2.0
+        assert float(np.linalg.norm(uv_s - uv_th)) < 2.0
+
+
+def test_camera_parity_staging_safety_and_resource_limits(tmp_path: Path):
+    pack_dir, bundle_path, lm_path, _markers = _build_synthetic_scene_and_bundle(tmp_path)
+    out_dir = tmp_path / "out_safe"
+    out_dir.mkdir()
+
+    # Pre-existing symlink in out_dir must NOT be overwritten (renders go into fresh run_<uuid> dir)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-touch", encoding="utf-8")
+    (out_dir / "raw_real_f0.png").symlink_to(victim)
+
+    first_report = run_camera_parity(pack_dir, bundle_path, out_dir, landmarks=lm_path, allowed_roots=[tmp_path])
+    assert victim.read_text(encoding="utf-8") == "do-not-touch"
+    first_run_dir = Path(first_report["run_dir"])
+    assert first_run_dir.is_dir()
+
+    # Failed rerun must preserve prior published report and run directory
+    with pytest.raises(CameraParityError, match="missing landmarks"):
+        run_camera_parity(pack_dir, bundle_path, out_dir, landmarks=[], allowed_roots=[tmp_path])
+    assert json.loads((out_dir / "camera_parity_report.json").read_text(encoding="utf-8")) == first_report
+    assert first_run_dir.is_dir()
+
+    # Non-file report path (directory named camera_parity_report.json) refused cleanly
+    out_dir_bad = tmp_path / "out_dir_bad"
+    (out_dir_bad / "camera_parity_report.json").mkdir(parents=True)
+    with pytest.raises(CameraParityError, match="not a regular file"):
+        run_camera_parity(pack_dir, bundle_path, out_dir_bad, landmarks=lm_path, allowed_roots=[tmp_path])
+
+    # Unbounded model-input allocation refused before allocation
+    with pytest.raises(CameraParityError, match="pixel limit"):
+        run_camera_parity(
+            pack_dir,
+            bundle_path,
+            tmp_path / "out_huge",
+            landmarks=lm_path,
+            image_size=(50000, 50000),
+            allowed_roots=[tmp_path],
+        )
+
+    # Overflow / NaN landmark projection refused instead of emitting invalid JSON
+    from rebot_companion.real2sim.camera_parity_landmarks import evaluate_frame_landmarks
+
+    id_frame = CaptureFrame(id="f0", image_path="frames/f0.png", t_cam_to_world=np.eye(4).tolist(), pose_valid=True)
+    id_intr = CameraIntrinsics(width=640, height=480, fx=520.0, fy=520.0, cx=320.0, cy=240.0)
+    k_v = np.array([[520.0, 0.0, 320.0], [0.0, 520.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    with pytest.raises(CameraParityError, match="non-finite|overflow"):
+        evaluate_frame_landmarks(
+            frame=id_frame,
+            intr=id_intr,
+            landmarks=[{"name": "huge", "frame_id": "f0", "world_xyz": [1e154, 0.0, 1.0], "real_uv": [320.0, 240.0]}],
+            k_virt=k_v,
+            w_r=640,
+            h_r=480,
+            target_h=224,
+            target_w=224,
+        )
+
+    # preprocess_path outside allowed_roots is rejected
+    outside = tmp_path / "outside"
+    inside = tmp_path / "inside"
+    outside.mkdir()
+    inside.mkdir()
+    lm_inside = inside / "landmarks.json"
+    lm_inside.write_text(lm_path.read_text(encoding="utf-8"), encoding="utf-8")
+    prep_out = outside / "preprocess.json"
+    prep_out.write_text(json.dumps({"height": 224, "width": 224}), encoding="utf-8")
+    with pytest.raises(ValueError, match="outside allowed_roots"):
+        run_camera_parity(
+            pack_dir,
+            bundle_path,
+            inside / "out",
+            landmarks=lm_inside,
+            preprocess_path=prep_out,
+            allowed_roots=[pack_dir, bundle_path.parent, inside],
+        )

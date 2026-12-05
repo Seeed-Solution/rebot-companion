@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
+import sys
 import tempfile
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,15 @@ from typing import Any
 import numpy as np
 
 from ..s2r.images import _resolve_image_spec, center_crop_resize_rgb
+from .camera_parity_landmarks import (
+    CameraParityError,
+    compute_center_crop_box,
+    evaluate_frame_landmarks,
+    extract_raw_landmarks,
+    finite_number,
+    parse_landmarks_by_frame,
+    summarize_pixel_errors,
+)
 from .compile_mujoco import (
     MAX_OFFSCREEN_DIM,
     build_attached_verify_spec,
@@ -20,11 +32,10 @@ from .compile_mujoco import (
     check_offscreen_size,
     opencv_cam_to_mujoco_pos_xyaxes,
 )
-from .images import MAX_COMPARE_FRAMES, DecodeBudget, probe_image_size
+from .images import MAX_COMPARE_FRAMES, MAX_IMAGE_PIXELS, MAX_TOTAL_DECODED_PIXELS, DecodeBudget, probe_image_size
 from .spec import (
     CameraIntrinsics,
     CaptureBundle,
-    CaptureFrame,
     _resolve_within,
     read_json_bounded,
     validate_se3_matrix,
@@ -37,72 +48,6 @@ from .verify import (
 
 CAMERA_PARITY_SCHEMA = 1
 CAMERA_PARITY_REPORT_FILENAME = "camera_parity_report.json"
-
-
-class CameraParityError(ValueError):
-    """Raised when camera-parity inputs fail validation (fail-closed)."""
-
-
-def _finite_number(value: Any, label: str) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise CameraParityError(f"{label} must be a finite number, got {value!r}")
-    out = float(value)
-    if not math.isfinite(out):
-        raise CameraParityError(f"{label} must be finite, got {value!r}")
-    return out
-
-
-def _finite_vec(value: Any, length: int, label: str) -> list[float]:
-    if isinstance(value, (str, bytes, bytearray, memoryview)) or not isinstance(value, (list, tuple, np.ndarray)):
-        raise CameraParityError(f"{label} must be a sequence of {length} numbers, got {type(value).__name__}")
-    items = list(value)
-    if len(items) != length:
-        raise CameraParityError(f"{label} must have length {length}, got {len(items)}")
-    return [_finite_number(v, f"{label}[{idx}]") for idx, v in enumerate(items)]
-
-
-def compute_center_crop_box(src_h: int, src_w: int, target_h: int, target_w: int) -> dict[str, Any]:
-    """Compute the exact center-crop rectangle used by ``rebot_companion.s2r.images.center_crop_resize_rgb``."""
-    target_aspect = target_w / float(target_h)
-    if src_w * target_h > target_w * src_h:
-        crop_w = max(1, min(src_w, int(round(src_h * target_aspect))))
-        x0 = (src_w - crop_w) // 2
-        y0 = 0
-        crop_h = src_h
-        cropped = True
-    elif src_w * target_h < target_w * src_h:
-        crop_h = max(1, min(src_h, int(round(src_w / target_aspect))))
-        x0 = 0
-        y0 = (src_h - crop_h) // 2
-        crop_w = src_w
-        cropped = True
-    else:
-        x0, y0, crop_w, crop_h, cropped = 0, 0, src_w, src_h, False
-    return {
-        "x0": int(x0),
-        "y0": int(y0),
-        "width": int(crop_w),
-        "height": int(crop_h),
-        "aspect_cropped": bool(cropped),
-    }
-
-
-def _map_uv_to_model_input(
-    u: float,
-    v: float,
-    *,
-    src_h: int,
-    src_w: int,
-    target_h: int,
-    target_w: int,
-) -> tuple[list[float], bool]:
-    box = compute_center_crop_box(src_h, src_w, target_h, target_w)
-    u_crop = u - float(box["x0"])
-    v_crop = v - float(box["y0"])
-    in_crop = (0.0 <= u_crop < float(box["width"])) and (0.0 <= v_crop < float(box["height"]))
-    u_out = (u_crop + 0.5) * (float(target_w) / float(box["width"])) - 0.5
-    v_out = (v_crop + 0.5) * (float(target_h) / float(box["height"])) - 0.5
-    return [float(u_out), float(v_out)], bool(in_crop)
 
 
 def _intrinsics_match(a: CameraIntrinsics, b: CameraIntrinsics) -> bool:
@@ -143,217 +88,6 @@ def _load_expected_intrinsics(
     raise CameraParityError(f"mismatched intrinsics: unsupported intrinsics type {type(intrinsics_spec).__name__}")
 
 
-def _extract_raw_landmarks(
-    landmarks: str | Path | Sequence[dict[str, Any]] | dict[str, Any] | None,
-    *,
-    embedded_raw: Any,
-    allowed_roots: Sequence[Path] | None,
-) -> tuple[Any, Path | None]:
-    if landmarks is not None:
-        if isinstance(landmarks, (str, Path)):
-            lpath = _check_allowed_roots(Path(landmarks).expanduser(), allowed_roots, "landmarks")
-            if not lpath.is_file():
-                raise CameraParityError(f"missing landmarks: file not found: {lpath}")
-            return read_json_bounded(lpath), lpath.resolve()
-        return landmarks, None
-    if embedded_raw is not None:
-        return embedded_raw, None
-    raise CameraParityError(
-        "missing landmarks: provide --landmarks FILE or embed a non-empty 'landmarks' list in the CaptureBundle JSON"
-    )
-
-
-def _parse_landmarks_by_frame(
-    raw: Any,
-    *,
-    frame_ids: list[str],
-) -> dict[str, list[dict[str, Any]]]:
-    entries: list[tuple[str | None, dict[str, Any]]] = []
-    if isinstance(raw, dict):
-        if "landmarks" in raw:
-            items = raw["landmarks"]
-            if not isinstance(items, list):
-                raise CameraParityError("missing landmarks: 'landmarks' field must be a list")
-            for item in items:
-                if not isinstance(item, dict):
-                    raise CameraParityError(f"invalid landmark entry: expected object, got {type(item).__name__}")
-                entries.append((item.get("frame_id"), item))
-        elif "frames" in raw and isinstance(raw["frames"], dict):
-            for fid, items in raw["frames"].items():
-                if not isinstance(items, list):
-                    raise CameraParityError(f"invalid landmarks for frame {fid!r}: expected list")
-                for item in items:
-                    if not isinstance(item, dict):
-                        raise CameraParityError(f"invalid landmark entry: expected object, got {type(item).__name__}")
-                    entries.append((str(fid), item))
-        else:
-            raise CameraParityError(
-                "missing landmarks: landmarks JSON object must contain 'landmarks' list or 'frames' mapping"
-            )
-    elif isinstance(raw, list):
-        for item in raw:
-            if not isinstance(item, dict):
-                raise CameraParityError(f"invalid landmark entry: expected object, got {type(item).__name__}")
-            entries.append((item.get("frame_id"), item))
-    else:
-        raise CameraParityError(f"missing landmarks: expected list or object, got {type(raw).__name__}")
-
-    if not entries:
-        raise CameraParityError("missing landmarks: at least one 3D-to-2D landmark correspondence is required")
-
-    frame_id_set = set(frame_ids)
-    by_frame: dict[str, list[dict[str, Any]]] = {fid: [] for fid in frame_ids}
-    seen_names: dict[str, set[str]] = {fid: set() for fid in frame_ids}
-
-    for idx, (raw_fid, item) in enumerate(entries):
-        if raw_fid is None:
-            if len(frame_ids) == 1:
-                fid = frame_ids[0]
-            else:
-                raise CameraParityError(
-                    f"invalid landmark[{idx}]: 'frame_id' is required when CaptureBundle has multiple frames"
-                )
-        else:
-            if not isinstance(raw_fid, str) or raw_fid not in frame_id_set:
-                raise CameraParityError(
-                    f"invalid landmark[{idx}]: unknown frame_id {raw_fid!r} (expected one of {frame_ids})"
-                )
-            fid = raw_fid
-
-        raw_name = item.get("name", item.get("id"))
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            raise CameraParityError(f"invalid landmark[{idx}]: non-empty string 'name' is required")
-        name = raw_name.strip()
-        if name in seen_names[fid]:
-            raise CameraParityError(f"invalid landmark[{idx}]: duplicate landmark name {name!r} in frame {fid!r}")
-        seen_names[fid].add(name)
-
-        if "world_xyz" not in item:
-            raise CameraParityError(f"invalid landmark {name!r}: missing required 'world_xyz' [x, y, z]")
-        world_xyz = _finite_vec(item["world_xyz"], 3, f"landmark[{name!r}].world_xyz")
-
-        uv_key = None
-        for candidate in ("real_uv", "observed_uv", "uv"):
-            if candidate in item and item[candidate] is not None:
-                uv_key = candidate
-                break
-        if uv_key is None:
-            raise CameraParityError(f"invalid landmark {name!r}: missing required 'real_uv' [u, v]")
-        real_uv = _finite_vec(item[uv_key], 2, f"landmark[{name!r}].{uv_key}")
-
-        by_frame[fid].append({"name": name, "frame_id": fid, "world_xyz": world_xyz, "real_uv": real_uv})
-
-    for fid in frame_ids:
-        if not by_frame[fid]:
-            raise CameraParityError(f"missing landmarks: frame {fid!r} has zero landmark correspondences")
-    return by_frame
-
-
-def _summarize_errors(errors: Sequence[float]) -> dict[str, float | int]:
-    arr = np.asarray(errors, dtype=np.float64)
-    rms = math.sqrt(float(np.mean(arr * arr)))
-    p95 = float(np.percentile(arr, 95))
-    max_val = float(np.max(arr))
-    return {
-        "count": int(arr.size),
-        "rms_px": round(rms, 6),
-        "p95_px": round(p95, 6),
-        "max_px": round(max_val, 6),
-    }
-
-
-def _evaluate_frame_landmarks(
-    *,
-    frame: CaptureFrame,
-    intr: CameraIntrinsics,
-    landmarks: list[dict[str, Any]],
-    k_virt: np.ndarray,
-    w_r: int,
-    h_r: int,
-    target_h: int,
-    target_w: int,
-) -> tuple[list[dict[str, Any]], list[float], list[float]]:
-    import cv2
-
-    assert frame.t_cam_to_world is not None
-    t_c2w = np.asarray(frame.t_cam_to_world, dtype=np.float64)
-    t_w2c = np.linalg.inv(t_c2w)
-    k_orig = np.array(
-        [[intr.fx, 0.0, intr.cx], [0.0, intr.fy, intr.cy], [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
-    dist_arr = np.asarray(intr.dist, dtype=np.float64) if intr.dist else np.zeros(5, dtype=np.float64)
-    zero_vec = np.zeros((3, 1), dtype=np.float64)
-
-    details: list[dict[str, Any]] = []
-    raw_errors: list[float] = []
-    virt_errors: list[float] = []
-
-    for lm in landmarks:
-        u_real, v_real = lm["real_uv"]
-        if not (0.0 <= u_real < float(intr.width) and 0.0 <= v_real < float(intr.height)):
-            raise CameraParityError(
-                f"invalid landmark {lm['name']!r} in frame {frame.id!r}: real_uv={[u_real, v_real]} "
-                f"is outside image bounds ({intr.width}x{intr.height})"
-            )
-
-        p_w = np.array([lm["world_xyz"][0], lm["world_xyz"][1], lm["world_xyz"][2], 1.0], dtype=np.float64)
-        p_c = (t_w2c @ p_w)[:3]
-        if p_c[2] <= 1e-6:
-            raise CameraParityError(
-                f"invalid pose: landmark {lm['name']!r} in frame {frame.id!r} projects behind camera "
-                f"(z_cam={p_c[2]:.4f} m)"
-            )
-
-        proj_raw, _ = cv2.projectPoints(p_c.reshape(1, 1, 3), zero_vec, zero_vec, k_orig, dist_arr)
-        u_sim = float(proj_raw[0, 0, 0])
-        v_sim = float(proj_raw[0, 0, 1])
-        err_raw = math.hypot(u_sim - u_real, v_sim - v_real)
-
-        uv_virt_sim = (k_virt @ (p_c / p_c[2]))[:2]
-        real_pt = np.array([[[u_real, v_real]]], dtype=np.float64)
-        uv_virt_real = cv2.undistortPoints(real_pt, k_orig, dist_arr, P=k_virt)[0, 0]
-        err_virt = math.hypot(float(uv_virt_sim[0] - uv_virt_real[0]), float(uv_virt_sim[1] - uv_virt_real[1]))
-
-        model_real_uv, real_in_crop = _map_uv_to_model_input(
-            float(uv_virt_real[0]),
-            float(uv_virt_real[1]),
-            src_h=h_r,
-            src_w=w_r,
-            target_h=target_h,
-            target_w=target_w,
-        )
-        model_sim_uv, sim_in_crop = _map_uv_to_model_input(
-            float(uv_virt_sim[0]),
-            float(uv_virt_sim[1]),
-            src_h=h_r,
-            src_w=w_r,
-            target_h=target_h,
-            target_w=target_w,
-        )
-
-        raw_errors.append(err_raw)
-        virt_errors.append(err_virt)
-        details.append(
-            {
-                "name": lm["name"],
-                "frame_id": frame.id,
-                "world_xyz": [float(v) for v in lm["world_xyz"]],
-                "real_uv": [round(u_real, 4), round(v_real, 4)],
-                "sim_uv": [round(u_sim, 4), round(v_sim, 4)],
-                "error_px": round(err_raw, 6),
-                "real_virtual_uv": [round(float(uv_virt_real[0]), 4), round(float(uv_virt_real[1]), 4)],
-                "sim_virtual_uv": [round(float(uv_virt_sim[0]), 4), round(float(uv_virt_sim[1]), 4)],
-                "virtual_error_px": round(err_virt, 6),
-                "model_real_uv": [round(model_real_uv[0], 4), round(model_real_uv[1], 4)],
-                "model_sim_uv": [round(model_sim_uv[0], 4), round(model_sim_uv[1], 4)],
-                "in_model_crop": bool(real_in_crop and sim_in_crop),
-            }
-        )
-
-    return details, raw_errors, virt_errors
-
-
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp_path: Path | None = None
     try:
@@ -366,13 +100,32 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            json.dump(payload, fh, indent=2, ensure_ascii=False, allow_nan=False)
             fh.write("\n")
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _ensure_headless_gl() -> None:
+    """Default to EGL on headless Linux when MUJOCO_GL and display env vars are unset."""
+    if (
+        sys.platform.startswith("linux")
+        and not os.environ.get("MUJOCO_GL")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    ):
+        os.environ["MUJOCO_GL"] = "egl"
 
 
 def run_camera_parity(
@@ -393,6 +146,7 @@ def run_camera_parity(
     allowed_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Compare a stationary CaptureBundle against a compiled scene pack and write images + schema-1 report."""
+    _ensure_headless_gl()
     import cv2
     import mujoco
     from PIL import Image
@@ -408,10 +162,20 @@ def run_camera_parity(
     if max_render_width > MAX_OFFSCREEN_DIM:
         raise CameraParityError(f"max_render_width={max_render_width} exceeds {MAX_OFFSCREEN_DIM} px")
 
+    resolved_preprocess: Path | None = None
+    if preprocess_path is not None:
+        resolved_preprocess = _check_allowed_roots(Path(preprocess_path).expanduser(), allowed_roots, "preprocess")
+
     try:
-        target_h, target_w, resize_method, preprocess_sha256 = _resolve_image_spec(preprocess_path, image_size)
+        target_h, target_w, resize_method, preprocess_sha256 = _resolve_image_spec(resolved_preprocess, image_size)
     except Exception as exc:
         raise CameraParityError(f"invalid model image spec: {exc}") from exc
+
+    if target_w * target_h > MAX_IMAGE_PIXELS:
+        raise CameraParityError(
+            f"model target size {target_w}x{target_h} = {target_w * target_h} pixels "
+            f"exceeds {MAX_IMAGE_PIXELS} pixel limit"
+        )
 
     pack = _check_allowed_roots(Path(pack_dir).expanduser(), allowed_roots, "pack_dir")
     if not pack.is_dir() or not (pack / "world.xml").is_file():
@@ -423,9 +187,9 @@ def run_camera_parity(
         (pack / "scene_spec.json").resolve(),
     }
     if robot_xml is not None:
-        input_paths.add(Path(robot_xml).expanduser().resolve())
-    if preprocess_path is not None:
-        input_paths.add(Path(preprocess_path).expanduser().resolve())
+        input_paths.add(_check_allowed_roots(Path(robot_xml).expanduser(), allowed_roots, "robot_xml"))
+    if resolved_preprocess is not None:
+        input_paths.add(resolved_preprocess.resolve())
 
     latency_report_dict: dict[str, Any] | None = None
     if latency_pairs is not None:
@@ -446,7 +210,10 @@ def run_camera_parity(
             raise CameraParityError(f"compare_bundle not found: {bpath}")
         input_paths.add(bpath.resolve())
         bundle_path_str = str(bpath.resolve())
-        raw_bundle = read_json_bounded(bpath)
+        try:
+            raw_bundle = read_json_bounded(bpath)
+        except ValueError as exc:
+            raise CameraParityError(f"invalid CaptureBundle JSON: {exc}") from exc
         if not isinstance(raw_bundle, dict):
             raise CameraParityError("CaptureBundle JSON must be an object")
         embedded_landmarks = raw_bundle.get("landmarks")
@@ -468,20 +235,23 @@ def run_camera_parity(
             f"compare_bundle must be a path or CaptureBundle, got {type(compare_bundle).__name__}"
         )
 
-    resolved_table_z = float(bundle.table_z) if table_z is None else _finite_number(table_z, "table_z")
+    resolved_table_z = float(bundle.table_z) if table_z is None else finite_number(table_z, "table_z")
     if abs(float(bundle.table_z) - resolved_table_z) > 1e-4:
         raise CameraParityError(
             f"invalid pose/table_z: compare_bundle.table_z={bundle.table_z} mismatches table_z={resolved_table_z}"
         )
     scene_spec_path = pack / "scene_spec.json"
-    if scene_spec_path.is_file():
-        spec_raw = read_json_bounded(scene_spec_path)
-        if isinstance(spec_raw, dict) and spec_raw.get("table_z") is not None:
-            spec_tz = _finite_number(spec_raw["table_z"], "scene_spec.table_z")
-            if abs(spec_tz - resolved_table_z) > 1e-4:
-                raise CameraParityError(
-                    f"invalid pose/table_z: bundle table_z={resolved_table_z} mismatches scene pack table_z={spec_tz}"
-                )
+    if scene_spec_path.exists() or scene_spec_path.is_symlink():
+        spec_checked = _check_allowed_roots(scene_spec_path, allowed_roots, "scene_spec.json")
+        if spec_checked.is_file():
+            spec_raw = read_json_bounded(spec_checked)
+            if isinstance(spec_raw, dict) and spec_raw.get("table_z") is not None:
+                spec_tz = finite_number(spec_raw["table_z"], "scene_spec.table_z")
+                if abs(spec_tz - resolved_table_z) > 1e-4:
+                    raise CameraParityError(
+                        f"invalid pose/table_z: bundle table_z={resolved_table_z} "
+                        f"mismatches scene pack table_z={spec_tz}"
+                    )
 
     exp_intr, exp_intr_path = _load_expected_intrinsics(expected_intrinsics, allowed_roots)
     if exp_intr_path is not None:
@@ -493,13 +263,18 @@ def run_camera_parity(
         raise CameraParityError(
             f"compare_bundle has {len(bundle.frames)} frames, exceeding limit {MAX_COMPARE_FRAMES}"
         )
+    if len(bundle.frames) * target_w * target_h > MAX_TOTAL_DECODED_PIXELS:
+        raise CameraParityError(
+            f"total model-input pixels ({len(bundle.frames)} * {target_w}x{target_h}) "
+            f"exceeds {MAX_TOTAL_DECODED_PIXELS} pixel budget"
+        )
 
-    raw_landmarks, lm_path = _extract_raw_landmarks(
+    raw_landmarks, lm_path = extract_raw_landmarks(
         landmarks, embedded_raw=embedded_landmarks, allowed_roots=allowed_roots
     )
     if lm_path is not None:
         input_paths.add(lm_path)
-    landmarks_by_frame = _parse_landmarks_by_frame(raw_landmarks, frame_ids=[f.id for f in bundle.frames])
+    landmarks_by_frame = parse_landmarks_by_frame(raw_landmarks, frame_ids=[f.id for f in bundle.frames])
 
     budget = DecodeBudget()
     decoded_full_by_path: dict[Path, np.ndarray] = {}
@@ -570,20 +345,12 @@ def run_camera_parity(
                 real_rgb_full = np.asarray(im.convert("RGB"), dtype=np.uint8)
             decoded_full_by_path[img_key] = real_rgb_full
 
-        if (w_r, h_r) != (actual_w, actual_h):
-            real_rgb_scaled = np.asarray(
-                Image.fromarray(real_rgb_full).resize((w_r, h_r), Image.BILINEAR),
-                dtype=np.uint8,
-            )
-        else:
-            real_rgb_scaled = real_rgb_full
-
-        sx = float(w_r) / float(intr.width)
-        sy = float(h_r) / float(intr.height)
-        k_src = np.array(
-            [[intr.fx * sx, 0.0, intr.cx * sx], [0.0, intr.fy * sy, intr.cy * sy], [0.0, 0.0, 1.0]],
+        # Rectify directly from source pixels using native K_orig into (w_r, h_r) K_virt grid
+        k_orig = np.array(
+            [[intr.fx, 0.0, intr.cx], [0.0, intr.fy, intr.cy], [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
+        sy = float(h_r) / float(intr.height)
         fy_v = float(intr.fy) * sy
         fx_v = fy_v
         cx_v = float(w_r) / 2.0
@@ -591,7 +358,7 @@ def run_camera_parity(
         fovy_deg = math.degrees(2.0 * math.atan(float(h_r) / (2.0 * fy_v)))
         k_virt = np.array([[fx_v, 0.0, cx_v], [0.0, fy_v, cy_v], [0.0, 0.0, 1.0]], dtype=np.float64)
 
-        lm_details, lm_raw_errs, lm_virt_errs = _evaluate_frame_landmarks(
+        lm_details, lm_raw_errs, lm_virt_errs = evaluate_frame_landmarks(
             frame=frame,
             intr=intr,
             landmarks=landmarks_by_frame[frame.id],
@@ -610,8 +377,7 @@ def run_camera_parity(
                 "frame": frame,
                 "intr": intr,
                 "real_rgb_full": real_rgb_full,
-                "real_rgb_scaled": real_rgb_scaled,
-                "k_src": k_src,
+                "k_orig": k_orig,
                 "k_virt": k_virt,
                 "w_r": w_r,
                 "h_r": h_r,
@@ -637,22 +403,8 @@ def run_camera_parity(
     report_path = out_dir / CAMERA_PARITY_REPORT_FILENAME
     if report_path.is_symlink():
         raise CameraParityError(f"Refusing symlink report path: {report_path}")
-
-    candidate_paths: list[Path] = [report_path.resolve()]
-    for spec in prepared_frames:
-        fid = spec["frame"].id
-        for prefix in (
-            "raw_real",
-            "raw_sim",
-            "raw_overlay",
-            "raw_compare",
-            "model_real",
-            "model_sim",
-            "model_overlay",
-            "model_compare",
-            "model_path_compare",
-        ):
-            candidate_paths.append((out_dir / f"{prefix}_{fid}.png").resolve())
+    if report_path.exists() and not report_path.is_file():
+        raise CameraParityError(f"report path exists and is not a regular file: {report_path}")
 
     if robot_xml is None:
         xml_str = build_standalone_verify_xml(
@@ -674,9 +426,12 @@ def run_camera_parity(
         input_paths.update(asset_paths)
         xml_str = None
 
-    for cand in candidate_paths:
-        if cand in input_paths:
-            raise CameraParityError(f"Output path {cand} collides with an input file")
+    input_identities = {ident for p in input_paths if (ident := _file_identity(p)) is not None}
+    report_resolved = report_path.resolve()
+    if report_resolved in input_paths or (
+        (rep_id := _file_identity(report_path)) is not None and rep_id in input_identities
+    ):
+        raise CameraParityError(f"Output report path {report_resolved} collides with an input file")
 
     offscreen_w = max(spec["w_r"] for spec in prepared_frames)
     offscreen_h = max(spec["h_r"] for spec in prepared_frames)
@@ -704,7 +459,11 @@ def run_camera_parity(
     mujoco.mj_forward(model, data_init)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    written_files: list[Path] = []
+    run_id = f"run_{uuid.uuid4().hex}"
+    run_dir = out_dir / run_id
+    run_dir.mkdir(parents=False, exist_ok=False)
+
+    committed = False
     renderers: dict[tuple[int, int], Any] = {}
     all_raw_errs: list[float] = []
     all_virt_errs: list[float] = []
@@ -730,7 +489,7 @@ def run_camera_parity(
             h_r = spec["h_r"]
             dist_arr = np.asarray(intr.dist, dtype=np.float64) if intr.dist else np.zeros(5, dtype=np.float64)
             map_x, map_y = cv2.initUndistortRectifyMap(
-                spec["k_src"],
+                spec["k_orig"],
                 dist_arr,
                 np.eye(3, dtype=np.float64),
                 spec["k_virt"],
@@ -738,7 +497,7 @@ def run_camera_parity(
                 cv2.CV_32FC1,
             )
             real_virt = cv2.remap(
-                spec["real_rgb_scaled"],
+                spec["real_rgb_full"],
                 map_x,
                 map_y,
                 interpolation=cv2.INTER_LINEAR,
@@ -777,9 +536,8 @@ def run_camera_parity(
             }
             saved_images: dict[str, str] = {}
             for key, (fname, arr) in image_arrays.items():
-                dest = out_dir / fname
+                dest = run_dir / fname
                 Image.fromarray(arr).save(dest)
-                written_files.append(dest)
                 saved_images[key] = str(dest)
 
             crop_meta = {
@@ -790,15 +548,16 @@ def run_camera_parity(
                 "render_height": int(h_r),
                 "target_width": int(target_w),
                 "target_height": int(target_h),
-                "resize_method": resize_method,
+                "bridge_resize_method": resize_method,
+                "runner_resize_method": "av_reformat_default",
                 "source_bridge_crop": compute_center_crop_box(intr.height, intr.width, target_h, target_w),
                 "render_bridge_crop": compute_center_crop_box(h_r, w_r, target_h, target_w),
                 "aspect_mismatch": bool(intr.width * target_h != target_w * intr.height),
             }
             crop_resize_frames.append(crop_meta)
 
-            raw_summary = _summarize_errors(spec["lm_raw_errs"])
-            virt_summary = _summarize_errors(spec["lm_virt_errs"])
+            raw_summary = summarize_pixel_errors(spec["lm_raw_errs"])
+            virt_summary = summarize_pixel_errors(spec["lm_virt_errs"])
             all_raw_errs.extend(spec["lm_raw_errs"])
             all_virt_errs.extend(spec["lm_virt_errs"])
             all_lm_details.extend(spec["lm_details"])
@@ -835,10 +594,52 @@ def run_camera_parity(
                     "images": saved_images,
                 }
             )
-    except Exception:
-        for fpath in written_files:
-            fpath.unlink(missing_ok=True)
-        raise
+
+        overall_raw = summarize_pixel_errors(all_raw_errs)
+        overall_virt = summarize_pixel_errors(all_virt_errs)
+        model_input_parity_summary = summarize_model_input_parity(
+            model_path_results,
+            target_h=target_h,
+            target_w=target_w,
+            resize_method=resize_method,
+        )
+        report: dict[str, Any] = {
+            "schema": CAMERA_PARITY_SCHEMA,
+            "ok": True,
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "pack_dir": str(pack),
+            "bundle_path": bundle_path_str,
+            "output_dir": str(out_dir),
+            "report_path": str(report_path),
+            "table_z": float(resolved_table_z),
+            "overlay_alpha": float(overlay_alpha),
+            "frame_count": len(frame_reports),
+            "crop_resize": {
+                "target_width": int(target_w),
+                "target_height": int(target_h),
+                "bridge_resize_method": resize_method,
+                "runner_resize_method": "av_reformat_default",
+                "preprocess_sha256": preprocess_sha256,
+                "frames": crop_resize_frames,
+            },
+            "model_input_parity": model_input_parity_summary,
+            "landmarks": {
+                "count": overall_raw["count"],
+                "rms_px": overall_raw["rms_px"],
+                "p95_px": overall_raw["p95_px"],
+                "max_px": overall_raw["max_px"],
+                "virtual_rms_px": overall_virt["rms_px"],
+                "virtual_p95_px": overall_virt["p95_px"],
+                "virtual_max_px": overall_virt["max_px"],
+                "per_landmark": all_lm_details,
+            },
+            "frames": frame_reports,
+            "latency": latency_report_dict,
+        }
+        _write_json_atomic(report_path, report)
+        committed = True
+        return report
     finally:
         for renderer in renderers.values():
             try:
@@ -846,45 +647,5 @@ def run_camera_parity(
             except Exception:
                 pass
         renderers.clear()
-
-    overall_raw = _summarize_errors(all_raw_errs)
-    overall_virt = _summarize_errors(all_virt_errs)
-    model_input_parity_summary = summarize_model_input_parity(
-        model_path_results,
-        target_h=target_h,
-        target_w=target_w,
-        resize_method=resize_method,
-    )
-    report: dict[str, Any] = {
-        "schema": CAMERA_PARITY_SCHEMA,
-        "ok": True,
-        "pack_dir": str(pack),
-        "bundle_path": bundle_path_str,
-        "output_dir": str(out_dir),
-        "report_path": str(report_path),
-        "table_z": float(resolved_table_z),
-        "overlay_alpha": float(overlay_alpha),
-        "frame_count": len(frame_reports),
-        "crop_resize": {
-            "target_width": int(target_w),
-            "target_height": int(target_h),
-            "resize_method": resize_method,
-            "preprocess_sha256": preprocess_sha256,
-            "frames": crop_resize_frames,
-        },
-        "model_input_parity": model_input_parity_summary,
-        "landmarks": {
-            "count": overall_raw["count"],
-            "rms_px": overall_raw["rms_px"],
-            "p95_px": overall_raw["p95_px"],
-            "max_px": overall_raw["max_px"],
-            "virtual_rms_px": overall_virt["rms_px"],
-            "virtual_p95_px": overall_virt["p95_px"],
-            "virtual_max_px": overall_virt["max_px"],
-            "per_landmark": all_lm_details,
-        },
-        "frames": frame_reports,
-        "latency": latency_report_dict,
-    }
-    _write_json_atomic(report_path, report)
-    return report
+        if not committed and run_dir.exists():
+            shutil.rmtree(run_dir, ignore_errors=True)

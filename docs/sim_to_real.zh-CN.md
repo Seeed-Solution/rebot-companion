@@ -111,9 +111,19 @@ uv run --extra real2sim --extra policy rebot-real2sim camera-parity \
 ```
 
 输出到 `<parity_out_dir>` 的产物：
-- `raw_*_<frame_id>.png` 与 `model_*_<frame_id>.png`：原始视角与模型输入分辨率下的校正实拍图、MuJoCo 匹配渲染图、透明叠加图及 `[real | sim | overlay]` 对比图。
-- `model_path_compare_<frame_id>.png`：同一帧经 `rebot_companion.s2r.images.center_crop_resize_rgb` 与 `rebot_companion.policy_runner.to_image` 处理后的 `[bridge | runner | amplified_abs_diff]` 差异图。
+- `run_<id>/raw_*_<frame_id>.png` 与 `run_<id>/model_*_<frame_id>.png`：原始视角与模型输入分辨率下的校正实拍图、MuJoCo 匹配渲染图、透明叠加图及 `[real | sim | overlay]` 对比图。
+- `run_<id>/model_path_compare_<frame_id>.png`：同一帧经 `rebot_companion.s2r.images.center_crop_resize_rgb` 与 `rebot_companion.policy_runner.to_image`（面向图像策略；离线静帧以 `rgb24_array_proxy` 形式传入 `to_image`）处理后的 `[bridge | runner | amplified_abs_diff]` 差异图。
 - `camera_parity_report.json`（`schema: 1`）：标志点 RMS / p95 / max 像素误差、裁剪缩放元数据、桥接与运行时模型输入像素差异统计，以及传入 `--latency-pairs` 时的主机侧 p50 / p95 / max 延迟、丢帧与重复帧统计。
+
+最小输入 JSON 示例（时间戳单位为秒且使用同一主机单调时钟；`frame_ready_s` 为 `null` 表示缺失边沿）：
+
+```json
+// landmarks.json
+{"landmarks": [{"name": "corner_fl", "frame_id": "f0", "world_xyz": [0.25, 0.0, 0.002], "real_uv": [320.0, 240.0]}]}
+
+// latency_pairs.json（可选字段：receive_s、eval_s、frame_seq、preprocess_ms、uncertainty_ms）
+{"max_latency_s": 0.5, "pairs": [{"onset_s": 10.0, "frame_ready_s": 10.042, "frame_seq": 1}, {"onset_s": 11.0, "frame_ready_s": null, "dropped": true}]}
+```
 
 遇到无效位姿、内参不匹配、缺失标志点或存在歧义/越界的延迟边沿配对时，命令会直接拒绝执行。端侧 LED 光边沿采集需在真机运行，不包含在此离线检查中。
 

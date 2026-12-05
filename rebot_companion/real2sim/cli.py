@@ -104,7 +104,7 @@ def _cmd_camera_parity(args: argparse.Namespace) -> int:
         expected_intrinsics=args.intrinsics,
         latency_pairs=args.latency_pairs,
     )
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     return 0 if report.get("ok") else 1
 
 
