@@ -1,14 +1,13 @@
-"""Shared evaluation scoring, evidence validation, and versioned JSON reporting for s2r.
+"""Shared evaluation scoring, evidence validation, placements loading, and schema-1 reporting.
 
 Matches ``examples/scenes/module_assembly/eval_lite.py`` stage and aggregation semantics:
-
 * Stages: ``grasp`` (sim ``module_grasped``), ``mate`` (sim ``module_mated``),
-  ``latch`` (sim ``latch_closed``).
-* Success is ``latch``.
-* ``final_xy_err_mm`` is Euclidean XY distance in millimetres rounded to 1 decimal place.
+  ``latch`` (sim ``latch_closed``). Success is ``latch``.
+* ``final_xy_err_mm`` is Euclidean XY distance in millimetres rounded to 1 decimal place,
+  bound to the configured ``target_xy_m``.
 * ``grasp_rate``, ``mate_rate``, ``latch_rate`` are ``round(count / max(1, n_evaluated), 4)``.
 * ``success_median_xy_err_mm`` is ``round(median(final_xy_err_mm among latched trials), 2)``,
-  or ``None`` when no valid trial latched (valid JSON without NaN).
+  or ``None`` (JSON ``null``) when no valid trial latched (legacy ``eval_lite.py`` writes ``NaN``).
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,12 +38,9 @@ SIM_STAGE_KEYS: dict[str, str] = {
     "mate": "module_mated",
     "latch": "latch_closed",
 }
-STAGE_ROW_KEYS: dict[str, str] = {
-    "grasp": "grasped",
-    "mate": "mated",
-    "latch": "latched",
-}
+STAGE_ROW_KEYS: dict[str, str] = {"grasp": "grasped", "mate": "mated", "latch": "latched"}
 VALID_EVIDENCE_SOURCES = frozenset({"operator", "sim", "measurement", "sensor"})
+_SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 
 
 class S2REvalError(RuntimeError):
@@ -85,6 +82,10 @@ class TrialPlan:
     repeat_total: int
     scan_pose: str
 
+    @property
+    def trial_id(self) -> str:
+        return f"{self.fixture.id}#r{self.repeat_index}"
+
 
 ResetConfirmFn = Callable[[TrialPlan, PlacementsConfig], bool]
 RubricInputFn = Callable[[TrialPlan, dict[str, Any]], Mapping[str, Any] | None]
@@ -104,17 +105,13 @@ def _parse_finite_float(value: Any, *, allow_negative: bool = True) -> float | N
     if _is_bool(value) or not isinstance(value, (int, float, np.integer, np.floating)):
         return None
     val = float(value)
-    if not math.isfinite(val):
-        return None
-    if not allow_negative and val < 0.0:
+    if not math.isfinite(val) or (not allow_negative and val < 0.0):
         return None
     return val
 
 
 def _parse_strict_bool(value: Any) -> bool | None:
-    if _is_bool(value):
-        return bool(value)
-    return None
+    return bool(value) if _is_bool(value) else None
 
 
 def _normalize_source(raw: Any, *, default: str | None = None) -> str | None:
@@ -123,9 +120,11 @@ def _normalize_source(raw: Any, *, default: str | None = None) -> str | None:
     if not isinstance(raw, str):
         return None
     s = raw.strip()
-    if not s:
-        return None
-    return s
+    return s if s else None
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value.strip()))
 
 
 def compute_xy_error_mm(
@@ -138,10 +137,8 @@ def compute_xy_error_mm(
     if isinstance(target_xy_m, (str, bytes)) or len(target_xy_m) != 2:
         raise ValueError(f"target_xy_m must have exactly 2 numeric coordinates, got {target_xy_m!r}")
 
-    px = _parse_finite_float(pos_xy_m[0])
-    py = _parse_finite_float(pos_xy_m[1])
-    tx = _parse_finite_float(target_xy_m[0])
-    ty = _parse_finite_float(target_xy_m[1])
+    px, py = _parse_finite_float(pos_xy_m[0]), _parse_finite_float(pos_xy_m[1])
+    tx, ty = _parse_finite_float(target_xy_m[0]), _parse_finite_float(target_xy_m[1])
     if px is None or py is None:
         raise ValueError(f"pos_xy_m coordinates must be finite numbers, got {pos_xy_m!r}")
     if tx is None or ty is None:
@@ -177,12 +174,7 @@ def score_sim_trial(
     }
 
 
-def _normalize_stage_entry(
-    raw: Any,
-    *,
-    default_source: str = "operator",
-) -> tuple[bool | None, dict[str, Any] | None]:
-    """Parse a stage rubric/evidence entry into ``(passed, normalized_dict)``."""
+def _normalize_stage_entry(raw: Any, *, default_source: str = "operator") -> tuple[bool | None, dict[str, Any] | None]:
     if raw is None:
         return None, None
     b = _parse_strict_bool(raw)
@@ -201,43 +193,104 @@ def _normalize_stage_entry(
     return None, None
 
 
+def _parse_xy_pair(coords: Any) -> tuple[float, float] | None:
+    if not isinstance(coords, Sequence) or isinstance(coords, (str, bytes)) or len(coords) < 2:
+        return None
+    x, y = _parse_finite_float(coords[0]), _parse_finite_float(coords[1])
+    return (x, y) if (x is not None and y is not None) else None
+
+
 def _normalize_xy_entry(
     raw: Any,
     *,
+    target_xy_m: Sequence[float] = DEFAULT_TARGET_XY_M,
+    measured_xy_m: Sequence[float] | None = None,
     default_source: str = "operator",
-) -> tuple[float | None, dict[str, Any] | None]:
-    """Parse a final bracket XY error entry (mm) into ``(value_mm, normalized_dict)``."""
+) -> tuple[float | None, dict[str, Any] | None, str | None]:
+    """Parse final bracket XY error (mm) bound to ``target_xy_m``.
+
+    Returns ``(value_mm, normalized_dict, error_code_or_None)``.
+    """
+    cfg_target = _parse_xy_pair(target_xy_m)
+    if cfg_target is None:
+        return None, None, "invalid_target_xy_m"
+    cfg_target_list = [round(cfg_target[0], 6), round(cfg_target[1], 6)]
+
+    # Support measured_xy_m passed directly alongside or instead of final_xy_err_mm.
+    if raw is None and measured_xy_m is not None:
+        meas = _parse_xy_pair(measured_xy_m)
+        if meas is None:
+            return None, None, "final_xy_err_mm"
+        val_mm = round(compute_xy_error_mm(meas, cfg_target), 1)
+        return val_mm, {
+            "value_mm": val_mm,
+            "source": default_source,
+            "measured_xy_m": [round(meas[0], 6), round(meas[1], 6)],
+            "target_xy_m": cfg_target_list,
+        }, None
+
     if raw is None:
-        return None, None
+        return None, None, "final_xy_err_mm"
+
     val = _parse_finite_float(raw, allow_negative=False)
     if val is not None:
         rounded = round(val, 1)
-        return rounded, {"value_mm": rounded, "source": default_source}
+        entry: dict[str, Any] = {"value_mm": rounded, "source": default_source, "target_xy_m": cfg_target_list}
+        if measured_xy_m is not None:
+            meas = _parse_xy_pair(measured_xy_m)
+            if meas is None:
+                return None, None, "final_xy_err_mm"
+            expected = round(compute_xy_error_mm(meas, cfg_target), 1)
+            if abs(rounded - expected) > 0.15:
+                bad_entry = {**entry, "measured_xy_m": [round(meas[0], 6), round(meas[1], 6)]}
+                return None, bad_entry, "final_xy_err_target_mismatch"
+            entry["measured_xy_m"] = [round(meas[0], 6), round(meas[1], 6)]
+        return rounded, entry, None
+
     if isinstance(raw, Mapping):
-        val = _parse_finite_float(raw.get("value_mm"), allow_negative=False)
         source = _normalize_source(raw.get("source"), default=default_source)
-        if val is None or source is None:
-            return None, None
-        rounded = round(val, 1)
-        entry: dict[str, Any] = {"value_mm": rounded, "source": source}
-        for key in ("measured_xy_m", "target_xy_m"):
-            coords = raw.get(key)
-            if isinstance(coords, Sequence) and not isinstance(coords, (str, bytes)) and len(coords) >= 2:
-                x = _parse_finite_float(coords[0])
-                y = _parse_finite_float(coords[1])
-                if x is not None and y is not None:
-                    entry[key] = [round(x, 6), round(y, 6)]
+        if source is None:
+            return None, None, "final_xy_err_mm"
+        if "target_xy_m" in raw and raw["target_xy_m"] is not None:
+            given_target = _parse_xy_pair(raw["target_xy_m"])
+            if given_target is None or (
+                abs(given_target[0] - cfg_target[0]) > 1e-6 or abs(given_target[1] - cfg_target[1]) > 1e-6
+            ):
+                return None, dict(raw), "final_xy_err_target_mismatch"
+
+        raw_meas = raw.get("measured_xy_m", measured_xy_m)
+        meas = _parse_xy_pair(raw_meas) if raw_meas is not None else None
+        if raw_meas is not None and meas is None:
+            return None, dict(raw), "final_xy_err_mm"
+
+        raw_val = raw.get("value_mm")
+        val = _parse_finite_float(raw_val, allow_negative=False) if raw_val is not None else None
+        if raw_val is not None and val is None:
+            return None, dict(raw), "final_xy_err_mm"
+
+        if meas is not None:
+            computed = round(compute_xy_error_mm(meas, cfg_target), 1)
+            if val is not None and abs(round(val, 1) - computed) > 0.15:
+                return None, dict(raw), "final_xy_err_target_mismatch"
+            rounded = computed
+        elif val is not None:
+            rounded = round(val, 1)
+        else:
+            return None, dict(raw), "final_xy_err_mm"
+
+        entry = {"value_mm": rounded, "source": source, "target_xy_m": cfg_target_list}
+        if meas is not None:
+            entry["measured_xy_m"] = [round(meas[0], 6), round(meas[1], 6)]
         note = raw.get("note")
         if isinstance(note, str) and note.strip():
             entry["note"] = note.strip()
-        return rounded, entry
-    return None, None
+        return rounded, entry, None
+
+    return None, None, "final_xy_err_mm"
 
 
 def _validate_held_observation(obs: Any) -> bool:
-    if not isinstance(obs, Mapping):
-        return False
-    if obs.get("captured_while_held") is not True:
+    if not isinstance(obs, Mapping) or obs.get("captured_while_held") is not True:
         return False
     positions = obs.get("positions_rad")
     if not isinstance(positions, Sequence) or isinstance(positions, (str, bytes)) or not positions:
@@ -250,19 +303,33 @@ def score_trial_evidence(
     stages: Mapping[str, Any] | None,
     final_xy_err_mm: Any,
     held_observation: Mapping[str, Any] | None = None,
+    target_xy_m: Sequence[float] = DEFAULT_TARGET_XY_M,
+    measured_xy_m: Sequence[float] | None = None,
     require_held_observation: bool = True,
+    camera_required: bool = False,
+    camera_evidence: Mapping[str, Any] | None = None,
+    rubric_binding: Mapping[str, Any] | None = None,
     default_source: str = "operator",
     extra_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate trial evidence and compute stage scores; missing evidence invalidates the trial.
-
-    Stages are ``grasp``, ``mate``, ``latch`` (with ``success = latch``). Any missing or malformed
-    stage score, missing/non-finite/negative ``final_xy_err_mm``, or missing ``held_observation``
-    (when required) produces ``valid=False`` and ``status="invalid"``.
-    """
+    """Validate trial evidence and compute stage scores; any missing/invalid evidence invalidates the trial."""
     missing: list[str] = []
     if require_held_observation and not _validate_held_observation(held_observation):
         missing.append("held_observation")
+
+    if camera_required:
+        if not isinstance(camera_evidence, Mapping) or camera_evidence.get("ok") is not True:
+            err = camera_evidence.get("error") if isinstance(camera_evidence, Mapping) else None
+            missing.append(str(err) if isinstance(err, str) and err else "camera_frame")
+        elif not _is_sha256_hex(camera_evidence.get("sha256")):
+            missing.append("camera_frame_sha256")
+    elif isinstance(camera_evidence, Mapping) and camera_evidence.get("ok") is False:
+        err = camera_evidence.get("error")
+        missing.append(str(err) if isinstance(err, str) and err else "camera_frame")
+
+    if isinstance(rubric_binding, Mapping) and rubric_binding.get("verified") is False:
+        err = rubric_binding.get("error")
+        missing.append(str(err) if isinstance(err, str) and err else "rubric_binding")
 
     stage_input = stages if isinstance(stages, Mapping) else {}
     stage_values: dict[str, bool | None] = {}
@@ -277,15 +344,24 @@ def score_trial_evidence(
         if passed is None:
             missing.append(f"stage.{stage}")
 
-    xy_mm, xy_evidence = _normalize_xy_entry(final_xy_err_mm, default_source=default_source)
+    xy_mm, xy_evidence, xy_err_code = _normalize_xy_entry(
+        final_xy_err_mm,
+        target_xy_m=target_xy_m,
+        measured_xy_m=measured_xy_m,
+        default_source=default_source,
+    )
     if xy_mm is None:
-        missing.append("final_xy_err_mm")
+        missing.append(xy_err_code or "final_xy_err_mm")
 
     evidence: dict[str, Any] = {
         "held_observation": dict(held_observation) if isinstance(held_observation, Mapping) else None,
         "stages": stage_evidence,
         "final_xy_err_mm": xy_evidence,
     }
+    if camera_evidence is not None:
+        evidence["final_frame"] = dict(camera_evidence)
+    if rubric_binding is not None:
+        evidence["rubric_binding"] = dict(rubric_binding)
     if isinstance(extra_evidence, Mapping):
         for k, v in extra_evidence.items():
             if k not in evidence:
@@ -320,27 +396,15 @@ def score_trial_evidence(
     }
 
 
-def summarize_trials(
-    trials: Sequence[Mapping[str, Any]],
-    *,
-    planned: int | None = None,
-) -> dict[str, Any]:
-    """Aggregate stage counts, rates, denominators, and median latched XY error.
-
-    Matches ``eval_lite.py:183-197`` on valid rows:
-    * ``grasp_rate = round(grasped_count / max(1, evaluated), 4)``
-    * ``mate_rate = round(mated_count / max(1, evaluated), 4)``
-    * ``latch_rate = round(latched_count / max(1, evaluated), 4)``
-    * ``success_rate = latch_rate``
-    * ``success_median_xy_err_mm = round(median(final_xy_err_mm for latched rows), 2)`` or ``None``
-      when no valid trial latched.
-    """
+def summarize_trials(trials: Sequence[Mapping[str, Any]], *, planned: int | None = None) -> dict[str, Any]:
+    """Aggregate stage counts, rates, denominators (incl. ``early_stop``), and median latched XY error."""
     attempted = len(trials)
     n_planned = attempted if planned is None else int(planned)
     if n_planned < 0:
         raise ValueError(f"planned must be >= 0, got {planned!r}")
 
     evaluated_rows: list[Mapping[str, Any]] = []
+    early_stop_count = 0
     invalid_count = 0
     aborted_count = 0
     for row in trials:
@@ -348,6 +412,8 @@ def summarize_trials(
         valid = row.get("valid", True)
         if status == "aborted":
             aborted_count += 1
+        elif status == "early_stop":
+            early_stop_count += 1
         elif status == "invalid" or not valid:
             invalid_count += 1
         else:
@@ -359,12 +425,11 @@ def summarize_trials(
     latched_rows = [r for r in evaluated_rows if bool(r.get("latched", False))]
     latched_count = len(latched_rows)
 
-    latched_errs: list[float] = []
-    for r in latched_rows:
-        err = _parse_finite_float(r.get("final_xy_err_mm"), allow_negative=False)
-        if err is not None:
-            latched_errs.append(err)
-
+    latched_errs = [
+        err
+        for r in latched_rows
+        if (err := _parse_finite_float(r.get("final_xy_err_mm"), allow_negative=False)) is not None
+    ]
     med_err = round(float(np.median(latched_errs)), 2) if latched_errs else None
     denom = max(1, n_eval)
     latch_rate = round(latched_count / denom, 4)
@@ -374,6 +439,7 @@ def summarize_trials(
             "planned": n_planned,
             "attempted": attempted,
             "evaluated": n_eval,
+            "early_stop": early_stop_count,
             "invalid": invalid_count,
             "aborted": aborted_count,
         },
@@ -392,18 +458,13 @@ def summarize_trials(
     }
 
 
-def build_eval_lite_report(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    scene: str = DEFAULT_SCENE,
-) -> dict[str, Any]:
+def build_eval_lite_report(rows: Sequence[Mapping[str, Any]], *, scene: str = DEFAULT_SCENE) -> dict[str, Any]:
     """Build the ``eval_lite.py``-compatible report payload from sim rows."""
     agg = summarize_trials(rows, planned=len(rows))
     s = agg["summary"]
-    n = agg["denominators"]["evaluated"]
     return {
         "scene": scene,
-        "num_seeds": n,
+        "num_seeds": agg["denominators"]["evaluated"],
         "grasped_count": s["grasped_count"],
         "mated_count": s["mated_count"],
         "latched_count": s["latched_count"],
@@ -439,6 +500,7 @@ def build_eval_report(
             abort_reasons.append(
                 {
                     "trial_index": t.get("trial_index"),
+                    "trial_id": t.get("trial_id"),
                     "fixture_id": t.get("fixture_id"),
                     "repeat_index": t.get("repeat_index"),
                     "reason": reason,
@@ -450,6 +512,7 @@ def build_eval_report(
         abort_reasons.append(
             {
                 "trial_index": None,
+                "trial_id": None,
                 "fixture_id": None,
                 "repeat_index": None,
                 "reason": abort_reason,
@@ -621,7 +684,7 @@ def expand_trial_plan(placements: PlacementsConfig) -> list[TrialPlan]:
 
 
 def load_rubric_file(path: str | Path) -> list[dict[str, Any]]:
-    """Load scripted rubric inputs from a JSON file (list of dicts or ``{"trials": [...]}``)."""
+    """Load preloaded rubric entries bound to ``trial_id`` and ``evidence_sha256``."""
     file_path = Path(path).expanduser()
     if not file_path.is_file():
         raise S2REvalError(f"rubric file not found: {file_path}")
@@ -630,16 +693,67 @@ def load_rubric_file(path: str | Path) -> list[dict[str, Any]]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise S2REvalError(f"failed to parse rubric file {file_path}: {exc}") from exc
     items = raw["trials"] if isinstance(raw, dict) and isinstance(raw.get("trials"), list) else raw
-    if not isinstance(items, list) or any(not isinstance(e, dict) for e in items):
-        raise S2REvalError(f"rubric file {file_path} must be a JSON list of objects or {{\"trials\": [...]}}")
-    return list(items)
+    if not isinstance(items, list) or not items or any(not isinstance(e, dict) for e in items):
+        raise S2REvalError(f"rubric file {file_path} must be a non-empty JSON list or {{\"trials\": [...]}}")
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(items):
+        tid = _req_str(entry.get("trial_id"), f"rubric[{idx}].trial_id")
+        if tid in seen_ids:
+            raise S2REvalError(f"duplicate trial_id {tid!r} in rubric file {file_path}")
+        seen_ids.add(tid)
+        ev_sha = entry.get("evidence_sha256")
+        if not _is_sha256_hex(ev_sha):
+            raise S2REvalError(
+                f"rubric[{idx}].evidence_sha256 must be a 64-character SHA-256 hex digest bound to trial evidence"
+            )
+        norm = dict(entry)
+        norm["trial_id"] = tid
+        norm["evidence_sha256"] = str(ev_sha).strip().lower()
+        out.append(norm)
+    return out
 
 
 def make_rubric_file_provider(entries: Sequence[Mapping[str, Any]]) -> RubricInputFn:
-    """Return a :data:`RubricInputFn` backed by pre-loaded rubric entries."""
+    """Return a :data:`RubricInputFn` that enforces ``trial_id`` and ``evidence_sha256`` binding."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        tid = str(entry.get("trial_id") or "").strip()
+        if tid:
+            by_id[tid] = dict(entry)
 
-    def _provide(trial: TrialPlan, _held_obs: dict[str, Any]) -> Mapping[str, Any] | None:
-        return entries[trial.trial_index] if trial.trial_index < len(entries) else None
+    def _provide(trial: TrialPlan, held_obs: dict[str, Any]) -> Mapping[str, Any] | None:
+        entry = by_id.get(trial.trial_id)
+        actual_sha = str(held_obs.get("evidence_sha256") or "").strip().lower()
+        if entry is None:
+            return {
+                "rubric_binding": {
+                    "verified": False,
+                    "error": "rubric_trial_id_missing",
+                    "expected_trial_id": trial.trial_id,
+                    "actual_evidence_sha256": actual_sha or None,
+                }
+            }
+        expected_sha = str(entry.get("evidence_sha256") or "").strip().lower()
+        if not actual_sha or expected_sha != actual_sha:
+            return {
+                "rubric_binding": {
+                    "verified": False,
+                    "error": "rubric_evidence_sha256_mismatch",
+                    "trial_id": trial.trial_id,
+                    "expected_evidence_sha256": expected_sha or None,
+                    "actual_evidence_sha256": actual_sha or None,
+                }
+            }
+        return {
+            **entry,
+            "rubric_binding": {
+                "verified": True,
+                "trial_id": trial.trial_id,
+                "evidence_sha256": actual_sha,
+                "source": "rubric_file",
+            },
+        }
 
     return _provide
 
