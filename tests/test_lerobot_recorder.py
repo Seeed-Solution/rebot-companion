@@ -730,17 +730,6 @@ def test_camera_stream_and_recorder_preserve_unknown_provenance_for_missing_pts(
 
     aus = h264_aus(2)
 
-    class _FakeFrame:
-        def __init__(self, pts: int | None) -> None:
-            self.pts = pts
-            self._arr = np.full((24, 32, 3), 80, dtype=np.uint8)
-
-        def to_ndarray(self, format: str = "rgb24"):
-            return self._arr
-
-        def reformat(self, **kwargs):
-            return av.VideoFrame.from_ndarray(self._arr, format="rgb24").reformat(**kwargs)
-
     class _BadPtsCtx:
         def __init__(self, pts_seq: list[int | None]) -> None:
             self._pts_seq = list(pts_seq)
@@ -748,7 +737,9 @@ def test_camera_stream_and_recorder_preserve_unknown_provenance_for_missing_pts(
         def decode(self, pkt):
             if pkt is None or not self._pts_seq:
                 return []
-            return [_FakeFrame(self._pts_seq.pop(0))]
+            vf = av.VideoFrame.from_ndarray(np.full((24, 32, 3), 80, dtype=np.uint8), format="rgb24")
+            vf.pts = self._pts_seq.pop(0)
+            return [vf]
 
     # 1. CameraStream.handle with pts=None and unrecognized pts=999999 must never stamp current AU ts.
     cam = CameraStream("127.0.0.1")
@@ -797,8 +788,8 @@ def test_camera_stream_and_recorder_preserve_unknown_provenance_for_missing_pts(
     with rec:
         rec.start_episode(sample=True)
         time.sleep(0.25)
-        rec.stop_episode()
-        summary = rec.save()
+        summary = rec.stop_episode()
+        assert rec.save() == 0
 
     assert summary.frames >= 1
     assert summary.camera_device_ms is None
