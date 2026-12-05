@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,6 +13,8 @@ from .bridge import S2RBridgeError, detect_direction, lerobot_to_npz, npz_to_ler
 from .eval_real import (
     DEFAULT_EVAL_FPS,
     DEFAULT_HORIZON_STEPS,
+    DEFAULT_MAX_FIRST_RUN_SPEED_SCALE,
+    DEFAULT_RUBRIC_TIMEOUT_S,
     DEFAULT_SCAN_POSE_TOL_RAD,
     DEFAULT_SERVO_HZ,
     DEFAULT_SPEED_SCALE,
@@ -143,7 +146,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--speed-scale",
         type=float,
         default=DEFAULT_SPEED_SCALE,
-        help=f"Velocity scale in [0.1, 1.0] (default: {DEFAULT_SPEED_SCALE:g})",
+        help=(
+            f"Velocity scale in [0.1, 1.0] (default: {DEFAULT_SPEED_SCALE:g}; "
+            f"> {DEFAULT_MAX_FIRST_RUN_SPEED_SCALE:g} requires --allow-fast)"
+        ),
+    )
+    ev.add_argument(
+        "--allow-fast",
+        action="store_true",
+        default=False,
+        help=f"Authorize speed_scale > {DEFAULT_MAX_FIRST_RUN_SPEED_SCALE:g} (recorded in report)",
+    )
+    ev.add_argument(
+        "--rubric-timeout",
+        type=float,
+        default=DEFAULT_RUBRIC_TIMEOUT_S,
+        help=f"Max wait for operator rubric input per trial in seconds (default: {DEFAULT_RUBRIC_TIMEOUT_S:g})",
     )
     ev.add_argument("--max-start-gap-rad", type=float, default=0.5, help="Max step-0 joint gap rad (default: 0.5)")
     ev.add_argument("--ramp-seconds", type=float, default=2.0, help="Start ramp duration s (default: 2.0)")
@@ -247,48 +265,71 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.cmd == "eval-real":
-            rubric_fn = (
-                make_rubric_file_provider(load_rubric_file(args.rubric_file))
-                if args.rubric_file is not None
-                else None
-            )
-            report = run_eval_real(
-                placements_path=args.placements,
-                policy_spec=args.policy,
-                out_path=args.out,
-                armd_host=args.armd,
-                camera_host=args.camera,
-                fps=args.fps,
-                horizon_steps=args.horizon_steps,
-                servo_hz=args.servo_hz,
-                max_seconds=args.max_seconds,
-                speed_scale=args.speed_scale,
-                max_start_gap_rad=args.max_start_gap_rad,
-                ramp_seconds=args.ramp_seconds,
-                ema_alpha=args.ema_alpha,
-                scan_pose_tol_rad=args.scan_pose_tol_rad,
-                stall_s=args.stall_s,
-                max_frame_age_s=args.max_frame_age,
-                max_obs_age_s=args.max_obs_age,
-                action_units=args.action_units,
-                state_units=args.state_units,
-                override_unit_mode=bool(args.override_unit_mode),
-                lerobot_calib=args.lerobot_calib,
-                release_gate=args.release_gate,
-                shadow_evidence=args.shadow_evidence,
-                scene_id=args.scene_id,
-                tool_id=args.tool_id,
-                calibration_digest=args.calibration_digest,
-                no_park=bool(args.no_park),
-                auto_confirm=bool(args.yes),
-                operator_present=bool(args.i_am_at_the_arm),
-                rubric_fn=rubric_fn,
-                evidence_dir=args.evidence_dir,
-                device=args.device,
-                task=args.task,
-            )
+            old_term = None
+            installed_term = False
+
+            def _on_sigterm(_signum: int, _frame: object) -> None:
+                raise KeyboardInterrupt
+
+            try:
+                old_term = signal.signal(signal.SIGTERM, _on_sigterm)
+                installed_term = True
+            except ValueError:
+                pass
+            try:
+                rubric_fn = (
+                    make_rubric_file_provider(load_rubric_file(args.rubric_file))
+                    if args.rubric_file is not None
+                    else None
+                )
+                report = run_eval_real(
+                    placements_path=args.placements,
+                    policy_spec=args.policy,
+                    out_path=args.out,
+                    armd_host=args.armd,
+                    camera_host=args.camera,
+                    fps=args.fps,
+                    horizon_steps=args.horizon_steps,
+                    servo_hz=args.servo_hz,
+                    max_seconds=args.max_seconds,
+                    speed_scale=args.speed_scale,
+                    allow_fast=bool(args.allow_fast),
+                    max_start_gap_rad=args.max_start_gap_rad,
+                    ramp_seconds=args.ramp_seconds,
+                    ema_alpha=args.ema_alpha,
+                    scan_pose_tol_rad=args.scan_pose_tol_rad,
+                    stall_s=args.stall_s,
+                    max_frame_age_s=args.max_frame_age,
+                    max_obs_age_s=args.max_obs_age,
+                    rubric_timeout_s=args.rubric_timeout,
+                    action_units=args.action_units,
+                    state_units=args.state_units,
+                    override_unit_mode=bool(args.override_unit_mode),
+                    lerobot_calib=args.lerobot_calib,
+                    release_gate=args.release_gate,
+                    shadow_evidence=args.shadow_evidence,
+                    scene_id=args.scene_id,
+                    tool_id=args.tool_id,
+                    calibration_digest=args.calibration_digest,
+                    no_park=bool(args.no_park),
+                    auto_confirm=bool(args.yes),
+                    operator_present=bool(args.i_am_at_the_arm),
+                    rubric_fn=rubric_fn,
+                    evidence_dir=args.evidence_dir,
+                    device=args.device,
+                    task=args.task,
+                )
+            finally:
+                if installed_term:
+                    try:
+                        signal.signal(signal.SIGTERM, old_term)
+                    except ValueError:
+                        pass
             print(json.dumps(report, indent=2))
             return 1 if report.get("aborted") else 0
+    except KeyboardInterrupt:
+        print("rebot-s2r: interrupted", file=sys.stderr)
+        return 130
     except (S2RBridgeError, S2REvalError, ValueError, OSError) as exc:
         print(f"rebot-s2r: {exc}", file=sys.stderr)
         return 2
