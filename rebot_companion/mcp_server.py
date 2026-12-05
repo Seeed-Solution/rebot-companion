@@ -192,6 +192,7 @@ HINTS = {
     "TOO_FEW_POINTS": "too few points on the object to triangulate; light it evenly, use more views or a larger "
     "baseline_m",
     "TARGET_LOST": "the object left the view; start where the whole object is in view or use a smaller baseline_m",
+    "MOTOR_SCAN_ARMED": "park or disable torque before running motor_scan (refused while torqued or moving)",
 }
 
 SINGLE_VIEW_NOTE = (
@@ -218,7 +219,8 @@ run_sequence moves the arm through every step: check the steps and speeds with l
 first run of a sequence at speed_scale <= 0.5, and make sure the user is at the arm.
 measure_objects is a single-view depth-model estimate (verify it against an object of known size);
 measure_objects_multiview moves the arm around the object and triangulates (no depth model): the user
-must be at the arm for the first runs."""
+must be at the arm for the first runs.
+motor_scan runs a read-only commissioning motor identity scan without torque (refused while torqued or moving)."""
 
 
 def build_instructions(
@@ -233,7 +235,8 @@ def build_instructions(
     if read_only:
         return (
             f"{INSTRUCTIONS_BASE}\n"
-            "Safety mode: --read-only is active. Only read-only observation, perception, grasp_dry_run, "
+            "Safety mode: --read-only is active. Only read-only observation, perception, diagnostics "
+            "(including motor_scan), grasp_dry_run, "
             "and e_stop are exposed; this server never acquires a control lease or moves/configures the arm."
         )
     if sim_only:
@@ -1570,6 +1573,9 @@ class Controller:
 
     def collision_guard_status(self) -> dict:
         return self.client.get_collision_guard()
+
+    def motor_scan(self) -> dict[str, Any]:
+        return self.client.motor_scan()
 
     def set_collision_guard(self, enabled: bool | None, sensitivity: str | None, *, _authorized: bool = False) -> dict:
         if self.read_only:
@@ -3147,6 +3153,14 @@ def build_server(
     )
     async def policy_runtime_status() -> dict:
         return await run(ctrl.policy_runtime_status)
+
+    @tool(
+        "Read-only commissioning motor identity and telemetry scan (no lease, no torque; refused while torqued "
+        "or moving with MOTOR_SCAN_ARMED or MOTION_BUSY; UNSUPPORTED on drivers without scan support such as "
+        "FashionStar or older armd)."
+    )
+    async def motor_scan() -> dict:
+        return await run(ctrl.motor_scan)
 
     @tool(
         "Inspect a CaptureBundle JSON file under --sandbox-pack-root and return structured metadata "

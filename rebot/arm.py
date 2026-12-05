@@ -26,7 +26,7 @@ import re
 import signal
 import threading
 import time
-from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from ._auth import pin_from_env
 from ._http import host_url
@@ -1288,6 +1288,10 @@ class Arm:
         limits), ``timing``, ``hardware`` (``physical_estop``, ``notes``), ``device``.
         """
         return self._run(self.client.get_safety_describe)
+
+    def motor_scan(self, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Bounded, read-only commissioning identity scan (no torque; refused while torqued or moving)."""
+        return self._run(lambda: self.client.motor_scan(timeout=timeout))
 
     # ---- on-board policy runtime ---------------------------------------------
 
