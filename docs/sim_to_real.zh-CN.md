@@ -15,7 +15,7 @@
 | 第 1 步：格式桥接 | `rebot-s2r convert`（`.npz` <-> LeRobot v3.0） | **已可用** |
 | 第 2 步：混合数据微调 | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **已可用** |
 | 第 3 步：接管干预录制 | `rebot-policy` 主臂接管与干预片段标记录制（真机 DAgger） | **暂未提供** |
-| 第 4 步：真机评测工具 | 固定摆放位姿与仿真等价的真机成功率评分 | **暂未提供** |
+| 第 4 步：真机评测工具 | `rebot-s2r eval-real`（固定摆放位姿与仿真等价成功率评分） | **已可用（已完成 mock 测试；待真机实测）** |
 | 第 5 步：相机一致性检查 | `real2sim` 标定渲染与真机画面比对，以及相机链路延迟测量 | **暂未提供** |
 
 ## 2. 已可用步骤命令
@@ -95,6 +95,26 @@ uv run --with torch --with torchvision --with pillow --with onnx --python 3.12 \
 - 指定 `--resume` 时，`--stats-from` 默认指向 `--resume`，保持基础模型的归一化统计量冻结。如果向 `--stats-from` 显式传入其他兼容的 `stats.json`、`policy.json`、`.pt` checkpoint 或数据集目录，则训练阶段、保存的 checkpoint 元数据与导出的 `policy.json` 将统一采用该显式指定的统计量。
 - `--ckpt-dir` 与 `--bundle-dir` 不能与 `--resume` 或 `--stats-from` 路径重合（拒绝原地覆盖）。
 - 如需训练完整 LeRobot ACT，用 `rebot-s2r convert` 将仿真 `.npz` 转为 LeRobot v3.0 后直接接入 LeRobot 训练流程。
+
+### 2.5 固定位姿真机评测（`rebot-s2r eval-real`）
+
+按版本化固定摆放清单（`schema: 1` JSON，包含带编号夹具、基座标系起始位姿及已保存的 `scan_pose`）运行策略包，复用与 `eval_lite` 等价的共享评分与报告模块（`rebot_companion/s2r/eval_report.py`），统计 `grasp`、`mate`、`latch`（`success = latch`）及最终支架 XY 误差（mm）：
+
+```bash
+uv run rebot-s2r eval-real \
+  --armd 192.168.42.1 \
+  --placements placements.json \
+  --policy <bundle_dir> \
+  --out eval_result.json \
+  --fps 20 \
+  --horizon-steps 200 \
+  --i-am-at-the-arm
+```
+
+说明：
+- 每次试验上使能前均会校验 `armd` 安全状态与 `scan_pose` 存在性，并提示操作员确认场景已独立复位（`--yes` 仅允许在 `mock`/`sim` 从臂下使用）。
+- 策略通过 `PolicyRunner(..., park=False)` 执行，在保持位姿期间先采集最终位姿/相机证据与人工评分（`source: "operator"`），再执行归位（park）；缺少必要证据将使该次试验标记为无效（invalid）。
+- 输出报告为 `schema: 1` JSON，记录摆放文件与策略包的 SHA-256 哈希、限位参数、`planned`/`evaluated` 分母、逐次试验证据与阶段得分、成功锁紧试验的 XY 误差中位数及中止原因，并在每次试验后原子落盘；遇到安全故障立即停止（绝不自动清故障）并保留已完成的部分结果。
 
 ## 3. 图像预处理与宽高比处理
 

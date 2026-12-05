@@ -15,7 +15,7 @@ See also [lerobot_dataset.md](./lerobot_dataset.md) (LeRobot v3.0 layout) and [r
 | Step 1: Format bridge | `rebot-s2r convert` (`.npz` <-> LeRobot v3.0) | **Available** |
 | Step 2: Mixed-data fine-tuning | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **Available** |
 | Step 3: Intervention recording | Leader-arm takeover and flagged segment recording in `rebot-policy` (real-arm DAgger) | **Not yet available** |
-| Step 4: Real-arm eval harness | Fixed placements and sim-equivalent success scoring on hardware | **Not yet available** |
+| Step 4: Real-arm eval harness | `rebot-s2r eval-real` (fixed placements and sim-equivalent success scoring) | **Available (mock-tested; real-arm run pending)** |
 | Step 5: Camera parity check | `real2sim` calibration render vs real frame comparison and camera pipeline latency measurement | **Not yet available** |
 
 ## 2. Commands for Available Steps
@@ -95,6 +95,26 @@ Notes:
 - `--stats-from` defaults to `--resume` when `--resume` is set, keeping the base model's normalization statistics frozen. If you explicitly pass another compatible `stats.json`, `policy.json`, `.pt` checkpoint, or dataset directory to `--stats-from`, those explicit statistics are used uniformly across training, saved checkpoint metadata, and exported `policy.json`.
 - `--ckpt-dir` and `--bundle-dir` must differ from `--resume` and `--stats-from` paths; in-place overwrite is refused.
 - For full LeRobot ACT training, convert sim `.npz` to LeRobot v3.0 with `rebot-s2r convert` and train with LeRobot directly.
+
+### 2.5 Evaluate Fixed Placements (`rebot-s2r eval-real`)
+
+Run a policy bundle across indexed fixed placements (`schema: 1` placements JSON with base-frame start poses and a saved `scan_pose`), scoring `grasp`, `mate`, `latch` (`success = latch`), and final bracket XY error (mm) using shared `eval_lite`-equivalent reporting (`rebot_companion/s2r/eval_report.py`):
+
+```bash
+uv run rebot-s2r eval-real \
+  --armd 192.168.42.1 \
+  --placements placements.json \
+  --policy <bundle_dir> \
+  --out eval_result.json \
+  --fps 20 \
+  --horizon-steps 200 \
+  --i-am-at-the-arm
+```
+
+Notes:
+- Before arming each trial, the harness verifies `armd` safety state, confirms the named `scan_pose` exists, and prompts the operator to confirm an independent scene reset (`--yes` is restricted to `mock`/`sim` followers).
+- Each trial runs via `PolicyRunner` with `park=False` so final pose/camera evidence and operator rubric inputs (`source: "operator"`) are captured while held before parking. Missing evidence invalidates the trial.
+- Output JSON (`schema: 1`) records placements and policy SHA-256 hashes, limits, `planned`/`evaluated` denominators, per-trial evidence, stage scores, median XY error among latched trials, and abort reasons; it is written atomically after every trial. On any safety fault, evaluation stops immediately without clearing the fault and preserves partial results.
 
 ## 3. Image Preprocessing and Aspect-Ratio Handling
 
