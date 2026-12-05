@@ -16,7 +16,7 @@
 | 第 2 步：混合数据微调 | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **已可用** |
 | 第 3 步：接管干预录制 | `rebot-policy` 主臂接管与干预片段标记录制（真机 DAgger） | **暂未提供** |
 | 第 4 步：真机评测工具 | 固定摆放位姿与仿真等价的真机成功率评分 | **暂未提供** |
-| 第 5 步：相机一致性检查 | `real2sim` 标定渲染与真机画面比对，以及相机链路延迟测量 | **暂未提供** |
+| 第 5 步：相机一致性检查 | `rebot-real2sim camera-parity` 标定渲染与真机画面比对、模型输入路径像素差异及主机侧延迟统计 | **部分可用（离线比对已可用；延迟采集需真机运行）** |
 
 ## 2. 已可用步骤命令
 
@@ -95,6 +95,56 @@ uv run --with torch --with torchvision --with pillow --with onnx --python 3.12 \
 - 指定 `--resume` 时，`--stats-from` 默认指向 `--resume`，保持基础模型的归一化统计量冻结。如果向 `--stats-from` 显式传入其他兼容的 `stats.json`、`policy.json`、`.pt` checkpoint 或数据集目录，则训练阶段、保存的 checkpoint 元数据与导出的 `policy.json` 将统一采用该显式指定的统计量。
 - `--ckpt-dir` 与 `--bundle-dir` 不能与 `--resume` 或 `--stats-from` 路径重合（拒绝原地覆盖）。
 - 如需训练完整 LeRobot ACT，用 `rebot-s2r convert` 将仿真 `.npz` 转为 LeRobot v3.0 后直接接入 LeRobot 训练流程。
+
+### 2.5 离线相机一致性检查（`rebot-real2sim camera-parity`）
+
+离线比对静止 `CaptureBundle` 与已编译 MuJoCo 场景包，计算标志点重投影像素误差、量化桥接裁剪与运行时推理图像路径的像素差异，并可选读取主机时钟 `(optical_onset_s, frame_ready_s)` 配对文件计算延迟统计：
+
+```bash
+uv run --extra real2sim --extra policy rebot-real2sim camera-parity \
+  <scene_pack_dir> \
+  --compare-bundle <capture_bundle.json> \
+  --landmarks <landmarks.json> \
+  --preprocess <base_bundle_dir>/preprocess.json \
+  --output <parity_out_dir> \
+  --latency-pairs <latency_pairs.json>
+```
+
+输出到 `<parity_out_dir>` 的产物：
+- `run_<id>/raw_*_<frame_id>.png` 与 `run_<id>/model_*_<frame_id>.png`：原始视角与模型输入分辨率下的校正实拍图、MuJoCo 匹配渲染图、透明叠加图及 `[real | sim | overlay]` 对比图。
+- `run_<id>/model_path_compare_<frame_id>.png`：同一帧经 `rebot_companion.s2r.images.center_crop_resize_rgb` 与 `rebot_companion.policy_runner.to_image`（面向图像策略；离线静帧以 `rgb24_array_proxy` 形式传入 `to_image`）处理后的 `[bridge | runner | amplified_abs_diff]` 差异图。
+- `camera_parity_report.json`（`schema: 1`）：标志点 RMS / p95 / max 像素误差、裁剪缩放元数据、桥接与运行时模型输入像素差异统计，以及传入 `--latency-pairs` 时的主机侧 p50 / p95 / max 延迟、丢帧与重复帧统计。
+
+最小输入 JSON 示例（时间戳单位为秒且使用同一主机单调时钟；`frame_ready_s` 为 `null` 表示缺失边沿）。
+
+`landmarks.json`：
+
+```json
+{
+  "landmarks": [
+    {
+      "name": "corner_fl",
+      "frame_id": "f0",
+      "world_xyz": [0.25, 0.0, 0.002],
+      "real_uv": [320.0, 240.0]
+    }
+  ]
+}
+```
+
+`latency_pairs.json`（可选字段：`receive_s`、`eval_s`、`frame_seq`、`preprocess_ms`、`uncertainty_ms`）：
+
+```json
+{
+  "max_latency_s": 0.5,
+  "pairs": [
+    {"onset_s": 10.0, "frame_ready_s": 10.042, "frame_seq": 1},
+    {"onset_s": 11.0, "frame_ready_s": null, "dropped": true}
+  ]
+}
+```
+
+遇到无效位姿、内参不匹配、缺失标志点或存在歧义/越界的延迟边沿配对时，命令会直接拒绝执行。端侧 LED 光边沿采集需在真机运行，不包含在此离线检查中。
 
 ## 3. 图像预处理与宽高比处理
 

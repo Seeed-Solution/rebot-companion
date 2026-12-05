@@ -16,7 +16,7 @@ See also [lerobot_dataset.md](./lerobot_dataset.md) (LeRobot v3.0 layout) and [r
 | Step 2: Mixed-data fine-tuning | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **Available** |
 | Step 3: Intervention recording | Leader-arm takeover and flagged segment recording in `rebot-policy` (real-arm DAgger) | **Not yet available** |
 | Step 4: Real-arm eval harness | Fixed placements and sim-equivalent success scoring on hardware | **Not yet available** |
-| Step 5: Camera parity check | `real2sim` calibration render vs real frame comparison and camera pipeline latency measurement | **Not yet available** |
+| Step 5: Camera parity check | `rebot-real2sim camera-parity` calibration render vs real frame comparison, model-input path diff, and host-side latency stats | **Partly available (offline comparison; latency measurement needs a device run)** |
 
 ## 2. Commands for Available Steps
 
@@ -95,6 +95,56 @@ Notes:
 - `--stats-from` defaults to `--resume` when `--resume` is set, keeping the base model's normalization statistics frozen. If you explicitly pass another compatible `stats.json`, `policy.json`, `.pt` checkpoint, or dataset directory to `--stats-from`, those explicit statistics are used uniformly across training, saved checkpoint metadata, and exported `policy.json`.
 - `--ckpt-dir` and `--bundle-dir` must differ from `--resume` and `--stats-from` paths; in-place overwrite is refused.
 - For full LeRobot ACT training, convert sim `.npz` to LeRobot v3.0 with `rebot-s2r convert` and train with LeRobot directly.
+
+### 2.5 Offline Camera Parity Check (`rebot-real2sim camera-parity`)
+
+Compare a stationary `CaptureBundle` against a compiled MuJoCo scene pack offline, measure landmark reprojection error, quantify bridge vs runner model-input image differences, and optionally compute host-side latency statistics from recorded `(optical_onset_s, frame_ready_s)` pairs:
+
+```bash
+uv run --extra real2sim --extra policy rebot-real2sim camera-parity \
+  <scene_pack_dir> \
+  --compare-bundle <capture_bundle.json> \
+  --landmarks <landmarks.json> \
+  --preprocess <base_bundle_dir>/preprocess.json \
+  --output <parity_out_dir> \
+  --latency-pairs <latency_pairs.json>
+```
+
+Outputs written to `<parity_out_dir>`:
+- `run_<id>/raw_*_<frame_id>.png` and `run_<id>/model_*_<frame_id>.png`: rectified real frame, MuJoCo matched render, alpha overlay, and `[real | sim | overlay]` strips at raw and model-input resolutions.
+- `run_<id>/model_path_compare_<frame_id>.png`: `[bridge | runner | amplified_abs_diff]` strip comparing `rebot_companion.s2r.images.center_crop_resize_rgb` against `rebot_companion.policy_runner.to_image` (image policies; offline stills use an `rgb24_array_proxy` input to `to_image`).
+- `camera_parity_report.json` (`schema: 1`): landmark RMS / p95 / max pixel errors, crop/resize metadata, bridge-vs-runner pixel difference stats, and (when `--latency-pairs` is passed) host-side p50 / p95 / max latency, drops, and repeats.
+
+Minimal input formats (timestamps in seconds on the same host monotonic clock; `null` `frame_ready_s` marks a missing edge).
+
+`landmarks.json`:
+
+```json
+{
+  "landmarks": [
+    {
+      "name": "corner_fl",
+      "frame_id": "f0",
+      "world_xyz": [0.25, 0.0, 0.002],
+      "real_uv": [320.0, 240.0]
+    }
+  ]
+}
+```
+
+`latency_pairs.json` (optional fields: `receive_s`, `eval_s`, `frame_seq`, `preprocess_ms`, `uncertainty_ms`):
+
+```json
+{
+  "max_latency_s": 0.5,
+  "pairs": [
+    {"onset_s": 10.0, "frame_ready_s": 10.042, "frame_seq": 1},
+    {"onset_s": 11.0, "frame_ready_s": null, "dropped": true}
+  ]
+}
+```
+
+The command fails closed on invalid camera poses, mismatched intrinsics, missing landmarks, or ambiguous/unbounded latency edge pairings. On-device LED optical-onset capture requires a hardware run and is not part of this offline check.
 
 ## 3. Image Preprocessing and Aspect-Ratio Handling
 
