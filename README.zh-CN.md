@@ -260,8 +260,9 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
   `IK_BRANCH_FLIP: target (0.9, 0, 0.1) needs the arm to flip its elbow; choose a closer or higher
   target (...)`（取自下文的集成测试输出）。
 - `recover()` 只清除 observation 中 `fault.recoverable` 为 true 的故障（看门狗超时、控制周期超时、
-  交接未稳定）。急停、其他故障，以及不报告故障码的 armd 上的所有故障，都抛出 `ArmFaultError`；
-  这些故障需要检查机械臂后在 Web 驾驶舱中清除。离开 `with` 块时也不会清除它们。
+  交接未稳定、J7 夹爪反馈过期）。急停、其他故障，以及不报告故障码的 armd 上的所有故障，都抛出 `ArmFaultError`；
+  这些故障需要检查机械臂后在 Web 驾驶舱中清除。离开 `with` 块时也不会清除它们。停止或故障后机械臂保持当前位置；
+  只有处于休息位时被接受的断力矩请求（或过温跳闸、进程退出）才会切断力矩。
 - `guard(timeout_s)`：后台线程在 `timeout_s` 秒内没有调用 `feed()` 时释放租约。在 `Arm` 方法内部的
   时间不计入，上限为该调用自身的超时加 15 秒（运动用 `timeout` 或 60 秒，其他调用 30 秒）；调用方法不等于
   `feed()`，只轮询 `state()` 或 `detect()` 的循环仍须调用 `feed()`。之后由 armd 的租约看门狗处理机械臂，
@@ -512,7 +513,7 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `place` | `pose` 或 `x, y, z`；`rpy_deg`、`approach_height_m`（0.08，0.02..0.30）、`release`、`retreat`、`speed_scale`（0.5）、`timeout_s` | 动作结果；抬升、接近、下降、张开、撤离。能力 `place` |
 | `get_keepout` | — | `{boxes[{name, min_m, max_m}], source}`；不需要租约。能力 `keepout` |
 | `set_keepout` | `boxes`（最多 16 个） | 替换运行时禁入区（`[]` 为清空）。会修改设备配置；仅在 `--allow-safety-config` 时列出。能力 `keepout` |
-| `recover` | — | 清除 armd 标为可恢复的故障（`WATCHDOG_TIMEOUT`、`CONTROL_DEADLINE`、`HANDOVER_UNSETTLED`）并重新开启力矩；其他故障和急停返回 `NOT_RECOVERABLE` 并保持锁定。能力 `fault_codes` |
+| `recover` | — | 清除 armd 标为可恢复的故障（`WATCHDOG_TIMEOUT`、`CONTROL_DEADLINE`、`HANDOVER_UNSETTLED`、`J7_FEEDBACK_STALE`）并重新开启力矩；其他故障和急停返回 `NOT_RECOVERABLE` 并保持锁定。能力 `fault_codes` |
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`；不需要租约。`get_state.collision` 显示进行中的碰撞停止。能力 `collision_guard` |
 | `describe_safety` | — | 停止方式、故障（含 `recoverable`）、速度和关节限位、时序、`hardware.physical_estop`，以及一行 `summary`；不需要租约。能力 `safety_describe` |
 | `motor_scan` | — | 只读调试电机身份与遥测扫描（不需要租约、不上力矩；带力矩或运动中返回 `MOTOR_SCAN_ARMED` 或 `MOTION_BUSY`；不支持扫描的驱动返回 `UNSUPPORTED`） |
@@ -580,9 +581,11 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 
 错误以 `isError` 结果返回，文本为 JSON `{code, message, hint, safety_state}`；错误码包括
 `PERMISSION_DENIED`、`LEASE_BUSY`、`LEASE_LOST`、`NO_LEASE`、`ESTOP_ACTIVE`、`FAULT_ACTIVE`、`NOT_ARMED`、
+`TORQUE_OFF_WOULD_DROP`、`ENABLE_FAILED`、`J7_FEEDBACK_STALE`、`CAN_TX_STALLED`、
 `WORKSPACE_VIOLATION`、`IK_UNREACHABLE`、`IK_BRANCH_FLIP`、`MOTION_BUSY`、`MOTION_TIMEOUT`
 （已发送 stop）、`TRACKING_STALL`、`STOPPED`、`SUPERSEDED`、`BUSY`、`CAMERA_UNAVAILABLE`、
-`SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`、`OPERATOR_REQUIRED`、`INVALID_PIN`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
+`SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`、`EXECUTOR_UNSUPPORTED`、
+`OPERATOR_REQUIRED`、`INVALID_PIN`、`CONFIG_BUSY`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
 `DATA_STALE`、`CALIBRATION_CHANGED`、`PLAN_STALE`、`IN_USE`、`RECORDER_BUSY`、`RECORDER_NOT_OWNER`。
 
 快照等待相机流上的下一个 IDR 帧（默认超时 6 s），用 PyAV 解码；没有 PyAV 时用 `ffmpeg`。

@@ -30,6 +30,19 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 from ._auth import pin_from_env
 from ._grasp_wire import unpack_grasp_call
+from ._hints import (
+    _HINTS as _HINTS,
+)
+from ._hints import (
+    _MEASURE_HINTS,
+    _call_with_hints,
+)
+from ._hints import (
+    _collision_message as _collision_message,
+)
+from ._hints import (
+    _hint as _hint,
+)
 from ._http import host_url
 from ._log import _log
 from .client import (
@@ -44,7 +57,7 @@ from .client import (
     check_path_mode,
     check_yaw_mode,
 )
-from .detection import PIPELINES, Detection, DetectionClient, detection_evidence, parse_detections
+from .detection import PIPELINES, Detection, DetectionClient, parse_detections
 from .errors import (
     ActionFailed,
     ArmCommandRejected,
@@ -66,100 +79,7 @@ from .teach import Recording, SequenceResult, check_steps
 DEFAULT_PORT = 8765
 DEFAULT_OBS_HZ = 10
 
-_HINTS = {
-    "IK_UNREACHABLE": "is out of reach; choose a closer or higher target",
-    "IK_BRANCH_FLIP": "needs the arm to flip its elbow; choose a closer or higher target",
-    "WORKSPACE_VIOLATION": "is outside the allowed workspace",
-    "NOT_ARMED": "cannot be reached because torque is off; call arm.enable()",
-    "MOTION_BUSY": "cannot start while another motion runs; call arm.stop() first",
-    "ESTOP_ACTIVE": "cannot be reached while the E-stop is latched",
-    "COLLISION_HOLD": "is refused while the arm holds after a collision; call arm.wait_until_clear() first",
-    "OBJECT_HELD": "cannot run while an object is held; open the gripper first",
-    "TORQUE_LIMIT": (
-        "stopped because a joint pushed against an obstacle or a stop; the arm holds slightly backed off; "
-        "check the workspace, then park() or move away"
-    ),
-    "OPERATOR_REQUIRED": (
-        "requires operator authentication; set REBOT_OPERATOR_PIN (or REBOT_OPERATOR_TOKEN) or unlock first"
-    ),
-    "POLICY_REVISION_MISMATCH": "had a stale config revision; re-read the current configuration and retry",
-    "PERSIST_FAILED": "could not be saved to disk on armd; check device storage",
-    "SAFETY_PROFILE_INCOMPLETE": "cannot run because the safety profile is incomplete",
-    "OPERATOR_CONFIRMATION_REQUIRED": (
-        "requires explicit operator confirmation (i_am_at_the_arm=True) for live hardware execution"
-    ),
-    "RELEASE_GATE_REQUIRED": "requires a valid release_gate artifact for live policy execution",
-    "RELEASE_GATE_INVALID": (
-        "had an invalid or mismatched release_gate artifact; "
-        "regenerate and verify it against the current policy and calibration"
-    ),
-    "POLICY_SIM_ONLY": "cannot run on live hardware because this policy is restricted to simulation",
-    "FEEDBACK_UNCONFIRMED": "cannot run because actuator feedback is missing or unconfirmed",
-    "VISION_STALE": "stopped because the camera frame is stale; check that the camera/detector stream is active",
-    "VISION_GENERATION_CHANGED": "stopped because the camera stream generation changed (restarted or switched)",
-    "VISION_GENERATION_MISSING": "stopped because the vision observation is missing a stream generation",
-    "VISION_TIMESTAMP_MISSING": "stopped because the vision observation is missing a timestamp",
-    "VISION_SYNC_SKEW": "stopped because camera and joint state timestamps are out of sync",
-    "VISION_UNAVAILABLE": "cannot run because the required vision stream is unavailable",
-    "TARGET_LOST": "stopped because the tracked target was lost",
-    "JUMP_LIMIT": "stopped because the policy output exceeded the joint jump safety limit",
-    "STEP_LIMIT": "stopped because the policy output exceeded the per-step joint delta limit",
-    "UNSUPPORTED_BACKEND": "requires a policy backend that this armd build does not support",
-    "INVALID_POLICY": "failed validation because the policy package or configuration is invalid",
-    "POLICY_LOAD_FAILED": "failed to load the policy artifact on armd",
-    "TOO_FEW_POINTS": (
-        "found too few points on the object to triangulate; light the object evenly, "
-        "use more views or a larger baseline_m"
-    ),
-    "POLICY_TOO_SLOW": (
-        "was refused because inference is slower than the requested fps; "
-        "use a smaller model or a lower fps (the message gives the highest fps the model holds)"
-    ),
-    "OBSERVATION_UNAVAILABLE": "observation not ready yet; wait and retry once",
-}
-
 SENSITIVITIES = ("low", "medium", "high")
-
-# armd (capability yaw_outward) ends IK_UNREACHABLE / IK_BRANCH_FLIP messages with this when the
-# planned yaw is more than 15 degrees off atan2(y, x)
-_ARMD_YAW_HINT = 'try yaw: "outward"'
-_YAW_HINT = 'is planned with the gripper yaw away from the base direction; try yaw="outward"'
-# armd (capability move_path_joint) ends a straight-line IK_BRANCH_FLIP message with this when the
-# joint-space move to the same goal passes its checks
-_ARMD_PATH_HINT = 'try path: "joint"'
-_PATH_HINT = (
-    'cannot be reached along a straight line; path="joint" reaches it (the gripper does not move in a straight line)'
-)
-
-
-def _hint(code: str, message: Optional[str], hints: Optional[dict] = None) -> Optional[str]:
-    if hints and code in hints:
-        return hints[code]
-    yaw = code in ("IK_UNREACHABLE", "IK_BRANCH_FLIP") and _ARMD_YAW_HINT in (message or "")
-    path = code == "IK_BRANCH_FLIP" and _ARMD_PATH_HINT in (message or "")
-    if yaw and path:
-        # the outward yaw keeps the straight line: named first
-        return f'{_YAW_HINT}, or path="joint" (the gripper then does not move in a straight line)'
-    if yaw:
-        return _YAW_HINT
-    if path:
-        return _PATH_HINT
-    return _HINTS.get(code)
-
-
-# measure_multiview: failure codes refer to the object or to a view pose, not to a commanded target
-_MEASURE_HINTS = {
-    "TARGET_LOST": (
-        "lost the object in a view pose; start where the whole object is in view, or use a smaller baseline_m"
-    ),
-    "TOO_FEW_POINTS": _HINTS["TOO_FEW_POINTS"],
-    "IK_UNREACHABLE": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
-    "IK_BRANCH_FLIP": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
-    "WORKSPACE_VIOLATION": (
-        "needs a view pose outside the workspace or inside a keep-out box; start elsewhere or use a smaller "
-        "baseline_m"
-    ),
-}
 
 
 def _path_kw(path: Optional[str], speed_scale: Optional[float]) -> dict:
@@ -171,26 +91,6 @@ def _path_kw(path: Optional[str], speed_scale: Optional[float]) -> dict:
     return kw
 
 
-def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = None) -> Any:
-    try:
-        return fn()
-    except ArmCommandRejected as exc:
-        hint = _hint(exc.code, exc.message, hints)
-        if hint:
-            msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
-            raw = dict(exc.raw, message=msg)
-            raise type(exc)(raw) from None
-        raise
-    except ActionFailed as exc:
-        if exc.code == "COLLISION":
-            raise ActionFailed("COLLISION", _collision_message(exc), exc.status, exc.obs) from None
-        hint = _hint(exc.code, exc.message, hints)
-        if hint:
-            msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
-            raise ActionFailed(exc.code, msg, exc.status, exc.obs) from None
-        raise
-
-
 def _tag_kw(tag: Optional[str]) -> dict:
     """Forward ``tag`` only when provided so mocks asserting exact kwargs stay compatible."""
     return {"tag": tag} if tag is not None else {}
@@ -200,15 +100,6 @@ def _tag_kw(tag: Optional[str]) -> dict:
 GUARD_BUSY_MARGIN_S = 15.0
 GUARD_CALL_BUDGET_S = 30.0  # calls without their own timeout (state, enable, poses, detect, ...)
 _GUARD_TRIPPED = "control was released because the program stopped calling arm.feed()"
-
-
-def _collision_message(exc: ActionFailed) -> str:
-    c = getattr(exc.obs, "collision", None) or {}
-    joint, nm = c.get("joint"), c.get("residual_nm")
-    what = f"joint J{joint} blocked" if joint else "the arm met resistance"
-    if isinstance(nm, (int, float)):
-        what += f" ({nm:.1f} N·m)"
-    return f"{what}; the arm stopped and resumes by itself when the contact is gone"
 
 
 def default_client_id() -> str:

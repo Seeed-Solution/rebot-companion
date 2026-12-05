@@ -35,7 +35,6 @@ Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 from __future__ import annotations
 
 import argparse
-from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
 import errno
 import functools
 import inspect
@@ -91,6 +90,8 @@ from rebot.measure import MULTIVIEW_CAPABILITY
 from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
+from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
+from ._mcp_hints import HINTS as HINTS
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
 from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
@@ -138,62 +139,6 @@ class KeepoutBox(BaseModel):
 
 Step = Annotated[float | None, Field(ge=-MAX_STEP_M, le=MAX_STEP_M)]
 Rot = Annotated[float | None, Field(ge=-MAX_ROT_DEG, le=MAX_ROT_DEG)]
-
-HINTS = {
-    "LEASE_BUSY": "the web cockpit or another client holds control; ask the user to release it, "
-    "or call take_control(force=true) after the user confirms",
-    "LEASE_LOST": "control was taken by another client",
-    "NO_LEASE": "this server does not hold control; call take_control",
-    "PREEMPT_COOLDOWN": "armd refuses another takeover this soon; retry after remaining_ms",
-    "ESTOP_ACTIVE": "check the scene with the user, then clear_fault and enable",
-    "NOT_ARMED": "call enable",
-    "WORKSPACE_VIOLATION": "choose a closer or higher target",
-    "IK_UNREACHABLE": 'choose a closer or higher target; if the message says try yaw: "outward", '
-    "call move_to with yaw_outward=true",
-    "IK_BRANCH_FLIP": 'choose a closer or higher target; if the message says try yaw: "outward", '
-    'call move_to with yaw_outward=true; if it says try path: "joint", call move_to with path="joint"',
-    "MOTION_TIMEOUT": "stop was sent",
-    "TRACKING_STALL": "arm may be blocked; check with snapshot",
-    "EPOCH_MISMATCH": "the arm was e-stopped or faulted meanwhile; check get_state",
-    "BUSY": "another motion tool call is still running",
-    "POSE_NOT_FOUND": "call list_poses; teach the pose with save_pose or in the web cockpit",
-    "PLACE_TIMEOUT": "the place did not finish; stop was sent; check the scene with snapshot",
-    "UNSUPPORTED": "update rebot-armd on the device",
-    "COLLISION": "the arm stopped on contact and resumes by itself; check the workspace, call get_state until "
-    "collision.active is false, then retry once",
-    "COLLISION_HOLD": "the arm is holding after a collision; wait until get_state shows collision.active false, "
-    "then retry",
-    "OPERATOR_REQUIRED": "this operation requires operator authentication; restart rebot-mcp with --operator-token "
-    "(or set REBOT_OPERATOR_TOKEN) after obtaining an operator token, or with --operator-pin / REBOT_OPERATOR_PIN "
-    "set (it unlocks on demand); otherwise ask the user to do the step in the web cockpit. Do not ask the user "
-    "for the PIN",
-    "POLICY_REVISION_MISMATCH": (
-        "configuration changed concurrently on armd; re-read the current configuration and retry"
-    ),
-    "PERSIST_FAILED": "armd failed to persist configuration to disk; check device storage",
-    "POLICY_TOO_SLOW": "inference is slower than the requested fps; use a smaller model or a lower fps "
-    "(the message gives the highest fps the model holds); a shadow run reports too_slow and policy_stats",
-    "SAFETY_PROFILE_INCOMPLETE": (
-        "safety profile on armd is incomplete; check robot safety configuration before retrying"
-    ),
-    "SEQUENCE_NOT_FOUND": "call list_sequences; sequences are created in the web cockpit or with the SDK",
-    "SEQUENCE_REF_MISSING": "a step references a pose or episode that no longer exists; "
-    "fix the sequence in the cockpit",
-    "DATA_STALE": "a pose or episode was taught before the joint zero changed; ask the user to check it in the "
-    "cockpit. Pass allow_stale=true only after the user confirmed it",
-    "CALIBRATION_CHANGED": "the calibration changed during the run; check get_state and start again",
-    "PLAN_STALE": "the workspace or arm state changed during the run; check get_state and start again",
-    "IN_USE": "a sequence references it; remove the reference first",
-    "RECORDER_BUSY": "another client is recording; ask the user to stop that recording first",
-    "RECORDER_NOT_OWNER": "only the client that started the recording can stop it",
-    "IMPORT_INVALID": "armd refused the episode; see reason",
-    "ARM_MOVING": "measure with the arm at rest; wait until the motion has finished",
-    "DETECTION_UNAVAILABLE": "the vision provider did not answer; check the camera and detector, then retry",
-    "TOO_FEW_POINTS": "too few points on the object to triangulate; light it evenly, use more views or a larger "
-    "baseline_m",
-    "TARGET_LOST": "the object left the view; start where the whole object is in view or use a smaller baseline_m",
-    "MOTOR_SCAN_ARMED": "park or disable torque before running motor_scan (refused while torqued or moving)",
-}
 
 SINGLE_VIEW_NOTE = (
     "single-view depth-model estimate based on this frame's table fit; on the real arm the table residual was "
@@ -360,6 +305,8 @@ def map_exception(exc: BaseException) -> ToolFail | None:
                 "repeated collisions latched a fault; "
                 "ask the user to check the workspace and clear it in the web cockpit",
             )
+        if exc.code in HINTS:
+            return ToolFail(exc.code, str(exc))
         return ToolFail("FAULT", str(exc), f"armd fault: {exc.status.fault_reason}; call clear_fault then enable")
     if isinstance(exc, LeaseError):
         if exc.reason == "controller_busy":
@@ -3444,7 +3391,8 @@ def build_server(
                 )
 
         @tool(
-            "Clear a fault that armd marks recoverable (WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED) "
+            "Clear a fault that armd marks recoverable "
+            "(WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED, J7_FEEDBACK_STALE) "
             "and turn torque on again. Any other fault or an E-stop returns NOT_RECOVERABLE and stays latched "
             "for a person to clear in the web cockpit. Needs capability 'fault_codes'."
         )

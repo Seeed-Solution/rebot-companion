@@ -97,9 +97,11 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 
 - **Faults.** Never clear a fault or an E-stop in a script. `arm.recover()` is the only allowed
   call: it clears only faults with `recoverable: true` (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`,
-  `HANDOVER_UNSETTLED`) and raises `ArmFaultError` for anything else. When it raises, the script
+  `HANDOVER_UNSETTLED`, `J7_FEEDBACK_STALE`) and raises `ArmFaultError` for anything else. When it raises, the script
   stops and tells the user to check the arm and clear the fault in the web cockpit. Do not retry in
   a loop and do not work around it (for example with `--allow-clear-fault` in the MCP server).
+- **Holding after stop or fault.** After a stop or fault the arm keeps holding; torque is cut only by
+  an accepted disable at the rest pose (or a thermal trip or process exit).
 - **Collision guard** (capability `collision_guard`). With the guard on, contact stops the arm and holds
   it; the arm resumes by itself once the contact is gone, and motion commands are refused with
   `COLLISION_HOLD` meanwhile. The action that was running fails with `COLLISION`. In a program: catch
@@ -289,26 +291,33 @@ enforces it.
 | `MOTION_BUSY` | another motion is running | `stop()`, then retry |
 | `NOT_ARMED` | torque is off | `enable()` (the `Arm` methods do this themselves after a park) |
 | `UNSUPPORTED` | armd lacks the capability | tell the user to update rebot-armd on the device |
+| `EXECUTOR_UNSUPPORTED` | this maintenance operation (`set_joint_zero_offsets` / `set_motor_zero`) is unavailable on the RT executor in this armd version | do not retry — check the armd API documentation or use the web cockpit |
 | `WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED` | recoverable faults | `arm.recover()`, then continue |
+| `J7_FEEDBACK_STALE` | the position-force gripper (J7) feedback went stale; armd freezes J7 at its last fresh position and refuses new gripper targets meanwhile (recoverable) | `arm.recover()` once J7 feedback is fresh again (≤100 ms); retry the gripper step once |
 | `COLLISION` (action failed) | the guard stopped the arm on contact; it resumes by itself | `arm.wait_until_clear()`, retry the step once; stop if it happens again |
 | `COLLISION_HOLD` (command rejected) | the arm is holding after a collision | `arm.wait_until_clear()`, then send the command again |
 | `COLLISION` (fault, `ArmFaultError`) | repeated collisions latched a fault; not recoverable | stop; the user checks the workspace and clears it in the cockpit |
 | `TORQUE_LIMIT` | a joint pushed against an obstacle or a stop; the arm holds slightly backed off | stop; check the workspace, then `park()` or move away; do not repeat the same move |
 | `FOLLOWING_ERROR` | arm could not follow the command; the only collision indicator when the guard is off | stop; the user checks the arm and clears it in the cockpit |
 | `ESTOP`, `ESTOP_ACTIVE`, `THERMAL_TRIP`, `BUS_LOSS`, `JOINT_LIMIT`, other fault codes | not recoverable | stop; the user clears it in the cockpit |
+| `TORQUE_OFF_WOULD_DROP` | in Fault / E-stop / stopped states, torque off is allowed only at the rest pose (fresh position evidence, K=3 samples); the arm stays torqued and held | move it to rest (or have the user do it in the cockpit), then disable again; never retry in a loop |
+| `ENABLE_FAILED` | an enable failed part-way; armd does not roll back by cutting torque and holds every joint at its measured position (not recoverable) | stop; have the user inspect the arm and clear it in the cockpit |
+| `CAN_TX_STALLED` | holds or commands could not reach the CAN bus for several ticks (a real TX backlog or errors); not recoverable | stop; check CAN wiring/power |
 | `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE` | another client (the cockpit) holds or took control | ask the user to release control in the cockpit |
 | `GuardTimeout` | the script stopped calling `feed()` and control was released | fix the loop, restart the script |
 | `CONNECTION` | armd not reachable | check `REBOT_HOST` and that armd is running |
 | `OPERATOR_REQUIRED` | armd enforces operator unlock and no PIN is known (or it was refused after an unlock) | set `REBOT_OPERATOR_PIN` (see "Operator PIN"); do not hard-code it |
 | `INSECURE_TRANSPORT` | a PIN or token would go over plain `http://` to a non-loopback host | on a PC driving `192.168.42.1`: `REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1` (see "Operator PIN"); on the device use `127.0.0.1` |
 | `POLICY_REVISION_MISMATCH` | another client changed the same stored configuration (poses, keep-out, collision guard, gripper calibration, sequences) twice while this write was retried | read the current state again (`list_poses`, ...) and decide with the user; do not loop |
+| `CONFIG_BUSY` | another configuration write or a reconciliation is in progress | read the state again and retry later; do not loop |
 | `INVALID_PIN`, `RATE_LIMITED` | the PIN was wrong; repeated failures make armd wait up to 30 s | ask the user to check the PIN; do not loop |
 | `SEQUENCE_NOT_FOUND` | no sequence with that name or id | `sequences()`; create it in the cockpit or with `save_sequence` when the user asks |
 | `SEQUENCE_REF_MISSING` | a step references a pose or episode that does not exist (`raw["step"]`) | teach the pose / record the episode, or fix the step |
 | `SEQUENCE_CONFLICT` | the sequence changed since it was read (`rev`) | read it again with `sequence(name)`, then save |
 | `IN_USE` | a pose or episode is referenced by a sequence (`raw["sequences"]`) | remove the step from those sequences first |
 | `DATA_STALE` | a pose or episode was taught before the joint zero changed | the user checks it in the cockpit; then `allow_stale=True` or teach it again |
-| `CALIBRATION_CHANGED`, `PLAN_STALE` | calibration, workspace or arm state changed during a sequence run | stop; check the arm with the user, then start the run again |
+| `CALIBRATION_CHANGED` | calibration or workspace changed during a sequence run | stop; check the arm with the user, then start the run again |
+| `PLAN_STALE` | the start of a prepared motion changed before install (or workspace/arm state changed during a sequence run) | re-issue the command (for a sequence run: stop, check the arm with the user, then start the run again) |
 | `RECORDER_BUSY` | another client is recording (`raw["owner"]`) | ask the user to stop that recording |
 | `DATASET_NOT_FOUND` | `record()` / `run_sequence(record=...)` into a dataset that does not exist | `arm.create_dataset(name)` when the user asks, or record into `default` |
 | `RECORDER_NOT_OWNER` | this client did not start the recording | stop it from the client that started it |

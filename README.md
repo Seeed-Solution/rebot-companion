@@ -266,9 +266,10 @@ Behaviour:
   `IK_BRANCH_FLIP: target (0.9, 0, 0.1) needs the arm to flip its elbow; choose a closer or higher
   target (...)` (this text is from the integration test below).
 - `recover()` clears only faults whose observation `fault.recoverable` is true (watchdog timeout,
-  control deadline, unsettled handover). E-stops, other faults, and every fault on an armd without
+  control deadline, unsettled handover, stale J7 gripper feedback). E-stops, other faults, and every fault on an armd without
   fault codes raise `ArmFaultError`; clear those in the web cockpit after checking the arm. Leaving
-  the `with` block does not clear them either.
+  the `with` block does not clear them either. After a stop or fault the arm keeps holding; torque is cut
+  only by an accepted disable at the rest pose (or a thermal trip or process exit).
 - `guard(timeout_s)`: a background thread releases the lease when `feed()` has not been called
   for `timeout_s` seconds. Time inside an `Arm` method does not count, up to that call's own timeout
   plus 15 s (motions `timeout` or 60 s, other calls 30 s); a call is not a feed, so a loop that only
@@ -545,7 +546,7 @@ Tools:
 | `place` | `pose` or `x, y, z`; `rpy_deg`, `approach_height_m` (0.08, 0.02..0.30), `release`, `retreat`, `speed_scale` (0.5), `timeout_s` | action result; lift, approach, descend, open, retreat. Capability `place` |
 | `get_keepout` | — | `{boxes[{name, min_m, max_m}], source}`; no lease needed. Capability `keepout` |
 | `set_keepout` | `boxes` (max 16) | replaces the runtime keep-out boxes (`[]` removes them). Changes the device configuration; listed only with `--allow-safety-config`. Capability `keepout` |
-| `recover` | — | clears a fault armd marks recoverable (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED`) and re-enables torque; any other fault or E-stop returns `NOT_RECOVERABLE` and stays latched. Capability `fault_codes` |
+| `recover` | — | clears a fault armd marks recoverable (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED`, `J7_FEEDBACK_STALE`) and re-enables torque; any other fault or E-stop returns `NOT_RECOVERABLE` and stays latched. Capability `fault_codes` |
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`; no lease needed. `get_state.collision` shows a stop in progress. Capability `collision_guard` |
 | `describe_safety` | — | stops, faults (with `recoverable`), speed and joint limits, timing, `hardware.physical_estop`, plus a one-line `summary`; no lease needed. Capability `safety_describe` |
 | `motor_scan` | — | read-only commissioning motor identity and telemetry scan (no lease, no torque; refused with `MOTOR_SCAN_ARMED` or `MOTION_BUSY` while torqued/moving; `UNSUPPORTED` on drivers without scan support) |
@@ -620,10 +621,11 @@ Lease and safety rules:
 
 Errors come back as `isError` results whose text is JSON `{code, message, hint, safety_state}`;
 codes include `PERMISSION_DENIED`, `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE`, `ESTOP_ACTIVE`, `FAULT_ACTIVE`,
-`NOT_ARMED`, `WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
+`NOT_ARMED`, `TORQUE_OFF_WOULD_DROP`, `ENABLE_FAILED`, `J7_FEEDBACK_STALE`, `CAN_TX_STALLED`,
+`WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
 `MOTION_TIMEOUT` (stop was sent), `TRACKING_STALL`, `STOPPED`, `SUPERSEDED`, `BUSY`,
-`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, `OPERATOR_REQUIRED`,
-`INVALID_PIN`, and for sequences
+`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, `EXECUTOR_UNSUPPORTED`,
+`OPERATOR_REQUIRED`, `INVALID_PIN`, `CONFIG_BUSY`, and for sequences
 `SEQUENCE_NOT_FOUND`, `SEQUENCE_REF_MISSING`, `DATA_STALE`, `CALIBRATION_CHANGED`, `PLAN_STALE`,
 `IN_USE`, `RECORDER_BUSY`, `RECORDER_NOT_OWNER`.
 
