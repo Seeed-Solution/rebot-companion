@@ -126,6 +126,11 @@ from .onnx_policy import (
     validate_image_spec,
     validate_normalization_stats,
 )
+from .policy_session import (
+    StandalonePolicySession,
+    finish_standalone_session,
+    join_sender_or_estop,
+)
 from .release_gate import (
     EMPTY_CALIBRATION_DIGEST,
     SHADOW_EVIDENCE_SCHEMA_VERSION,
@@ -1949,6 +1954,7 @@ class PolicyRunner:
                 self._emb_max_window_span_ms = eff_span
 
         self.session: ArmSession | None = None
+        self._lifecycle: Any = None
         self._obs_stream: _ObservationStream | None = None
         self.lead = DEFAULT_LEAD_RAD
         self.limits: list[tuple[float, float]] = []
@@ -3229,6 +3235,17 @@ class PolicyRunner:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_file = open(self.log_path, "w", encoding="utf-8")
         cam_started = False
+        lifecycle = StandalonePolicySession(
+            self.client,
+            client_id=self.client_id,
+            connect_timeout=self.connect_timeout,
+            obs_hz=self.obs_hz,
+            send_timeout_s=self.send_timeout_s,
+            sender_join_s=self.sender_join_s,
+            park=self.park,
+            session_cls=ArmSession,
+        )
+        self._lifecycle = lifecycle
         t_start = time.monotonic()
         try:
             if self.camera is not None and (self.policy.image_key or _is_video_embedding_policy(self.policy)):
@@ -3237,16 +3254,7 @@ class PolicyRunner:
                 cam_started = True
                 if hasattr(self.camera, "wait_first"):
                     self.camera.wait_first(self.connect_timeout)
-            self.session = ArmSession(
-                self.client,
-                client_id=self.client_id or f"rebot-policy-{os.getpid()}",
-                safe_exit="off",
-                connect_timeout=self.connect_timeout,
-                obs_hz=self.obs_hz,
-                send_timeout=self.send_timeout_s,
-            ).open()
-            if self.session._schema is None:
-                self.session.set_schema(self.schema)
+            self.session = lifecycle.open(self.schema)
             try:
                 self._prepare()
                 t_start = time.monotonic()
@@ -3263,14 +3271,7 @@ class PolicyRunner:
                 self._stopping = True
                 self._stop.set()
                 sender_done = self._stop_sender()
-                s = self.session
-                if (
-                    sender_done
-                    and s is not None
-                    and s.has_lease
-                    and not getattr(s, "lease_lost", None)
-                    and self.result.reason != "lease_lost"
-                ):
+                if lifecycle.can_reset_io(sender_done=sender_done, stop_reason=self.result.reason):
                     self._reset_io_channels()
                 elif self._last_io_sent:
                     log.warning("Skipping boolean IO reset on stop: control lease lost or sender did not stop")
@@ -3282,11 +3283,7 @@ class PolicyRunner:
             w, self._worker = self._worker, None
             if w is not None and not w.close(timeout=1.0):
                 log.warning("policy inference is still running (abandoned); its thread ends when it returns")
-            if self.session is not None:
-                try:
-                    self.session.close()
-                except Exception as exc:  # pragma: no cover - defensive
-                    log.warning("closing the session failed: %s", exc)
+            lifecycle.close(self.session)
             if cam_started and hasattr(self.camera, "close"):
                 self.camera.close()
             self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
@@ -3659,41 +3656,22 @@ class PolicyRunner:
         return self._worker.call_fn(fn, args, kwargs, timeout)
 
     def _stop_sender(self) -> bool:
-        """Wait for the sender thread; True when it has ended. A sender still alive after ``sender_join_s``
-        is stuck in a socket send, so the WebSocket cannot carry ``motion/stop``: fail closed with the
-        lease-free REST e-stop (latched; a person clears it in the cockpit)."""
-        t = self._sender
-        if t is None:
-            return True
-        t.join(self.sender_join_s)
-        if not t.is_alive():
-            return True
-        log.error("servo sender did not stop within %.1f s; sending e-stop", self.sender_join_s)
-        try:
-            self.client.e_stop()
-            self.result.park_detail = "not parked: the servo sender did not stop; e-stop sent"
-        except Exception as exc:
-            self.result.park_detail = f"not parked: the servo sender did not stop; e-stop failed: {exc}"
-        return False
+        """Wait for the sender thread; escalate to REST e-stop if stuck in a socket send."""
+        if self._lifecycle is not None:
+            done, detail = self._lifecycle.join_sender(self._sender)
+        else:
+            done, detail = join_sender_or_estop(self._sender, sender_join_s=self.sender_join_s, client=self.client)
+        if detail:
+            self.result.park_detail = detail
+        return done
 
     def _prepare(self) -> None:
         s = self.session
-        obs = s.wait_for_observation(self.connect_timeout)
-        if obs.is_stopped:
-            raise RunnerError(
-                f"arm is in {obs.safety_state} ({obs.fault_code or obs.fault_reason}); "
-                "check it and clear the fault in the cockpit"
-            )
-        if obs.collision and obs.collision.get("active"):
-            raise RunnerError("arm is holding after a collision; wait until it resumes")
-        if not obs.is_torqued or not obs.is_operational:
-            self._torque_sent = True  # before the call: an interrupt can arrive after armd applied it
-            s.torque(True)
-            deadline = time.monotonic() + self.connect_timeout
-            while not (obs.is_torqued and obs.is_operational):
-                if time.monotonic() > deadline:
-                    raise RunnerError(f"torque on did not arm the arm (state {obs.safety_state})")
-                obs = s.wait_for_observation(self.connect_timeout)
+
+        def _mark_torque_sent() -> None:
+            self._torque_sent = True
+
+        obs = self._lifecycle.begin_stream(on_torque_send=_mark_torque_sent)
         self._resolve_obs_age()
         if isinstance(self.policy, _ManifestPolicyBase):
             self.policy.set_control_fps(self.fps)
@@ -4123,38 +4101,14 @@ class PolicyRunner:
             self._stop.wait(min(hold_end, self._deadline, now + tick) - now)
 
     def _finish(self) -> None:
-        s = self.session
         if not self.result.reason:
             self.result.reason = "stopped"
-        try:
-            # a fresh observation: after an interrupt during torque-on the latest one predates the ack
-            obs = s.wait_for_observation(1.0)
-        except RebotError as exc:
-            self.result.park_detail = f"not parked: {exc}"
-            return
-        if obs is None or s.lease_lost is not None or not s.has_lease:
-            self.result.park_detail = "not parked: the control lease is gone"
-            return
-        if obs.is_stopped:
-            self.result.park_detail = f"not parked: arm in {obs.safety_state}; clear it in the cockpit"
-            return
-        if obs.collision and obs.collision.get("active"):
-            self.result.park_detail = "not parked: collision hold"
-            return
-        try:
-            if obs.is_operational:
-                s.stop()
-            if not self.park:
-                self.result.park_detail = "holding (--no-park)"
-                return
-            if not obs.is_torqued:
-                self.result.park_detail = "not parked: torque is off"
-                return
-            s.unload(wait=True, timeout=30.0)
-            self.result.parked = True
-            self.result.park_detail = "parked"
-        except RebotError as exc:
-            self.result.park_detail = f"park failed: {exc}"
+        if self._lifecycle is not None:
+            outcome = self._lifecycle.end_stream()
+        else:
+            outcome = finish_standalone_session(self.session, park=self.park)
+        self.result.parked = outcome.parked
+        self.result.park_detail = outcome.park_detail
 
 
 # --------------------------------------------------------------------------- CLI
