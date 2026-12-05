@@ -1882,11 +1882,12 @@ class _MotionWatch:
 
 
 class _Pending:
-    __slots__ = ("event", "reply")
+    __slots__ = ("event", "reply", "generation")
 
-    def __init__(self) -> None:
+    def __init__(self, generation: int | None = None) -> None:
         self.event = threading.Event()
         self.reply: dict | None = None
+        self.generation = generation
 
 
 class ArmSession:
@@ -2336,6 +2337,16 @@ class ArmSession:
             pending: _Pending | None = None
             if kind in ("command_ack", "command_reject"):
                 pending = self._pending.pop(("command", msg.get("request_id")), None)
+                if kind == "command_reject" and msg.get("code") == "LEASE_LOST":
+                    req_gen = pending.generation if pending is not None else None
+                    if req_gen is None:
+                        req_gen = self._generation
+                    self._evidence.record_lease_lost(
+                        msg, generation=req_gen, epoch_id=self._epoch, source="ws.command_reject"
+                    )
+                    self._lease_lost = self._lease_lost or msg
+                    if req_gen is None or self._generation == req_gen:
+                        self._generation = None
             elif kind in ("lease_granted", "lease_rejected"):
                 pending = self._pending.pop(("lease", msg.get("seq")), None)
                 gen = msg.get("generation")
@@ -2405,7 +2416,9 @@ class ArmSession:
     def _request(self, kind: str, key: Any, message: dict, timeout: float, id_field: str | None = None) -> dict:
         """Send ``message`` and wait for its reply. With ``id_field``, ``key`` is ignored and the next
         request id is allocated under the send lock and written to ``message[id_field]``."""
-        p = _Pending()
+        raw_gen = message.get("generation")
+        req_gen = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else None
+        p = _Pending(generation=req_gen)
         with self._send_lock:
             if id_field is not None:
                 key = message[id_field] = next(self._request_ids)
