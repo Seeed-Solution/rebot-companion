@@ -2022,3 +2022,106 @@ def test_r1_step0_io_expired_immediately_before_dispatch_emits_zero_io_and_stops
     assert sent_io == []
     assert armd.servo_log == []
     assert res.frames == 0
+
+
+def test_r1_zero_gap_start_expired_before_first_servo_send_emits_zero_servo_and_stops(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    # Zero bias -> first_target == here -> worst_gap <= 1e-6 (zero-gap start, ramping=False).
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, np.zeros(7, dtype=np.float32))
+
+    pkg_dir = tmp_path / "m2_zero_gap_pre_servo"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m2_zero_gap_pre_servo",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 80,
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": 80,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _FreshCamFrame:
+        frame: np.ndarray
+        seq: int
+        captured_at_ms: float
+
+    class _ContinuousFreshCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _FreshCamFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            return (now_s, _FreshCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, now_s * 1000.0))
+
+    pol = parse_policy(f"onnx:{pkg_dir}")
+    pol.warmup = False
+    orig_run_session = pol._run_session
+    infer_calls = 0
+
+    def _spy_run_session(obs: dict[str, np.ndarray], state: np.ndarray) -> Any:
+        nonlocal infer_calls
+        infer_calls += 1
+        return orig_run_session(obs, state)
+
+    pol._run_session = _spy_run_session  # type: ignore[method-assign]
+
+    armd.servo_log.clear()
+    runner = PolicyRunner(
+        armd.client,
+        pol,
+        _ContinuousFreshCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=80,
+            max_window_span_ms=500,
+        ),
+        ramp_seconds=0.5,
+        max_steps=5,
+        max_seconds=3.0,
+    )
+
+    orig_write_log = runner._write_log_step
+    delayed_before_servo = False
+
+    def _delay_in_step0_log(*args: Any, **kwargs: Any) -> None:
+        nonlocal delayed_before_servo
+        if not delayed_before_servo and args and args[0] == 0:
+            delayed_before_servo = True
+            time.sleep(0.11)
+        orig_write_log(*args, **kwargs)
+
+    runner._write_log_step = _delay_in_step0_log  # type: ignore[method-assign]
+    res = runner.run()
+    assert infer_calls >= 1
+    assert delayed_before_servo is True
+    assert res.reason == "embedding_stale"
+    assert res.frames == 0
+    assert armd.servo_log == []

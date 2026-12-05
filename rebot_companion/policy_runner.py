@@ -1851,6 +1851,7 @@ class PolicyRunner:
         self._run_epoch_id: int = 1
         self._lease_gen: int = 1
         self._emb_ramp_target_deadline_ms: float | None = None
+        self._target_from_step0: bool = False
         self._last_attached_emb_meta: dict[str, Any] | None = None
         self._emb_capture_age_known: bool | None = None
         self._emb_capture_age_ms: float | None = None
@@ -2861,6 +2862,7 @@ class PolicyRunner:
                 # Compute and commit the frame under _lock (it becomes the next segment's start before it is
                 # sent, so _publish never starts from an older frame), then send under _send_lock only.
                 with self._lock:
+                    frame_from_step0 = ramping or self._target_from_step0
                     if ramping and self._ramp_start is not None and self._ramp_target is not None:
                         s_prog = (
                             min(1.0, max(0.0, (now - self._ramp_t0) / self._ramp_duration))
@@ -2885,14 +2887,18 @@ class PolicyRunner:
                 with self._send_lock:
                     if self._stop.is_set() or time.monotonic() >= self._deadline:
                         break
-                    if ramping and _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+                    if (
+                        frame_from_step0
+                        and _is_video_embedding_policy(self.policy)
+                        and self.embedding_publisher is not None
+                    ):
                         now_ms = time.monotonic() * 1000.0
                         with self._lock:
                             emb_target_deadline_ms = self._emb_ramp_target_deadline_ms
                         if emb_target_deadline_ms is not None and now_ms > emb_target_deadline_ms:
                             self.request_stop(
                                 "embedding_stale",
-                                f"Step-0 ramp target embedding window expired during ramp "
+                                f"Step-0 target embedding window expired before servo send "
                                 f"({now_ms - emb_target_deadline_ms:.1f} ms past deadline)",
                             )
                             break
@@ -2946,6 +2952,7 @@ class PolicyRunner:
             # _prepare sets _last_sent to the measured position before the first step
             self._segment = _Segment(self._last_sent.copy(), target, ts, 1.0 / self.fps)
             self._last_target_t = ts
+            self._target_from_step0 = False
 
     def _policy_has_io(self) -> bool:
         if getattr(self.policy, "io", None):
@@ -3903,6 +3910,7 @@ class PolicyRunner:
             self._segment = seg
             self._last_sent = here.copy()  # reference for the first segment: the measured position
             self._last_target_t = stream_t0
+            self._target_from_step0 = True
         self._ramp_t0 = stream_t0
         self._sender = threading.Thread(target=self._send_loop, name="policy-servo", daemon=True)
         # absolute end of the stream, enforced by the sender whatever the policy's inference time
