@@ -1848,7 +1848,13 @@ def test_r2_m5_step0_embedding_expired_during_inference_emits_zero_io_and_zero_s
             now_s = time.monotonic()
             return (now_s, _FreshCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, now_s * 1000.0))
 
-    for case_name, bias_offset in (("zero_gap", 0.0), ("ramp_startup", 0.2)):
+    for case_name, bias_offset, expiry_point in (
+        ("zero_gap_during_inference", 0.0, "during_inference"),
+        ("ramp_startup_during_inference", 0.2, "during_inference"),
+        ("zero_gap_post_commit", 0.0, "post_commit"),
+        ("zero_gap_pre_io", 0.0, "pre_io"),
+        ("zero_gap_pre_servo", 0.0, "pre_servo"),
+    ):
         w_emb = np.zeros((39, 7), dtype=np.float32)
         w_emb[:7, :7] = np.eye(7, dtype=np.float32)
         b7 = np.array([bias_offset, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -1879,21 +1885,41 @@ def test_r2_m5_step0_embedding_expired_during_inference_emits_zero_io_and_zero_s
         orig_run_session = pol._run_session
         infer_calls = 0
 
-        def _slow_run_session_with_io(
-            obs: dict[str, np.ndarray], state: np.ndarray, _orig=orig_run_session, _pol=pol
+        def _run_session_with_io(
+            obs: dict[str, np.ndarray],
+            state: np.ndarray,
+            _orig=orig_run_session,
+            _pol=pol,
+            _point=expiry_point,
         ) -> Any:
             nonlocal infer_calls
             if infer_calls == 0:
-                time.sleep(0.11)
-                _pol.last_io_updates = {"vacuum": True}
+                if _point == "during_inference":
+                    time.sleep(0.11)
+                if _point != "pre_servo":
+                    _pol.last_io_updates = {"vacuum": True}
             infer_calls += 1
             return _orig(obs, state)
 
-        pol._run_session = _slow_run_session_with_io  # type: ignore[method-assign]
+        pol._run_session = _run_session_with_io  # type: ignore[method-assign]
+
+        injected = False
+        if expiry_point == "post_commit":
+            orig_commit_gate_now = pol.commit_gate_now
+
+            def _delay_after_commit(*args: Any, _orig=orig_commit_gate_now, **kwargs: Any):
+                nonlocal injected
+                decision, gate_now = _orig(*args, **kwargs)
+                if not injected and decision.submit:
+                    injected = True
+                    time.sleep(0.11)
+                return decision, gate_now
+
+            pol.commit_gate_now = _delay_after_commit  # type: ignore[method-assign]
 
         sent_io: list[dict[str, Any]] = []
         armd.servo_log.clear()
-        res = PolicyRunner(
+        runner = PolicyRunner(
             armd.client,
             pol,
             _ContinuousFreshCamera(),
@@ -1909,9 +1935,38 @@ def test_r2_m5_step0_embedding_expired_during_inference_emits_zero_io_and_zero_s
             ramp_seconds=0.5,
             max_steps=5,
             max_seconds=3.0,
-        ).run()
+        )
+
+        if expiry_point == "pre_io":
+            orig_verify = runner._verify_live_control_state
+
+            def _delay_before_io(_orig=orig_verify, _r=runner):
+                nonlocal injected
+                if not injected and _r._emb_ramp_target_deadline_ms is not None:
+                    injected = True
+                    time.sleep(0.11)
+                return _orig()
+
+            runner._verify_live_control_state = _delay_before_io  # type: ignore[method-assign]
+        elif expiry_point == "pre_servo":
+            orig_write_log = runner._write_log_step
+
+            def _delay_before_servo(*args: Any, _orig=orig_write_log, **kwargs: Any) -> None:
+                nonlocal injected
+                if not injected and args and args[0] == 0:
+                    injected = True
+                    time.sleep(0.11)
+                _orig(*args, **kwargs)
+
+            runner._write_log_step = _delay_before_servo  # type: ignore[method-assign]
+
+        res = runner.run()
+        assert infer_calls >= 1, case_name
+        if expiry_point != "during_inference":
+            assert injected is True, case_name
         assert res.reason == "embedding_stale", case_name
-        assert res.steps == 0, case_name
+        if expiry_point != "pre_servo":
+            assert res.steps == 0, case_name
         assert res.frames == 0, case_name
         assert sent_io == [], case_name
         assert armd.servo_log == [], case_name
