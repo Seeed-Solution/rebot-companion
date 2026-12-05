@@ -23,9 +23,11 @@ GRASP_MULTIVIEW_CAPABILITY = "grasp_multiview_evidence"
 MULTIVIEW_VIEWS = (2, 5)  # armd: 3..5 with axes "xy"
 MULTIVIEW_MOTIONS = ("orbit", "translate")
 MULTIVIEW_AXES = ("x", "xy")
+MULTIVIEW_POSE_REFINE = ("auto", "aruco", "off")
 MULTIVIEW_BASELINE_M = (0.03, 0.12)
 MULTIVIEW_SPEED_SCALE = (0.1, 0.5)
 MULTIVIEW_MAX_HEIGHT_M = (0.05, 0.60)
+MULTIVIEW_SETTLE_MIN_S = (0.5, 3.0)  # armd default 1.0
 
 
 def _num(v: Any) -> Optional[float]:
@@ -174,7 +176,18 @@ class MeasureResult:
 
 @dataclass
 class MultiViewObject:
-    """One object triangulated from several views (base frame, metres)."""
+    """One object triangulated from several views (base frame, metres).
+
+    ``height_m`` is the stereo height. Footprint fields of a newer armd (None when armd did not send
+    them): ``footprint_source`` says where ``length_m``, ``width_m``, ``yaw_deg`` and ``centroid_m`` come
+    from: ``"seg_mask"`` (segmentation contours of the views), ``"classical_mask"`` (colour masks),
+    ``"mixed_mask"`` or ``"stereo_points"`` (the triangulated points; the silhouettes were missing or did
+    not agree). ``length_m`` / ``width_m`` are straight spans (minimum-area rectangle): a curved object's
+    length along its curve is longer. ``footprint_views``: views whose silhouettes were fused (0 for
+    ``stereo_points``). ``length_confidence`` / ``width_confidence``: ``"medium"`` or ``"low"``, quality
+    grades from the agreement of the views and the height sensitivity, not calibrated probabilities;
+    check a new object against a measured one before relying on its size.
+    """
 
     label: str
     score: Optional[float] = None
@@ -188,6 +201,10 @@ class MultiViewObject:
     reproj_rms_px: Optional[float] = None
     views_used: Optional[int] = None
     raw: dict = field(default_factory=dict, repr=False)
+    footprint_source: Optional[str] = None
+    footprint_views: Optional[int] = None
+    length_confidence: Optional[str] = None
+    width_confidence: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: dict) -> MultiViewObject:
@@ -204,6 +221,10 @@ class MultiViewObject:
             reproj_rms_px=_num(d.get("reproj_rms_px")),
             views_used=_int(d.get("views_used")),
             raw=dict(d),
+            footprint_source=_str(d.get("footprint_source")),
+            footprint_views=_int(d.get("footprint_views")),
+            length_confidence=_str(d.get("length_confidence")),
+            width_confidence=_str(d.get("width_confidence")),
         )
 
     def to_dict(self) -> dict:
@@ -220,6 +241,14 @@ class MultiViewResult:
     ``median_abs_mm``, ``p90_abs_mm``), a self-check of the camera and arm calibration. ``views``: the
     view poses (``tcp{xyz_m, quat_wxyz}``, ``frame_id``). ``why``: armd's reason when it could not
     measure (None otherwise). ``action`` is the :class:`rebot.ActionResult` of the run.
+
+    Fields of a newer armd (None when armd did not send them): ``timing``, the wall-clock phases of the
+    run in ms (``negotiate_ms``, ``detect_ms``, ``views_ms``, ``motion_ms``, ``settle_ms``, ``trigger_ms``,
+    ``fetch_ms``, ``capture_ms``, ``return_ms``, ``compute_ms``, ``compute_return_overlap_ms``, ``total_ms``);
+    ``settle_min_s``, the wait at the view poses that armd used; ``camera_hold`` (``"held"``, ``"unsupported"``,
+    ``"failed"``, ``"off"``); ``frame_source`` (``"gray"`` or ``"snapshot"``); ``pose_refine`` (``mode``,
+    ``applied``, ...). Per view, :attr:`view_timings` and :attr:`view_settle_s` read ``views[k]["timing"]``
+    and ``views[k]["settle_s"]``.
     """
 
     objects: List[MultiViewObject]
@@ -230,11 +259,26 @@ class MultiViewResult:
     raw: dict = field(default_factory=dict, repr=False)
     action: Any = field(default=None, repr=False)
     measurement_ref: Optional[str] = None
+    timing: Optional[dict] = None
+    settle_min_s: Optional[float] = None
+    camera_hold: Optional[str] = None
+    frame_source: Optional[str] = None
+    pose_refine: Optional[dict] = None
 
     @property
     def table_check_mm(self) -> Optional[float]:
         """Median absolute distance of the triangulated table points from the table plane (mm)."""
         return _num(self.table_check.get("median_abs_mm"))
+
+    @property
+    def view_timings(self) -> List[Optional[dict]]:
+        """Per view ``timing`` (``motion_ms``, ``settle_ms``, ``trigger_ms``, ``fetch_ms``, ``capture_ms``) or None."""
+        return [dict(v["timing"]) if isinstance(v.get("timing"), dict) else None for v in self.views]
+
+    @property
+    def view_settle_s(self) -> List[Optional[float]]:
+        """Per view settle time (s) armd waited before the capture, or None."""
+        return [_num(v.get("settle_s")) for v in self.views]
 
     @classmethod
     def from_dict(cls, d: Any, action: Any = None) -> MultiViewResult:
@@ -251,6 +295,11 @@ class MultiViewResult:
             method=_str(d.get("method")),
             why=why,
             measurement_ref=_str(d.get("measurement_ref")),
+            timing=_dict(d["timing"]) if isinstance(d.get("timing"), dict) else None,
+            settle_min_s=_num(d.get("settle_min_s")),
+            camera_hold=_str(d.get("camera_hold")),
+            frame_source=_str(d.get("frame_source")),
+            pose_refine=_dict(d["pose_refine"]) if isinstance(d.get("pose_refine"), dict) else None,
             raw=d,
             action=action,
         )
@@ -263,6 +312,11 @@ class MultiViewResult:
             "views": [dict(v) for v in self.views],
             "why": self.why,
             "measurement_ref": self.measurement_ref,
+            "timing": dict(self.timing) if self.timing is not None else None,
+            "settle_min_s": self.settle_min_s,
+            "camera_hold": self.camera_hold,
+            "frame_source": self.frame_source,
+            "pose_refine": dict(self.pose_refine) if self.pose_refine is not None else None,
         }
 
 
@@ -304,6 +358,8 @@ def multiview_body(
     axes: Optional[str] = None,
     debug: bool = False,
     max_height_m: Optional[float] = None,
+    pose_refine: Optional[str] = None,
+    settle_min_s: Optional[float] = None,
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
@@ -313,7 +369,13 @@ def multiview_body(
     ``motion``: ``"orbit"`` (turn about the object) or ``"translate"`` (keep the orientation, shift the camera);
     ``axes``: ``"x"`` (offsets along the image x axis) or ``"xy"`` (on a circle, both image axes). None leaves
     them, and ``views``, to armd (orbit / x / 3 views; translate defaults to xy / 5 views). ``debug`` makes armd
-    write the views and points to its debug directory (newer armd).
+    write the views and points to its debug directory (newer armd). ``pose_refine``: ``"auto"`` (armd default:
+    correct each view's camera rotation from the table texture, plus ArUco marker corners when the camera sees
+    markers), ``"aruco"`` (from marker corners only; fails ``MARKERS_UNAVAILABLE`` without enough markers) or
+    ``"off"`` (the kinematic poses); None leaves it to armd (newer armd). ``settle_min_s``: the wait (s) at
+    each view pose after the motion, before armd checks that the joints are still (0.5..3.0; armd default 1.0;
+    a shorter wait can make more captures retry or end ``MOVED``); None leaves it out of the body, so an armd
+    without the field keeps working.
     """
     body: dict = {}
     if target is not None:
@@ -367,6 +429,16 @@ def multiview_body(
     body["return_to_start"] = bool(return_to_start)
     if debug:
         body["debug"] = True
+    if pose_refine is not None:
+        if pose_refine not in MULTIVIEW_POSE_REFINE:
+            raise ValueError(f"pose_refine must be one of {MULTIVIEW_POSE_REFINE}, got {pose_refine!r}")
+        body["pose_refine"] = pose_refine
+    if settle_min_s is not None:
+        lo, hi = MULTIVIEW_SETTLE_MIN_S
+        f = _num(settle_min_s)
+        if f is None or not lo <= f <= hi:
+            raise ValueError(f"settle_min_s must be a finite number within {lo}..{hi}, got {settle_min_s!r}")
+        body["settle_min_s"] = f
     return body
 
 

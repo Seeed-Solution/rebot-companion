@@ -166,6 +166,42 @@ def test_guard_does_not_trip_during_a_long_call(armd):
         assert armd.lease is not None
 
 
+def test_guard_trips_a_loop_that_only_polls(armd):
+    # a call is not a feed(): polling state() without feed() still releases control
+    arm = open_arm(armd, park_on_exit=False)
+    arm.guard(0.3)
+    deadline = time.monotonic() + 2.0
+    with pytest.raises(GuardTimeout):
+        while time.monotonic() < deadline:
+            arm.state()
+            time.sleep(0.05)
+    for _ in range(40):  # the guard thread releases the lease right after it sets the trip
+        if armd.lease is None:
+            break
+        time.sleep(0.05)
+    assert armd.lease is None
+    arm.close()
+
+
+def test_guard_pauses_during_a_call_without_resetting(armd):
+    # 0.2 s idle, a 1.0 s call (paused), 0.2 s idle: 0.4 s outside calls stays under 0.5 s
+    armd.action_duration = 1.0
+    with open_arm(armd, park_on_exit=False) as arm:
+        arm.guard(0.5)
+        time.sleep(0.2)
+        arm.move_to((0.25, 0.0, 0.2))
+        time.sleep(0.2)
+        assert armd.lease is not None
+        arm.feed()
+        # without feeding, the idle time before and after a call adds up: 0.3 + 0.3 > 0.5
+        time.sleep(0.3)
+        arm.move_to((0.25, 0.0, 0.2))
+        time.sleep(0.4)
+        assert armd.lease is None
+        with pytest.raises(GuardTimeout):
+            arm.feed()
+
+
 def test_guard_exempts_a_busy_call_only_up_to_its_budget(armd, monkeypatch):
     import rebot.arm as arm_mod
 

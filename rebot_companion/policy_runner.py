@@ -53,7 +53,6 @@ or ``sim`` (``GET /api/v1/safety/describe`` ``device.follower``, unknown on armd
 from __future__ import annotations
 
 import argparse
-import collections
 import hashlib
 import json
 import logging
@@ -68,7 +67,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -86,14 +85,36 @@ from rebot.errors import (
 )
 
 from . import units
+from ._policy_chunking import (
+    DETECTOR_TARGET_SAME_IOU_MIN as DETECTOR_TARGET_SAME_IOU_MIN,
+)
+from ._policy_chunking import (
+    ChunkEmbeddingLiveContext,
+    ChunkEmbeddingProvenance,
+    ChunkFreshnessLimits,
+    ChunkRunContext,
+    ChunkSource,
+    CommitGateDecision,
+    CommitGateParams,
+    _ActionChunker,
+    _elapsed_period,
+)
+from ._policy_chunking import (
+    DetectorTargetIdentity as DetectorTargetIdentity,
+)
+from ._policy_chunking import (
+    _box_iou_f32 as _box_iou_f32,
+)
 from .embedding_publisher import (
     EmbeddingError,
     EmbeddingPublisher,
+    EmbeddingStaleError,
     assemble_embedding_input,
 )
 from .lerobot_recorder import EXTRAS, JOINT_NAMES, armd_url
 from .onnx_policy import (
     TOP1_BOX_NORM_V1_LAYOUT,
+    VIDEO_EMBEDDING_SOURCE,
     OnnxPolicyManifest,
     allowed_concrete_action_shapes,
     canonical_robot_id,
@@ -151,13 +172,6 @@ def max_cached_chunk_source_age_ms(fps: float, replan_every: int) -> int:
     return base + horizon_ms
 
 
-def _elapsed_period(now_s: float, origin_s: float, period_s: float) -> int:
-    """Floor elapsed control periods ``floor((now_s - origin_s) / period_s)`` using nanosecond integer math."""
-    period_ns = max(1, int(round(float(period_s) * 1_000_000_000.0)))
-    elapsed_ns = max(0, int(round((float(now_s) - float(origin_s)) * 1_000_000_000.0)))
-    return elapsed_ns // period_ns
-
-
 def _policy_chunk_size(policy: Any) -> int:
     raw = getattr(policy, "chunk_size", 1)
     return raw if isinstance(raw, int) and not isinstance(raw, bool) else 1
@@ -169,6 +183,7 @@ def _policy_replan_every(policy: Any) -> int:
         return raw
     return _policy_chunk_size(policy)
 EMBEDDING_KEY = "observation.embedding"
+_KNOWN_CAPTURE_TIME_SOURCES = frozenset(("source_au", "monotonic_capture", "measured_clock_mapping", "measured"))
 VISION_KEY = "observation.vision"
 EXTRA_KEYS = dict(EXTRAS.values())  # dataset key -> ArmStatus attribute, as rebot-record writes them
 ROBOT_TYPE = "rebot_b601_dm"
@@ -487,6 +502,39 @@ def _effective_embedding_staleness_ms(vision_cfg: dict[str, Any], fps: float | i
     return manifest_stale
 
 
+def _is_video_embedding_policy(policy: Any) -> bool:
+    """Return True iff ``policy`` explicitly declares a ``video_embedding`` string vision source."""
+    manifest = getattr(policy, "manifest", None)
+    if isinstance(manifest, OnnxPolicyManifest):
+        return (
+            isinstance(manifest.vision, dict)
+            and isinstance(manifest.vision.get("source"), str)
+            and manifest.vision["source"] == VIDEO_EMBEDDING_SOURCE
+        )
+    m_vis = getattr(manifest, "vision", None)
+    if isinstance(m_vis, dict) and isinstance(m_vis.get("source"), str):
+        return m_vis["source"] == VIDEO_EMBEDDING_SOURCE
+
+    vis = getattr(policy, "vision", None)
+    if isinstance(vis, dict) and isinstance(vis.get("source"), str):
+        return vis["source"] == VIDEO_EMBEDDING_SOURCE
+    vis_src = getattr(vis, "source", None)
+    if isinstance(vis_src, str):
+        return vis_src == VIDEO_EMBEDDING_SOURCE
+
+    info = getattr(policy, "info", None)
+    if isinstance(info, dict):
+        info_vis = info.get("vision")
+        if isinstance(info_vis, dict) and isinstance(info_vis.get("source"), str):
+            return info_vis["source"] == VIDEO_EMBEDDING_SOURCE
+
+    vs = getattr(policy, "vision_source", None)
+    if isinstance(vs, str):
+        return vs == VIDEO_EMBEDDING_SOURCE
+
+    return False
+
+
 def _extract_embedding_from_obs(
     obs: dict[str, np.ndarray],
     embedding_key: str,
@@ -509,673 +557,6 @@ def _extract_embedding_from_obs(
     if not np.all(np.isfinite(arr)):
         raise ValueError("Embedding observation contains non-finite values")
     return arr.reshape(-1)
-
-
-DETECTOR_TARGET_SAME_IOU_MIN: float = 0.5
-
-
-def _box_iou_f32(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-    ax1, ay1, ax2, ay2 = (float(np.float32(v)) for v in a)
-    bx1, by1, bx2, by2 = (float(np.float32(v)) for v in b)
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-    iw = max(0.0, ix2 - ix1)
-    ih = max(0.0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    union = area_a + area_b - inter
-    if union <= 0.0:
-        return 0.0
-    return float(np.float32(inter / union))
-
-
-@dataclass(frozen=True)
-class DetectorTargetIdentity:
-    """Fixed-size identity of the top-1 detector target behind a cached chunk (mirrors armd).
-
-    Uses ``track_id`` when reported; otherwise identifies by 128-bit SHA-256 label digest +
-    normalized bounding box ``[x1, y1, x2, y2]`` matched via ``IoU >= 0.5`` (``frame_id`` is
-    excluded so a stationary target stays identical across new frames), or ``absent``.
-    """
-
-    kind: str  # "absent" | "track_id" | "detection"
-    track_id: int | None = None
-    label_digest: bytes = b""
-    box_norm: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
-
-    @classmethod
-    def absent(cls) -> DetectorTargetIdentity:
-        return cls(kind="absent")
-
-    @classmethod
-    def from_detection(
-        cls,
-        track_id: int | None,
-        label: str,
-        box_norm: Sequence[float],
-    ) -> DetectorTargetIdentity:
-        if track_id is not None:
-            return cls(kind="track_id", track_id=int(track_id))
-        digest = hashlib.sha256(str(label).encode("utf-8")).digest()[:16]
-        coords = tuple(float(np.float32(min(1.0, max(0.0, float(v))))) for v in box_norm[:4])
-        if len(coords) != 4:
-            raise ValueError(f"box_norm must have 4 elements, got {box_norm!r}")
-        return cls(
-            kind="detection",
-            label_digest=digest,
-            box_norm=(coords[0], coords[1], coords[2], coords[3]),
-        )
-
-    def matches(self, other: DetectorTargetIdentity) -> bool:
-        """Return True when ``self`` and ``other`` refer to the same target."""
-        if self.kind != other.kind:
-            return False
-        if self.kind == "absent":
-            return True
-        if self.kind == "track_id":
-            return self.track_id == other.track_id
-        if self.kind == "detection":
-            return (
-                self.label_digest == other.label_digest
-                and _box_iou_f32(self.box_norm, other.box_norm) >= DETECTOR_TARGET_SAME_IOU_MIN
-            )
-        return False
-
-
-@dataclass(frozen=True)
-class ChunkEmbeddingLiveContext:
-    """Live embedding publisher state verified against cached chunk embedding provenance."""
-
-    encoder_artifact_sha256: str | None = None
-    preprocess_config_sha256: str | None = None
-    invalidation_generation: int = 0
-    now_ms: float | None = None  # When None inside commit_gate, derived from commit_gate's single `now_s * 1000.0`.
-
-
-@dataclass(frozen=True)
-class ChunkEmbeddingProvenance:
-    """PC-side equivalent of armd's ``InferenceTicket`` for video-embedding chunk provenance."""
-
-    encoder_artifact_sha256: str | None = None
-    preprocess_config_sha256: str | None = None
-    invalidation_generation: int = 0
-    window_newest_deadline_ms: float | None = None
-    window_oldest_deadline_ms: float | None = None
-
-    def is_hard_mismatch(self, live: ChunkEmbeddingLiveContext) -> bool:
-        if (
-            self.encoder_artifact_sha256 is not None
-            and live.encoder_artifact_sha256 is not None
-            and self.encoder_artifact_sha256 != live.encoder_artifact_sha256
-        ):
-            return True
-        if (
-            self.preprocess_config_sha256 is not None
-            and live.preprocess_config_sha256 is not None
-            and self.preprocess_config_sha256 != live.preprocess_config_sha256
-        ):
-            return True
-        return self.invalidation_generation != live.invalidation_generation
-
-    def verify_identity_and_horizon(
-        self,
-        live: ChunkEmbeddingLiveContext,
-        horizon_ms: float,
-        *,
-        fallback_now_ms: float | None = None,
-    ) -> bool:
-        if self.is_hard_mismatch(live):
-            return False
-        now_ms = live.now_ms if live.now_ms is not None else fallback_now_ms
-        if now_ms is not None:
-            if (
-                self.window_newest_deadline_ms is not None
-                and now_ms > self.window_newest_deadline_ms + float(horizon_ms)
-            ):
-                return False
-            if (
-                self.window_oldest_deadline_ms is not None
-                and now_ms > self.window_oldest_deadline_ms + float(horizon_ms)
-            ):
-                return False
-        return True
-
-
-@dataclass(frozen=True)
-class ChunkSource:
-    """Provenance metadata for the observation behind an inferred action chunk."""
-
-    joint_captured_at: float
-    joint_base_age_ms: float = 0.0
-    vision_captured_at: float | None = None
-    vision_generation: int | None = None
-    vision_target: DetectorTargetIdentity | None = None
-    embedding_provenance: ChunkEmbeddingProvenance | None = None
-    infer_seq: int = 0
-
-    def joint_age_ms(self, now_s: float) -> float:
-        return self.joint_base_age_ms + max(0.0, float(now_s) - self.joint_captured_at) * 1000.0
-
-    def vision_age_ms(self, now_s: float) -> float | None:
-        if self.vision_captured_at is None:
-            return None
-        return max(0.0, float(now_s) - self.vision_captured_at) * 1000.0
-
-
-@dataclass(frozen=True)
-class ChunkRunContext:
-    """Execution-state snapshot used to clear the chunk ring on stop/E-stop, fault, lease, epoch, or mode switch."""
-
-    mode: str  # "shadow" | "live"
-    epoch_id: int
-    lease_generation: int | None
-    active_ok: bool
-
-
-@dataclass(frozen=True)
-class ChunkFreshnessLimits:
-    """Freshness and provenance bounds enforced when pruning cached chunk entries."""
-
-    now_s: float
-    max_source_joint_age_ms: float
-    max_source_vision_age_ms: float | None = None
-    horizon_ms: float = 0.0
-    vision_generation: int | None = None
-    vision_target: DetectorTargetIdentity | None = None
-    live_embedding_ctx: ChunkEmbeddingLiveContext | None = None
-
-
-@dataclass(frozen=True)
-class CommitGateParams:
-    """Parameters for the single final ``commit_gate(now)`` check immediately before target submission."""
-
-    max_fresh_joint_age_ms: float
-    max_cached_joint_age_ms: float
-    max_fresh_vision_age_ms: float | None = None
-    max_cached_vision_age_ms: float | None = None
-    horizon_ms: float = 0.0
-    vision_generation: int | None = None
-    vision_target: DetectorTargetIdentity | None = None
-    live_embedding_ctx: ChunkEmbeddingLiveContext | None = None
-
-
-@dataclass(frozen=True)
-class CommitGateDecision:
-    """Decision returned by ``commit_gate`` / ``commit_gate_now``."""
-
-    submit: bool
-    commit_period: int
-    target: np.ndarray | None = None
-
-
-class _ActionChunker:
-    """Action-chunk ring, temporal ensemble, provenance pruning, and single final commit gate."""
-
-    def __init__(
-        self,
-        *,
-        action_dim: int,
-        chunk_size: int,
-        replan_every: int,
-        temporal_ensemble_k: float | None,
-        control_fps: float,
-    ) -> None:
-        self.action_dim = int(action_dim)
-        self.chunk_size = int(chunk_size)
-        self.replan_every = int(replan_every)
-        self.temporal_ensemble_k = float(temporal_ensemble_k) if temporal_ensemble_k is not None else None
-        self.control_fps = float(control_fps)
-        self._lock = threading.RLock()
-        self._slots: collections.deque[list[tuple[np.ndarray, ChunkSource]]] = collections.deque()
-        self._front_period: int | None = None
-        self._next_infer_seq: int = 1
-        self._last_replan_period: int | None = None
-        self._staged_period: int | None = None
-        self._staged_infer_seq: int | None = None
-        self._staged_target_norm: np.ndarray | None = None
-        self._staged_ready: bool = False
-        self._single_step_source: ChunkSource | None = None
-        self._single_step_seq: int = 1
-        self._last_step_sources: list[ChunkSource] = []
-        self._last_run_ctx: ChunkRunContext | None = None
-
-    def set_control_fps(self, fps: float) -> None:
-        val = float(fps)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"control_fps must be a finite number > 0, got {fps!r}")
-        with self._lock:
-            self.control_fps = val
-
-    def clear(self) -> None:
-        with self._lock:
-            self._slots.clear()
-            self._front_period = None
-            self._last_replan_period = None
-            self._staged_period = None
-            self._staged_infer_seq = None
-            self._staged_target_norm = None
-            self._staged_ready = False
-            self._single_step_source = None
-            self._last_step_sources.clear()
-
-    def reset(self) -> None:
-        with self._lock:
-            self.clear()
-            self._last_run_ctx = None
-
-    def buffer_len(self) -> int:
-        with self._lock:
-            return len(self._slots)
-
-    def last_step_sources(self) -> list[ChunkSource]:
-        with self._lock:
-            return list(self._last_step_sources)
-
-    def sync_run_context(self, ctx: ChunkRunContext) -> bool:
-        with self._lock:
-            must_clear = (
-                not ctx.active_ok
-                or ctx.lease_generation is None
-                or (
-                    self._last_run_ctx is not None
-                    and (
-                        self._last_run_ctx.mode != ctx.mode
-                        or self._last_run_ctx.epoch_id != ctx.epoch_id
-                        or self._last_run_ctx.lease_generation != ctx.lease_generation
-                    )
-                )
-            )
-            self._last_run_ctx = ctx
-            if must_clear:
-                self.clear()
-                return True
-            return False
-
-    def period_index(self, t: float) -> int:
-        if not math.isfinite(t) or t <= 0.0:
-            return 0
-        return int(math.floor(t * self.control_fps + 1e-6))
-
-    def _discard_front(self, count: int) -> None:
-        drop_n = min(count, len(self._slots))
-        for _ in range(drop_n):
-            self._slots.popleft()
-        if not self._slots:
-            self._front_period = None
-        elif self._front_period is not None:
-            self._front_period += drop_n
-
-    def _advance_to_period(self, target_period: int) -> None:
-        if self._front_period is not None and target_period > self._front_period:
-            self._discard_front(target_period - self._front_period)
-
-    def prune_invalid_or_stale(self, limits: ChunkFreshnessLimits) -> bool:
-        with self._lock:
-            if not self._slots:
-                return False
-            # Pass 1: hard invalidation clears the entire ring immediately.
-            for slot in self._slots:
-                for _, src in slot:
-                    if limits.vision_generation is not None and src.vision_generation != limits.vision_generation:
-                        self.clear()
-                        return True
-                    if limits.vision_target is not None and (
-                        src.vision_target is None or not src.vision_target.matches(limits.vision_target)
-                    ):
-                        self.clear()
-                        return True
-                    if (
-                        src.embedding_provenance is not None
-                        and limits.live_embedding_ctx is not None
-                        and src.embedding_provenance.is_hard_mismatch(limits.live_embedding_ctx)
-                    ):
-                        self.clear()
-                        return True
-
-            # Pass 2: drop predictions whose source age or embedding horizon expired.
-            dropped_any = False
-            fallback_now_ms = limits.now_s * 1000.0
-            for slot in self._slots:
-                kept: list[tuple[np.ndarray, ChunkSource]] = []
-                for pred, src in slot:
-                    fresh = True
-                    if src.joint_age_ms(limits.now_s) > limits.max_source_joint_age_ms:
-                        fresh = False
-                    elif limits.max_source_vision_age_ms is not None:
-                        v_age = src.vision_age_ms(limits.now_s)
-                        if v_age is not None and v_age > limits.max_source_vision_age_ms:
-                            fresh = False
-                    if fresh and src.embedding_provenance is not None and limits.live_embedding_ctx is not None:
-                        if not src.embedding_provenance.verify_identity_and_horizon(
-                            limits.live_embedding_ctx,
-                            limits.horizon_ms,
-                            fallback_now_ms=fallback_now_ms,
-                        ):
-                            fresh = False
-                    if fresh:
-                        kept.append((pred, src))
-                    else:
-                        dropped_any = True
-                slot[:] = kept
-
-            if not self._slots[0]:
-                self.clear()
-                return True
-            while self._slots and not self._slots[-1]:
-                self._slots.pop()
-            if not self._slots:
-                self.clear()
-                return True
-            return dropped_any
-
-    def _push_chunk(
-        self,
-        chunk_2d: np.ndarray,
-        chunk_start_period: int,
-        source: ChunkSource,
-        *,
-        clear_existing: bool,
-    ) -> int:
-        seq = self._next_infer_seq
-        self._next_infer_seq += 1
-        stamped = ChunkSource(
-            joint_captured_at=source.joint_captured_at,
-            joint_base_age_ms=source.joint_base_age_ms,
-            vision_captured_at=source.vision_captured_at,
-            vision_generation=source.vision_generation,
-            vision_target=source.vision_target,
-            embedding_provenance=source.embedding_provenance,
-            infer_seq=seq,
-        )
-        if clear_existing or not self._slots:
-            self._slots.clear()
-            self._front_period = chunk_start_period
-        else:
-            self._advance_to_period(chunk_start_period)
-            if self._slots and self._front_period != chunk_start_period:
-                self._slots.clear()
-            if not self._slots:
-                self._front_period = chunk_start_period
-        while len(self._slots) < self.chunk_size:
-            self._slots.append([])
-        for offset in range(self.chunk_size):
-            self._slots[offset].append((chunk_2d[offset].copy(), stamped))
-        return seq
-
-    def _collect_front_sources(self) -> list[ChunkSource]:
-        if not self._slots or not self._slots[0]:
-            return []
-        slot = self._slots[0]
-        if self.temporal_ensemble_k is not None and len(slot) > 1:
-            return [src for _, src in slot]
-        return [slot[-1][1]]
-
-    def _reduce_front(self) -> tuple[np.ndarray, list[ChunkSource]]:
-        if not self._slots or not self._slots[0]:
-            raise RuntimeError("action chunk buffer unexpectedly empty")
-        slot = self._slots[0]
-        if self.temporal_ensemble_k is not None and len(slot) > 1:
-            k = self.temporal_ensemble_k
-            acc = np.zeros(self.action_dim, dtype=np.float64)
-            w_sum = 0.0
-            sources: list[ChunkSource] = []
-            for age_idx, (pred, src) in enumerate(slot):
-                w = math.exp(-k * float(age_idx))
-                w_sum += w
-                acc += w * pred.astype(np.float64)
-                sources.append(src)
-            out = acc / w_sum if w_sum > 0.0 else slot[-1][0].astype(np.float64)
-            return out, sources
-        pred, src = slot[-1]
-        return pred.astype(np.float64), [src]
-
-    def plan_step(
-        self,
-        sample_period: int,
-        infer_fn: Any,
-        *,
-        source: ChunkSource,
-        freshness: ChunkFreshnessLimits | None = None,
-    ) -> tuple[int | None, np.ndarray]:
-        """Stage the candidate normalized action for ``sample_period`` without consuming the ring slot."""
-        p = max(0, int(sample_period))
-        if self.chunk_size <= 1:
-            new_chunk = infer_fn()
-            step_norm = new_chunk[0].astype(np.float64, copy=True)
-            with self._lock:
-                seq = self._single_step_seq
-                self._single_step_seq += 1
-                stamped = ChunkSource(
-                    joint_captured_at=source.joint_captured_at,
-                    joint_base_age_ms=source.joint_base_age_ms,
-                    vision_captured_at=source.vision_captured_at,
-                    vision_generation=source.vision_generation,
-                    vision_target=source.vision_target,
-                    embedding_provenance=source.embedding_provenance,
-                    infer_seq=seq,
-                )
-                self._single_step_source = stamped
-                self._last_step_sources = [stamped]
-                self._staged_period = p
-                self._staged_infer_seq = seq
-                self._staged_target_norm = step_norm
-                self._staged_ready = True
-                return seq, step_norm
-
-        with self._lock:
-            if freshness is not None:
-                self.prune_invalid_or_stale(freshness)
-            front_after = self._front_period
-            remaining = len(self._slots)
-            if front_after is not None and p > front_after:
-                drop_n = min(p - front_after, remaining)
-                remaining -= drop_n
-                front_after = None if remaining == 0 else front_after + drop_n
-            need_replan = (
-                remaining == 0
-                or front_after != p
-                or self._last_replan_period is None
-                or p < self._last_replan_period
-                or (p - self._last_replan_period) >= self.replan_every
-            )
-
-        # Run inference outside lock so stop/ring-clear callers never block on slow inference.
-        new_chunk = infer_fn() if need_replan else None
-
-        with self._lock:
-            if freshness is not None:
-                self.prune_invalid_or_stale(freshness)
-            self._advance_to_period(p)
-            fresh_seq: int | None = None
-            if new_chunk is not None:
-                fresh_seq = self._push_chunk(
-                    new_chunk,
-                    p,
-                    source,
-                    clear_existing=(self.temporal_ensemble_k is None),
-                )
-                self._last_replan_period = p
-            elif not self._slots or self._front_period != p:
-                # Ring was cleared concurrently while inference wasn't run; do not stage.
-                self._staged_ready = False
-                self._staged_period = None
-                self._staged_infer_seq = None
-                self._staged_target_norm = None
-                return None, np.zeros(self.action_dim, dtype=np.float64)
-
-            step_norm, sources = self._reduce_front()
-            self._last_step_sources = sources
-            self._staged_period = p
-            self._staged_infer_seq = fresh_seq
-            self._staged_target_norm = step_norm
-            self._staged_ready = True
-            return fresh_seq, step_norm
-
-    def commit_gate(
-        self,
-        now_s: float,
-        interval_origin_s: float,
-        period_s: float,
-        last_committed_period: int | None,
-        params: CommitGateParams,
-        denorm_fn: Any,
-    ) -> CommitGateDecision:
-        """Single final commit gate right before submission using one monotonic clock reading ``now_s``."""
-        with self._lock:
-            commit_period = _elapsed_period(now_s, interval_origin_s, period_s)
-
-            if self.chunk_size <= 1:
-                if (
-                    not self._staged_ready
-                    or self._single_step_source is None
-                    or self._staged_target_norm is None
-                ):
-                    self._staged_ready = False
-                    return CommitGateDecision(submit=False, commit_period=commit_period)
-                src = self._single_step_source
-                now_ms = now_s * 1000.0
-                if params.vision_generation is not None and src.vision_generation != params.vision_generation:
-                    self.clear()
-                    return CommitGateDecision(submit=False, commit_period=commit_period)
-                if src.embedding_provenance is not None and params.live_embedding_ctx is not None:
-                    if not src.embedding_provenance.verify_identity_and_horizon(
-                        params.live_embedding_ctx,
-                        0.0,
-                        fallback_now_ms=now_ms,
-                    ):
-                        self.clear()
-                        return CommitGateDecision(submit=False, commit_period=commit_period)
-                step_norm = self._staged_target_norm
-                self._staged_ready = False
-                self._staged_period = None
-                self._staged_infer_seq = None
-                self._staged_target_norm = None
-                self._single_step_source = None
-                target = denorm_fn(step_norm)
-                return CommitGateDecision(submit=True, commit_period=commit_period, target=target)
-
-            # (a) Select the slot for commit_period; skip if already committed/passed or missing.
-            if last_committed_period is not None and commit_period <= last_committed_period:
-                self._staged_ready = False
-                return CommitGateDecision(submit=False, commit_period=commit_period)
-            if not self._slots or self._front_period is None:
-                self._staged_ready = False
-                return CommitGateDecision(submit=False, commit_period=commit_period)
-            if commit_period < self._front_period:
-                self._staged_ready = False
-                return CommitGateDecision(submit=False, commit_period=commit_period)
-            offset = commit_period - self._front_period
-            if offset >= len(self._slots):
-                self.clear()
-                return CommitGateDecision(submit=False, commit_period=commit_period)
-            if offset > 0:
-                self._discard_front(offset)
-                self._staged_ready = False
-
-            # (b) & (c) Enforce source freshness and provenance on every contributing source at `now_s`.
-            sources = self._collect_front_sources()
-            self._last_step_sources = list(sources)
-            if not sources:
-                self.clear()
-                return CommitGateDecision(submit=False, commit_period=commit_period)
-
-            fresh_seq = self._staged_infer_seq
-            now_ms = now_s * 1000.0
-            for src in sources:
-                if params.vision_generation is not None and src.vision_generation != params.vision_generation:
-                    self.clear()
-                    return CommitGateDecision(submit=False, commit_period=commit_period)
-                if params.vision_target is not None and (
-                    src.vision_target is None or not src.vision_target.matches(params.vision_target)
-                ):
-                    self.clear()
-                    return CommitGateDecision(submit=False, commit_period=commit_period)
-                is_fresh = fresh_seq is not None and src.infer_seq == fresh_seq
-                joint_limit = params.max_fresh_joint_age_ms if is_fresh else params.max_cached_joint_age_ms
-                if src.joint_age_ms(now_s) > joint_limit:
-                    self.clear()
-                    return CommitGateDecision(submit=False, commit_period=commit_period)
-                vision_limit = params.max_fresh_vision_age_ms if is_fresh else params.max_cached_vision_age_ms
-                if vision_limit is not None:
-                    v_age = src.vision_age_ms(now_s)
-                    if v_age is not None and v_age > vision_limit:
-                        self.clear()
-                        return CommitGateDecision(submit=False, commit_period=commit_period)
-                if src.embedding_provenance is not None and params.live_embedding_ctx is not None:
-                    ticket_horizon = 0.0 if is_fresh else params.horizon_ms
-                    if not src.embedding_provenance.verify_identity_and_horizon(
-                        params.live_embedding_ctx,
-                        ticket_horizon,
-                        fallback_now_ms=now_ms,
-                    ):
-                        self.clear()
-                        return CommitGateDecision(submit=False, commit_period=commit_period)
-
-            if self._staged_ready and self._staged_period == commit_period and self._staged_target_norm is not None:
-                step_norm = self._staged_target_norm
-                self._discard_front(1)
-            else:
-                step_norm, used_sources = self._reduce_front()
-                self._last_step_sources = used_sources
-                self._discard_front(1)
-
-            self._staged_ready = False
-            self._staged_period = None
-            self._staged_infer_seq = None
-            self._staged_target_norm = None
-            target = denorm_fn(step_norm)
-            return CommitGateDecision(submit=True, commit_period=commit_period, target=target)
-
-    def step(
-        self,
-        t: float,
-        infer_fn: Any,
-        *,
-        source: ChunkSource | None = None,
-        freshness: ChunkFreshnessLimits | None = None,
-    ) -> np.ndarray:
-        """Direct single-call step (used by ``Policy.select``): plan and consume ``period_index(t)``."""
-        p = self.period_index(t)
-        src = source if source is not None else ChunkSource(joint_captured_at=time.monotonic())
-        with self._lock:
-            if freshness is not None:
-                self.prune_invalid_or_stale(freshness)
-            front_after = self._front_period
-            remaining = len(self._slots)
-            if front_after is not None and p > front_after:
-                drop_n = min(p - front_after, remaining)
-                remaining -= drop_n
-                front_after = None if remaining == 0 else front_after + drop_n
-            need_replan = (
-                remaining == 0
-                or front_after != p
-                or self._last_replan_period is None
-                or p < self._last_replan_period
-                or (p - self._last_replan_period) >= self.replan_every
-            )
-            if need_replan:
-                new_chunk = infer_fn()
-                self._advance_to_period(p)
-                self._push_chunk(
-                    new_chunk,
-                    p,
-                    src,
-                    clear_existing=(self.temporal_ensemble_k is None),
-                )
-                self._last_replan_period = p
-            else:
-                self._advance_to_period(p)
-            step_norm, sources = self._reduce_front()
-            self._last_step_sources = sources
-            # Note: do NOT pop if called repeatedly at same period? Wait: direct select() advances t each call;
-            # popping matches armd's step_infer_with_source and keeps chunk_buffer_len() accurate!
-            self._discard_front(1)
-            return step_norm
 
 
 class _ManifestPolicyBase(Policy):
@@ -2002,6 +1383,113 @@ def _stats_ms(values: Sequence[float]) -> dict | None:
 
 
 @dataclass
+class CameraClockMapping:
+    """Measured affine mapping from camera ``device_ts_ms`` to host monotonic ms."""
+
+    offset_ms: float
+    uncertainty_ms: float
+    expires_at_ms: float | None = None
+    source: str = "measured"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.offset_ms, bool) or not isinstance(self.offset_ms, (int, float)):
+            raise ValueError(f"offset_ms must be a finite number, got {self.offset_ms!r}")
+        self.offset_ms = float(self.offset_ms)
+        if not math.isfinite(self.offset_ms):
+            raise ValueError(f"offset_ms must be finite, got {self.offset_ms!r}")
+        self.uncertainty_ms = _non_negative("uncertainty_ms", self.uncertainty_ms)
+        if self.expires_at_ms is not None:
+            if isinstance(self.expires_at_ms, bool) or not isinstance(self.expires_at_ms, (int, float)):
+                raise ValueError(f"expires_at_ms must be a finite number, got {self.expires_at_ms!r}")
+            self.expires_at_ms = float(self.expires_at_ms)
+            if not math.isfinite(self.expires_at_ms):
+                raise ValueError(f"expires_at_ms must be finite, got {self.expires_at_ms!r}")
+
+    def map_device_ts_ms(
+        self,
+        device_ts_ms: float,
+        *,
+        now_ms: float | None = None,
+    ) -> tuple[float, float] | None:
+        if isinstance(device_ts_ms, bool) or not isinstance(device_ts_ms, (int, float)):
+            return None
+        dev = float(device_ts_ms)
+        if not math.isfinite(dev):
+            return None
+        now = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        if not math.isfinite(now):
+            return None
+        if self.expires_at_ms is not None and now >= self.expires_at_ms:
+            return None
+        mapped = dev + self.offset_ms
+        if not math.isfinite(mapped) or mapped < 0.0:
+            return None
+        return (mapped, self.uncertainty_ms)
+
+
+def measure_camera_clock_mapping(
+    sample_device_ts_ms: Callable[[], float],
+    *,
+    ttl_ms: float | None = None,
+    clock_fn: Callable[[], float] | None = None,
+) -> CameraClockMapping:
+    """Measure a bounded-uncertainty mapping from camera ``device_ts_ms`` to host monotonic ms."""
+    if not callable(sample_device_ts_ms):
+        raise ValueError("sample_device_ts_ms must be callable")
+    clk = (lambda: time.monotonic() * 1000.0) if clock_fn is None else clock_fn
+    if not callable(clk):
+        raise ValueError("clock_fn must be callable")
+    ttl_val = _positive("ttl_ms", ttl_ms) if ttl_ms is not None else None
+    t0 = float(clk())
+    dev_ts = float(sample_device_ts_ms())
+    t1 = float(clk())
+    if not (math.isfinite(t0) and math.isfinite(dev_ts) and math.isfinite(t1)):
+        raise ValueError("clock_fn and sample_device_ts_ms must return finite numbers")
+    rtt = max(0.0, t1 - t0)
+    offset_ms = (t0 + t1) / 2.0 - dev_ts
+    uncertainty_ms = max(1.0, rtt / 2.0)
+    expires_at_ms = (t1 + ttl_val) if ttl_val is not None else None
+    return CameraClockMapping(
+        offset_ms=offset_ms,
+        uncertainty_ms=uncertainty_ms,
+        expires_at_ms=expires_at_ms,
+        source="measured",
+    )
+
+
+def _probe_camera_clock_mapping(
+    _client: Any = None,
+    *,
+    camera: Any = None,
+    ttl_ms: float | None = 30_000.0,
+    clock_fn: Callable[[], float] | None = None,
+) -> CameraClockMapping | None:
+    """Measure a stream-tied camera clock mapping from ``camera`` itself; returns None when unavailable."""
+    if camera is None:
+        return None
+
+    measure_fn = getattr(camera, "measure_clock_mapping", None)
+    if callable(measure_fn):
+        try:
+            mapping = measure_fn()
+            if isinstance(mapping, CameraClockMapping):
+                return mapping
+        except Exception:
+            pass
+
+    for attr in ("sample_device_clock_ms", "device_time_ms"):
+        dev_fn = getattr(camera, attr, None)
+        if callable(dev_fn):
+            try:
+                return measure_camera_clock_mapping(
+                    lambda fn=dev_fn: float(fn()), ttl_ms=ttl_ms, clock_fn=clock_fn
+                )
+            except Exception:
+                pass
+    return None
+
+
+@dataclass
 class RunResult:
     reason: str  # max_seconds | max_steps | policy_done | interrupted | estop | fault | collision_hold | blocked | ...
     detail: str = ""
@@ -2023,6 +1511,11 @@ class RunResult:
     parked: bool = False
     park_detail: str = ""
     latency_ms: dict[str, dict | None] = field(default_factory=dict)
+    capture_age_ms: float | None = None
+    capture_age_known: bool | None = None
+    capture_age_source: str | None = None
+    clock_uncertainty_ms: float | None = None
+    frames_unknown_provenance: int = 0
 
     @property
     def ok(self) -> bool:
@@ -2281,6 +1774,7 @@ class PolicyRunner:
         tool_id: str | None = None,
         calibration_digest: str | None = None,
         embedding_publisher: EmbeddingPublisher | None = None,
+        camera_clock_mapping: CameraClockMapping | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -2341,8 +1835,15 @@ class PolicyRunner:
         self.policy = policy
         self.camera = camera
         self.embedding_publisher = embedding_publisher
+        self._camera_clock_mapping: CameraClockMapping | None = camera_clock_mapping
+        self._last_mapped_device_ts_ms: float | None = None
+        self._last_camera_reconnect_count: Any = (
+            getattr(camera, "reconnect_count", None) if camera is not None else None
+        )
         self._last_emb_cam_seq: Any = None
         self._last_emb_cam_rx: float | None = None
+        self._last_emb_cam_cap_ms: float | None = None
+        self._last_emb_cam_unc_ms: float = 0.0
         self._emb_max_staleness_ms: float | None = None
         self._emb_max_window_span_ms: float | None = None
         self._last_step_vision_rx: float | None = None
@@ -2351,6 +1852,13 @@ class PolicyRunner:
         self._step0_committed_period: int | None = None
         self._run_epoch_id: int = 1
         self._lease_gen: int = 1
+        self._emb_ramp_target_deadline_ms: float | None = None
+        self._target_from_step0: bool = False
+        self._last_attached_emb_meta: dict[str, Any] | None = None
+        self._emb_capture_age_known: bool | None = None
+        self._emb_capture_age_ms: float | None = None
+        self._emb_capture_age_source: str | None = None
+        self._emb_clock_uncertainty_ms: float | None = None
         self.park = park
         self.operator_present = operator_present
         self.log_path = Path(log_path) if log_path else None
@@ -2398,7 +1906,7 @@ class PolicyRunner:
             )
         if policy.image_key and camera is None:
             raise RunnerError(f"policy reads {policy.image_key}: a camera is required")
-        if getattr(policy, "is_video_embedding", False) is True:
+        if _is_video_embedding_policy(policy):
             if embedding_publisher is None:
                 raise RunnerError(f"policy {policy.name} uses video_embedding: an EmbeddingPublisher is required")
             p_enc_sha = getattr(policy, "encoder_artifact_sha256", None)
@@ -2590,9 +2098,7 @@ class PolicyRunner:
                 isinstance(policy_manifest, OnnxPolicyManifest)
                 and str(policy_manifest.model_file).lower().endswith(".rmlp")
             )
-            is_video_emb = bool(getattr(self.policy, "is_video_embedding", False)) or (
-                isinstance(policy_manifest, OnnxPolicyManifest) and policy_manifest.is_video_embedding
-            )
+            is_video_emb = _is_video_embedding_policy(self.policy)
             if is_video_emb:
                 extra = " (and RMLP_PC_LIVE_FORBIDDEN)" if is_rmlp else ""
                 raise PolicyGateError(
@@ -3063,9 +2569,26 @@ class PolicyRunner:
         self._last_seq = seq
         return to_image(frame, self.policy.image_size)
 
-    @staticmethod
-    def _resolve_frame_captured_at_ms(frame: Any, fallback_rx_s: float) -> float:
-        """Resolve frame capture timestamp (monotonic ms) from frame metadata, falling back to receive time."""
+    def _resolve_frame_capture_time(
+        self,
+        frame: Any,
+        *,
+        now_ms: float | None = None,
+    ) -> tuple[float | None, float, str]:
+        """Resolve ``(captured_at_monotonic_ms, uncertainty_ms, source)`` without guessing clock domains."""
+        cap_src = getattr(frame, "capture_time_source", None)
+        if cap_src is not None and cap_src not in _KNOWN_CAPTURE_TIME_SOURCES:
+            return (None, 0.0, "unknown")
+        raw_unc = getattr(frame, "capture_uncertainty_ms", None)
+        unc = 0.0
+        if raw_unc is not None:
+            if isinstance(raw_unc, bool) or not isinstance(raw_unc, (int, float)):
+                return (None, 0.0, "unknown")
+            f_unc = float(raw_unc)
+            if not math.isfinite(f_unc) or f_unc < 0.0:
+                return (None, 0.0, "unknown")
+            unc = f_unc
+
         for attr, scale in (
             ("captured_at_ms", 1.0),
             ("captured_at_s", 1000.0),
@@ -3076,14 +2599,33 @@ class PolicyRunner:
             if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
                 fval = float(val) * scale
                 if math.isfinite(fval) and fval >= 0.0:
-                    return fval
-        fallback_ms = float(fallback_rx_s) * 1000.0
+                    return (fval, unc, "monotonic_capture")
+
         dev_ts = getattr(frame, "device_ts_ms", None)
-        if dev_ts is not None and not isinstance(dev_ts, bool) and isinstance(dev_ts, (int, float)):
+        if (
+            dev_ts is not None
+            and not isinstance(dev_ts, bool)
+            and isinstance(dev_ts, (int, float))
+            and self._camera_clock_mapping is not None
+        ):
             fdev = float(dev_ts)
-            if math.isfinite(fdev) and fdev > 0.0 and abs(fdev - fallback_ms) <= 10_000.0:
-                return fdev
-        return fallback_ms
+            if math.isfinite(fdev):
+                cur_reconnect = getattr(self.camera, "reconnect_count", None) if self.camera is not None else None
+                if (
+                    self._last_mapped_device_ts_ms is not None and fdev < self._last_mapped_device_ts_ms
+                ) or cur_reconnect != self._last_camera_reconnect_count:
+                    self._camera_clock_mapping = None
+                    return (None, 0.0, "unknown")
+                mapped = self._camera_clock_mapping.map_device_ts_ms(fdev, now_ms=now_ms)
+                if mapped is None:
+                    return (None, 0.0, "unknown")
+                mapped_ms, unc_ms = mapped
+                self._last_mapped_device_ts_ms = fdev
+                self._last_camera_reconnect_count = cur_reconnect
+                total_unc = unc_ms + unc
+                return (mapped_ms, total_unc, "measured_clock_mapping")
+
+        return (None, 0.0, "unknown")
 
     def _feed_embedding_camera_frame(self) -> None:
         if self.camera is None or self.embedding_publisher is None:
@@ -3094,14 +2636,62 @@ class PolicyRunner:
         cam_rx, frame = item
         seq = getattr(frame, "seq", None)
         if (seq is not None and seq != self._last_emb_cam_seq) or (seq is None and cam_rx != self._last_emb_cam_rx):
-            cap_ms = self._resolve_frame_captured_at_ms(frame, cam_rx)
-            self.embedding_publisher.publish_frame(frame, captured_at_ms=cap_ms, mode="inprocess")
+            now_ms = time.monotonic() * 1000.0
+            cap_src = getattr(frame, "capture_time_source", None)
+            if cap_src is not None and cap_src not in _KNOWN_CAPTURE_TIME_SOURCES:
+                self.result.frames_unknown_provenance += 1
+                self._last_emb_cam_seq, self._last_emb_cam_rx = seq, cam_rx
+                if self._emb_capture_age_known and self._last_emb_cam_cap_ms is not None:
+                    self._emb_capture_age_ms = max(0.0, now_ms - self._last_emb_cam_cap_ms) + self._last_emb_cam_unc_ms
+                return
+            cap_ms, unc_ms, source = self._resolve_frame_capture_time(frame, now_ms=now_ms)
+            if cap_ms is None:
+                self._emb_capture_age_known = False
+                self._emb_capture_age_ms = None
+                self._emb_capture_age_source = "unknown"
+                self._emb_clock_uncertainty_ms = None
+                raise EmbeddingStaleError(
+                    "Camera capture timestamp unknown: measured clock mapping required "
+                    "(never substituting receipt time)"
+                )
+
+            plausible_age_ms = max(0.0, now_ms - cap_ms) + unc_ms
+            self._emb_capture_age_known = True
+            self._emb_capture_age_ms = plausible_age_ms
+            self._emb_capture_age_source = source
+            self._emb_clock_uncertainty_ms = unc_ms
+
+            max_future_skew = float(self.embedding_publisher.ring_buffer.max_future_skew_ms)
+            if cap_ms > now_ms + max_future_skew + unc_ms:
+                raise EmbeddingStaleError(
+                    f"Mapped capture timestamp is {cap_ms - now_ms:.1f} ms in the future "
+                    f"(> tolerance {max_future_skew + unc_ms:g} ms)"
+                )
+            max_stale = float(
+                self._emb_max_staleness_ms
+                if self._emb_max_staleness_ms is not None
+                else self.embedding_publisher.ring_buffer.max_staleness_ms
+            )
+            if plausible_age_ms > max_stale:
+                raise EmbeddingStaleError(
+                    f"Camera capture age+uncertainty ({plausible_age_ms:.1f} ms) "
+                    f"exceeds max_staleness_ms ({max_stale:g} ms)"
+                )
+
+            effective_cap_ms = max(0.0, cap_ms - unc_ms)
+            self.embedding_publisher.publish_frame(frame, captured_at_ms=effective_cap_ms, mode="inprocess")
             self._last_emb_cam_seq = seq
             self._last_emb_cam_rx = cam_rx
+            self._last_emb_cam_cap_ms = cap_ms
+            self._last_emb_cam_unc_ms = unc_ms
+        elif self._emb_capture_age_known and self._last_emb_cam_cap_ms is not None:
+            self._emb_capture_age_ms = (
+                max(0.0, (time.monotonic() * 1000.0) - self._last_emb_cam_cap_ms) + self._last_emb_cam_unc_ms
+            )
 
     def _wait_for_embedding_window(self) -> bool:
         """Hold cleanly during T > 1 startup warm-up until the ring buffer fills, without emitting zero-padding."""
-        if not (getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None):
+        if not (_is_video_embedding_policy(self.policy) and self.embedding_publisher is not None):
             return True
         pub = self.embedding_publisher
         needed = pub.history_len
@@ -3140,13 +2730,14 @@ class PolicyRunner:
             if image is None:
                 return False
             o[self.policy.image_key] = image
-        if getattr(self.policy, "is_video_embedding", False) and self.embedding_publisher is not None:
+        if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
             emb_key = getattr(self.policy, "embedding_key", EMBEDDING_KEY)
             pub = self.embedding_publisher
             try:
                 self._feed_embedding_camera_frame()
                 # Re-sample monotonic clock after encoding finishes so encoding latency counts against staleness.
                 post_now_ms = time.monotonic() * 1000.0
+                meta: dict[str, Any] | None = None
                 if hasattr(pub, "get_window_with_meta") and callable(pub.get_window_with_meta):
                     emb, meta = pub.get_window_with_meta(
                         now_ms=post_now_ms,
@@ -3164,11 +2755,12 @@ class PolicyRunner:
                         if self._emb_max_window_span_ms is not None
                         else float(pub.ring_buffer.max_window_span_ms)
                     )
+                    newest_anchor_ms = float(meta.get("newest_clip_oldest_ms", meta["newest_ms"]))
                     self._last_step_embedding_prov = ChunkEmbeddingProvenance(
                         encoder_artifact_sha256=getattr(pub, "encoder_artifact_sha256", None),
                         preprocess_config_sha256=getattr(pub, "preprocess_config_sha256", None),
                         invalidation_generation=int(meta.get("invalidation_generation", 0)),
-                        window_newest_deadline_ms=float(meta["newest_ms"]) + eff_stale,
+                        window_newest_deadline_ms=newest_anchor_ms + eff_stale,
                         window_oldest_deadline_ms=float(meta["oldest_ms"]) + eff_span,
                     )
                 else:
@@ -3182,7 +2774,24 @@ class PolicyRunner:
                 self.request_stop("embedding_stale", str(exc))
                 return False
             o[emb_key] = emb
+            self._last_attached_emb_meta = meta
         return True
+
+    def _compute_window_deadline_ms(self, meta: dict[str, Any]) -> float:
+        assert self.embedding_publisher is not None
+        eff_stale = (
+            float(self._emb_max_staleness_ms)
+            if self._emb_max_staleness_ms is not None
+            else float(self.embedding_publisher.ring_buffer.max_staleness_ms)
+        )
+        eff_span = (
+            float(self._emb_max_window_span_ms)
+            if self._emb_max_window_span_ms is not None
+            else float(self.embedding_publisher.ring_buffer.max_window_span_ms)
+        )
+        newest_clip_oldest = float(meta["newest_clip_oldest_ms"])
+        oldest_ms = float(meta["oldest_ms"])
+        return min(newest_clip_oldest + eff_stale, oldest_ms + eff_span)
 
     # ---- servo sender --------------------------------------------------------
 
@@ -3265,6 +2874,7 @@ class PolicyRunner:
                 # Compute and commit the frame under _lock (it becomes the next segment's start before it is
                 # sent, so _publish never starts from an older frame), then send under _send_lock only.
                 with self._lock:
+                    frame_from_step0 = ramping or self._target_from_step0
                     if ramping and self._ramp_start is not None and self._ramp_target is not None:
                         s_prog = (
                             min(1.0, max(0.0, (now - self._ramp_t0) / self._ramp_duration))
@@ -3289,7 +2899,33 @@ class PolicyRunner:
                 with self._send_lock:
                     if self._stop.is_set() or time.monotonic() >= self._deadline:
                         break
-                    s.servo(frame.tolist())
+                    step0_deadline_ms: float | None = None
+                    if (
+                        frame_from_step0
+                        and _is_video_embedding_policy(self.policy)
+                        and self.embedding_publisher is not None
+                    ):
+                        with self._lock:
+                            step0_deadline_ms = self._emb_ramp_target_deadline_ms
+                        try:
+                            _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
+                                now_ms=time.monotonic() * 1000.0,
+                                max_staleness_ms=self._emb_max_staleness_ms,
+                                max_window_span_ms=self._emb_max_window_span_ms,
+                            )
+                        except EmbeddingError as exc:
+                            self.request_stop("embedding_stale", str(exc))
+                            break
+                        ring_deadline_ms = self._compute_window_deadline_ms(ring_meta)
+                        step0_deadline_ms = (
+                            ring_deadline_ms
+                            if step0_deadline_ms is None
+                            else min(step0_deadline_ms, ring_deadline_ms)
+                        )
+                    payload = frame.tolist()
+                    if not self._deadline_ok_at_send(step0_deadline_ms, "before servo send"):
+                        break
+                    s.servo(payload)
                 self.result.frames += 1
                 next_t += period
                 delay = next_t - time.monotonic()
@@ -3319,6 +2955,7 @@ class PolicyRunner:
             # _prepare sets _last_sent to the measured position before the first step
             self._segment = _Segment(self._last_sent.copy(), target, ts, 1.0 / self.fps)
             self._last_target_t = ts
+            self._target_from_step0 = False
 
     def _policy_has_io(self) -> bool:
         if getattr(self.policy, "io", None):
@@ -3455,7 +3092,22 @@ class PolicyRunner:
             return None
         return obs
 
-    def _send_io_update(self, updates: dict[str, Any]) -> None:
+    def _deadline_ok_at_send(self, deadline_ms: float | None, context: str = "before send") -> bool:
+        """Read stop state and monotonic clock immediately before a transport write."""
+        if self._stop.is_set():
+            return False
+        if deadline_ms is None:
+            return True
+        now_ms = time.monotonic() * 1000.0
+        if now_ms > deadline_ms:
+            self.request_stop(
+                "embedding_stale",
+                f"Step-0 embedding window expired {context} ({now_ms - deadline_ms:.1f} ms past deadline)",
+            )
+            return False
+        return True
+
+    def _send_io_update(self, updates: dict[str, Any], *, embedding_deadline_ms: float | None = None) -> None:
         """Send changed IO outputs to armd POST /api/v1/sandbox/io."""
         if not updates or self._stop.is_set():
             return
@@ -3468,6 +3120,20 @@ class PolicyRunner:
         # deduplicate identical consecutive updates
         changed = {k: v for k, v in updates.items() if self._last_io_sent.get(k) != v}
         if not changed:
+            return
+        io_deadline_ms = embedding_deadline_ms
+        if io_deadline_ms is not None and self.embedding_publisher is not None:
+            try:
+                _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
+                    now_ms=time.monotonic() * 1000.0,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return
+            io_deadline_ms = min(io_deadline_ms, self._compute_window_deadline_ms(ring_meta))
+        if not self._deadline_ok_at_send(io_deadline_ms, "before IO dispatch"):
             return
 
         try:
@@ -3565,7 +3231,7 @@ class PolicyRunner:
         cam_started = False
         t_start = time.monotonic()
         try:
-            if self.camera is not None and (self.policy.image_key or getattr(self.policy, "is_video_embedding", False)):
+            if self.camera is not None and (self.policy.image_key or _is_video_embedding_policy(self.policy)):
                 if hasattr(self.camera, "start"):
                     self.camera.start()
                 cam_started = True
@@ -3624,6 +3290,7 @@ class PolicyRunner:
             if cam_started and hasattr(self.camera, "close"):
                 self.camera.close()
             self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
+            self._sync_capture_age_result()
             if self._log_file is not None:
                 self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
                 self._log_file.close()
@@ -3646,7 +3313,7 @@ class PolicyRunner:
             if self.log_path:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 self._log_file = open(self.log_path, "w", encoding="utf-8")
-            if self.camera is not None and (self.policy.image_key or getattr(self.policy, "is_video_embedding", False)):
+            if self.camera is not None and (self.policy.image_key or _is_video_embedding_policy(self.policy)):
                 if hasattr(self.camera, "start"):
                     self.camera.start()
                 cam_started = True
@@ -3700,6 +3367,7 @@ class PolicyRunner:
             if cam_started and hasattr(self.camera, "close"):
                 self.camera.close()
             self.result.latency_ms = {k + "_ms": _stats_ms(v) for k, v in self._lat.items()}
+            self._sync_capture_age_result()
             if self._log_file is not None:
                 self._log_file.write(json.dumps({"summary": self.result.to_dict()}) + "\n")
                 self._log_file.close()
@@ -3707,6 +3375,12 @@ class PolicyRunner:
             if self.write_shadow_evidence is not None:
                 self._write_shadow_evidence_file()
         return self.result
+
+    def _sync_capture_age_result(self) -> None:
+        self.result.capture_age_ms = self._emb_capture_age_ms
+        self.result.capture_age_known = self._emb_capture_age_known
+        self.result.capture_age_source = self._emb_capture_age_source
+        self.result.clock_uncertainty_ms = self._emb_clock_uncertainty_ms
 
     def _build_shadow_evidence(self) -> dict[str, Any]:
         policy_sha256: str | None = getattr(self.policy, "policy_sha256", None)
@@ -3743,6 +3417,11 @@ class PolicyRunner:
             "frames": int(self.result.frames),
             "reason": self.result.reason,
             "detail": self.result.detail,
+            "capture_age_ms": self._emb_capture_age_ms,
+            "capture_age_known": self._emb_capture_age_known,
+            "capture_age_source": self._emb_capture_age_source,
+            "clock_uncertainty_ms": self._emb_clock_uncertainty_ms,
+            "frames_unknown_provenance": int(self.result.frames_unknown_provenance),
             "violations": violations,
             "shadow_run_passed": shadow_run_passed,
             "dry_run": True,
@@ -4089,6 +3768,20 @@ class PolicyRunner:
                 self._lat["inference"].append(inf)
                 if self._verify_live_control_state() is None:
                     return
+                if (
+                    _is_video_embedding_policy(self.policy)
+                    and self.embedding_publisher is not None
+                    and self._last_attached_emb_meta is not None
+                ):
+                    check_ms = time.monotonic() * 1000.0
+                    emb_deadline_ms = self._compute_window_deadline_ms(self._last_attached_emb_meta)
+                    if check_ms > emb_deadline_ms:
+                        self.request_stop(
+                            "embedding_stale",
+                            f"Step-0 embedding window expired before actuation "
+                            f"({check_ms - emb_deadline_ms:.1f} ms past deadline)",
+                        )
+                        return
                 decision, _gate_now = self.policy.commit_gate_now(
                     step0_origin, period, None, self._make_commit_gate_params()
                 )
@@ -4182,23 +3875,50 @@ class PolicyRunner:
             self._ramp_duration = effective_ramp
             seg = _Segment(here.copy(), here.copy(), time.monotonic(), 0.0)
 
+        emb_target_deadline_ms: float | None = None
+        if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+            try:
+                check_ms = time.monotonic() * 1000.0
+                _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
+                    now_ms=check_ms,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+                step0_meta = self._last_attached_emb_meta or ring_meta
+                emb_target_deadline_ms = self._compute_window_deadline_ms(step0_meta)
+                with self._lock:
+                    self._emb_ramp_target_deadline_ms = emb_target_deadline_ms
+                if check_ms > emb_target_deadline_ms:
+                    raise EmbeddingStaleError(
+                        f"Step-0 embedding window expired before actuation "
+                        f"({check_ms - emb_target_deadline_ms:.1f} ms past deadline)"
+                    )
+            except EmbeddingError as exc:
+                self.request_stop("embedding_stale", str(exc))
+                return
+
         self._smoothed_target = first_target.copy()
         io_updates = getattr(self.policy, "last_io_updates", None)
         if io_updates:
             if self._verify_live_control_state() is None:
                 return
             try:
-                self._send_io_update(io_updates)
+                self._send_io_update(io_updates, embedding_deadline_ms=emb_target_deadline_ms)
             except Exception:
                 return
+            if self._stop.is_set():
+                return
+
+        stream_t0 = time.monotonic()
+
         self.result.steps = 1
         self._write_log_step(0, 0.0, now - rx, inf, 0.0, first_target, obs.positions)
 
-        stream_t0 = time.monotonic()
         with self._lock:
             self._segment = seg
             self._last_sent = here.copy()  # reference for the first segment: the measured position
             self._last_target_t = stream_t0
+            self._target_from_step0 = True
         self._ramp_t0 = stream_t0
         self._sender = threading.Thread(target=self._send_loop, name="policy-servo", daemon=True)
         # absolute end of the stream, enforced by the sender whatever the policy's inference time
@@ -4217,7 +3937,23 @@ class PolicyRunner:
                 return
             if self.policy.image_key and self._camera_stale(now):
                 return
-            self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
+            if _is_video_embedding_policy(self.policy) and self.embedding_publisher is not None:
+                try:
+                    self._feed_embedding_camera_frame()
+                    check_ms = time.monotonic() * 1000.0
+                    _, ring_meta = self.embedding_publisher.ring_buffer.assemble(
+                        now_ms=check_ms,
+                        max_staleness_ms=self._emb_max_staleness_ms,
+                        max_window_span_ms=self._emb_max_window_span_ms,
+                    )
+                    if check_ms > self._compute_window_deadline_ms(ring_meta):
+                        raise EmbeddingStaleError("Newest clip oldest capture exceeded staleness budget during ramp")
+                except EmbeddingError as exc:
+                    self.request_stop("embedding_stale", str(exc))
+                    return
+                self._ramp_done.wait(min(0.01, max(0.002, self._deadline - now)))
+            else:
+                self._ramp_done.wait(min(0.05, max(0.005, self._deadline - now)))
         if self._stop.is_set():
             return
         if self.max_steps is not None and 1 >= self.max_steps:
@@ -4567,6 +4303,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="path to preprocess.json for video_embedding policies (default: <policy_dir>/preprocess.json)",
     )
     p.add_argument(
+        "--camera-clock-offset-ms",
+        type=float,
+        default=None,
+        help="measured affine offset (ms) from camera device_ts_ms to host monotonic ms",
+    )
+    p.add_argument(
+        "--camera-clock-uncertainty-ms",
+        type=float,
+        default=None,
+        help="clock mapping uncertainty (ms, >= 0); required when --camera-clock-offset-ms is given",
+    )
+    p.add_argument(
         "--i-am-at-the-arm",
         action="store_true",
         help="required when armd drives a real arm (follower not mock/sim): you watch it and can cut power",
@@ -4662,7 +4410,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
     try:
         policy = parse_policy(args.policy, device=args.device, task=args.task)
         embedding_publisher: EmbeddingPublisher | None = None
-        if getattr(policy, "is_video_embedding", False) is True:
+        if _is_video_embedding_policy(policy):
             pol_dir = Path(getattr(policy, "policy_dir", "."))
             enc_path = Path(args.encoder).expanduser() if args.encoder else (pol_dir / "encoder.onnx")
             prep_path = Path(args.preprocess).expanduser() if args.preprocess else (pol_dir / "preprocess.json")
@@ -4688,12 +4436,30 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             )
         if policy.image_key and not args.camera:
             raise RunnerError(f"policy reads {policy.image_key}: pass --camera")
-        if args.camera and (policy.image_key or getattr(policy, "is_video_embedding", False)):
+        if args.camera and (policy.image_key or _is_video_embedding_policy(policy)):
             from .lerobot_recorder import CameraStream
 
             camera = CameraStream(args.camera)
+        client = ArmdClient(armd_url(args.armd))
+        camera_clock_mapping: CameraClockMapping | None = None
+        if args.camera_clock_offset_ms is not None:
+            if args.camera_clock_uncertainty_ms is None:
+                raise RunnerError(
+                    "--camera-clock-uncertainty-ms is required when --camera-clock-offset-ms is provided"
+                )
+            camera_clock_mapping = CameraClockMapping(
+                offset_ms=args.camera_clock_offset_ms,
+                uncertainty_ms=args.camera_clock_uncertainty_ms,
+                source="cli",
+            )
+        elif args.camera_clock_uncertainty_ms is not None:
+            raise RunnerError(
+                "--camera-clock-offset-ms is required when --camera-clock-uncertainty-ms is provided"
+            )
+        elif args.dry_run and _is_video_embedding_policy(policy):
+            camera_clock_mapping = _probe_camera_clock_mapping(client, camera=camera)
         runner = PolicyRunner(
-            ArmdClient(armd_url(args.armd)),
+            client,
             policy,
             camera,
             fps=args.fps,
@@ -4722,6 +4488,7 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
             tool_id=args.tool_id,
             calibration_digest=args.calibration_digest,
             embedding_publisher=embedding_publisher,
+            camera_clock_mapping=camera_clock_mapping,
         )
         print(
             f"policy {policy.name}"

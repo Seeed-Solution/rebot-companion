@@ -68,7 +68,7 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | list of `Detection` (`label`, `score`, `box_norm`, `center_norm`, `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `contour_norm`, `mask_focus`) |
 | `grasp(detection, task=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) and selects the grasp planner (`top_down` default, or `adaptive` on 6-DOF; check `capabilities["grasp_backends"]`); when `grasp_backends` is advertised, detection evidence (`contour`, `obb_corners_norm`, `angle_deg`, `angle_conf`, `height_m`) is forwarded |
 | `measure(label=None, min_score=0.3)` | single-view depth-model estimate, no motion, no lease: `MeasureResult` (`objects` of `MeasuredObject` with `label`, `score`, `box_norm`, `height_m`, `width_m`, `length_m`, `depth_m`, `why`; `table_fit`, `why`, `raw`); see "Measuring objects" |
-| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, motion=None, axes=None)` | MOVES THE ARM; triangulates from 2..5 views; `motion` `"orbit"` (default) or `"translate"`, `axes` `"x"` or `"xy"` (see "Measuring objects"): `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`); capability `measure_multiview`, else `UnsupportedError` |
+| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, motion=None, axes=None, max_height_m=None, pose_refine=None, settle_min_s=None)` | MOVES THE ARM; triangulates from 2..5 views; `motion` `"orbit"` (default) or `"translate"`, `axes` `"x"` or `"xy"`, `max_height_m` 0.05..0.60 m, `pose_refine` `"auto"` / `"aruco"` / `"off"`, `settle_min_s` 0.5..3.0 s (armd default 1.0; see "Measuring objects"): `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`, `measurement_ref`; from armd 1.5.0 also `timing`, `settle_min_s`, `camera_hold`, `frame_source`, `pose_refine`, `view_timings`, `view_settle_s`, else None; per object from a newer armd `footprint_source`, `footprint_views`, `length_confidence`, `width_confidence`, else None, see "Measuring objects"); capability `measure_multiview`, else `UnsupportedError` |
 | `grasp_dry_run(detection, task=None)` | `(reachable, code, message)` without moving or lease; `task` selects the planner (`top_down` / `adaptive`) and forwards detection evidence when `grasp_backends` is advertised; an unsupported planner or vision model/depth gives `(False, "TASK_UNSUPPORTED", reason)` |
 | `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task` (planner `top_down` / `adaptive`), the first dry-run decides and `TASK_UNSUPPORTED` stops candidate iteration at once |
 | `grasp_search(label, poses=None, speed_scale=0.3, min_score=0.3, task=None, max_poses=4, timeout_s=120)`, `grasp_search_dry_run(...)` | search bounded views (current if still, `inspect`, `scan*` or `poses`; `speed_scale` <= 0.5), rank full-view (>2% margin) > score > visit order, revisit + IoU >= 0.5 reacquire, then `grasp()`; returns `GraspSearchResult` (`holding`, `visited`, `winner`, `grasp`, `code`); `grasp_search_dry_run` does no motion (current view only) |
@@ -76,11 +76,11 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | mechanical zero check; result has `stop_rad`, `offset_rad`, `pass_` (`.passed`) |
 | `gripper_calibration()`, `set_gripper_calibration(points, offset_rad=None)` | read calibration (GET); write opening table and/or offset (WS) |
 | `state()` | `positions`, `safety_state`, `is_torqued`, `fault`, `action`, `collision` |
-| `stop()`, `e_stop()` | stop and hold; latched emergency stop |
+| `stop()`, `e_stop()` | stop and hold (not latched; the same `/api/v1/motion/stop` as the cockpit Stop button); latched emergency stop |
 | `recover()` | clears only faults armd marks recoverable, then torque on |
 | `wait_until_clear(timeout_s=10)` | after `COLLISION`: blocks until the arm has resumed; raises `ArmFaultError` (code `COLLISION`) after repeated collisions; capability `collision_guard` |
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the guard / set `"low"`, `"medium"`, `"high"`; read the configuration; capability `collision_guard` |
-| `guard(timeout_s)`, `feed()` | release control if `feed()` is not called for `timeout_s`; call `feed()` once per loop cycle |
+| `guard(timeout_s)`, `feed()` | release control if `feed()` is not called for `timeout_s`; call `feed()` once per loop cycle. Time inside `Arm` calls does not count, but a call is not a feed: a loop that only polls `state()` / `detect()` still needs `feed()` |
 | `capabilities` | dict of armd capabilities; version 6 has `poses`, `place`, `fault_codes`, `keepout`; version 12 adds `grasp_backends` (`[{name, available, reason}]` for `top_down` and `adaptive`) |
 | `sequences()`, `sequence(name_or_id)` | stored sequences `{id, name, description, steps, rev}`; capability `teach` (version 1, `sequences`) |
 | `save_sequence(name, steps, description=None, overwrite=False)` | steps from `rebot.teach`: `pose_step(pose, speed_scale=0.3, gripper="keep")`, `gripper_step("open"\|"close"\|"move", fraction)`, `wait_step(s)`, `replay_step(episode_id, speed=1.0, gripper=True)`; pose names are sent as `pose_id`; at most 200 steps |
@@ -143,6 +143,16 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
   people's area). Motions into a box fail with `WORKSPACE_VIOLATION`.
 - Do not use `e_stop()` as part of normal program flow. Do not run two programs on one arm: only one
   client holds control at a time.
+- **Stop and E-stop.** `arm.stop()` sends `/api/v1/motion/stop`, the same non-latching stop as the
+  cockpit's **Stop** button (keyboard: Escape): the motion, servo stream or action ends (the action with
+  `STOPPED`), the arm holds its position with torque on, and the next command runs without clearing
+  anything. **E-stop** (cockpit button, keyboard: Space; `arm.e_stop()`) latches; the user clears it in
+  the cockpit. Use `stop()` to end a motion in a script, not `e_stop()`.
+- **Joint tracking** (profile block `joint_tracking`, `"enabled": false` in the B601-DM kit profile). It
+  changes the joint targets armd sends to the motors (position lead against the motors' lag). Never
+  enable it or edit the block yourself; that is the user's decision. Before the user enables it on a
+  real arm, `scripts/tracking_lead_sim.sh` in rebot-armd must pass with that profile, and the user is
+  at the arm for the first run.
 - Do not use `force=True` in `Arm(...)`: it takes control from the web cockpit.
 - **Sequences** (capability `teach`). A sequence run is one action: a failing step, `stop()`, a
   collision, a fault, an E-stop or a lease loss ends the whole run with that code, also during a wait
@@ -187,10 +197,40 @@ Two ways to get an object's size and position. Both need the operator session wh
   camera about the object; `motion="translate"` keeps its orientation and shifts it parallel to the image.
   `axes="xy"` (default for translate, 3..5 views, default 5) spreads the views over both image axes, so outlines of
   every direction are matched: use it for plain objects without texture. armd refuses a view whose image would cut
-  the object (`OUT_OF_FRAME`) and tries a smaller offset. Which motion measures better on the real arm is not yet
-  measured. `result.table_check`
+  the object (`OUT_OF_FRAME`) and tries a smaller offset. `pose_refine="auto"` (default on a newer armd) corrects each view's camera rotation from the
+  table texture and from ArUco markers the camera sees. Replayed on a PC from 8 real-arm debug bundles (B601-DM, toy
+  banana on an ArUco sheet, texture only) the height read 32.6-36.7 mm in all 8 runs, against 14.3-41.1 mm and 2
+  `TOO_FEW_POINTS` without the refinement; the true height was not measured with a caliper. An ArUco sheet under or
+  beside the object gives the refinement marker corners; `pose_refine="aruco"` uses only the markers and fails with
+  `MARKERS_UNAVAILABLE` without them. Which motion measures better on the real arm is not yet
+  measured.
+  At each view pose armd waits `settle_min_s` (default 1.0 s, 0.5..3.0) after the motion, then until the joints
+  are still (else `NOT_SETTLED`, up to `settle_min_s` + 2 s), and retries a capture during which a joint moved
+  more than 5 mrad (2 mrad with `pose_refine="off"`) up to 3 times, then fails with `MOVED`. A shorter
+  `settle_min_s` saves time per view and can cause more retries or `MOVED`; leave it at the default unless the
+  user tunes it. armd picks the image source itself (`result.frame_source`: `"gray"`, raw frames from the
+  vision service on the device, or `"snapshot"` JPEGs from older or remote providers; no parameter); with gray
+  frames it holds the camera gate open for the run, so a capture does not wait for the 1 fps idle rate
+  (`result.camera_hold` `"held"`; `"unsupported"` on an older rebot-vision, `"off"` with snapshots). `result.timing` gives the wall-clock phases in ms (`total_ms`,
+  `motion_ms`, `settle_ms`, ...), `result.view_timings` the same per view. `result.table_check`
   (`median_abs_mm`, `p90_abs_mm`) compares triangulated table points with the calibrated table plane: a
   self-check of the camera and arm calibration. Results are in the base frame, metres.
+  `height_m` is the stereo height. On a newer armd, `footprint_source` says where `length_m`, `width_m`,
+  `yaw_deg`, `centroid_m` and `top_z_m` come from: `seg_mask` (segmentation contours of the views), `classical_mask`
+  (colour masks of the snapshots), `mixed_mask`, or `stereo_points` (the triangulated points, when the
+  silhouettes were missing or did not agree). Length and width are the sides of the minimum-area
+  rectangle around the outline: a banana's length along its curve is longer, and for a curved object the
+  width is not its thickness. `length_confidence` / `width_confidence` are `medium` or `low`: quality
+  grades, not probabilities; measure one object of known size before relying on them.
+  Replayed on a PC from 8 recorded real-arm runs (B601-DM, toy banana), the silhouette footprint gave
+  length 180.7-193.4 mm and width 62.7-68.4 mm, against 50-154 mm and 31-85 mm from the triangulated
+  points; heights did not change. All 8 used `classical_mask` (the recordings have no model contours);
+  `seg_mask` is tested on a PC only, not on the device. Accuracy against a ruler: not measured.
+  Measured duration (real B601-DM, armd 1.5.0-rc4, 2026-11-22, toy banana centred at the start pose,
+  `baseline_m=0.05`, `speed_scale=0.3`; 6 runs, all succeeded, no `MOVED` / `NOT_SETTLED`, no faults):
+  orbit 3 views 15.0-15.1 s at `settle_min_s=2.0` and 13.2-15.0 s at 1.0; translate `axes="xy"` 5 views
+  24.5 s; orbit 3 views with `pose_refine="aruco"` 16.6 s. Heights 29.5-38.0 mm over the 6 runs; the
+  banana's true size was not measured.
 
 ```python
 with Arm() as arm:
@@ -277,6 +317,10 @@ enforces it.
 | `DETECTION_UNAVAILABLE` (`measure`) | the vision provider did not answer | check the camera and detector, then retry once |
 | `TARGET_LOST` (`measure_multiview`) | the object left the view at a view pose | start where the whole object is in view, or use a smaller `baseline_m` |
 | `TOO_FEW_POINTS` (`measure_multiview`) | too few points on the object to triangulate | light the object evenly, use `motion="translate"` (axes `xy`), more `views` or a larger `baseline_m`; a plain object as bright as the table cannot be measured |
+| `NOT_SETTLED` (`measure_multiview`) | the arm did not come to rest at a view pose within `settle_min_s` + 2 s | the arm ends where it is; check that nothing touches the arm, then start again; do not loop |
+| `MOVED` (`measure_multiview`) | a joint moved more than the limit during every capture try of a view | the arm ends where it is; start again, at the default `settle_min_s` if it was lowered; do not loop |
+| `STALE_TELEMETRY` (`measure_multiview`) | joint feedback did not refresh during a capture | stop; check the arm's connection (CAN / serial) with the user |
+| `MARKERS_UNAVAILABLE` (`measure_multiview`) | `pose_refine="aruco"` and a view saw too few ArUco markers | put the ArUco sheet in view, or use `pose_refine="auto"` |
 | `OUT_OF_FRAME` (`measure_multiview`) | every offset of a view would move the object out of the image | start with the object nearer the image centre or use a smaller `baseline_m` |
 | `IK_UNREACHABLE`, `WORKSPACE_VIOLATION` (`measure_multiview`) | a view pose is out of reach, outside the workspace or in a keep-out box | start closer to the object or use a smaller `baseline_m`; do not loop |
 | `FEEDBACK_SLOW` (`measure_multiview`) | too few fresh joint-feedback updates arrived within the settle window to confirm the arm is still | stop; check CAN/arm power and connections, then retry once after the arm reports fresh state |
@@ -287,19 +331,21 @@ enforces it.
 
 ## MCP tools for interactive work
 
-`rebot-mcp` exposes `get_state`, `snapshot`, `snapshot_annotated`, `detect`, `measure_objects`,
-`measure_objects_multiview`, `move_to`,
+`rebot-mcp` exposes 42 tools by default (up to 45 with `--allow-clear-fault` and `--allow-safety-config`;
+18 lease-free tools in `--read-only`): `get_state`, `snapshot`, `snapshot_annotated`, `detect`,
+`grasp_dry_run`, `measure_objects`, `measure_objects_multiview`, `move_to`,
 `move_relative`, `gripper`, `home`, `park`, `stop`, `e_stop`, `enable`, `take_control`,
 `release_control`, `list_poses`, `save_pose`, `move_to_pose`, `place`, `get_keepout`,
-`recover`, `collision_guard_status`, `describe_safety`, `sandbox_catalog`,
-`sandbox_status`, `upload_sandbox_pack`, `activate_sandbox`, `list_sequences`, `run_sequence` and
-`list_episodes`, `policy_runtime_status`, `run_onboard_policy` (modes `shadow` / `live_sim` only) and
-`stop_onboard_policy` (`set_keepout` and `set_collision_guard` are disabled by default and require
-`--allow-safety-config`). `move_to` takes `yaw_outward=true` (as `yaw="outward"` in `Arm.move_to`).
+`recover`, `collision_guard_status`, `describe_safety`, `motor_scan`, `sandbox_catalog`,
+`sandbox_status`, `upload_sandbox_pack`, `upload_scene_pack`, `upload_tool_pack`, `activate_sandbox`,
+`real2sim_scan_asset`, `real2sim_build_scene`, `real2sim_inspect_bundle`, `real2sim_verify_scene`,
+`list_sequences`, `run_sequence`, `list_episodes`, `policy_runtime_status`, `run_onboard_policy` (modes
+`shadow` / `live_sim` only) and `stop_onboard_policy` (`set_keepout` and `set_collision_guard` are disabled
+by default and require `--allow-safety-config`; `clear_fault` requires `--allow-clear-fault`). `move_to` takes `yaw_outward=true` (as `yaw="outward"` in `Arm.move_to`).
 `measure_objects` is the single-view estimate (as `Arm.measure`; no lease, also in `--read-only`, like
 `detect`); `measure_objects_multiview` moves the arm (as `Arm.measure_multiview`; lease and the same
-sim/real-arm guard as `move_to`).
-`get_state.collision` shows a collision
+sim/real-arm guard as `move_to`; `motion`, `axes`, `pose_refine` and `settle_min_s` as in the SDK).
+`stop` is the same non-latching stop as `Arm.stop()`. `get_state.collision` shows a collision
 stop in progress. With an operator PIN on armd, the server gets it from `--operator-pin` or
 `$REBOT_OPERATOR_PIN` (or a token from `--operator-token` / `$REBOT_OPERATOR_TOKEN`); no tool unlocks or
 shows it, and without it operator-only tools return `OPERATOR_REQUIRED`. Never ask the user for the PIN in

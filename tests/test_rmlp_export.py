@@ -869,3 +869,330 @@ def test_export_requested_verification_without_ort_keeps_existing_output(
     prov = export_rmlp_for_policy_dir(pol_dir, verify_ort=False)  # explicit opt-out still exports
     assert prov["max_abs_diff"] is None
     assert (pol_dir / "model.rmlp").read_bytes() != b"previous artifact"
+
+
+def _make_video_embedding_policy_dir(base: Path) -> tuple[Path, Path, Path]:
+    pol_dir = scaffold_onnx_policy(
+        base,
+        policy_id="vid_emb_pol",
+        action_dim=7,
+        robot="b601dm",
+        joint_names=_joint_names(7),
+    )
+    pj = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
+    pj["vision"] = {
+        "source": "video_embedding",
+        "layout": "embedding_v1",
+        "embedding_dim": 8,
+        "history_len": 4,
+        "max_staleness_ms": 300,
+        "max_window_span_ms": 700,
+    }
+    pj["inputs"]["state"]["shape"] = [1, 7]
+    (pol_dir / "policy.json").write_text(json.dumps(pj, indent=2) + "\n", encoding="utf-8")
+
+    w = np.eye(39, 7, dtype=np.float32)
+    (pol_dir / "model.onnx").write_bytes(
+        _wrap_onnx_model(
+            nodes=[_make_node("MatMul", ["observation.state", "W"], ["action"], "mm")],
+            initializers=[_make_tensor("W", w)],
+            inputs=[_make_value_info("observation.state", 1, [1, 39])],
+            outputs=[_make_value_info("action", 1, [1, 7])],
+        )
+    )
+    enc_path = pol_dir / "encoder.onnx"
+    enc_path.write_bytes(b"dummy-encoder-onnx")
+    prep_path = pol_dir / "preprocess.json"
+    prep_path.write_text('{"size": [224, 224]}', encoding="utf-8")
+    return pol_dir, enc_path, prep_path
+
+
+def test_export_rmlp_restores_existing_rmlp_on_policy_json_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "existing_pair")
+    orig_rmlp = b"original-rmlp-bytes-v1"
+    (pol_dir / "model.rmlp").write_bytes(orig_rmlp)
+    orig_pj = (pol_dir / "policy.json").read_bytes()
+
+    real_replace = _os.replace
+
+    def _fail_pj_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated policy.json replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_replace)
+    with pytest.raises(OSError, match="simulated policy.json replace failure"):
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+    assert (pol_dir / "model.rmlp").read_bytes() == orig_rmlp
+    assert (pol_dir / "policy.json").read_bytes() == orig_pj
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
+
+
+def test_export_rmlp_removes_fresh_rmlp_on_policy_json_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "fresh_pair")
+    orig_pj = (pol_dir / "policy.json").read_bytes()
+    assert not (pol_dir / "model.rmlp").exists()
+
+    real_replace = _os.replace
+
+    def _fail_pj_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated fresh policy.json replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_replace)
+    with pytest.raises(OSError, match="simulated fresh policy.json replace failure"):
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+    assert not (pol_dir / "model.rmlp").exists()
+    assert (pol_dir / "policy.json").read_bytes() == orig_pj
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
+
+
+def test_export_rmlp_retains_backup_when_restore_also_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "restore_fail")
+    orig_rmlp = b"original-rmlp-bytes-v2"
+    (pol_dir / "model.rmlp").write_bytes(orig_rmlp)
+
+    real_replace = _os.replace
+
+    def _fail_pj_and_restore(src: Any, dst: Any) -> None:
+        dst_path = Path(dst)
+        src_path = Path(src)
+        if dst_path.name == "policy.json":
+            raise OSError("simulated policy.json failure")
+        if dst_path.name == "model.rmlp" and ".bak-" in src_path.name:
+            raise OSError("simulated restore failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_and_restore)
+    with pytest.raises(RmlpExportError, match=r"recovery copy retained at .*\.model\.rmlp\.bak-") as exc_info:
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+    bak_files = list(pol_dir.glob(".model.rmlp.bak-*"))
+    assert len(bak_files) == 1
+    assert str(bak_files[0]) in str(exc_info.value)
+    assert bak_files[0].read_bytes() == orig_rmlp
+    assert list(pol_dir.glob("*.tmp-*")) == []
+
+
+def test_r1_m10_cross_process_export_lock_serializes_concurrent_writers(tmp_path: Path) -> None:
+    import subprocess
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "concurrent_pair")
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from rebot_companion.rmlp_export import export_rmlp_for_policy_dir\n"
+        "prov = export_rmlp_for_policy_dir("
+        "Path(sys.argv[1]), encoder_path=Path(sys.argv[2]), preprocess_path=Path(sys.argv[3]), verify_ort=False)\n"
+        "print(json.dumps(prov))\n"
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", script, str(pol_dir), str(enc_path), str(prep_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", script, str(pol_dir), str(enc_path), str(prep_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out1, err1 = p1.communicate(timeout=15)
+    out2, err2 = p2.communicate(timeout=15)
+    assert p1.returncode == 0, err1
+    assert p2.returncode == 0, err2
+
+    prov1 = json.loads(out1)
+    prov2 = json.loads(out2)
+    actual_rmlp = (pol_dir / "model.rmlp").read_bytes()
+    actual_sha = hashlib.sha256(actual_rmlp).hexdigest()
+    assert prov1["rmlp_sha256"] == actual_sha
+    assert prov2["rmlp_sha256"] == actual_sha
+    pj = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
+    assert pj["vision"]["encoder_artifact_sha256"] == hashlib.sha256(enc_path.read_bytes()).hexdigest()
+    assert pj["vision"]["preprocess_config_sha256"] == hashlib.sha256(prep_path.read_bytes()).hexdigest()
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
+
+
+def test_r1_m11_unlink_failure_during_fresh_rollback_raises_rmlp_export_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "unlink_fail")
+    real_replace = _os.replace
+    real_unlink = Path.unlink
+
+    def _fail_pj_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated policy.json replace failure")
+        real_replace(src, dst)
+
+    def _fail_rmlp_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "model.rmlp":
+            raise OSError("simulated model.rmlp unlink failure")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_replace)
+    monkeypatch.setattr(Path, "unlink", _fail_rmlp_unlink)
+    with pytest.raises(
+        RmlpExportError,
+        match=(
+            r"simulated policy\.json replace failure.*"
+            r"simulated model\.rmlp unlink failure.*"
+            r"inconsistent model retained"
+        ),
+    ):
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+
+def test_r1_m01_export_dir_lock_registry_is_bounded_after_completion(tmp_path: Path) -> None:
+    import rebot_companion.rmlp_export as rmlp_mod
+
+    for i in range(4):
+        pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / f"dir_{i}")
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+    assert len(rmlp_mod._EXPORT_DIR_LOCKS) == 0
+
+
+def test_r2_m7_concurrent_exports_with_different_encoders_serialize_and_reject_second(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    pol_dir, enc1_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "concurrent_diff")
+    enc2_path = tmp_path / "encoder_alt.onnx"
+    enc2_path.write_bytes(b"alternative-encoder-onnx-bytes")
+
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, dict[str, Any] | None, BaseException | None]] = []
+    results_lock = threading.Lock()
+
+    def _run(tag: str, enc: Path) -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            prov = export_rmlp_for_policy_dir(
+                pol_dir,
+                encoder_path=enc,
+                preprocess_path=prep_path,
+                verify_ort=False,
+            )
+            with results_lock:
+                results.append((tag, prov, None))
+        except BaseException as exc:
+            with results_lock:
+                results.append((tag, None, exc))
+
+    t1 = threading.Thread(target=_run, args=("enc1", enc1_path))
+    t2 = threading.Thread(target=_run, args=("enc2", enc2_path))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert len(results) == 2
+    successes = [(tag, prov) for tag, prov, exc in results if exc is None]
+    failures = [(tag, exc) for tag, prov, exc in results if exc is not None]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    win_tag, win_prov = successes[0]
+    assert win_prov is not None
+    _, fail_exc = failures[0]
+    assert isinstance(fail_exc, RmlpExportError)
+    assert "does not match supplied encoder_path" in str(fail_exc)
+
+    expected_enc_path = enc1_path if win_tag == "enc1" else enc2_path
+    expected_enc_sha = hashlib.sha256(expected_enc_path.read_bytes()).hexdigest()
+    pj = json.loads((pol_dir / "policy.json").read_text(encoding="utf-8"))
+    assert pj["vision"]["encoder_artifact_sha256"] == expected_enc_sha
+    assert win_prov["encoder_artifact_sha256"] == expected_enc_sha
+    assert hashlib.sha256((pol_dir / "model.rmlp").read_bytes()).hexdigest() == win_prov["rmlp_sha256"]
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
+
+
+def test_export_rmlp_rollback_preserves_original_mode_and_best_effort_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+    import stat
+
+    pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "mode_owner_restore")
+    rmlp_path = pol_dir / "model.rmlp"
+    orig_rmlp = b"original-rmlp-bytes-mode-test"
+    rmlp_path.write_bytes(orig_rmlp)
+    _os.chmod(rmlp_path, 0o644)
+    orig_stat = rmlp_path.stat()
+    assert stat.S_IMODE(orig_stat.st_mode) == 0o644
+
+    real_replace = _os.replace
+    chown_calls: list[tuple[int, int]] = []
+
+    def _fail_pj_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "policy.json":
+            raise OSError("simulated policy.json replace failure")
+        real_replace(src, dst)
+
+    def _mock_chown_eperm(*args: Any) -> None:
+        # Both fchown(fd, uid, gid) and chown(path, uid, gid) pass (uid, gid) as args[1:3]
+        chown_calls.append((int(args[1]), int(args[2])))
+        raise PermissionError("simulated non-root EPERM on chown")
+
+    monkeypatch.setattr(_os, "replace", _fail_pj_replace)
+    if hasattr(_os, "fchown"):
+        monkeypatch.setattr(_os, "fchown", _mock_chown_eperm)
+    if hasattr(_os, "chown"):
+        monkeypatch.setattr(_os, "chown", _mock_chown_eperm)
+
+    with pytest.raises(OSError, match="simulated policy.json replace failure"):
+        export_rmlp_for_policy_dir(
+            pol_dir,
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            verify_ort=False,
+        )
+
+    assert rmlp_path.read_bytes() == orig_rmlp
+    assert stat.S_IMODE(rmlp_path.stat().st_mode) == 0o644
+    assert chown_calls == [(orig_stat.st_uid, orig_stat.st_gid)]
+    assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
