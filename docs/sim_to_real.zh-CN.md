@@ -113,9 +113,9 @@ uv run rebot-s2r eval-real \
 
 说明：
 - 在打开任何运动会话前，评测工具会先校验非 `mock`/`sim` 从臂的 `--i-am-at-the-arm` 与在线策略门禁、强制 `speed_scale <= 0.5` 上限（超过需显式传 `--allow-fast`，并记录于报告）、校验 `armd` 安全状态与 `scan_pose` 存在性，并先在 `--out` 原子写入 `completed: false` 初始检查点。
-- 每次试验先确认独立场景复位（`--yes` 仅限 `mock`/`sim` 从臂），通过 `PolicyRunner(..., park=False)` 运行策略；未跑满 horizon 的试验不计分并单独记为 `early_stop`；跑满后在保持位姿期间采集位姿/新鲜相机帧与带超时的（`--rubric-timeout`）人工评分（`source: "operator"`），随后复查安全状态与 lease（含 `--no-park` 模式），最后执行归位并原子更新报告。
-- 相机帧缺失/过期、图片写入失败、预置 `--rubric-file` 未绑定或哈希不匹配（须同时匹配 `trial_id` 与 `evidence_sha256`）以及 XY 误差与配置 `target_xy_m` 不一致，均会将该次试验标记为 `invalid`。
-- 发生安全故障、`lease_lost`、归位（park/unload）失败、Ctrl+C 或 SIGTERM 时立即中止整个运行（绝不自动清故障，失 lease 后绝不重新申请 lease 或动臂）并写入中止报告。当有效锁紧试验数为 0 时，严格 JSON 报告将 `success_median_xy_err_mm` 写为 `null`（区别于旧版 `eval_lite.py` 的 `NaN`）。
+- 每次试验先确认独立场景复位（`--yes` 仅限 `mock`/`sim` 从臂），通过 `PolicyRunner(..., park=False)` 运行策略；未跑满 horizon 的试验不计分并单独记为 `early_stop`；跑满后在保持位姿期间采集位姿/新鲜相机帧与带超时的（`--rubric-timeout`）人工评分（`source: "operator"`），随后复查安全状态与 lease（含 `--no-park` 模式），以限速回到 `scan_pose` 后再归位并原子更新报告。
+- 相机帧缺失/过期、图片写入失败、预置 `--rubric-file` 未绑定或哈希不匹配（须同时匹配 `trial_id` 与 `evidence_sha256`）以及 XY 误差与配置 `target_xy_m` 不一致，均会将该次试验标记为 `invalid`。已知限制：评测期间完整时间索引视频录制暂未提供（当前证据为保持位姿 PNG 帧与单次试验帧接收时间戳索引）。
+- 发生安全故障、`lease_lost`（含晚到的 `park_detail` 丢权）、归位（park/unload）失败、Ctrl+C 或 SIGTERM 时，通过所有权终态锁存立即中止整个运行（绝不自动清故障，失 lease 后绝不重新申请 lease 或动臂）并写入中止报告。当有效锁紧试验数为 0 时，严格 JSON 报告将 `success_median_xy_err_mm` 写为 `null`（区别于旧版 `eval_lite.py` 的 `NaN`）。
 
 ## 3. 图像预处理与宽高比处理
 
