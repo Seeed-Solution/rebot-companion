@@ -10,6 +10,7 @@ from .compile_mujoco import (
     opencv_cam_to_mujoco_pos_xyaxes,
     validate_xml_safe,
 )
+from .model_input_parity import ModelInputParityResult, compare_model_input_paths
 from .scan2sim import MATERIAL_DENSITY_KG_M3, scan_to_sim_asset
 from .spec import (
     AssetMeta,
@@ -36,6 +37,7 @@ __all__ = [
     "CaptureEntry",
     "CaptureFrame",
     "MATERIAL_DENSITY_KG_M3",
+    "ModelInputParityResult",
     "RobotMountSpec",
     "SceneObjectSpec",
     "SceneRobotSpec",
@@ -44,6 +46,7 @@ __all__ = [
     "build_metric_bev",
     "build_standalone_verify_xml",
     "capture_bundle_to_scene_spec",
+    "compare_model_input_paths",
     "compile_mujoco_scene_pack",
     "compose_overlay_and_compare",
     "opencv_cam_to_mujoco_pos_xyaxes",

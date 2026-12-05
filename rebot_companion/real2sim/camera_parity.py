@@ -638,6 +638,7 @@ def run_camera_parity(
             "model_sim",
             "model_overlay",
             "model_compare",
+            "model_path_compare",
         ):
             candidate_paths.append((out_dir / f"{prefix}_{fid}.png").resolve())
 
@@ -698,6 +699,9 @@ def run_camera_parity(
     all_lm_details: list[dict[str, Any]] = []
     frame_reports: list[dict[str, Any]] = []
     crop_resize_frames: list[dict[str, Any]] = []
+    model_path_results: list[tuple[str, Any]] = []
+
+    from .model_input_parity import compare_model_input_paths, summarize_model_input_parity
 
     try:
         def _get_renderer(w: int, h: int) -> Any:
@@ -740,6 +744,14 @@ def run_camera_parity(
             model_sim = center_crop_resize_rgb(sim_rgb, target_h, target_w, resize_method=resize_method)
             model_overlay, model_compare = compose_overlay_and_compare(model_real, model_sim, alpha=alpha)
 
+            path_parity = compare_model_input_paths(
+                spec["real_rgb_full"],
+                target_h,
+                target_w,
+                resize_method=resize_method,
+            )
+            model_path_results.append((frame.id, path_parity))
+
             image_arrays = {
                 "raw_real_path": (f"raw_real_{frame.id}.png", real_virt),
                 "raw_sim_path": (f"raw_sim_{frame.id}.png", sim_rgb),
@@ -749,6 +761,7 @@ def run_camera_parity(
                 "model_sim_path": (f"model_sim_{frame.id}.png", model_sim),
                 "model_overlay_path": (f"model_overlay_{frame.id}.png", model_overlay),
                 "model_compare_path": (f"model_compare_{frame.id}.png", model_compare),
+                "model_path_compare_path": (f"model_path_compare_{frame.id}.png", path_parity.compare_strip_rgb),
             }
             saved_images: dict[str, str] = {}
             for key, (fname, arr) in image_arrays.items():
@@ -797,6 +810,7 @@ def run_camera_parity(
                         "cy": float(spec["cy_v"]),
                     },
                     "crop_resize": crop_meta,
+                    "model_input_parity": path_parity.stats,
                     "landmarks": {
                         "count": raw_summary["count"],
                         "rms_px": raw_summary["rms_px"],
@@ -823,6 +837,12 @@ def run_camera_parity(
 
     overall_raw = _summarize_errors(all_raw_errs)
     overall_virt = _summarize_errors(all_virt_errs)
+    model_input_parity_summary = summarize_model_input_parity(
+        model_path_results,
+        target_h=target_h,
+        target_w=target_w,
+        resize_method=resize_method,
+    )
     report: dict[str, Any] = {
         "schema": CAMERA_PARITY_SCHEMA,
         "ok": True,
@@ -840,6 +860,7 @@ def run_camera_parity(
             "preprocess_sha256": preprocess_sha256,
             "frames": crop_resize_frames,
         },
+        "model_input_parity": model_input_parity_summary,
         "landmarks": {
             "count": overall_raw["count"],
             "rms_px": overall_raw["rms_px"],
