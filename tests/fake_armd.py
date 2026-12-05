@@ -63,7 +63,7 @@ High-level actions follow the contract in rebot-armd
 
 from __future__ import annotations
 
-from _fake_armd_grasp import apply_grasp_caps, maybe_grasp_rest_reply
+from _fake_armd_grasp import apply_grasp_caps, init_grasp_state, maybe_grasp_rest_reply
 
 import base64
 import binascii
@@ -252,9 +252,8 @@ class FakeArmd:
         self.motion_ack_action_id = True  # False: jog / home / unload ACKs omit action_id (records still made)
         self.action_duration = 0.3
         self.action_failure: tuple[str, str] | None = None
-        self.action_reject: tuple[int, str] | None = None
-        self.grasp_tasks_cap = False  # capabilities.grasp_tasks
-        self.grasp_backends_cap: list[dict] | None = None  # capabilities.grasp_backends
+        self.action_reject: tuple[int, str] | tuple[int, str, dict] | None = None
+        init_grasp_state(self)
         self.yaw_outward_cap = False  # capabilities.yaw_outward (move_to / move_relative yaw: "outward")
         self.move_path_joint_cap = False  # capabilities.move_path_joint (move_to / move_relative path: "joint")
         self.measure_multiview_cap = False  # capabilities.measure_multiview
@@ -264,8 +263,6 @@ class FakeArmd:
         self.measure_error: tuple[int, str] | None = None
         self.observation_error: tuple[int, str] | tuple[int, str, str] | None = None
         self.measure_bodies: list = []
-        self.dry_run_reply: dict = {"reachable": True}  # ack fields of a grasp dry run
-        self.unsupported_tasks: set[str] = set()  # tasks armd rejects with TASK_UNSUPPORTED
         self.gripper_contact: float | None = -2.0
         self.action: dict | None = None
         self.action_gen: int | None = None

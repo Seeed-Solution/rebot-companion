@@ -84,4 +84,11 @@ HINTS = {
     "CONFIG_BUSY": (
         "another configuration write or reconciliation is in progress; call get_state and retry later; do not loop"
     ),
+    "LIFT_TORQUE": "exceeds derated joint holding torque along separation or lift",
+    "INSUFFICIENT_EVIDENCE": "lacks enough geometry or payload evidence to clear adaptive safety checks",
+    "BUDGET_EXHAUSTED": "exhausted the adaptive search wall-time budget before finishing checks",
+    "TARGET_DISPLACED": "target moved, rotated, or became ambiguous before insertion",
+    "NOT_HOLDING": "gripper closed without holding the object and withdrew with jaws closed (no automatic retry)",
+    "DROPPED": "object dropped after lift (no automatic retry)",
+    "GRASP_TIMEOUT": "grasp exceeded its time budget; stop was sent; check the scene with snapshot",
 }

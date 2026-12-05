@@ -82,7 +82,17 @@ _HINTS = {
         "was refused because another configuration write or reconciliation is in progress; "
         "read the state again and retry later; do not loop"
     ),
-    "PLAN_STALE": "was refused because the start of a prepared motion changed before install; re-issue the command",
+    "PLAN_STALE": (
+        "was refused because the start of a prepared motion changed before install (re-issue the command), "
+        "or aborted because arm state or workspace/grasp configuration changed after planning"
+    ),
+    "LIFT_TORQUE": "exceeds derated joint holding torque along separation or lift",
+    "INSUFFICIENT_EVIDENCE": "lacks enough geometry or payload evidence to clear adaptive safety checks",
+    "BUDGET_EXHAUSTED": "exhausted the adaptive search wall-time budget before finishing checks",
+    "TARGET_DISPLACED": "stopped because the target moved, rotated, or became ambiguous before insertion",
+    "NOT_HOLDING": "closed without holding the object and withdrew with jaws closed (no automatic retry)",
+    "DROPPED": "lost grip after lifting the object (no automatic retry)",
+    "CALIBRATION_CHANGED": "aborted because camera or arm calibration changed mid-grasp",
 }
 
 # armd (capability yaw_outward) ends IK_UNREACHABLE / IK_BRANCH_FLIP messages with this when the
@@ -140,7 +150,12 @@ def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = N
     try:
         return fn()
     except ArmCommandRejected as exc:
-        hint = _hint(exc.code, exc.message, hints)
+        server_hint = exc.raw.get("hint") if isinstance(exc.raw, dict) else None
+        hint = (
+            server_hint
+            if isinstance(server_hint, str) and server_hint
+            else _hint(exc.code, exc.message, hints)
+        )
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raw = dict(exc.raw, message=msg)

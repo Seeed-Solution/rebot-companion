@@ -90,7 +90,7 @@ from rebot.measure import MULTIVIEW_CAPABILITY
 from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
-from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
+from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC, format_adaptive_dry_run
 from ._mcp_hints import HINTS as HINTS
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
@@ -287,12 +287,18 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         )
     if isinstance(exc, ArmCommandRejected):
         message = str(exc.raw.get("message") or exc.code)
-        hint = None
+        server_hint = exc.raw.get("hint") if isinstance(exc.raw, dict) else None
+        hint = server_hint if isinstance(server_hint, str) and server_hint else None
         if exc.code == "FAULT_ACTIVE":
             hint = "the arm is faulted; check get_state.fault_reason, then clear_fault and enable"
         elif exc.code in ("INVALID_PIN", "RATE_LIMITED"):
             hint = f"the operator PIN configured for rebot-mcp was refused; ask the user to check ${PIN_ENV}"
-        return ToolFail(exc.code, message, hint, **exc.violation_details())
+        extra = dict(exc.violation_details())
+        if isinstance(exc.raw, dict):
+            for k in ("failing_phase", "outcome"):
+                if exc.raw.get(k) is not None:
+                    extra[k] = exc.raw[k]
+        return ToolFail(exc.code, message, hint, **extra)
     if isinstance(exc, MotionTimeout):
         return ToolFail("MOTION_TIMEOUT", str(exc))
     if isinstance(exc, ArmFaultError):
@@ -1043,6 +1049,7 @@ class Controller:
             "action_id": a.id if a else None,
             "kind": a.kind if a else None,
             "state": a.state if a else "done",
+            "holding": a.holding if a else None,
             "settled": a.settled if a else None,
             "tcp_after": self.format_tcp(res.status.tcp, res.status.positions),
             "duration_s": _r(res.duration_s, 3),
@@ -1645,6 +1652,10 @@ class Controller:
         ts_ms: float | None = None,
         task: str | None = None,
         timeout_s: float | None = None,
+        strategy: str | None = None,
+        evidence: dict[str, Any] | None = None,
+        pose_preferences: dict[str, Any] | None = None,
+        budget_ms: int | None = None,
     ) -> dict[str, Any]:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
         if not isinstance(label, str) or not label.strip():
@@ -1658,15 +1669,27 @@ class Controller:
             )
         ):
             raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
-        reachable, code, message = self.client.grasp_dry_run(
-            label,
-            [float(v) for v in box_norm],
-            frame_id=frame_id,
-            ts_ms=ts_ms,
-            timeout=timeout_s,
-            task=task,
+        if strategy is not None and strategy not in ("legacy", "adaptive"):
+            raise ToolFail("INVALID_ARGUMENT", "strategy must be 'legacy' or 'adaptive'")
+        if strategy != "adaptive":
+            kw: dict[str, Any] = {}
+            if strategy is not None:
+                kw["strategy"] = strategy
+            if evidence is not None:
+                kw["evidence"] = evidence
+            if pose_preferences is not None:
+                kw["pose_preferences"] = pose_preferences
+            if budget_ms is not None:
+                kw["budget_ms"] = budget_ms
+            reachable, code, message = self.client.grasp_dry_run(
+                label, [float(v) for v in box_norm], frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
+            )
+            return {"reachable": bool(reachable), "code": code, "message": message}
+        data = self.client.grasp_dry_run_detail(
+            label, [float(v) for v in box_norm], frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task,
+            strategy="adaptive", evidence=evidence, pose_preferences=pose_preferences, budget_ms=budget_ms,
         )
-        return {"reachable": bool(reachable), "code": code, "message": message}
+        return format_adaptive_dry_run(data)
 
     # ---- sandbox tools (lease-free) ----------------------------------------
 
@@ -3014,8 +3037,15 @@ def build_server(
         ts_ms: float | None = None,
         task: str | None = None,
         timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
+        strategy: Literal["legacy", "adaptive"] | None = None,
+        evidence: dict[str, Any] | None = None,
+        pose_preferences: dict[str, Any] | None = None,
+        budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
     ) -> dict:
-        return await run(ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s)
+        return await run(
+            ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s,
+            strategy, evidence, pose_preferences, budget_ms,
+        )
 
     @tool(
         "Estimate object sizes from ONE camera view with the depth model (no motion, no lease; operator "

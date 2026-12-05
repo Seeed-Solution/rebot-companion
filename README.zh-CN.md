@@ -233,9 +233,9 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | 机械零位检查；结果带 `stop_rad`、`offset_rad`、`pass_`（`.passed`） |
 | `gripper_calibration()`、`set_gripper_calibration(points, offset_rad=None)` | 读取标定（GET）；写入开度表与零位偏差（WS） |
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | 经 armd 运行一次检测，返回检测列表（支持 OBB 字段 `angle_deg`、`angle_conf`、`grasp_width_px`、`obb_corners_norm`、`mask_focus`） |
-| `grasp(detection, task=None)` 或 `grasp("cup", box=(x0, y0, x1, y1))` | armd 的抓取动作；结果中的 `.holding`；`task` 指定 armd 中保存的抓取任务（能力 `grasp_tasks`） |
-| `grasp_dry_run(detection, task=None)` | 检查目标抓取可达性，不产生运动且无需租约；不支持的任务返回 `(False, "TASK_UNSUPPORTED", reason)` |
-| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | 检测物体、按得分顺序 dry-run，抓取首个可达目标；`TASK_UNSUPPORTED` 只抛出一次 `ActionFailed` |
+| `grasp(detection, task=None, measure=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` 或 `grasp("cup", box=(x0, y0, x1, y1), ...)` | armd 的抓取动作；结果中的 `.holding`；`task` 指定 armd 中保存的抓取任务（能力 `grasp_tasks`）；`measure` 转发多视角测量（能力 `grasp_multiview_evidence`）；`strategy="adaptive"` 执行自适应 6-DOF 抓取（能力 `grasp_select_exec`；默认 `"legacy"`；不自动重试） |
+| `grasp_dry_run(detection, task=None, measure=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` / `grasp_dry_run_detail(...)` | 检查目标抓取可达性，不产生运动且无需租约（`grasp_dry_run_detail` 返回完整响应字典）；不支持的任务返回 `(False, "TASK_UNSUPPORTED", reason)`；`strategy="adaptive"` 需要能力 `grasp_select` |
+| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` | 检测物体、按得分顺序 dry-run，抓取首个可达目标；`TASK_UNSUPPORTED` 只抛出一次 `ActionFailed`；`strategy="adaptive"` 需要能力 `grasp_select` 和 `grasp_select_exec` |
 | `measure(label=None, min_score=0.3)` | 在当前位姿用 armd 的深度模型做单视角尺寸估计；不运动，不需要租约 |
 | `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, timeout=None, motion=None, axes=None, debug=False, pose_refine=None, settle_min_s=None)` | **会移动机械臂**，到物体周围 2..5 个视点位姿，三角测量物体尺寸和位置（能力 `measure_multiview`）；见 [AGENTS.md](AGENTS.md#measuring-objects) |
 | `state()` | 最新 observation（`positions`、`safety_state`、`is_torqued`、`fault` 等） |
@@ -497,7 +497,7 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 | `snapshot` | `max_width`（800，64..1920）、`quality`（80，10..95） | JPEG 图像 + JSON `{width, height, device_ts_ms, age_ms}` |
 | `snapshot_annotated` | `min_score`（0.3）、`max_width`、`quality` | 叠加最新检测框的 JPEG + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms`（2500，0..5000）、`min_score`（0.3）、`pipelines`（`yolo` / `aruco` / `both`，默认 both） | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`；检测程序报告 `per_request_pipelines` 时（rebot-vision >= 1.3，感知接口版本 2）以 `{"pipelines": [...]}` 调用 `POST /api/v1/detection/trigger`；旧版检测程序运行其当前模式，结果中的 `pipelines` 为 null；返回 404 时：开启推理 → `latest` → 关闭（仅当推理是本次开启的） |
-| `grasp_dry_run` | `label`、`box_norm`（`[x0, y0, x1, y1]`），可选 `frame_id`、`ts_ms`、`task`、`timeout_s` | `{reachable, code, message}`，通过不需要租约的 REST `POST /api/v1/action/grasp`（`dry_run: true`）；`--read-only` 下可用，真实机械臂上不需要 `--allow-real-arm`。可选的 `task` 需要能力 `grasp_tasks` |
+| `grasp_dry_run` | `label`、`box_norm`（`[x0, y0, x1, y1]`），可选 `frame_id`、`ts_ms`、`task`、`timeout_s`、`strategy`（`legacy`/`adaptive`）、`evidence`、`pose_preferences`、`budget_ms` | 经免租约 REST `POST /api/v1/action/grasp`（`dry_run: true`）检查可达性；默认 `legacy` 返回 `{reachable, code, message}`，`strategy="adaptive"`（能力 `grasp_select`）返回 `outcome`、`failing_phase`、`pregrasp_mode`、`expected_duration_s`、`selected_candidate`、`margins`、`budget`、`legacy` 及可选的服务端已验证 `hint`；`--read-only` 下可用，真实机械臂上不需要 `--allow-real-arm`。可选的 `task` 需要能力 `grasp_tasks` |
 | `measure_objects` | 可选 `label`、`min_score`（0.3） | 单视角深度模型尺寸估计（`{frame_id, table_fit, objects, reasons, note}`）；不运动，不需要租约（`--read-only` 下可用） |
 | `measure_objects_multiview` | 可选 `label`、`box_norm`、`frame_id`、`min_score`（0.3）、`views`（3，2..5）、`baseline_m`（0.08，0.03..0.12）、`speed_scale`（0.3，0.1..0.5）、`return_to_start`、`motion`（`orbit` / `translate`）、`axes`（`x` / `xy`）、`pose_refine`（`auto` / `aruco` / `off`）、`settle_min_s`（armd 默认 1.0，0.5..3.0；仅在给出时发送）、`timeout_s` | **会移动机械臂**，绕物体运动并三角测量尺寸（`measurement`，armd 1.5.0 起带 `timing`、`settle_min_s`、`camera_hold`、`frame_source`、`pose_refine`，否则为 null）；机械臂在某个视点不能保持静止时以 `NOT_SETTLED` / `MOVED` 失败；能力 `measure_multiview` |
 | `move_to` | `x, y, z`（m）、`roll_deg/pitch_deg/yaw_deg` 或 `quat`、`speed_mps`（≤ 0.15，默认 0.05）、`timeout_s`（≤ 60） | `{action_id, state, settled, tcp_after, duration_s}`；`end_link` 直线运动；省略姿态 = 保持当前姿态 |
@@ -585,7 +585,8 @@ claude mcp add rebot -- uv run --directory /path/to/rebot-companion --extra agen
 `WORKSPACE_VIOLATION`、`IK_UNREACHABLE`、`IK_BRANCH_FLIP`、`MOTION_BUSY`、`MOTION_TIMEOUT`
 （已发送 stop）、`TRACKING_STALL`、`STOPPED`、`SUPERSEDED`、`BUSY`、`CAMERA_UNAVAILABLE`、
 `SNAPSHOT_TIMEOUT`、`DETECTOR_UNAVAILABLE`、`UNSUPPORTED`、`EXECUTOR_UNSUPPORTED`、
-`OPERATOR_REQUIRED`、`INVALID_PIN`、`CONFIG_BUSY`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
+`OPERATOR_REQUIRED`、`INVALID_PIN`、`CONFIG_BUSY`，抓取相关的 `LIFT_TORQUE`、`INSUFFICIENT_EVIDENCE`、
+`BUDGET_EXHAUSTED`、`TARGET_DISPLACED`、`NOT_HOLDING`、`DROPPED`、`GRASP_TIMEOUT`，序列相关的 `SEQUENCE_NOT_FOUND`、`SEQUENCE_REF_MISSING`、
 `DATA_STALE`、`CALIBRATION_CHANGED`、`PLAN_STALE`、`IN_USE`、`RECORDER_BUSY`、`RECORDER_NOT_OWNER`。
 
 快照等待相机流上的下一个 IDR 帧（默认超时 6 s），用 PyAV 解码；没有 PyAV 时用 `ffmpeg`。

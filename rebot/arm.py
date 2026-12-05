@@ -29,7 +29,14 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from ._auth import pin_from_env
-from ._grasp_wire import unpack_grasp_call
+from ._grasp_wire import (
+    adaptive_grasp_kw,
+    require_grasp_select,
+    require_grasp_select_exec,
+    unpack_grasp_call,
+    validate_budget_ms,
+    validate_grasp_strategy,
+)
 from ._hints import (
     _HINTS as _HINTS,
 )
@@ -624,15 +631,32 @@ class Arm:
         task: Optional[str] = None,
         tag: Optional[str] = None,
         measure: Any = None,
+        strategy: Optional[str] = None,
+        evidence: Optional[dict] = None,
+        pose_preferences: Optional[dict] = None,
+        budget_ms: Optional[int] = None,
     ) -> ActionResult:
         """Pick up a detected object: ``arm.grasp(detection)`` or ``arm.grasp("cup", box=(x0, y0, x1, y1))``.
 
         ``task`` selects a stored grasp task (capability ``grasp_tasks``). ``measure`` forwards a
         :class:`MultiViewResult` (or ``measurement_ref`` string) as grasp evidence (capability
-        ``grasp_multiview_evidence``). Detection evidence fields are forwarded when ``grasp_backends`` is set.
+        ``grasp_multiview_evidence``). ``strategy="adaptive"`` selects and executes an adaptive 6-DOF
+        grasp (capability ``grasp_select_exec``). Detection evidence fields are forwarded when
+        ``grasp_backends`` is set or ``strategy="adaptive"``.
         """
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
-            "grasp", target, box, self.schema, task, measure, check_grasp_capability=True
+            "grasp",
+            target,
+            box,
+            self.schema,
+            task,
+            measure,
+            check_grasp_capability=True,
+            strategy=strategy,
+            evidence=evidence,
+            pose_preferences=pose_preferences,
+            budget_ms=budget_ms,
+            require_exec=True,
         )
         return self._motion(
             lambda: self.session.grasp(
@@ -642,6 +666,37 @@ class Arm:
             timeout,
         )
 
+    def grasp_dry_run_detail(
+        self,
+        target: Union[Detection, str],
+        box: Optional[Sequence[float]] = None,
+        timeout: Optional[float] = None,
+        task: Optional[str] = None,
+        measure: Any = None,
+        strategy: Optional[str] = None,
+        evidence: Optional[dict] = None,
+        pose_preferences: Optional[dict] = None,
+        budget_ms: Optional[int] = None,
+    ) -> dict:
+        """Check reachability without moving and return the full server reply dict."""
+        label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
+            "grasp_dry_run_detail",
+            target,
+            box,
+            self.schema,
+            task,
+            measure,
+            strategy=strategy,
+            evidence=evidence,
+            pose_preferences=pose_preferences,
+            budget_ms=budget_ms,
+        )
+        return self._run(
+            lambda: self.session.grasp_dry_run_detail(
+                label=label, box_norm=box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **extra
+            )
+        )
+
     def grasp_dry_run(
         self,
         target: Union[Detection, str],
@@ -649,14 +704,27 @@ class Arm:
         timeout: Optional[float] = None,
         task: Optional[str] = None,
         measure: Any = None,
+        strategy: Optional[str] = None,
+        evidence: Optional[dict] = None,
+        pose_preferences: Optional[dict] = None,
+        budget_ms: Optional[int] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """Check reachability of a detection without moving the arm; returns ``(reachable, code, message)``.
 
         ``task`` needs ``grasp_tasks``; ``measure`` forwards a :class:`MultiViewResult` or ``measurement_ref``
-        string (capability ``grasp_multiview_evidence``).
+        string (capability ``grasp_multiview_evidence``). ``strategy="adaptive"`` needs ``grasp_select``.
         """
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
-            "grasp_dry_run", target, box, self.schema, task, measure
+            "grasp_dry_run",
+            target,
+            box,
+            self.schema,
+            task,
+            measure,
+            strategy=strategy,
+            evidence=evidence,
+            pose_preferences=pose_preferences,
+            budget_ms=budget_ms,
         )
         return self._run(
             lambda: self.session.grasp_dry_run(
@@ -671,6 +739,10 @@ class Arm:
         max_candidates: int = 5,
         timeout: Optional[float] = None,
         task: Optional[str] = None,
+        strategy: Optional[str] = None,
+        evidence: Optional[dict] = None,
+        pose_preferences: Optional[dict] = None,
+        budget_ms: Optional[int] = None,
     ) -> ActionResult:
         """Detect objects, dry-run in score order, and grasp the first reachable one.
 
@@ -682,21 +754,27 @@ class Arm:
         task compatibility is global, so the first candidate's dry-run decides: if armd answers
         ``TASK_UNSUPPORTED``, :class:`ActionFailed` with that code is raised at once without trying
         further candidates. Without the ``grasp_tasks`` capability :class:`UnsupportedError` is raised
-        before anything is sent.
+        before anything is sent. ``strategy="adaptive"`` requires ``grasp_select`` and ``grasp_select_exec``.
         """
+        strat = validate_grasp_strategy(strategy)
+        budget = validate_budget_ms(budget_ms)
         if task is not None:
             self.schema.require_grasp_tasks()
+        if strat == "adaptive":
+            require_grasp_select(self.schema)
+            require_grasp_select_exec(self.schema)
+        akw = adaptive_grasp_kw(strat, evidence, pose_preferences, budget)
         candidates = self.detect(label=label, min_score=min_score)
         bounded_candidates = candidates[:max(0, int(max_candidates))]
         last_code: Optional[str] = None
         last_message: Optional[str] = None
         for d in bounded_candidates:
             self.feed()
-            reachable, code, message = self.grasp_dry_run(d, timeout=timeout, task=task)
+            reachable, code, message = self.grasp_dry_run(d, timeout=timeout, task=task, **akw)
             if code == "TASK_UNSUPPORTED" and not reachable:
                 raise ActionFailed(code, message or "grasp task not supported by this arm or loaded vision model")
             if reachable:
-                return self.grasp(d, timeout=timeout, task=task)
+                return self.grasp(d, timeout=timeout, task=task, **akw)
             last_code = code
             last_message = message
         raise ActionFailed(
