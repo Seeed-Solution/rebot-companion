@@ -112,9 +112,10 @@ uv run rebot-s2r eval-real \
 ```
 
 Notes:
-- Before arming each trial, the harness verifies `armd` safety state, confirms the named `scan_pose` exists, and prompts the operator to confirm an independent scene reset (`--yes` is restricted to `mock`/`sim` followers).
-- Each trial runs via `PolicyRunner` with `park=False` so final pose/camera evidence and operator rubric inputs (`source: "operator"`) are captured while held before parking. Missing evidence invalidates the trial.
-- Output JSON (`schema: 1`) records placements and policy SHA-256 hashes, limits, `planned`/`evaluated` denominators, per-trial evidence, stage scores, median XY error among latched trials, and abort reasons; it is written atomically after every trial. On any safety fault, evaluation stops immediately without clearing the fault and preserves partial results.
+- Before opening any motion session, the harness checks `--i-am-at-the-arm` and live-policy gates on non-`mock`/`sim` followers, enforces a first-run `speed_scale <= 0.5` cap (pass `--allow-fast` to override; recorded in the report), verifies `armd` safety state and `scan_pose`, and writes an initial `completed: false` checkpoint at `--out`.
+- Each trial confirms an independent scene reset (`--yes` is restricted to `mock`/`sim` followers), runs via `PolicyRunner(..., park=False)`, records incomplete horizons separately as `early_stop` (unscored), captures held-pose + fresh camera evidence and bounded-timeout (`--rubric-timeout`) operator rubric inputs (`source: "operator"`), rechecks safety and lease (including under `--no-park`), then parks and updates `--out` atomically.
+- Missing/stale camera frames, failed image writes, unbound/mismatched `--rubric-file` entries (must bind `trial_id` and `evidence_sha256`), or XY errors mismatched to configured `target_xy_m` invalidate the trial.
+- On safety faults, `lease_lost`, park/unload failure, Ctrl+C, or SIGTERM, evaluation stops immediately (never clears faults; never reacquires a lost lease) and preserves partial results. When zero valid trials latch, `success_median_xy_err_mm` is written as strict JSON `null` (legacy `eval_lite.py` writes `NaN`).
 
 ## 3. Image Preprocessing and Aspect-Ratio Handling
 
