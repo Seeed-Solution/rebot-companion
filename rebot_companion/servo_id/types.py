@@ -20,6 +20,7 @@ MAX_FIT_DELAY_TICKS = 10
 DELAY_UNCERTAINTY_MAX_PERIODS = 2.0
 REPEATABILITY_TAU_MAX_SPREAD = 0.25
 LAG_HOLD_FRAC, LAG_MARGIN_RAD, FEETECH_SERVED_PERIOD_S = 1.0, 0.005, 0.04
+DEFAULT_MAX_RX_AGE_S = 0.20
 
 CODE_INSUFFICIENT_EXCITATION = "INSUFFICIENT_EXCITATION"
 CODE_POOR_FIT = "POOR_FIT"
@@ -72,16 +73,19 @@ PreflightPlan = namedtuple(
     "profile_id follower dof arm_dof arm_joints gripper_joint joint_names axes amplitude_rad "
     "repeats diagnostic_only speed_scale settle_s pre_roll_s post_roll_s tick_period_s "
     "served_period_s following_error_max_rad off_axis_tol_rad baseline_lag baseline_reason "
-    "start_pose start_target start_tols start_max_total_dev joint_bounds warnings",
+    "start_pose start_target start_tols start_max_total_dev joint_bounds warnings max_feedback_age_s",
+    defaults=(DEFAULT_MAX_RX_AGE_S,),
 )
 DecodedEpisode = namedtuple(
     "DecodedEpisode",
-    "timestamps state action release_seq fb_rx_t fb_seq v2a_columns_present metadata",
-    defaults=(None, None, None, (), {}),
+    "timestamps state action release_seq fb_rx_t fb_seq v2a_columns_present metadata cmd_submit_t",
+    defaults=(None, None, None, (), {}, None),
 )
 AxisCaptureAudit = namedtuple(
     "AxisCaptureAudit",
-    "joint timing_evidence capture_complete issues fresh_samples period_p50_s period_p95_s feedback_hold_ticks",
+    "joint timing_evidence capture_complete issues fresh_samples period_p50_s period_p95_s "
+    "feedback_hold_ticks cmd_time_source",
+    defaults=("timestamp",),
 )
 TrialSegment = namedtuple(
     "TrialSegment",
@@ -121,6 +125,7 @@ class JointFitResult:
     capture_issues: list[str] = field(default_factory=list)
     trials: list[TrialFitSummary] = field(default_factory=list)
     episode_id: str | None = None
+    cmd_time_source: str = "timestamp"
 
 
 @dataclass
@@ -139,6 +144,7 @@ class ServoIdProposal:
     refused_axes: list[int]
     untested_axes: list[int]
     rounding_notes: str
+    cmd_time_source: str = "timestamp"
 
 
 @dataclass

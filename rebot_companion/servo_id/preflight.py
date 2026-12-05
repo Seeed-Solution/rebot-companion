@@ -313,4 +313,5 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
         spd, settle, float(config.pre_roll_s), float(config.post_roll_s), tick_s,
         base.served_period_s if base is not None else served_s, fe_max, 0.05, base, base_reason,
         start_pose, start_target, start_tols, start_mt, [tuple(b) for b in bounds], warnings,
+        float(max_age) / 1000.0,
     )

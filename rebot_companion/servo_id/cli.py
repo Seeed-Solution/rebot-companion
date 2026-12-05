@@ -56,6 +56,8 @@ def format_report(report: ServoIdReport) -> str:
     if report.proposal is not None:
         p = report.proposal
         lines.append(f"\nProposed jog_lag (baseline={p.baseline_source}, timing={p.timing_evidence}):")
+        if p.cmd_time_source != "cmd_submit_t":
+            lines.append("  note: cmd_submit_t absent; command time fell back to post-submit timestamp")
         ba, aa = p.existing_jog_lag.get("feedback_age_s"), p.jog_lag.get("feedback_age_s")
         lines.append(f"  feedback_age_s: {ba:.4f} -> {aa:.4f} s")
         bc, ac = p.existing_derived_caps.get("max_velocity") or [], p.derived_caps.get("max_velocity") or []

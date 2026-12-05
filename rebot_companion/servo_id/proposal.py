@@ -131,6 +131,16 @@ def build_proposal(
         return None, f"proposed jog_lag invalid: {exc}"
 
     tev = "strong" if all(by_i[i].timing_evidence == "strong" for i in ident) else "weak"
+    cmd_srcs = {by_i[i].cmd_time_source for i in ident}
+    if cmd_srcs == {"cmd_submit_t"}:
+        cmd_src = "cmd_submit_t"
+    elif cmd_srcs == {"timestamp"}:
+        cmd_src = "timestamp"
+    else:
+        cmd_src = "mixed"
+    notes = "tau_s/dead_band_rad 4dp; feedback_age_s rounded up 4dp; untested/refused keep baseline."
+    if cmd_src != "cmd_submit_t":
+        notes += " Command time fell back to post-submit timestamp (cmd_submit_t absent in recording)."
     return ServoIdProposal(
         jog_lag={"tau_s": nt, "dead_band_rad": ndb, "feedback_age_s": new_age},
         derived_caps={"max_velocity": new_caps, "period_s": per, "servo_max_lead_rad": lead},
@@ -139,5 +149,5 @@ def build_proposal(
         baseline_source=baseline.source, model_rev=baseline.model_rev, timing_evidence=tev,
         tick_period_s=float(tick_period_s), served_period_s=per, partial_axes=len(ident) < arm_dof,
         identified_axes=ident, refused_axes=refused, untested_axes=untested,
-        rounding_notes="tau_s/dead_band_rad 4dp; feedback_age_s rounded up 4dp; untested/refused keep baseline.",
+        rounding_notes=notes, cmd_time_source=cmd_src,
     ), None

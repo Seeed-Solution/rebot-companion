@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from . import types as T
 from .types import AxisCaptureAudit, DecodedEpisode, PreflightError
 
 V2A_COLUMNS: tuple[str, ...] = ("release_seq", "fb_rx_t", "fb_seq")
@@ -59,6 +60,12 @@ def decode_episode_parquet(data: bytes) -> DecodedEpisode:
         return [None if r is None else [None if v is None else cast(v) for v in r] for r in table[col].to_pylist()]
 
     rel = [None if v is None else int(v) for v in table["release_seq"].to_pylist()] if "release_seq" in cols else None
+    cmd_submit: list[float | None] | None = None
+    if "cmd_submit_t" in cols:
+        raw_cs = table["cmd_submit_t"].to_pylist()
+        if any(isinstance(v, bool) for v in raw_cs):
+            raise ValueError("cmd_submit_t contains bool")
+        cmd_submit = [None if v is None else float(v) for v in raw_cs]
     meta = {
         (k.decode("utf-8", "replace") if isinstance(k, bytes) else str(k)): (
             v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
@@ -67,12 +74,17 @@ def decode_episode_parquet(data: bytes) -> DecodedEpisode:
     }
     return DecodedEpisode(
         timestamps, state, action, rel, _nested("fb_rx_t", float), _nested("fb_seq", int),
-        tuple(c for c in V2A_COLUMNS if c in cols), meta,
+        tuple(c for c in V2A_COLUMNS if c in cols), meta, cmd_submit,
     )
 
 
 def audit_axis_capture(
-    ep: DecodedEpisode, joint: int, tick_period_s: float, *, same_tick_feedback: bool = False
+    ep: DecodedEpisode,
+    joint: int,
+    tick_period_s: float,
+    *,
+    same_tick_feedback: bool = False,
+    max_rx_age_s: float = T.DEFAULT_MAX_RX_AGE_S,
 ) -> tuple[
     AxisCaptureAudit, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
     np.ndarray, list[int | None], float, np.ndarray, np.ndarray,
@@ -82,8 +94,10 @@ def audit_axis_capture(
     state, action = np.asarray(ep.state, dtype=np.float64), np.asarray(ep.action, dtype=np.float64)
     n = int(ts.shape[0])
     bad = n == 0 or state.ndim != 2 or action.shape != state.shape or not (0 <= joint < state.shape[1])
-    if bad or not (math.isfinite(tick_period_s) and tick_period_s > 0.0):
-        raise ValueError("invalid episode arrays, joint index, or tick_period_s")
+    if bad or not (math.isfinite(tick_period_s) and tick_period_s > 0.0) or not (
+        math.isfinite(max_rx_age_s) and max_rx_age_s > 0.0
+    ):
+        raise ValueError("invalid episode arrays, joint index, tick_period_s, or max_rx_age_s")
 
     y_full, u_acc = state[:, joint].astype(np.float64, copy=True), action[:, joint].astype(np.float64, copy=True)
     issues, cap_ok = [], True
@@ -116,14 +130,36 @@ def audit_axis_capture(
             cap_ok = False
             issues.append("release_seq null/gap/non-monotonic")
 
+    has_cmd_submit = ep.cmd_submit_t is not None and any(v is not None for v in ep.cmd_submit_t)
+    cmd_time_source = "cmd_submit_t" if has_cmd_submit else "timestamp"
+    raw_cmd_t = np.empty(n, dtype=np.float64)
+    if has_cmd_submit and ep.cmd_submit_t is not None:
+        if len(ep.cmd_submit_t) != n:
+            cap_ok = False
+            issues.append("cmd_submit_t length mismatch")
+        for k in range(n):
+            v = ep.cmd_submit_t[k] if k < len(ep.cmd_submit_t) else None
+            if v is None or isinstance(v, bool) or not math.isfinite(float(v)):
+                cap_ok = False
+                issues.append(f"cmd_submit_t missing/non-finite at row {k}")
+                raw_cmd_t[k] = float(ts[k])
+            else:
+                fv = float(v)
+                if fv > float(ts[k]) + 1e-6:
+                    cap_ok = False
+                    issues.append(f"cmd_submit_t after timestamp at row {k}")
+                raw_cmd_t[k] = fv
+    else:
+        raw_cmd_t[:] = ts
+
     t_rel, dup_ts = np.empty(n, dtype=np.float64), np.zeros(n, dtype=bool)
     for k in range(n):
-        c = float(ts[k])
-        if k > 0 and (c <= ts[k - 1] or c <= t_rel[k - 1]):
+        c = float(raw_cmd_t[k])
+        if k > 0 and (c <= raw_cmd_t[k - 1] or c <= t_rel[k - 1]):
             dup_ts[k], t_rel[k] = True, t_rel[k - 1] + tick_period_s
-            if c < ts[k - 1]:
+            if c < raw_cmd_t[k - 1]:
                 cap_ok = False
-                issues.append(f"timestamp decreased at row {k}")
+                issues.append(f"{cmd_time_source} decreased at row {k}")
         else:
             t_rel[k] = c
 
@@ -140,25 +176,34 @@ def audit_axis_capture(
                 cap_ok = cap_ok and not seen_rx
             else:
                 seen_rx = True
+                age = t_rel[k] - rx
                 if rx > t_rel[k] + 1e-6 or (prev_rx is not None and rx < prev_rx - 1e-9):
                     cap_ok = False
                     issues.append(f"fb_rx_t invalid at row {k}")
+                elif age > max_rx_age_s + 1e-6:
+                    cap_ok = False
+                    issues.append(f"fb_rx_t stale at row {k} (age {age:.3f}s > {max_rx_age_s:.3f}s)")
                 prev_rx = rx
 
     fresh = np.zeros(n, dtype=bool)
     if has_seq:
-        seen_s, prev_s = False, None
+        seen_s, prev_s, last_fresh_t = False, None, None
         for k, s in enumerate(seq_vals):
             if s is None:
                 cap_ok = cap_ok and not seen_s
             elif not seen_s:
-                seen_s, fresh[k], prev_s = True, True, s
+                seen_s, fresh[k], prev_s, last_fresh_t = True, True, s, float(t_rel[k])
             elif prev_s is not None:
                 if s < prev_s or s - prev_s > 1:
                     cap_ok = False
                     issues.append(f"fb_seq non-monotonic/coalesced at row {k}")
                 if s > prev_s:
-                    fresh[k] = True
+                    fresh[k], last_fresh_t = True, float(t_rel[k])
+                elif not has_rx and last_fresh_t is not None and (t_rel[k] - last_fresh_t) > max_rx_age_s + 1e-6:
+                    cap_ok = False
+                    issues.append(
+                        f"fb_seq stale at row {k} (hold {t_rel[k] - last_fresh_t:.3f}s > {max_rx_age_s:.3f}s)"
+                    )
                 prev_s = s
     elif has_rx:
         prev_rf: float | None = None
@@ -192,5 +237,5 @@ def audit_axis_capture(
         p95 = float(np.percentile(pdiffs, 95)) if pdiffs else p50
     else:
         hold, p50, p95 = 1, eff_dt, eff_dt
-    audit = AxisCaptureAudit(joint, timing_ev, cap_ok, issues, int(len(fidx)), p50, p95, hold)
+    audit = AxisCaptureAudit(joint, timing_ev, cap_ok, issues, int(len(fidx)), p50, p95, hold, cmd_time_source)
     return audit, u_acc, y_full, fresh, t_rx, dt_step, causal, eff_dt, t_rel, dup_ts
