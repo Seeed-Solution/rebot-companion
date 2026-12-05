@@ -341,3 +341,81 @@ def test_pyav_decoder_carries_source_timestamps_and_bounds_pending_map(monkeypat
     assert got_rx_mono == pytest.approx(200_000.0)
     # Confirm av is used so lint is happy
     assert av.__version__
+
+
+def test_pyav_decoder_missing_or_unrecognized_pts_preserves_unknown_provenance(monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("av")
+    Image = pytest.importorskip("PIL.Image")
+
+    import rebot_companion.snapshot as snap_mod
+
+    class _FakeFrame:
+        def __init__(self, pts: int | None) -> None:
+            self.pts = pts
+            self._img = Image.new("RGB", (16, 12), color=(40, 50, 60))
+
+        def to_image(self):
+            return self._img
+
+    class _BadPtsCtx:
+        def __init__(self, pts_seq: list[int | None]) -> None:
+            self._pts_seq = list(pts_seq)
+
+        def decode(self, pkt):
+            if pkt is None or not self._pts_seq:
+                return []
+            return [_FakeFrame(self._pts_seq.pop(0))]
+
+    msgs = load_messages()
+    idr_au, _ = split_message(msgs[1])
+
+    # 1. Direct _PyAvDecoder.feed_frames: pts=None and unrecognized pts MUST yield meta=None, never current AU meta.
+    dec = snap_mod._PyAvDecoder()
+    dec._ctx = _BadPtsCtx([None, 999999])
+    out_none = dec.feed_frames(idr_au, meta=(5555, 1000, 100.0))
+    assert len(out_none) == 1 and out_none[0][1] is None
+    out_bad = dec.feed_frames(idr_au, meta=(6666, 2000, 200.0))
+    assert len(out_bad) == 1 and out_bad[0][1] is None
+
+    # 2. decode_snapshot preserves unknown provenance (device_ts_ms=None, capture_time_source="unknown").
+    orig_init = snap_mod._PyAvDecoder.__init__
+
+    def _patched_init(self) -> None:
+        orig_init(self)
+        self._ctx = _BadPtsCtx([None])
+
+    monkeypatch.setattr(snap_mod._PyAvDecoder, "__init__", _patched_init)
+    snap = snap_mod.decode_snapshot([(idr_au, 7777)], backend="pyav")
+    assert snap.device_ts_ms is None
+    assert snap.capture_time_source == "unknown"
+
+    # 3. VideoGrabber._run preserves unknown provenance and snapshot() reports it.
+    now_mono = [300.0]
+    monkeypatch.setattr(snap_mod.time, "monotonic", lambda: now_mono[0])
+
+    class _FakeWs:
+        def __init__(self, grabber: VideoGrabber) -> None:
+            self._grabber = grabber
+            self._sent = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def recv(self, timeout: float = 0.5):
+            if not self._sent:
+                self._sent = True
+                return idr_au + (8888).to_bytes(8, "little")
+            self._grabber._stop.set()
+            raise TimeoutError()
+
+    grabber = VideoGrabber("ws://127.0.0.1:9/", backend="pyav")
+    monkeypatch.setattr(snap_mod._ws, "connect", lambda *a, **kw: _FakeWs(grabber))
+    grabber._run()
+    assert grabber._latest is not None
+    assert grabber._latest[1] is None
+    snap_g = grabber.snapshot(max_age_ms=500)
+    assert snap_g.device_ts_ms is None
+    assert snap_g.capture_time_source == "unknown"

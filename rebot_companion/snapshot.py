@@ -69,11 +69,12 @@ class Snapshot:
     jpeg: bytes
     width: int
     height: int
-    device_ts_ms: int  # 8-byte LE tail of the access unit (device clock, may be unsynced)
+    device_ts_ms: int | None  # 8-byte LE tail of the access unit (None when PTS provenance is unknown)
     host_rx_ms: int  # host time.time() at receipt
     host_rx_monotonic_ms: float | None = None
     capture_age_ms: float | None = None  # None = unknown unless mapped via measured clock offset
     clock_uncertainty_ms: float | None = None
+    capture_time_source: str = "source_au"  # "source_au" | "unknown"
 
 
 # --------------------------------------------------------------------------- framing
@@ -175,7 +176,7 @@ class _PyAvDecoder:
                 frame_meta = self._pending_meta[pts]
                 consumed.append(pts)
             else:
-                frame_meta = meta
+                frame_meta = None
             out.append((frame, frame_meta))
         for pts in consumed:
             self._pending_meta.pop(pts, None)
@@ -273,9 +274,14 @@ def decode_snapshot(
     if res is None:
         raise SnapshotError("decoder produced no frame from the IDR access unit")
     frame, meta = res
-    orig_ts, orig_rx, orig_rx_mono = meta if meta is not None else (ts, rx, rx_mono)
+    if meta is not None:
+        orig_ts, orig_rx, orig_rx_mono = meta
+        src = "source_au"
+    else:
+        orig_ts, orig_rx, orig_rx_mono = None, rx, rx_mono
+        src = "unknown"
     jpeg, w, h = _encode_jpeg(frame.to_image(), jpeg_quality, max_width)
-    return Snapshot(jpeg, w, h, orig_ts, orig_rx, host_rx_monotonic_ms=orig_rx_mono)
+    return Snapshot(jpeg, w, h, orig_ts, orig_rx, host_rx_monotonic_ms=orig_rx_mono, capture_time_source=src)
 
 
 # --------------------------------------------------------------------------- grabbing
@@ -356,8 +362,8 @@ class VideoGrabber:
         self.backend = backend
         self.jpeg_quality = jpeg_quality
         self.max_width = max_width
-        self._latest: tuple[Any, int, int, float] | None = (
-            None  # (PIL image, device_ts_ms, host_rx_ms, host_rx_monotonic_ms)
+        self._latest: tuple[Any, int | None, int, float] | None = (
+            None  # (PIL image, device_ts_ms or None, host_rx_ms, host_rx_monotonic_ms)
         )
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -377,7 +383,10 @@ class VideoGrabber:
             latest = self._latest
         if latest is not None and (time.monotonic() * 1000.0) - latest[3] <= max_age_ms:
             jpeg, w, h = _encode_jpeg(latest[0], quality, width)
-            return Snapshot(jpeg, w, h, latest[1], latest[2], host_rx_monotonic_ms=latest[3])
+            src = "source_au" if latest[1] is not None else "unknown"
+            return Snapshot(
+                jpeg, w, h, latest[1], latest[2], host_rx_monotonic_ms=latest[3], capture_time_source=src
+            )
         return snapshot_once(self.url, timeout, self.backend, quality, width)
 
     def start(self) -> None:
@@ -418,9 +427,10 @@ class VideoGrabber:
                         rx_ms = int(time.time() * 1000)
                         rx_mono = time.monotonic() * 1000.0
                         for frame, meta in dec.feed_frames(au, (ts, rx_ms, rx_mono)):
-                            orig_ts, orig_rx_ms, orig_rx_mono = (
-                                meta if meta is not None else (ts, rx_ms, rx_mono)
-                            )
+                            if meta is not None:
+                                orig_ts, orig_rx_ms, orig_rx_mono = meta
+                            else:
+                                orig_ts, orig_rx_ms, orig_rx_mono = None, rx_ms, rx_mono
                             with self._lock:
                                 self._latest = (
                                     frame.to_image(),
@@ -504,7 +514,11 @@ def annotated_snapshot(
         "detections": [d.to_dict() for d in dets],
         "det_frame_id": det.get("frame_id"),
         "det_ts_ms": det.get("ts_ms"),
-        "det_age_vs_frame_ms": (snap.device_ts_ms - det["ts_ms"]) if isinstance(det.get("ts_ms"), int) else None,
+        "det_age_vs_frame_ms": (
+            (snap.device_ts_ms - det["ts_ms"])
+            if isinstance(snap.device_ts_ms, int) and isinstance(det.get("ts_ms"), int)
+            else None
+        ),
     }
     if det.get("enabled") is False:
         meta["note"] = "inference disabled; boxes may be stale or empty"

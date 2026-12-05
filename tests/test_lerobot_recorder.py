@@ -24,10 +24,12 @@ pq = pytest.importorskip("pyarrow.parquet")
 
 from rebot.client import ArmStatus  # noqa: E402
 from rebot_companion.lerobot_recorder import (  # noqa: E402
+    CameraFrame,
     CameraStream,
     LeRobotRecorder,
     ObservationStream,
     RecorderError,
+    VideoSettings,
     armd_url,
     camera_url,
 )
@@ -721,3 +723,91 @@ def test_camera_stream_carries_source_timestamps_across_delayed_decode():
     # Age at `now = 11.0` is 1.0 s -> exceeds a 100 ms (0.1 s) freshness budget
     assert (now - got_rx) == pytest.approx(1.0)
     assert (now - got_rx) > 0.1
+
+
+def test_camera_stream_and_recorder_preserve_unknown_provenance_for_missing_pts(tmp_path: Path):
+    import av
+
+    aus = h264_aus(2)
+
+    class _FakeFrame:
+        def __init__(self, pts: int | None) -> None:
+            self.pts = pts
+            self._arr = np.full((24, 32, 3), 80, dtype=np.uint8)
+
+        def to_ndarray(self, format: str = "rgb24"):
+            return self._arr
+
+        def reformat(self, **kwargs):
+            return av.VideoFrame.from_ndarray(self._arr, format="rgb24").reformat(**kwargs)
+
+    class _BadPtsCtx:
+        def __init__(self, pts_seq: list[int | None]) -> None:
+            self._pts_seq = list(pts_seq)
+
+        def decode(self, pkt):
+            if pkt is None or not self._pts_seq:
+                return []
+            return [_FakeFrame(self._pts_seq.pop(0))]
+
+    # 1. CameraStream.handle with pts=None and unrecognized pts=999999 must never stamp current AU ts.
+    cam = CameraStream("127.0.0.1")
+    cam._decoder._ctx = _BadPtsCtx([None, 999999])
+    cam.handle(aus[0] + (1000).to_bytes(8, "little"), 10.0)
+    latest0 = cam.latest()
+    assert latest0 is not None
+    assert latest0[1].device_ts_ms is None
+    assert latest0[1].capture_time_source == "unknown"
+
+    cam.handle(aus[1] + (2000).to_bytes(8, "little"), 11.0)
+    latest1 = cam.latest()
+    assert latest1 is not None
+    assert latest1[1].device_ts_ms is None
+    assert latest1[1].capture_time_source == "unknown"
+
+    # 2. CameraStream.parse also preserves unknown provenance.
+    cam_p = CameraStream("127.0.0.1")
+    cam_p._decoder._ctx = _BadPtsCtx([None])
+    parsed_cf = cam_p.parse(aus[0] + (3000).to_bytes(8, "little"))
+    assert parsed_cf is not None
+    assert parsed_cf.device_ts_ms is None
+    assert parsed_cf.capture_time_source == "unknown"
+
+    # 3. LeRobotRecorder records unknown-source marker in summary and meta/rebot_episodes.jsonl.
+    class _FixedObs:
+        def latest(self):
+            return (0.0, obs(0.0))
+
+    class _UnknownCamSource:
+        def __init__(self, cf: CameraFrame) -> None:
+            self._cf = cf
+
+        def latest(self):
+            return (0.0, self._cf)
+
+    rec = LeRobotRecorder(
+        tmp_path / "ds_unknown_pts",
+        "local/unknown_pts",
+        fps=10,
+        obs_source=_FixedObs(),
+        frame_source=_UnknownCamSource(latest1[1]),
+        task="test unknown pts",
+        video=VideoSettings(vcodec="h264"),
+    )
+    with rec:
+        rec.start_episode(sample=True)
+        time.sleep(0.25)
+        rec.stop_episode()
+        summary = rec.save()
+
+    assert summary.frames >= 1
+    assert summary.camera_device_ms is None
+    assert summary.camera_capture_time_source == "unknown"
+    assert summary.camera_unknown_ts_frames == summary.frames
+
+    ep_lines = (tmp_path / "ds_unknown_pts" / "meta" / "rebot_episodes.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(ep_lines) == 1
+    row = json.loads(ep_lines[0])
+    assert row["camera_device_ms"] is None
+    assert row["camera_capture_time_source"] == "unknown"
+    assert row["camera_unknown_ts_frames"] == summary.frames

@@ -2574,6 +2574,14 @@ class PolicyRunner:
         now_ms: float | None = None,
     ) -> tuple[float | None, float, str]:
         """Resolve ``(captured_at_monotonic_ms, uncertainty_ms, source)`` without guessing clock domains."""
+        cap_src = getattr(frame, "capture_time_source", None)
+        if cap_src is not None and cap_src not in (
+            "source_au",
+            "monotonic_capture",
+            "measured_clock_mapping",
+            "measured",
+        ):
+            return (None, 0.0, "unknown")
         raw_unc = getattr(frame, "capture_uncertainty_ms", None)
         unc = 0.0
         if raw_unc is not None:

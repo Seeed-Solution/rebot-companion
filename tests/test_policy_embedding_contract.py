@@ -2125,3 +2125,96 @@ def test_r1_zero_gap_start_expired_before_first_servo_send_emits_zero_servo_and_
     assert res.reason == "embedding_stale"
     assert res.frames == 0
     assert armd.servo_log == []
+
+
+def test_r1_unknown_capture_time_source_frame_rejected_as_embedding_stale(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, np.zeros(7, dtype=np.float32))
+
+    pkg_dir = tmp_path / "m3_unknown_pts_source"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m3_unknown_pts_source",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 200,
+            "max_window_span_ms": 600,
+            "fps_staleness_budget_ms": 200,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _UnknownSourceFrame:
+        frame: np.ndarray
+        seq: int
+        device_ts_ms: int | None
+        capture_time_source: str = "unknown"
+
+    class _UnknownSourceCamera:
+        def __init__(self, *, include_numeric_ts: bool) -> None:
+            self.seq = 0
+            self._include_numeric_ts = include_numeric_ts
+
+        def latest(self) -> tuple[float, _UnknownSourceFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            dev_ts = int(now_s * 1000.0) if self._include_numeric_ts else None
+            return (
+                now_s,
+                _UnknownSourceFrame(
+                    np.zeros((4, 4, 3), dtype=np.uint8),
+                    self.seq,
+                    dev_ts,
+                    capture_time_source="unknown",
+                ),
+            )
+
+    from rebot_companion.policy_runner import CameraClockMapping
+
+    mapping = CameraClockMapping(offset_ms=0.0, uncertainty_ms=1.0, source="measured")
+
+    # Both device_ts_ms=None and a spoofed numeric device_ts_ms with capture_time_source="unknown" must be rejected.
+    for include_numeric_ts in (False, True):
+        pol = parse_policy(f"onnx:{pkg_dir}")
+        pol.warmup = False
+        res = PolicyRunner(
+            armd.client,
+            pol,
+            _UnknownSourceCamera(include_numeric_ts=include_numeric_ts),
+            embedding_publisher=EmbeddingPublisher(
+                encoder_path=enc_path,
+                preprocess_path=prep_path,
+                embedding_dim=8,
+                history_len=4,
+                max_staleness_ms=200,
+                max_window_span_ms=600,
+            ),
+            camera_clock_mapping=mapping,
+            max_steps=3,
+            max_seconds=2.0,
+        ).run()
+        assert res.reason == "embedding_stale", f"include_numeric_ts={include_numeric_ts}"
+        assert res.steps == 0
+        assert res.frames == 0
