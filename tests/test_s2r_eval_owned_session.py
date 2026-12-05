@@ -25,7 +25,7 @@ from rebot_companion.release_gate import (
     SHADOW_EVIDENCE_SCHEMA_VERSION,
     compute_policy_digest,
 )
-from rebot_companion.s2r.eval_real import run_eval_real
+from rebot_companion.s2r.eval_real import S2REvalError, run_eval_real
 from rebot_companion.s2r.eval_session import ArmOwnership, OwnershipState
 
 SCAN_POSITIONS = [0.05, -0.1, 0.1, 0.0, 0.0, HOME[5], GRIP_OPEN]
@@ -653,3 +653,258 @@ def test_second_signal_during_delegated_runner_cleanup_is_shielded(
     assert json.loads(out.read_text(encoding="utf-8")) == report
     assert signal.getsignal(signal.SIGINT) is orig_sigint
     assert signal.getsignal(signal.SIGTERM) is orig_sigterm
+
+
+def test_lease_loss_during_close_aborts_trial_unscored_and_stops_run(
+    armd: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r4 blocker: lease_lost recorded while close() waits for release aborts trial unscored and stops run."""
+    _setup_arm(armd)
+    orig_request = ArmSession._request
+    preempted = threading.Event()
+
+    def preempt_during_release(self: ArmSession, kind: str, *args: Any, **kwargs: Any) -> Any:
+        if (
+            kind == "lease_released"
+            and self.client_id.startswith("rebot-s2r-eval-close-loss")
+            and not preempted.is_set()
+        ):
+            other = ArmSession(armd.client, client_id="competing-during-close", force=True, safe_exit="off").open()
+            try:
+                deadline = time.monotonic() + 3.0
+                while self.lease_lost is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                other.close()
+            assert armd.lease is None
+            preempted.set()
+        return orig_request(self, kind, *args, **kwargs)
+
+    monkeypatch.setattr(ArmSession, "_request", preempt_during_release)
+
+    owner = ArmOwnership(
+        armd.client,
+        scan_pose="scan",
+        scan_positions=SCAN_POSITIONS,
+        speed_scale=0.3,
+        scan_pose_tol_rad=0.05,
+        client_id_prefix="rebot-s2r-eval-close-loss",
+    )
+    out = tmp_path / "close_loss.json"
+    report = run_eval_real(
+        placements_path=_write_placements(tmp_path / "p.json", repeats=2),
+        policy_spec="sine:0:0.02:2.0",
+        out_path=out,
+        client=armd.client,
+        policy=_HoldPolicy(),
+        fps=20,
+        horizon_steps=4,
+        ramp_seconds=0.0,
+        auto_confirm=True,
+        rubric_fn=lambda _t, _h: {"grasp": True, "mate": True, "latch": True, "final_xy_err_mm": 2.0},
+        ownership=owner,
+    )
+
+    assert preempted.is_set()
+    assert owner.state == OwnershipState.LOST
+    assert report["completed"] is False
+    assert report["aborted"] is True
+    assert report["abort_reason"] == "lease_lost"
+    assert report["denominators"] == {
+        "planned": 2, "attempted": 1, "evaluated": 0, "early_stop": 0, "invalid": 0, "aborted": 1,
+    }
+    assert len(report["trials"]) == 1
+    assert report["trials"][0]["status"] == "aborted"
+    assert report["trials"][0]["valid"] is False
+    assert "grasped" not in report["trials"][0]
+    assert len(_eval_acquires(armd, "rebot-s2r-eval-close-loss")) == 1
+    assert json.loads(out.read_text(encoding="utf-8")) == report
+
+
+def test_initial_preflight_failure_writes_abort_report_and_raises(armd: Any, tmp_path: Path) -> None:
+    """r4 item 2a: initial preflight runs inside the run boundary and replaces stale report with abort."""
+    _setup_arm(armd)
+    pol_dir, gate_path, _shadow_path = _make_valid_onnx_and_gate(tmp_path)
+    gate_path.write_text("{corrupt-json", encoding="utf-8")
+    out = tmp_path / "preflight_abort.json"
+    out.write_text(json.dumps({"stale": True, "completed": True}) + "\n", encoding="utf-8")
+
+    with pytest.raises(S2REvalError):
+        run_eval_real(
+            placements_path=_write_placements(tmp_path / "p.json", repeats=1),
+            policy_spec=str(pol_dir),
+            out_path=out,
+            client=armd.client,
+            fps=20,
+            horizon_steps=4,
+            release_gate=gate_path,
+            operator_present=True,
+            auto_confirm=True,
+        )
+
+    assert armd.acquires == []
+    disk = json.loads(out.read_text(encoding="utf-8"))
+    assert "stale" not in disk
+    assert disk["completed"] is False
+    assert disk["aborted"] is True
+
+
+def test_initial_observation_interrupt_writes_abort_report(
+    armd: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r4 item 2b: SIGINT during initial safety observation is covered by SignalGuard and writes abort report."""
+    _setup_arm(armd)
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    out = tmp_path / "init_obs_int.json"
+    out.write_text(json.dumps({"stale": True, "completed": True}) + "\n", encoding="utf-8")
+
+    owner = ArmOwnership(
+        armd.client,
+        scan_pose="scan",
+        scan_positions=SCAN_POSITIONS,
+        speed_scale=0.3,
+        scan_pose_tol_rad=0.05,
+        client_id_prefix="rebot-s2r-eval-init-obs",
+    )
+    monkeypatch.setattr(owner, "read_safety_observation", lambda: os.kill(os.getpid(), signal.SIGINT))
+
+    try:
+        report = run_eval_real(
+            placements_path=_write_placements(tmp_path / "p.json", repeats=1),
+            policy_spec="sine:0:0.02:2.0",
+            out_path=out,
+            client=armd.client,
+            policy=_HoldPolicy(),
+            fps=20,
+            horizon_steps=4,
+            ramp_seconds=0.0,
+            auto_confirm=True,
+            ownership=owner,
+        )
+    except KeyboardInterrupt as exc:
+        pytest.fail(f"initial observation interrupt escaped instead of writing abort report: {exc!r}")
+
+    assert report["completed"] is False
+    assert report["aborted"] is True
+    assert report["abort_reason"] == "interrupted"
+    disk = json.loads(out.read_text(encoding="utf-8"))
+    assert "stale" not in disk
+    assert disk == report
+    assert signal.getsignal(signal.SIGINT) is orig_sigint
+    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
+    assert armd.acquires == []
+
+
+def test_camera_close_error_preserves_final_report_and_records_field(
+    armd: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r4 item 2c: camera close() failure does not overwrite final report; records error in extra field."""
+    _setup_arm(armd)
+    out = tmp_path / "cam_close_err.json"
+
+    class _ExplodingCloseCamera:
+        def __init__(self, _url: str) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def wait_first(self, _timeout: float) -> None:
+            pass
+
+        def latest(self) -> tuple[float, np.ndarray]:
+            return time.monotonic(), np.full((16, 16, 3), 100, dtype=np.uint8)
+
+        def close(self) -> None:
+            raise RuntimeError("v4l2 close boom")
+
+    monkeypatch.setattr("rebot_companion.s2r.eval_real.CameraStream", _ExplodingCloseCamera)
+    report = run_eval_real(
+        placements_path=_write_placements(tmp_path / "p.json", repeats=1),
+        policy_spec="sine:0:0.02:2.0",
+        out_path=out,
+        client=armd.client,
+        policy=_HoldPolicy(),
+        camera_host="127.0.0.1",
+        fps=20,
+        horizon_steps=4,
+        ramp_seconds=0.0,
+        auto_confirm=True,
+        rubric_fn=lambda _t, _h: {"grasp": True, "mate": True, "latch": True, "final_xy_err_mm": 2.0},
+    )
+
+    assert report["completed"] is True
+    assert report["aborted"] is False
+    assert report["abort_reason"] is None
+    assert report["denominators"]["evaluated"] == 1
+    assert "v4l2 close boom" in str(report.get("camera_close_error", ""))
+    assert json.loads(out.read_text(encoding="utf-8")) == report
+
+
+def test_programmatic_ownership_speed_mismatch_refused_before_motion(armd: Any, tmp_path: Path) -> None:
+    """r4 item 3: programmatic ownership.speed_scale must match validated runner speed_scale."""
+    _setup_arm(armd)
+    placements = _write_placements(tmp_path / "p.json", repeats=1)
+
+    fast_owner = ArmOwnership(
+        armd.client,
+        scan_pose="scan",
+        scan_positions=SCAN_POSITIONS,
+        speed_scale=0.8,
+        scan_pose_tol_rad=0.05,
+        client_id_prefix="rebot-s2r-eval-spd-mismatch",
+    )
+    with pytest.raises(S2REvalError, match="speed_scale"):
+        run_eval_real(
+            placements_path=placements,
+            policy_spec="sine:0:0.02:2.0",
+            out_path=tmp_path / "mismatch.json",
+            client=armd.client,
+            policy=_HoldPolicy(),
+            fps=20,
+            horizon_steps=4,
+            ramp_seconds=0.0,
+            speed_scale=0.3,
+            allow_fast=False,
+            auto_confirm=True,
+            rubric_fn=lambda _t, _h: {"grasp": True, "mate": True, "latch": True, "final_xy_err_mm": 2.0},
+            ownership=fast_owner,
+        )
+    assert armd.acquires == []
+    assert "/api/v1/torque" not in armd.commands
+    assert "/api/v1/action/move_to_pose" not in armd.commands
+
+    # Matching speed above 0.5 cap is still rejected without --allow-fast, and allowed with allow_fast=True.
+    with pytest.raises(S2REvalError, match="--allow-fast"):
+        run_eval_real(
+            placements_path=placements,
+            policy_spec="sine:0:0.02:2.0",
+            out_path=tmp_path / "cap.json",
+            client=armd.client,
+            policy=_HoldPolicy(),
+            speed_scale=0.8,
+            allow_fast=False,
+            auto_confirm=True,
+            ownership=fast_owner,
+        )
+    assert armd.acquires == []
+
+    report = run_eval_real(
+        placements_path=placements,
+        policy_spec="sine:0:0.02:2.0",
+        out_path=tmp_path / "fast_ok.json",
+        client=armd.client,
+        policy=_HoldPolicy(),
+        fps=20,
+        horizon_steps=4,
+        speed_scale=0.8,
+        allow_fast=True,
+        ramp_seconds=0.0,
+        auto_confirm=True,
+        rubric_fn=lambda _t, _h: {"grasp": True, "mate": True, "latch": True, "final_xy_err_mm": 2.0},
+        ownership=fast_owner,
+    )
+    assert report["completed"] is True
+    assert report["limits"]["speed_scale"] == 0.8
+    assert report["limits"]["allow_fast"] is True

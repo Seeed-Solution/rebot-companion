@@ -576,7 +576,8 @@ def test_invalid_release_gate_refused_before_any_torque_or_motion(tmp_path: Path
             confirm_reset_fn=lambda _t, _c: True,
             ownership=owner,
         )
-    assert not out.exists()
+    disk_bad = json.loads(out.read_text(encoding="utf-8"))
+    assert disk_bad["completed"] is False and disk_bad["aborted"] is True
     assert client.call_log == []
 
     # Valid JSON but wrong policy_sha256 -> still rejected before any torque or motion.
@@ -595,7 +596,8 @@ def test_invalid_release_gate_refused_before_any_torque_or_motion(tmp_path: Path
             confirm_reset_fn=lambda _t, _c: True,
             ownership=owner,
         )
-    assert not out.exists()
+    disk_wrong = json.loads(out.read_text(encoding="utf-8"))
+    assert disk_wrong["completed"] is False and disk_wrong["aborted"] is True
     assert client.call_log == []
 
 

@@ -143,7 +143,8 @@ def test_operator_presence_required_before_motion_session(armd: Any, tmp_path: P
             operator_present=False,
             confirm_reset_fn=lambda _t, _c: True,
         )
-    assert not out.exists()
+    disk = json.loads(out.read_text(encoding="utf-8"))
+    assert disk["completed"] is False and disk["aborted"] is True
     assert armd.acquires == []
     assert "/api/v1/torque" not in armd.commands
     assert "/api/v1/action/move_to_pose" not in armd.commands
@@ -166,7 +167,8 @@ def test_learned_policy_gate_enforced_before_scan_pose_motion(armd: Any, tmp_pat
             release_gate=None,
             confirm_reset_fn=lambda _t, _c: True,
         )
-    assert not out.exists()
+    disk = json.loads(out.read_text(encoding="utf-8"))
+    assert disk["completed"] is False and disk["aborted"] is True
     assert armd.acquires == []
     assert "/api/v1/torque" not in armd.commands
 
