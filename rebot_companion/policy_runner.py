@@ -127,7 +127,9 @@ from .onnx_policy import (
     validate_normalization_stats,
 )
 from .policy_session import (
+    BorrowedPolicySession,
     StandalonePolicySession,
+    StopOutcome,
     finish_standalone_session,
     join_sender_or_estop,
 )
@@ -1780,6 +1782,7 @@ class PolicyRunner:
         calibration_digest: str | None = None,
         embedding_publisher: EmbeddingPublisher | None = None,
         camera_clock_mapping: CameraClockMapping | None = None,
+        owned_session: ArmSession | None = None,
     ) -> None:
         if fps is None and policy.fps is None:
             raise ValueError(f"fps of {policy.name} is unknown ({policy.fps_problem or 'not given'}): pass --fps")
@@ -1815,6 +1818,8 @@ class PolicyRunner:
             raise ValueError(f"max_steps must be a whole number >= 1, got {max_steps!r}")
         self.max_steps = max_steps
         self.dry_run = bool(dry_run)
+        if owned_session is not None and self.dry_run:
+            raise RunnerError("owned_session cannot be used with dry_run (shadow mode)")
         if write_shadow_evidence is not None and not self.dry_run:
             raise RunnerError("--write-shadow-evidence can only be used with --dry-run")
         self.release_gate = release_gate
@@ -1954,7 +1959,9 @@ class PolicyRunner:
                 self._emb_max_window_span_ms = eff_span
 
         self.session: ArmSession | None = None
+        self._owned_session: ArmSession | None = owned_session
         self._lifecycle: Any = None
+        self.last_stop_outcome: StopOutcome | None = None
         self._obs_stream: _ObservationStream | None = None
         self.lead = DEFAULT_LEAD_RAD
         self.limits: list[tuple[float, float]] = []
@@ -2030,6 +2037,11 @@ class PolicyRunner:
             return
         self._stopping = True
         raise KeyboardInterrupt
+
+    def request_cancel(self) -> None:
+        """Signal-safe cancellation hook: sets stop/wake events without acquiring locks."""
+        self._stop.set()
+        self._wake.set()
 
     def request_stop(self, reason: str, detail: str = "") -> None:
         """First reason wins. Cancels the stream first; returns after any in-flight frame has been written."""
@@ -3235,16 +3247,26 @@ class PolicyRunner:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_file = open(self.log_path, "w", encoding="utf-8")
         cam_started = False
-        lifecycle = StandalonePolicySession(
-            self.client,
-            client_id=self.client_id,
-            connect_timeout=self.connect_timeout,
-            obs_hz=self.obs_hz,
-            send_timeout_s=self.send_timeout_s,
-            sender_join_s=self.sender_join_s,
-            park=self.park,
-            session_cls=ArmSession,
-        )
+        if self._owned_session is not None:
+            lifecycle: Any = BorrowedPolicySession(
+                self._owned_session,
+                client=self.client,
+                connect_timeout=self.connect_timeout,
+                obs_hz=self.obs_hz,
+                send_timeout_s=self.send_timeout_s,
+                sender_join_s=self.sender_join_s,
+            )
+        else:
+            lifecycle = StandalonePolicySession(
+                self.client,
+                client_id=self.client_id,
+                connect_timeout=self.connect_timeout,
+                obs_hz=self.obs_hz,
+                send_timeout_s=self.send_timeout_s,
+                sender_join_s=self.sender_join_s,
+                park=self.park,
+                session_cls=ArmSession,
+            )
         self._lifecycle = lifecycle
         t_start = time.monotonic()
         try:
@@ -4107,8 +4129,12 @@ class PolicyRunner:
             outcome = self._lifecycle.end_stream()
         else:
             outcome = finish_standalone_session(self.session, park=self.park)
+        self.last_stop_outcome = outcome
         self.result.parked = outcome.parked
         self.result.park_detail = outcome.park_detail
+        if outcome.servo_error is not None and (self.result.ok or self.result.reason in ("", "stopped")):
+            self.result.reason = "servo_rejected"
+            self.result.detail = format_command_rejection(ServoRejected(outcome.servo_error))
 
 
 # --------------------------------------------------------------------------- CLI
