@@ -128,6 +128,10 @@ def parse_landmarks_by_frame(
                 for item in items:
                     if not isinstance(item, dict):
                         raise CameraParityError(f"invalid landmark entry: expected object, got {type(item).__name__}")
+                    if "frame_id" in item and item["frame_id"] is not None and str(item["frame_id"]) != str(fid):
+                        raise CameraParityError(
+                            f"invalid landmark entry: conflicting frame_id {item['frame_id']!r} under frames[{fid!r}]"
+                        )
                     entries.append((str(fid), item))
         else:
             raise CameraParityError(
@@ -163,6 +167,15 @@ def parse_landmarks_by_frame(
                 )
             fid = raw_fid
 
+        has_name = "name" in item and item["name"] is not None
+        has_id = "id" in item and item["id"] is not None
+        if has_name and has_id:
+            if not isinstance(item["name"], str) or not isinstance(item["id"], str):
+                raise CameraParityError(f"invalid landmark[{idx}]: 'name' and 'id' must be strings")
+            if item["name"].strip() != item["id"].strip():
+                raise CameraParityError(
+                    f"invalid landmark[{idx}]: conflicting 'name' ({item['name']!r}) and 'id' ({item['id']!r})"
+                )
         raw_name = item.get("name", item.get("id"))
         if not isinstance(raw_name, str) or not raw_name.strip():
             raise CameraParityError(f"invalid landmark[{idx}]: non-empty string 'name' is required")

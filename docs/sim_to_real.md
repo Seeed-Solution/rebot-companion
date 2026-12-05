@@ -115,14 +115,33 @@ Outputs written to `<parity_out_dir>`:
 - `run_<id>/model_path_compare_<frame_id>.png`: `[bridge | runner | amplified_abs_diff]` strip comparing `rebot_companion.s2r.images.center_crop_resize_rgb` against `rebot_companion.policy_runner.to_image` (image policies; offline stills use an `rgb24_array_proxy` input to `to_image`).
 - `camera_parity_report.json` (`schema: 1`): landmark RMS / p95 / max pixel errors, crop/resize metadata, bridge-vs-runner pixel difference stats, and (when `--latency-pairs` is passed) host-side p50 / p95 / max latency, drops, and repeats.
 
-Minimal input formats (timestamps in seconds on the same host monotonic clock; `null` `frame_ready_s` marks a missing edge):
+Minimal input formats (timestamps in seconds on the same host monotonic clock; `null` `frame_ready_s` marks a missing edge).
+
+`landmarks.json`:
 
 ```json
-// landmarks.json
-{"landmarks": [{"name": "corner_fl", "frame_id": "f0", "world_xyz": [0.25, 0.0, 0.002], "real_uv": [320.0, 240.0]}]}
+{
+  "landmarks": [
+    {
+      "name": "corner_fl",
+      "frame_id": "f0",
+      "world_xyz": [0.25, 0.0, 0.002],
+      "real_uv": [320.0, 240.0]
+    }
+  ]
+}
+```
 
-// latency_pairs.json (optional receive_s, eval_s, frame_seq, preprocess_ms, uncertainty_ms)
-{"max_latency_s": 0.5, "pairs": [{"onset_s": 10.0, "frame_ready_s": 10.042, "frame_seq": 1}, {"onset_s": 11.0, "frame_ready_s": null, "dropped": true}]}
+`latency_pairs.json` (optional fields: `receive_s`, `eval_s`, `frame_seq`, `preprocess_ms`, `uncertainty_ms`):
+
+```json
+{
+  "max_latency_s": 0.5,
+  "pairs": [
+    {"onset_s": 10.0, "frame_ready_s": 10.042, "frame_seq": 1},
+    {"onset_s": 11.0, "frame_ready_s": null, "dropped": true}
+  ]
+}
 ```
 
 The command fails closed on invalid camera poses, mismatched intrinsics, missing landmarks, or ambiguous/unbounded latency edge pairings. On-device LED optical-onset capture requires a hardware run and is not part of this offline check.

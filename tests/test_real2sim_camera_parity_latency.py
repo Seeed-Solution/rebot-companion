@@ -182,6 +182,39 @@ def test_latency_rejects_ambiguous_pairing_and_invalid_timings():
     with pytest.raises(LatencyProbeError, match="overflowed"):
         analyze_latency_pairs([(1.0, 1.04)], max_latency_s=1e308)
 
+    # 14. Public pair_onset_and_ready_edges rejects seq reuse, uncertainty overlap, bad repeat event, and onset_s
+    with pytest.raises(LatencyProbeError, match="reused across distinct"):
+        pair_onset_and_ready_edges(
+            [1.0, 2.0],
+            [{"frame_ready_s": 1.1, "frame_seq": 7}, {"frame_ready_s": 2.1, "frame_seq": 7}],
+        )
+    with pytest.raises(LatencyProbeError, match="ambiguous pairing"):
+        pair_onset_and_ready_edges(
+            [1.0, 1.51],
+            [{"frame_ready_s": 1.53, "uncertainty_ms": 40.0}],
+            max_latency_s=0.5,
+        )
+    with pytest.raises(LatencyProbeError, match="unbounded timing error"):
+        pair_onset_and_ready_edges(
+            [1.0],
+            [
+                {"frame_ready_s": 1.05, "frame_seq": 5, "uncertainty_ms": 5.0},
+                {"frame_ready_s": 1.08, "frame_seq": 5, "uncertainty_ms": 150.0},
+            ],
+        )
+    with pytest.raises(LatencyProbeError, match="must not specify onset_s"):
+        pair_onset_and_ready_edges([1.0], [{"onset_s": 0.9, "frame_ready_s": 1.05}])
+
+    # 15. Dropped row with contradictory frame metadata is rejected
+    with pytest.raises(LatencyProbeError, match="contradictory frame fields"):
+        analyze_latency_pairs([{"onset_s": 1.0, "frame_ready_s": None, "dropped": True, "receive_s": -500.0}])
+
+    # 16. Exact boundary latency (1.0 -> 1.1 with max_latency_s=0.1) is consistent across pairing and analysis
+    paired_exact = pair_onset_and_ready_edges([1.0], [1.1], max_latency_s=0.1)
+    rep_exact = analyze_latency_pairs(paired_exact, max_latency_s=0.1)
+    assert rep_exact.count == 1
+    assert rep_exact.max_ms == pytest.approx(100.0, abs=1e-3)
+
 
 def test_camera_parity_cli_with_latency_pairs_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     pack_dir, bundle_path, lm_path, _markers = _build_synthetic_scene_and_bundle(tmp_path)

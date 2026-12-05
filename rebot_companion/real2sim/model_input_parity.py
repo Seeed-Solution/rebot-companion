@@ -99,6 +99,14 @@ def compare_model_input_paths(
         runner_input: Any = rgb_contig
         runner_input_mode = "rgb24_array_proxy"
     elif hasattr(frame, "to_ndarray") and hasattr(frame, "reformat"):
+        raw_w = getattr(frame, "width", None)
+        raw_h = getattr(frame, "height", None)
+        if isinstance(raw_w, int) and isinstance(raw_h, int) and (raw_w < 1 or raw_h < 1):
+            raise CameraParityError(f"frame dimensions must be >= 1, got {(raw_h, raw_w)}")
+        if isinstance(raw_w, int) and isinstance(raw_h, int) and raw_w * raw_h > MAX_IMAGE_PIXELS:
+            raise CameraParityError(
+                f"source frame size {raw_w}x{raw_h} = {raw_w * raw_h} pixels exceeds {MAX_IMAGE_PIXELS} pixel limit"
+            )
         rgb_contig = np.ascontiguousarray(frame.to_ndarray(format="rgb24"), dtype=np.uint8)
         runner_input = frame
         runner_input_mode = "native_av_video_frame"
@@ -164,7 +172,7 @@ def compare_model_input_paths(
 
 
 def summarize_model_input_parity(
-    frame_results: list[tuple[str, ModelInputParityResult]],
+    frame_results: list[tuple[str, ModelInputParityResult] | tuple[str, np.ndarray, dict[str, Any]]],
     *,
     target_h: int,
     target_w: int,
@@ -174,10 +182,18 @@ def summarize_model_input_parity(
     if not frame_results:
         raise CameraParityError("cannot summarize empty model_input_parity results")
     total_hist = np.zeros(256, dtype=np.int64)
-    for _, res in frame_results:
-        total_hist += res.diff_hist
+    normalized: list[tuple[str, dict[str, Any]]] = []
+    for entry in frame_results:
+        if len(entry) == 2:
+            fid, res = entry
+            total_hist += res.diff_hist
+            normalized.append((fid, res.stats))
+        else:
+            fid, diff_hist, stats = entry
+            total_hist += diff_hist
+            normalized.append((fid, stats))
     agg_stats = _stats_from_uint8_histogram(total_hist)
-    modes = sorted({res.stats["runner_input_mode"] for _, res in frame_results})
+    modes = sorted({st["runner_input_mode"] for _, st in normalized})
     return {
         "bridge_fn": BRIDGE_FN_QUALNAME,
         "runner_fn": RUNNER_FN_QUALNAME,
@@ -186,14 +202,14 @@ def summarize_model_input_parity(
         "target_height": int(target_h),
         "bridge_resize_method": resize_method,
         "runner_resize_method": RUNNER_RESIZE_METHOD,
-        "frame_count": len(frame_results),
-        "all_identical": all(res.stats["identical"] for _, res in frame_results),
-        "any_aspect_mismatch": any(res.stats["aspect_mismatch"] for _, res in frame_results),
+        "frame_count": len(normalized),
+        "all_identical": all(st["identical"] for _, st in normalized),
+        "any_aspect_mismatch": any(st["aspect_mismatch"] for _, st in normalized),
         "mean_abs_diff": agg_stats["mean_abs_diff"],
         "rms_diff": agg_stats["rms_diff"],
         "p95_abs_diff": agg_stats["p95_abs_diff"],
         "max_abs_diff": agg_stats["max_abs_diff"],
         "fraction_nonzero": agg_stats["fraction_nonzero"],
         "fraction_gt_1": agg_stats["fraction_gt_1"],
-        "per_frame": [{"frame_id": fid, **res.stats} for fid, res in frame_results],
+        "per_frame": [{"frame_id": fid, **st} for fid, st in normalized],
     }

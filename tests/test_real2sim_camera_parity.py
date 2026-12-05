@@ -383,26 +383,51 @@ def test_camera_parity_downscaled_highres_alignment(tmp_path: Path):
         assert float(np.linalg.norm(uv_s - uv_th)) < 2.0
 
 
-def test_camera_parity_staging_safety_and_resource_limits(tmp_path: Path):
+def test_camera_parity_staging_safety_and_resource_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     pack_dir, bundle_path, lm_path, _markers = _build_synthetic_scene_and_bundle(tmp_path)
     out_dir = tmp_path / "out_safe"
     out_dir.mkdir()
 
-    # Pre-existing symlink in out_dir must NOT be overwritten (renders go into fresh run_<uuid> dir)
-    victim = tmp_path / "victim.txt"
-    victim.write_text("do-not-touch", encoding="utf-8")
-    (out_dir / "raw_real_f0.png").symlink_to(victim)
-
     first_report = run_camera_parity(pack_dir, bundle_path, out_dir, landmarks=lm_path, allowed_roots=[tmp_path])
-    assert victim.read_text(encoding="utf-8") == "do-not-touch"
     first_run_dir = Path(first_report["run_dir"])
     assert first_run_dir.is_dir()
 
-    # Failed rerun must preserve prior published report and run directory
-    with pytest.raises(CameraParityError, match="missing landmarks"):
-        run_camera_parity(pack_dir, bundle_path, out_dir, landmarks=[], allowed_roots=[tmp_path])
+    # Mid-write failure after staging has created files must clean up failed run_dir & preserve prior report
+    orig_save = Image.Image.save
+    save_calls = {"n": 0}
+
+    def _flaky_save(self, fp, *args, **kwargs):
+        save_calls["n"] += 1
+        if save_calls["n"] == 3:
+            raise OSError("simulated disk full during PNG write")
+        return orig_save(self, fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", _flaky_save)
+    with pytest.raises(OSError, match="simulated disk full"):
+        run_camera_parity(pack_dir, bundle_path, out_dir, landmarks=lm_path, allowed_roots=[tmp_path])
+    monkeypatch.undo()
     assert json.loads((out_dir / "camera_parity_report.json").read_text(encoding="utf-8")) == first_report
     assert first_run_dir.is_dir()
+    assert [p for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("run_")] == [first_run_dir]
+
+    # Report path symlink and hardlink to an input file are both refused
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-touch", encoding="utf-8")
+    out_sym = tmp_path / "out_sym"
+    out_sym.mkdir()
+    (out_sym / "camera_parity_report.json").symlink_to(victim)
+    with pytest.raises(CameraParityError, match="symlink"):
+        run_camera_parity(pack_dir, bundle_path, out_sym, landmarks=lm_path, allowed_roots=[tmp_path])
+    assert victim.read_text(encoding="utf-8") == "do-not-touch"
+
+    out_hard = tmp_path / "out_hard"
+    out_hard.mkdir()
+    (out_hard / "camera_parity_report.json").hardlink_to(lm_path)
+    with pytest.raises(CameraParityError, match="collides with an input"):
+        run_camera_parity(pack_dir, bundle_path, out_hard, landmarks=lm_path, allowed_roots=[tmp_path])
 
     # Non-file report path (directory named camera_parity_report.json) refused cleanly
     out_dir_bad = tmp_path / "out_dir_bad"
@@ -456,4 +481,46 @@ def test_camera_parity_staging_safety_and_resource_limits(tmp_path: Path):
             landmarks=lm_inside,
             preprocess_path=prep_out,
             allowed_roots=[pack_dir, bundle_path.parent, inside],
+        )
+
+    # Case-insensitive frame IDs ('f0' and 'F0') get distinct indexed PNG filenames
+    raw_b = json.loads(bundle_path.read_text(encoding="utf-8"))
+    f_upper = dict(raw_b["frames"][0], id="F0")
+    raw_b["frames"].append(f_upper)
+    dual_bundle = tmp_path / "dual_bundle.json"
+    dual_bundle.write_text(json.dumps(raw_b), encoding="utf-8")
+    lm_base = json.loads(lm_path.read_text(encoding="utf-8"))["landmarks"]
+    dual_lms = lm_base + [dict(lm, frame_id="F0") for lm in lm_base]
+    dual_rep = run_camera_parity(
+        pack_dir,
+        dual_bundle,
+        tmp_path / "out_dual",
+        landmarks=dual_lms,
+        bundle_dir=bundle_path.parent,
+        allowed_roots=[tmp_path],
+    )
+    p0 = Path(dual_rep["frames"][0]["images"]["raw_real_path"]).name.lower()
+    p1 = Path(dual_rep["frames"][1]["images"]["raw_real_path"]).name.lower()
+    assert p0 != p1
+
+    # Conflicting landmark name/id and frames-key frame_id are refused
+    with pytest.raises(CameraParityError, match="conflicting"):
+        run_camera_parity(
+            pack_dir,
+            bundle_path,
+            tmp_path / "out_conf1",
+            landmarks=[{"name": "a", "id": "b", "frame_id": "f0", "world_xyz": [0.2, 0.0, 0.0], "real_uv": [10, 10]}],
+            allowed_roots=[tmp_path],
+        )
+    with pytest.raises(CameraParityError, match="conflicting frame_id"):
+        run_camera_parity(
+            pack_dir,
+            bundle_path,
+            tmp_path / "out_conf2",
+            landmarks={
+                "frames": {
+                    "f0": [{"name": "a", "frame_id": "f1", "world_xyz": [0.2, 0.0, 0.0], "real_uv": [10, 10]}]
+                }
+            },
+            allowed_roots=[tmp_path],
         )

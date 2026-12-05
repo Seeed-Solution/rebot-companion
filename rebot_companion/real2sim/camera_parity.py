@@ -470,7 +470,7 @@ def run_camera_parity(
     all_lm_details: list[dict[str, Any]] = []
     frame_reports: list[dict[str, Any]] = []
     crop_resize_frames: list[dict[str, Any]] = []
-    model_path_results: list[tuple[str, Any]] = []
+    model_path_results: list[tuple[str, np.ndarray, dict[str, Any]]] = []
 
     from .model_input_parity import compare_model_input_paths, summarize_model_input_parity
 
@@ -482,7 +482,7 @@ def run_camera_parity(
             return renderers[key]
 
         alpha = float(overlay_alpha)
-        for spec in prepared_frames:
+        for frame_idx, spec in enumerate(prepared_frames):
             frame = spec["frame"]
             intr = spec["intr"]
             w_r = spec["w_r"]
@@ -521,18 +521,19 @@ def run_camera_parity(
                 target_w,
                 resize_method=resize_method,
             )
-            model_path_results.append((frame.id, path_parity))
+            model_path_results.append((frame.id, path_parity.diff_hist, path_parity.stats))
 
+            file_tag = f"{frame_idx:03d}_{frame.id}"
             image_arrays = {
-                "raw_real_path": (f"raw_real_{frame.id}.png", real_virt),
-                "raw_sim_path": (f"raw_sim_{frame.id}.png", sim_rgb),
-                "raw_overlay_path": (f"raw_overlay_{frame.id}.png", raw_overlay),
-                "raw_compare_path": (f"raw_compare_{frame.id}.png", raw_compare),
-                "model_real_path": (f"model_real_{frame.id}.png", model_real),
-                "model_sim_path": (f"model_sim_{frame.id}.png", model_sim),
-                "model_overlay_path": (f"model_overlay_{frame.id}.png", model_overlay),
-                "model_compare_path": (f"model_compare_{frame.id}.png", model_compare),
-                "model_path_compare_path": (f"model_path_compare_{frame.id}.png", path_parity.compare_strip_rgb),
+                "raw_real_path": (f"raw_real_{file_tag}.png", real_virt),
+                "raw_sim_path": (f"raw_sim_{file_tag}.png", sim_rgb),
+                "raw_overlay_path": (f"raw_overlay_{file_tag}.png", raw_overlay),
+                "raw_compare_path": (f"raw_compare_{file_tag}.png", raw_compare),
+                "model_real_path": (f"model_real_{file_tag}.png", model_real),
+                "model_sim_path": (f"model_sim_{file_tag}.png", model_sim),
+                "model_overlay_path": (f"model_overlay_{file_tag}.png", model_overlay),
+                "model_compare_path": (f"model_compare_{file_tag}.png", model_compare),
+                "model_path_compare_path": (f"model_path_compare_{file_tag}.png", path_parity.compare_strip_rgb),
             }
             saved_images: dict[str, str] = {}
             for key, (fname, arr) in image_arrays.items():

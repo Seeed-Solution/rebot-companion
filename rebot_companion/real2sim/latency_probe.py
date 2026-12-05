@@ -247,12 +247,16 @@ def pair_onset_and_ready_edges(
     decoded_events: Sequence[float | dict[str, Any]],
     *,
     max_latency_s: float = DEFAULT_MAX_LATENCY_S,
+    max_uncertainty_ms: float = DEFAULT_MAX_UNCERTAINTY_MS,
 ) -> list[LatencySample]:
     """Pair sorted optical onset host times with decoded LED-edge ready events, rejecting ambiguity."""
     max_lat = _finite_float(max_latency_s, "max_latency_s")
     if max_lat <= 0.0:
         raise LatencyProbeError(f"max_latency_s must be > 0, got {max_lat}")
     _finite_ms(max_lat, "max_latency_s")
+    max_unc = _finite_float(max_uncertainty_ms, "max_uncertainty_ms")
+    if max_unc < 0.0:
+        raise LatencyProbeError(f"max_uncertainty_ms must be >= 0, got {max_unc}")
     if isinstance(onsets_s, (str, bytes)) or not isinstance(onsets_s, Sequence) or len(onsets_s) == 0:
         raise LatencyProbeError("onsets_s must be a non-empty sequence of timestamps")
     if isinstance(decoded_events, (str, bytes)) or not isinstance(decoded_events, Sequence):
@@ -269,6 +273,10 @@ def pair_onset_and_ready_edges(
     events: list[dict[str, Any]] = []
     for i, ev in enumerate(decoded_events):
         if isinstance(ev, dict):
+            if "onset_s" in ev or "optical_onset_s" in ev:
+                raise LatencyProbeError(
+                    f"decoded_events[{i}] must not specify onset_s/optical_onset_s; use 'pairs' for pre-paired input"
+                )
             raw_ready = _single_alias(ev, ("frame_ready_s", "decoded_ready_s", "ready_s"), f"decoded_events[{i}]")
             if raw_ready is None:
                 raise LatencyProbeError(f"decoded_events[{i}] missing 'frame_ready_s'")
@@ -284,11 +292,31 @@ def pair_onset_and_ready_edges(
             for k in ("decoded_ready_s", "ready_s"):
                 parsed.pop(k, None)
             parsed["frame_ready_s"] = ready
-            if "repeat_count" in parsed and parsed["repeat_count"] is not None:
-                parsed["repeat_count"] = _opt_nonneg_int(parsed["repeat_count"], f"decoded_events[{i}].repeat_count")
+            # Validate every event field before coalescing repeats
+            validated_ev = _coerce_sample({**parsed, "onset_s": 0.0}, i)
+            if validated_ev.uncertainty_ms is not None and (
+                validated_ev.uncertainty_ms < 0.0 or validated_ev.uncertainty_ms > max_unc
+            ):
+                raise LatencyProbeError(
+                    f"unbounded timing error: decoded_events[{i}].uncertainty_ms={validated_ev.uncertainty_ms} "
+                    f"outside [0, {max_unc}]"
+                )
+            if validated_ev.preprocess_ms is not None and (
+                validated_ev.preprocess_ms < 0.0 or validated_ev.preprocess_ms > _finite_ms(max_lat, "max_latency_s")
+            ):
+                raise LatencyProbeError(
+                    f"unbounded timing error: decoded_events[{i}].preprocess_ms={validated_ev.preprocess_ms}"
+                )
+            parsed["_validated"] = validated_ev
             events.append(parsed)
         else:
-            events.append({"frame_ready_s": _finite_float(ev, f"decoded_events[{i}]")})
+            ready = _finite_float(ev, f"decoded_events[{i}]")
+            events.append(
+                {
+                    "frame_ready_s": ready,
+                    "_validated": LatencySample(onset_s=0.0, frame_ready_s=ready),
+                }
+            )
 
     for i in range(1, len(events)):
         if events[i]["frame_ready_s"] < events[i - 1]["frame_ready_s"]:
@@ -330,19 +358,22 @@ def pair_onset_and_ready_edges(
             ev_idx += 1
 
         if not in_window:
-            if ev_idx < n_events and events[ev_idx]["frame_ready_s"] <= onset + max_lat:
-                raise LatencyProbeError(
-                    f"ambiguous pairing: onset[{i}]={onset} has no edge before onset[{i + 1}]={next_onset}, "
-                    f"and decoded event at {events[ev_idx]['frame_ready_s']} falls within both windows"
-                )
+            if ev_idx < n_events:
+                cand_ev = events[ev_idx]
+                cand_unc_s = (cand_ev["_validated"].uncertainty_ms or 0.0) / 1000.0
+                if cand_ev["frame_ready_s"] - cand_unc_s <= onset + max_lat:
+                    raise LatencyProbeError(
+                        f"ambiguous pairing: onset[{i}]={onset} has no edge before onset[{i + 1}]={next_onset}, "
+                        f"and decoded event at {cand_ev['frame_ready_s']} falls within both windows"
+                    )
             samples.append(LatencySample(onset_s=onset, frame_ready_s=None, dropped=True))
             continue
 
         if len(in_window) > 1:
-            seqs = [_opt_nonneg_int(ev.get("frame_seq"), "decoded_event.frame_seq") for ev in in_window]
+            seqs = [ev["_validated"].frame_seq for ev in in_window]
             if all(s is not None and s == seqs[0] for s in seqs):
                 first = in_window[0]
-                base_repeats = _opt_nonneg_int(first.get("repeat_count", 0), f"onset[{i}].repeat_count") or 0
+                base_repeats = first["_validated"].repeat_count
                 repeat_cnt = base_repeats + (len(in_window) - 1)
             else:
                 raise LatencyProbeError(
@@ -350,9 +381,9 @@ def pair_onset_and_ready_edges(
                 )
         else:
             first = in_window[0]
-            repeat_cnt = _opt_nonneg_int(first.get("repeat_count", 0), f"onset[{i}].repeat_count") or 0
+            repeat_cnt = first["_validated"].repeat_count
 
-        candidate_dict = dict(first)
+        candidate_dict = {k: v for k, v in first.items() if k != "_validated"}
         candidate_dict["onset_s"] = onset
         candidate_dict["repeat_count"] = repeat_cnt
         if repeat_cnt > 0:
@@ -364,6 +395,10 @@ def pair_onset_and_ready_edges(
             f"unbounded timing error: unmatched decoded event at {events[ev_idx]['frame_ready_s']} "
             f"exceeds max_latency_s={max_lat} after final onset {onsets[-1]}"
         )
+
+    # Validate cross-onset pairing invariants (seq reuse, uncertainty overlap, causality) before returning
+    if any(not s.dropped and s.frame_ready_s is not None for s in samples):
+        analyze_latency_pairs(samples, max_latency_s=max_lat, max_uncertainty_ms=max_unc)
 
     return samples
 
@@ -429,18 +464,29 @@ def analyze_latency_pairs(
             preprocess_vals_ms.append(sample.preprocess_ms)
 
         if sample.dropped or sample.frame_ready_s is None:
+            if (
+                sample.receive_s is not None
+                or sample.eval_s is not None
+                or sample.frame_seq is not None
+                or sample.repeated
+                or sample.repeat_count > 0
+            ):
+                raise LatencyProbeError(
+                    f"pair[{i}] is dropped/missing but sets contradictory frame fields "
+                    f"(receive_s/eval_s/frame_seq/repeated/repeat_count)"
+                )
             missing_edges += 1
             unmatched_missing_onsets.append((i, sample.onset_s, unc_s))
             continue
 
         ready_s = sample.frame_ready_s
         latency_s = ready_s - sample.onset_s
-        if latency_s < 0.0 or (unc_s > 0.0 and latency_s - unc_s < 0.0):
+        if ready_s < sample.onset_s or (unc_s > 0.0 and ready_s - unc_s < sample.onset_s):
             raise LatencyProbeError(
                 f"causality violation: pair[{i}] frame_ready_s={ready_s} vs onset_s={sample.onset_s} "
                 f"(uncertainty={sample.uncertainty_ms} ms)"
             )
-        if latency_s + unc_s > max_lat:
+        if ready_s + unc_s > sample.onset_s + max_lat:
             raise LatencyProbeError(
                 f"unbounded timing error: pair[{i}] latency+uncertainty "
                 f"{_finite_ms(latency_s + unc_s, f'pair[{i}].latency'):.2f} ms exceeds max_latency_s={max_lat} s"
@@ -586,6 +632,7 @@ def load_and_analyze_latency_pairs(
                 raw["onsets_s"],
                 raw["decoded_ready_s"],
                 max_latency_s=eff_max_lat,
+                max_uncertainty_ms=eff_max_unc,
             )
             return analyze_latency_pairs(
                 paired,
