@@ -517,6 +517,106 @@ class SessionEvidenceStore:
         )
 
 
+def dispatch_session_message(session: Any, msg: Dict[str, Any], status_cls: Any) -> None:
+    """Handle one inbound armd WebSocket JSON message for an ``ArmSession``.
+
+    Captures sticky first-event evidence under ``session._state`` before
+    telemetry replacement or reply delivery while preserving all SDK state
+    transitions and pending-request wakeups.
+    """
+    kind = msg.get("type")
+    with session._state:
+        if kind is None:
+            if "positions" in msg and "safety_state" in msg:
+                session._obs = status_cls.from_dict(msg)
+                session._obs_rx = time.monotonic()
+                session._advance_epoch(session._obs.epoch_id)
+                session._evidence.observe_status(
+                    session._obs, generation=session._generation, now=session._obs_rx
+                )
+                session._frames += 1
+                session._state.notify_all()
+            return
+        if isinstance(msg.get("epoch_id"), int):
+            # armd acks persisted commands (poses, keep-out, collision, grasp setup) after the
+            # disk write, so an ack can carry an epoch older than telemetry already received.
+            session._advance_epoch(msg["epoch_id"])
+            session._evidence.observe_epoch(msg["epoch_id"])
+        pending: Any = None
+        if kind in ("command_ack", "command_reject"):
+            pending = session._pending.pop(("command", msg.get("request_id")), None)
+            if kind == "command_reject" and msg.get("code") == "LEASE_LOST":
+                req_gen = pending.generation if pending is not None else None
+                if req_gen is None:
+                    req_gen = session._generation
+                session._evidence.record_lease_lost(
+                    msg, generation=req_gen, epoch_id=session._epoch, source="ws.command_reject"
+                )
+                session._lease_lost = session._lease_lost or msg
+                if req_gen is None or session._generation == req_gen:
+                    session._generation = None
+        elif kind in ("lease_granted", "lease_rejected"):
+            pending = session._pending.pop(("lease", msg.get("seq")), None)
+            gen = msg.get("generation")
+            if (
+                kind == "lease_granted"
+                and pending is not None
+                and isinstance(gen, int)
+                and gen >= session._last_generation
+            ):
+                # Install the generation here, under _state, before the acquire caller wakes:
+                # a lease_lost for this generation can arrive right after the grant, and the
+                # reader must already hold it to apply the loss.
+                session._generation = session._last_generation = gen
+                session._lease_lost = None
+                session._servo_seq = 0
+        elif kind == "lease_released":
+            pending = session._pending.pop(("lease_released", 0), None)
+        elif kind == "auth_ack":
+            pending = session._pending.pop(("auth", msg.get("seq")), None)
+        elif kind == "lease_lost":
+            gen = msg.get("generation")
+            if session._generation is not None and (gen is None or gen == session._generation):
+                session._evidence.record_lease_lost(
+                    msg, generation=session._generation, epoch_id=session._epoch
+                )
+                session._lease_lost = msg
+                session._generation = None
+                for key in [k for k in session._pending if k[0] == "command"]:
+                    p = session._pending.pop(key)
+                    p.reply = {"type": "command_reject", "code": "LEASE_LOST", "message": "lease lost", **msg}
+                    p.event.set()
+        elif kind == "servo_reject":
+            session._servo_error = msg
+            session._evidence.record_servo_reject(
+                msg, generation=session._generation, epoch_id=session._epoch
+            )
+        session._state.notify_all()
+    if pending is not None:
+        pending.reply = msg
+        pending.event.set()
+
+
+def record_session_closed(session: Any, reason: str) -> None:
+    """Record reader-exit closed reason and unexpected disconnect under ``session._state``."""
+    session._evidence.record_closed(
+        reason,
+        generation=session._generation,
+        epoch_id=session._epoch,
+        expected=session._stop.is_set(),
+    )
+
+
+def record_command_lease_lost(session: Any, reply: Dict[str, Any], generation: int) -> None:
+    """Record a caller-observed ``LEASE_LOST`` command rejection (idempotent if reader recorded it)."""
+    with session._state:
+        session._evidence.record_lease_lost(
+            reply, generation=generation, epoch_id=session._epoch, source="ws.command_reject"
+        )
+        session._lease_lost = session._lease_lost or reply
+        session._generation = None
+
+
 __all__ = [
     "EVIDENCE_COLLISION",
     "EVIDENCE_DISCONNECT",
@@ -529,4 +629,7 @@ __all__ = [
     "EvidenceEvent",
     "SessionControlSnapshot",
     "SessionEvidenceStore",
+    "dispatch_session_message",
+    "record_command_lease_lost",
+    "record_session_closed",
 ]
