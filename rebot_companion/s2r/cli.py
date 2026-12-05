@@ -1,4 +1,4 @@
-"""``rebot-s2r`` CLI: Sim ``.npz`` <-> LeRobot v3.0 format bridge."""
+"""``rebot-s2r`` CLI: Sim ``.npz`` <-> LeRobot v3.0 format bridge and real-arm evaluation."""
 
 from __future__ import annotations
 
@@ -9,6 +9,17 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .bridge import S2RBridgeError, detect_direction, lerobot_to_npz, npz_to_lerobot
+from .eval_real import (
+    DEFAULT_EVAL_FPS,
+    DEFAULT_HORIZON_STEPS,
+    DEFAULT_SCAN_POSE_TOL_RAD,
+    DEFAULT_SERVO_HZ,
+    DEFAULT_SPEED_SCALE,
+    S2REvalError,
+    load_rubric_file,
+    make_rubric_file_provider,
+    run_eval_real,
+)
 
 
 def _parse_image_size(raw: str) -> tuple[int, int]:
@@ -103,6 +114,77 @@ def _build_parser() -> argparse.ArgumentParser:
     conv.add_argument("--task", default=None, help="Task description stored in LeRobot episodes (npz-to-lerobot)")
     conv.add_argument("--vcodec", default=None, help="Video codec for npz-to-lerobot (default: auto)")
     conv.add_argument("--max-episodes", type=int, default=None, help="Convert at most N episodes")
+
+    ev = sub.add_parser(
+        "eval-real",
+        help="Run fixed-placement real/mock arm evaluation and write a versioned JSON report.",
+    )
+    ev.add_argument("--placements", required=True, help="Versioned placements JSON file (schema: 1)")
+    ev.add_argument(
+        "--policy",
+        required=True,
+        help="Policy bundle dir or spec (onnx:<dir>, rmlp:<dir>, replay:<root>:<ep>, sine:...)",
+    )
+    ev.add_argument("--out", required=True, help="Output JSON report path (updated atomically per trial)")
+    ev.add_argument("--armd", default="192.168.16.1", help="armd host or URL (default: 192.168.16.1)")
+    ev.add_argument("--camera", default=None, help="Optional reCamera host or ws:// URL")
+    ev.add_argument("--fps", type=int, default=DEFAULT_EVAL_FPS, help=f"Policy rate Hz (default: {DEFAULT_EVAL_FPS})")
+    ev.add_argument(
+        "--horizon-steps",
+        type=int,
+        default=DEFAULT_HORIZON_STEPS,
+        help=f"Policy horizon steps per trial (default: {DEFAULT_HORIZON_STEPS})",
+    )
+    ev.add_argument(
+        "--servo-hz", type=float, default=DEFAULT_SERVO_HZ, help=f"Servo rate Hz (default: {DEFAULT_SERVO_HZ:g})"
+    )
+    ev.add_argument("--max-seconds", type=float, default=None, help="Per-trial wall-clock cap (s)")
+    ev.add_argument(
+        "--speed-scale",
+        type=float,
+        default=DEFAULT_SPEED_SCALE,
+        help=f"Velocity scale in [0.1, 1.0] (default: {DEFAULT_SPEED_SCALE:g})",
+    )
+    ev.add_argument("--max-start-gap-rad", type=float, default=0.5, help="Max step-0 joint gap rad (default: 0.5)")
+    ev.add_argument("--ramp-seconds", type=float, default=2.0, help="Start ramp duration s (default: 2.0)")
+    ev.add_argument("--ema-alpha", type=float, default=1.0, help="EMA smoothing alpha in (0, 1] (default: 1.0)")
+    ev.add_argument(
+        "--scan-pose-tol-rad",
+        type=float,
+        default=DEFAULT_SCAN_POSE_TOL_RAD,
+        help=f"Max allowed joint error at scan pose rad (default: {DEFAULT_SCAN_POSE_TOL_RAD:g})",
+    )
+    ev.add_argument("--stall-s", type=float, default=1.0, help="Policy inference stall timeout s (default: 1.0)")
+    ev.add_argument("--max-frame-age", type=float, default=0.5, help="Max camera frame age s (default: 0.5)")
+    ev.add_argument("--max-obs-age", type=float, default=None, help="Max armd observation age s")
+    ev.add_argument("--action-units", choices=["auto", "rad", "so101_norm", "deg"], default="auto")
+    ev.add_argument("--state-units", choices=["auto", "rad", "so101_norm", "deg"], default="auto")
+    ev.add_argument("--lerobot-calib", default=None, help="LeRobot calibration JSON for so101_norm units")
+    ev.add_argument("--override-unit-mode", action="store_true", default=False)
+    ev.add_argument("--release-gate", default=None, help="Release gate JSON for live ONNX on real hardware")
+    ev.add_argument("--shadow-evidence", default=None, help="Shadow-mode evidence JSON for release gate")
+    ev.add_argument("--scene", dest="scene_id", default=None, help="Active scene_id bound to release gate")
+    ev.add_argument("--tool", dest="tool_id", default=None, help="Active tool_id bound to release gate")
+    ev.add_argument("--calibration-digest", default=None, help="Calibration digest bound to release gate")
+    ev.add_argument("--rubric-file", default=None, help="Optional JSON file supplying per-trial rubric scores")
+    ev.add_argument("--evidence-dir", default=None, help="Optional directory to save held-pose camera frames")
+    ev.add_argument("--task", default="", help="Task text for language-conditioned policies")
+    ev.add_argument("--device", default=None, help="Torch device for LeRobot policies")
+    ev.add_argument(
+        "--no-park", action="store_true", default=False, help="Keep arm held after scoring instead of parking"
+    )
+    ev.add_argument(
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Auto-confirm scene resets (permitted ONLY when armd follower is mock/sim)",
+    )
+    ev.add_argument(
+        "--i-am-at-the-arm",
+        action="store_true",
+        default=False,
+        help="Required when armd drives a real arm (operator present and able to cut power)",
+    )
     return parser
 
 
@@ -163,7 +245,51 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             print(json.dumps(summary, indent=2))
             return 0
-    except (S2RBridgeError, ValueError, OSError) as exc:
+
+        if args.cmd == "eval-real":
+            rubric_fn = (
+                make_rubric_file_provider(load_rubric_file(args.rubric_file))
+                if args.rubric_file is not None
+                else None
+            )
+            report = run_eval_real(
+                placements_path=args.placements,
+                policy_spec=args.policy,
+                out_path=args.out,
+                armd_host=args.armd,
+                camera_host=args.camera,
+                fps=args.fps,
+                horizon_steps=args.horizon_steps,
+                servo_hz=args.servo_hz,
+                max_seconds=args.max_seconds,
+                speed_scale=args.speed_scale,
+                max_start_gap_rad=args.max_start_gap_rad,
+                ramp_seconds=args.ramp_seconds,
+                ema_alpha=args.ema_alpha,
+                scan_pose_tol_rad=args.scan_pose_tol_rad,
+                stall_s=args.stall_s,
+                max_frame_age_s=args.max_frame_age,
+                max_obs_age_s=args.max_obs_age,
+                action_units=args.action_units,
+                state_units=args.state_units,
+                override_unit_mode=bool(args.override_unit_mode),
+                lerobot_calib=args.lerobot_calib,
+                release_gate=args.release_gate,
+                shadow_evidence=args.shadow_evidence,
+                scene_id=args.scene_id,
+                tool_id=args.tool_id,
+                calibration_digest=args.calibration_digest,
+                no_park=bool(args.no_park),
+                auto_confirm=bool(args.yes),
+                operator_present=bool(args.i_am_at_the_arm),
+                rubric_fn=rubric_fn,
+                evidence_dir=args.evidence_dir,
+                device=args.device,
+                task=args.task,
+            )
+            print(json.dumps(report, indent=2))
+            return 1 if report.get("aborted") else 0
+    except (S2RBridgeError, S2REvalError, ValueError, OSError) as exc:
         print(f"rebot-s2r: {exc}", file=sys.stderr)
         return 2
 
