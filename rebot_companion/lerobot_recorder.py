@@ -220,8 +220,9 @@ class ObservationStream(_Stream):
 @dataclass
 class CameraFrame:
     frame: Any  # av.VideoFrame
-    device_ts_ms: int
+    device_ts_ms: int | None
     seq: int
+    capture_time_source: str = "source_au"  # "source_au" | "unknown"
 
 
 class CameraStream(_Stream):
@@ -238,17 +239,44 @@ class CameraStream(_Stream):
         self._decoder = _PyAvDecoder()
         self._seq = 0
 
+    def handle(self, msg: Any, rx: float) -> None:
+        from .snapshot import split_message
+
+        parsed = split_message(msg)
+        if parsed is None:
+            return
+        au, device_ts_ms = parsed
+        decoded = self._decoder.feed_frames(au, (device_ts_ms, rx))
+        if not decoded:
+            return
+        with self._cond:
+            for frame, meta in decoded:
+                self._seq += 1
+                if meta is not None:
+                    orig_ts, orig_rx = meta
+                    item = CameraFrame(frame, orig_ts, self._seq, capture_time_source="source_au")
+                else:
+                    orig_rx = rx
+                    item = CameraFrame(frame, None, self._seq, capture_time_source="unknown")
+                self._latest = (orig_rx, item)
+                self._history.append(self._latest)
+                self.count += 1
+            self._cond.notify_all()
+
     def parse(self, msg: Any) -> CameraFrame | None:
         from .snapshot import split_message
 
         parsed = split_message(msg)
         if parsed is None:
             return None
-        frame = self._decoder.feed(parsed[0])
-        if frame is None:
+        res = self._decoder.feed_with_meta(parsed[0], parsed[1])
+        if res is None:
             return None
+        frame, orig_ts = res
         self._seq += 1
-        return CameraFrame(frame, parsed[1], self._seq)
+        if orig_ts is None:
+            return CameraFrame(frame, None, self._seq, capture_time_source="unknown")
+        return CameraFrame(frame, orig_ts, self._seq, capture_time_source="source_au")
 
 
 def _sample_at(src: Any, due: float, prev: tuple[float, Any] | None) -> tuple[float, Any] | None:
@@ -472,6 +500,8 @@ class EpisodeSummary:
     camera_device_ms: tuple[int, int] | None = None  # first/last camera unix-ms tail
     host_start_unix: float = 0.0
     episode_index: int | None = None  # set by save()
+    camera_capture_time_source: str | None = None  # "source_au" | "unknown" | "mixed"
+    camera_unknown_ts_frames: int = 0  # sampled frames whose decoded PTS provenance was unknown
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -1038,8 +1068,20 @@ class LeRobotRecorder:
                         s.camera_repeats += 1
                     last_seq = seq
                     dev = getattr(frame, "device_ts_ms", None)
-                    if dev is not None:
+                    src = getattr(frame, "capture_time_source", None)
+                    if src == "unknown" or (isinstance(frame, CameraFrame) and dev is None):
+                        s.camera_unknown_ts_frames += 1
+                        if s.camera_capture_time_source is None:
+                            s.camera_capture_time_source = "unknown"
+                        elif s.camera_capture_time_source != "unknown":
+                            s.camera_capture_time_source = "mixed"
+                    elif dev is not None:
                         s.camera_device_ms = (s.camera_device_ms or (dev, dev))[:1] + (dev,)
+                        frame_src = src if isinstance(src, str) and src else "source_au"
+                        if s.camera_capture_time_source is None:
+                            s.camera_capture_time_source = frame_src
+                        elif s.camera_capture_time_source != frame_src:
+                            s.camera_capture_time_source = "mixed"
                 self.add_frame(obs.positions, action, image, velocity=obs.velocities, effort=obs.torques)
                 k += 1
         except BaseException as exc:

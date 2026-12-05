@@ -2421,6 +2421,9 @@ async def test_measure_objects_tool_is_lease_free(armd, make_ctrl):
         tools = {t.name: t for t in (await c.list_tools()).tools}
         assert "32-54 mm" in tools["measure_objects"].description
         assert "no depth model" in tools["measure_objects_multiview"].description
+        settle = tools["measure_objects_multiview"].input_schema["properties"]["settle_min_s"]
+        num = next(t for t in settle["anyOf"] if t.get("type") == "number")
+        assert (num["minimum"], num["maximum"]) == (0.5, 3.0) and settle.get("default") is None
         r = body(await c.call_tool("measure_objects", {"min_score": 0.5}))
         assert armd.measure_bodies[-1] == {"min_score": 0.5}
         assert r["count"] == 2 and [o["label"] for o in r["objects"]] == ["cup", "banana"]
@@ -2460,8 +2463,24 @@ async def test_measure_objects_multiview_tool(armd, make_ctrl):
         assert m["method"] == "motion_stereo" and m["why"] is None
         assert m["objects"][0]["height_m"] == 0.037 and m["objects"][0]["centroid_m"] == [0.25, 0.02, 0.018]
         assert m["table_check"]["median_abs_mm"] == 1.4 and len(m["views"]) == 3
+        assert m["objects"][0]["footprint_source"] is None, "an older armd: the footprint fields are None"
+        fields = {"footprint_source": "seg_mask", "footprint_views": 3, "length_confidence": "medium"}
+        armd.multiview_measurement["objects"][0].update({**fields, "width_confidence": "low"})
+        o2 = body(await c.call_tool("measure_objects_multiview", {"label": "banana"}))["measurement"]["objects"][0]
+        assert {k: o2[k] for k in fields} == fields and o2["width_confidence"] == "low"
+        assert o2["height_m"] == 0.037
         bad = await c.call_tool("measure_objects_multiview", {"speed_scale": 0.8})
         assert bad.is_error
+        await c.call_tool("measure_objects_multiview", {"label": "banana", "pose_refine": "aruco"})
+        assert armd.action_bodies[-1][1]["pose_refine"] == "aruco"
+        assert (await c.call_tool("measure_objects_multiview", {"pose_refine": "markers"})).is_error
+        assert "settle_min_s" not in armd.action_bodies[-1][1], "omitted unless given"
+        await c.call_tool("measure_objects_multiview", {"label": "banana", "settle_min_s": 1.5})
+        assert armd.action_bodies[-1][1]["settle_min_s"] == 1.5
+        n = len(armd.action_bodies)
+        for bad in (0.4, 3.5):
+            assert (await c.call_tool("measure_objects_multiview", {"settle_min_s": bad})).is_error
+        assert len(armd.action_bodies) == n
         assert body(await c.call_tool("measure_objects_multiview", {"frame_id": 3}))["code"] == "INVALID_ARGUMENT"
         armd.action_failure = ("TOO_FEW_POINTS", "12 points on the object (need 30)")
         err = body(await c.call_tool("measure_objects_multiview", {"label": "banana"}))

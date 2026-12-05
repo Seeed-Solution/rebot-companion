@@ -27,7 +27,7 @@ Python SDK and stdio [MCP](https://modelcontextprotocol.io) server bridging **Se
 
 ## Key Features
 
-- **Stdio MCP server for AI agents (`rebot-mcp`)**: **35 tools by default** (up to **38** with `--allow-clear-fault` and `--allow-safety-config`; **16 tools** in `--read-only` mode: 16 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`), so it is not purely read-only queries). Covers state + environment context, snapshots, detection, lease-free `grasp_dry_run`, single-view/multi-view object measurement, motion, gripper, stop, named poses, place, sequences/episodes, keep-out boxes, fault recovery, collision guard, safety description, sandbox packs, and on-board policy execution. Works with MCP clients that support stdio servers; end-to-end tests used the Python `mcp` client against a real arm. Motion, lease acquisition, and writes default to `mock`/`sim` followers unless `--allow-real-arm` is passed; fault clearing and cockpit takeover are off unless enabled at launch (see [MCP server](#mcp-server-agent-control)).
+- **Stdio MCP server for AI agents (`rebot-mcp`)**: **42 tools by default** (up to **45** with `--allow-clear-fault` and `--allow-safety-config`; **18 tools** in `--read-only` mode: 18 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`), so it is not purely read-only queries). Covers state + environment context, snapshots, detection, lease-free `grasp_dry_run`, single-view/multi-view object measurement, motion, gripper, stop, named poses, place, sequences/episodes, keep-out boxes, fault recovery, collision guard, safety description, commissioning motor scan, sandbox packs, real2sim scene building/inspection, and on-board policy execution. Works with MCP clients that support stdio servers; end-to-end tests used the Python `mcp` client against a real arm. Motion, lease acquisition, and writes default to `mock`/`sim` followers unless `--allow-real-arm` is passed; fault clearing and cockpit takeover are off unless enabled at launch (see [MCP server](#mcp-server-agent-control)).
 - **Hand-eye calibration**: eye-to-hand (closed-form Horn point registration) and eye-in-hand (Park & Martin $AX=XB$), cross-checked against OpenCV `CALIB_HAND_EYE_PARK` in the tests. Accuracy is verified on synthetic data only; it has not been measured on a real arm yet.
 - **Two stages**: Stage 1, an agent orchestrates the tools; Stage 2, a deterministic local pick-and-place pipeline that needs no LLM.
 - **Kinematics**: full URDF forward kinematics (within 0.1 mm of an independent URDF parser in the tests) and an analytic planar inverse kinematics solver for the B601-DM.
@@ -242,10 +242,12 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `grasp(detection, task=None)` or `grasp("cup", box=(x0, y0, x1, y1))` | armd's grasp action; `.holding` in the result; `task` names a stored grasp task (capability `grasp_tasks`) |
 | `grasp_dry_run(detection, task=None)` | check reachability of a detection without moving or lease; unsupported task gives `(False, "TASK_UNSUPPORTED", reason)` |
 | `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable target; `TASK_UNSUPPORTED` raises `ActionFailed` once |
+| `measure(label=None, min_score=0.3)` | single-view size estimate from armd's depth model at the current pose; no motion, no lease |
+| `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, timeout=None, motion=None, axes=None, debug=False, pose_refine=None, settle_min_s=None)` | **moves the arm** to 2..5 view poses around the object and triangulates its size and position (capability `measure_multiview`); see [AGENTS.md](AGENTS.md#measuring-objects) |
 | `state()` | latest observation (`positions`, `safety_state`, `is_torqued`, `fault`, ...) |
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale=1.0)` | named poses stored in armd |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | put the held object down: lift, approach, descend, open, retreat (capability `place`) |
-| `stop()`, `e_stop()` | stop and hold; latched emergency stop |
+| `stop()`, `e_stop()` | stop and hold (not latched; `/api/v1/motion/stop`, the same as the cockpit Stop button); latched emergency stop |
 | `wait_until_clear(timeout_s=10)` | after a `COLLISION` action failure: block until the arm has resumed (capability `collision_guard`) |
 | `set_collision_guard(enabled=None, sensitivity=None)`, `collision_guard()` | switch the collision guard, set `"low"`/`"medium"`/`"high"`, read its configuration (capability `collision_guard`) |
 | `recover(max_attempts=1)` | clear a fault that armd marks recoverable, then torque on |
@@ -268,8 +270,9 @@ Behaviour:
   fault codes raise `ArmFaultError`; clear those in the web cockpit after checking the arm. Leaving
   the `with` block does not clear them either.
 - `guard(timeout_s)`: a background thread releases the lease when `feed()` has not been called
-  for `timeout_s` seconds (time inside an `Arm` method counts as fed, up to that call's own timeout
-  plus 15 s: motions `timeout` or 60 s, other calls 30 s); armd's lease watchdog then handles the
+  for `timeout_s` seconds. Time inside an `Arm` method does not count, up to that call's own timeout
+  plus 15 s (motions `timeout` or 60 s, other calls 30 s); a call is not a feed, so a loop that only
+  polls `state()` or `detect()` still has to call `feed()`. armd's lease watchdog then handles the
   arm, and every later call raises `GuardTimeout`.
 - Named poses, `move_to_pose`, `obs_hz` and fault codes need an armd that reports capabilities
   version 6 (`poses`, `obs_rate`, `fault_codes`). Against older armd the pose methods raise
@@ -279,7 +282,7 @@ Behaviour:
 ### Operator PIN
 
 rebot-armd 1.4.1 (rc10 and later) can enforce an operator PIN. Operator-only calls then fail with
-`OperatorRequired` (code `OPERATOR_REQUIRED`) until the program unlocks: `detect()`, `save_pose` /
+`OperatorRequired` (code `OPERATOR_REQUIRED`) until the program unlocks: `detect()`, `measure()` / `measure_multiview()`, `save_pose` /
 `delete_pose`, sequence saves, keep-out, collision guard and gripper calibration writes, recording,
 episode import, and clearing a latched E-stop.
 
@@ -506,7 +509,7 @@ Logs go to stderr; stdout is the MCP channel.
 | `--camera-ws` | `ws://192.168.42.1:8001/` | camera H.264 stream for snapshots |
 | `--client-id` | `rebot-mcp` | lease label shown to other clients |
 | `--no-auto-lease` | off | do not acquire the lease until `take_control` |
-| `--read-only` | **off** | expose only the 16 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`; not purely read-only queries) (highest precedence) |
+| `--read-only` | **off** | expose only the 18 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`; not purely read-only queries) (highest precedence) |
 | `--sim-only` | **off** | refuse motion, torque, lease, config writes (including `save_pose`), and sandbox upload/activate unless `safety_describe.device.follower` is `mock` or `sim` (overrides `--allow-real-arm`) |
 | `--allow-real-arm` | **off** | allow motion, lease, and write tools on real or unknown followers (overridden by `--read-only` and `--sim-only`) |
 | `--decoder` | `auto` | `pyav`, `ffmpeg`, or `auto` (PyAV if installed) |
@@ -522,13 +525,13 @@ Tools:
 
 | Tool | Input | Result |
 |---|---|---|
-| `get_state` | — | safety state, fault, torque, lease, joints (positions / commanded / velocities / torques / temperatures), `tcp` (host FK: `xyz_m`, `rpy_deg`, `quat` [w,x,y,z]), gripper, latest `action`, `epoch_id`, `environment: {follower, is_sim, sandbox_mode, profile_id}`. No lease needed |
+| `get_state` | — | safety state, fault, torque, lease, joints (positions / commanded / velocities / torques / temperatures), `tcp` of the active tool (armd `obs.tcp`, else host FK with `active_tool.tcp_offset_m` from the observation schema; `xyz_m`, `rpy_deg`, `quat` [w,x,y,z]; null when unknown), gripper, latest `action`, `epoch_id`, `environment: {follower, is_sim, sandbox_mode, profile_id}`. No lease needed |
 | `snapshot` | `max_width` (800, 64..1920), `quality` (80, 10..95) | JPEG image + JSON `{width, height, device_ts_ms, age_ms}` |
 | `snapshot_annotated` | `min_score` (0.3), `max_width`, `quality` | JPEG with the latest detector boxes + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms` (2500, 0..5000), `min_score` (0.3), `pipelines` (`yolo` / `aruco` / `both`, default both) | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`; uses `POST /api/v1/detection/trigger` with `{"pipelines": [...]}` when the detector reports `per_request_pipelines` (rebot-vision >= 1.3, perception API 2); older detectors run their current mode and `pipelines` in the result is null; on 404: enable inference → `latest` → disable (only if it enabled inference) |
 | `grasp_dry_run` | `label`, `box_norm` (`[x0, y0, x1, y1]`), optional `frame_id`, `ts_ms`, `task`, `timeout_s` | `{reachable, code, message}` via lease-free REST `POST /api/v1/action/grasp` (`dry_run: true`); available under `--read-only` and on real arms without `--allow-real-arm`. Optional `task` needs capability `grasp_tasks` |
 | `measure_objects` | optional `label`, `min_score` (0.3) | single-view depth-model size estimate (`{frame_id, table_fit, objects, reasons, note}`); no motion, no lease (available under `--read-only`) |
-| `measure_objects_multiview` | optional `label`, `box_norm`, `frame_id`, `min_score` (0.3), `views` (3, 2..5), `baseline_m` (0.08, 0.03..0.12), `speed_scale` (0.3, 0.1..0.5), `return_to_start`, `timeout_s` | **moves the arm** around the object and triangulates sizes (`measurement`); capability `measure_multiview` |
+| `measure_objects_multiview` | optional `label`, `box_norm`, `frame_id`, `min_score` (0.3), `views` (3, 2..5), `baseline_m` (0.08, 0.03..0.12), `speed_scale` (0.3, 0.1..0.5), `return_to_start`, `motion` (`orbit` / `translate`), `axes` (`x` / `xy`), `pose_refine` (`auto` / `aruco` / `off`), `settle_min_s` (armd default 1.0, 0.5..3.0; sent only when given), `timeout_s` | **moves the arm** around the object and triangulates sizes (`measurement`, with `timing`, `settle_min_s`, `camera_hold`, `frame_source`, `pose_refine` from armd 1.5.0, else null); fails with `NOT_SETTLED` / `MOVED` when the arm does not hold still at a view; capability `measure_multiview` |
 | `move_to` | `x, y, z` (m), `roll_deg/pitch_deg/yaw_deg` or `quat`, `speed_mps` (≤ 0.15, default 0.05), `timeout_s` (≤ 60) | `{action_id, state, settled, tcp_after, duration_s}`; straight line of `end_link`; orientation omitted = keep |
 | `move_relative` | `frame` (`base`/`tool`/`camera`), `dx/dy/dz` (each ≤ 0.30 m), `dyaw_deg/dpitch_deg/droll_deg` (each ≤ 90), `level`, `speed_mps` | same as `move_to` |
 | `gripper` | `command` (`open`/`close`/`move`), `fraction` (0 closed .. 1 open), `grasp` | `{holding, gap_rad, torque_nm, fraction, state}` |
@@ -545,6 +548,7 @@ Tools:
 | `recover` | — | clears a fault armd marks recoverable (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED`) and re-enables torque; any other fault or E-stop returns `NOT_RECOVERABLE` and stays latched. Capability `fault_codes` |
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`; no lease needed. `get_state.collision` shows a stop in progress. Capability `collision_guard` |
 | `describe_safety` | — | stops, faults (with `recoverable`), speed and joint limits, timing, `hardware.physical_estop`, plus a one-line `summary`; no lease needed. Capability `safety_describe` |
+| `motor_scan` | — | read-only commissioning motor identity and telemetry scan (no lease, no torque; refused with `MOTOR_SCAN_ARMED` or `MOTION_BUSY` while torqued/moving; `UNSUPPORTED` on drivers without scan support) |
 | `set_collision_guard` | `enabled`, `sensitivity` (`low`/`medium`/`high`) | switches the collision guard and/or sets its sensitivity. Changes the device configuration; listed only with `--allow-safety-config`. Capability `collision_guard` |
 | `list_sequences` | — | `{count, sequences[{id, name, description, steps, rev, max_speed_scale}]}`; no lease needed. Capability `teach` |
 | `run_sequence` | `sequence` (name or id), `repeat` (1..100), `from_step`, `single_step`, `allow_stale` (false), `record_dataset`, `record_task`, `timeout_s` | action result + `steps_seen`; on failure the error has `failed_step`. Capability `teach` |
@@ -556,6 +560,11 @@ Tools:
 | `sandbox_status` | — | current sandbox mode, active scene/tool/policy IDs, task stages, I/O, and policy status; no lease needed |
 | `upload_sandbox_pack` | `kind`, `pack_dir` or `files`, optional `pack_id` | validate and upload a scene/tool/policy pack to armd's sandbox store |
 | `activate_sandbox` | `mode` (`none`/`wasm`/`sim`), optional `scene`, `tool`, `policy`, `seed`, `auto_start_policy` | activate a sandbox simulation pack on armd |
+| `upload_scene_pack`, `upload_tool_pack` | `pack_dir` (under `--sandbox-pack-root`) or `inline_files` (relative path → UTF-8 text or `base64:...`), optional `pack_id` | validate and upload a scene or tool pack (MJCF + STL/OBJ; no URDF; ≤ 10 MiB total, ≤ 4 MiB per mesh, ≤ 16 meshes, ≤ 512 KiB XML); no lease needed |
+| `real2sim_scan_asset` | `input_mesh`, `output_root` (under `--sandbox-pack-root`), optional `asset_id`, `unit` (`auto`/`mm`/`cm`/`m`), `up_axis`, `mass_kg`, `material`, `semantic_label`, `max_faces` (10000), `max_hulls` (8), `collision` (`auto`/`coacd`/`convex_hull`), `preserve_texture` | mesh or point cloud → MuJoCo asset directory (`visual.obj`, convex collision hulls, `asset.json`); needs the `real2sim` extra, else `UNSUPPORTED` |
+| `real2sim_build_scene` | `output_dir`, `scene_spec` or `capture_bundle`, optional `scene_id`, `asset_library_dir` | compile a SceneSpec or CaptureBundle into a MuJoCo scene pack and validate it |
+| `real2sim_inspect_bundle` | `bundle_path`, optional `bev_output_path` (disabled in `--read-only`), `grid_step_m` (0.05) | inspect a CaptureBundle JSON under `--sandbox-pack-root` (objects, calibrated frames, `table_check`, `robot_mount`, intrinsics) and optionally stitch a metric top-down BEV PNG; no lease needed |
+| `real2sim_verify_scene` | `pack_dir`, `duration_s` (2.0), `table_z` (0.0), optional `render_dir` | headless MuJoCo stability check (NaN/Inf, displacement, speed, table penetration) |
 | `policy_runtime_status` | — | read armd on-board policy runtime capabilities and live execution status; no lease needed |
 | `run_onboard_policy` | `policy_id`, `mode` (`shadow`/`live_sim`, default `shadow`), `max_seconds` (10.0, ≤ 300), optional `fps` | run an uploaded policy on armd in `shadow` or `live_sim` mode |
 | `stop_onboard_policy` | — | stop an active on-board policy run on armd (`/api/v1/action/policy/stop`); requires this MCP server to hold the control lease (returns `NO_LEASE` if another client holds control; cannot stop another client's run) |
@@ -579,7 +588,7 @@ the server's input schema before a call reaches armd; armd applies its own limit
 Lease and safety rules:
 
 - **Mode precedence**: `--read-only` > `--sim-only` > `--allow-real-arm`.
-  - `--read-only`: registers only the 16 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`; not purely read-only queries); never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
+  - `--read-only`: registers only the 18 lease-free tools (never acquires the control lease; includes `detect` inference trigger, `grasp_dry_run`, and `e_stop`; not purely read-only queries); never acquires a lease at startup, lazy load, or reconnect; overrides `--allow-clear-fault`, `--allow-preempt`, `--allow-safety-config`, `--sim-only`, and `--allow-real-arm`.
   - `--sim-only`: even when combined with `--allow-real-arm`, refuses motion, torque, lease acquisition/preemption, configuration writes (including `save_pose`), and `upload_sandbox_pack`/`activate_sandbox` unless `safety_describe.device.follower` is `mock` or `sim`.
   - Default (without `--allow-real-arm`): allows motion, lease acquisition, and write tools only when `safety_describe.device.follower` is `mock` or `sim`; real or unknown followers are restricted to read-only tools + `e_stop` with zero lease calls, re-verified at startup, lazy load, reconnect, and tool dispatch. `sandbox_mode` (`"wasm"` / `"sim"`) is never used as follower identity.
 - At startup the server tries a non-force lease (skipped under `--read-only`, `--no-auto-lease`, or when the follower check refuses). If the web cockpit or another client holds it,
@@ -696,7 +705,9 @@ Pose the arm by hand (torque off) or with teleop, hold it still and press Enter.
 checks that the arm is not moving (|v| <= 0.02 rad/s, `--vel-threshold`, re-checked after
 detection), triggers one detection, picks the marker id, computes the TCP pose with FK, rejects
 samples closer than 10 mm to an existing one and appends to `calib_samples.json` (`--resume`
-continues a session). `s` solves and prints the residual table, `d` solves and writes
+continues a session). The TCP is that of the active tool: `active_tool.tcp_offset_m` from armd's
+observation schema (zero for the stock gripper); a capture whose offset differs from the existing
+samples' is rejected. `s` solves and prints the residual table, `d` solves and writes
 `calibration.json`.
 
 ### Calibration file format
@@ -1147,6 +1158,9 @@ arm safe to stand next to.
 - Keep people, hands and loose objects out of the arm's reach while it is torqued. Keep the
   web cockpit or another E-stop path at hand; `ArmdClient.e_stop()` and the MCP `e_stop` tool
   work without a lease.
+- The cockpit has a **Stop** button (keyboard: Escape) and an **E-stop** button (keyboard: Space).
+  Stop sends `/api/v1/motion/stop`, as `Arm.stop()` and the MCP `stop` tool do: the motion ends and
+  the arm holds with torque on; nothing is latched. E-stop latches until it is cleared in the cockpit.
 - rebot-armd is the component that enforces limits. In its source (commit `5aba3d5`): joint
   position and velocity limits, a workspace check (floor, box and reach bounds) that rejects
   targets and Cartesian paths outside it with `WORKSPACE_VIOLATION`, Cartesian speed caps
