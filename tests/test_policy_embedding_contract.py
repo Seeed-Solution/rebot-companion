@@ -2267,12 +2267,14 @@ def test_r1_unknown_capture_time_source_frame_rejected_as_embedding_stale(
                 max_window_span_ms=600,
             ),
             camera_clock_mapping=mapping,
+            connect_timeout=0.15,
             max_steps=3,
             max_seconds=2.0,
         ).run()
         assert res.reason == "embedding_stale", f"include_numeric_ts={include_numeric_ts}"
         assert res.steps == 0
         assert res.frames == 0
+        assert res.frames_unknown_provenance >= 1
 
 
 def _make_step0_boundary_runner(tmp_path: Path, *, max_staleness_ms: float = 100.0):
@@ -2323,7 +2325,7 @@ def _make_step0_boundary_runner(tmp_path: Path, *, max_staleness_ms: float = 100
         max_window_span_ms=500.0,
     )
     img = np.zeros((4, 4, 3), dtype=np.uint8)
-    for i in range(4):
+    for _ in range(4):
         pub.publish_frame(img, captured_at_ms=1000.0, now_ms=1000.0, mode="inprocess")
 
     class _DummyCam:
@@ -2390,9 +2392,8 @@ def test_r2_zero_gap_servo_expiry_inside_assembly_emits_zero_servo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("onnxruntime")
-    from rebot.client import ArmStatus
-
     import rebot_companion.policy_runner as pr_mod
+    from rebot.client import ArmStatus
 
     runner, pub, _ = _make_step0_boundary_runner(tmp_path, max_staleness_ms=100.0)
     clock_s = [1.05]  # 1050 ms <= 1100 ms deadline before assembly
@@ -2446,9 +2447,8 @@ def test_r2_step0_expiry_after_write_counts_write_without_false_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("onnxruntime")
-    from rebot.client import ArmStatus
-
     import rebot_companion.policy_runner as pr_mod
+    from rebot.client import ArmStatus
 
     # 1. IO boundary: clock expires only AFTER io_sender writes -> IO counted, no false stop.
     runner_io, _, sent_io = _make_step0_boundary_runner(tmp_path / "io_ok", max_staleness_ms=100.0)
@@ -2499,3 +2499,207 @@ def test_r2_step0_expiry_after_write_counts_write_without_false_stop(
     assert len(servo_calls) == 1
     assert runner_sv.result.frames == 1
     assert runner_sv.result.reason == "max_seconds"
+
+
+def test_r2_unknown_provenance_frame_discarded_nonfatally_and_counted(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    from rebot_companion.policy_runner import CameraClockMapping
+
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=20)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, np.zeros(7, dtype=np.float32))
+    pkg_dir = tmp_path / "m3_nonfatal_unknown"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m3_nonfatal_unknown",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 150,
+            "max_window_span_ms": 600,
+            "fps_staleness_budget_ms": 150,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _ProvenanceFrame:
+        frame: np.ndarray
+        seq: int
+        device_ts_ms: int | None
+        capture_time_source: str
+
+    mapping = CameraClockMapping(offset_ms=0.0, uncertainty_ms=1.0, source="measured")
+
+    # 1. One unknown-provenance frame among valid frames -> discarded (not published), run continues & counted.
+    class _OneUnknownCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _ProvenanceFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            if self.seq == 5:
+                return (
+                    now_s,
+                    _ProvenanceFrame(
+                        np.zeros((4, 4, 3), dtype=np.uint8),
+                        self.seq,
+                        int(now_s * 1000.0),
+                        "unknown",
+                    ),
+                )
+            return (
+                now_s,
+                _ProvenanceFrame(
+                    np.zeros((4, 4, 3), dtype=np.uint8),
+                    self.seq,
+                    int(now_s * 1000.0),
+                    "source_au",
+                ),
+            )
+
+    pub1 = EmbeddingPublisher(
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+        embedding_dim=8,
+        history_len=4,
+        max_staleness_ms=150,
+        max_window_span_ms=600,
+    )
+    published_seqs: list[int] = []
+    orig_pub1 = pub1.publish_frame
+
+    def _spy_pub1(frame: Any, *args: Any, **kwargs: Any):
+        published_seqs.append(int(getattr(frame, "seq", -1)))
+        return orig_pub1(frame, *args, **kwargs)
+
+    monkeypatch.setattr(pub1, "publish_frame", _spy_pub1)
+    pol1 = parse_policy(f"onnx:{pkg_dir}")
+    pol1.warmup = False
+    res1 = PolicyRunner(
+        armd.client,
+        pol1,
+        _OneUnknownCamera(),
+        embedding_publisher=pub1,
+        camera_clock_mapping=mapping,
+        fps=20,
+        max_steps=4,
+        max_seconds=2.0,
+    ).run()
+    assert res1.ok and res1.reason == "max_steps", res1
+    assert res1.frames_unknown_provenance == 1
+    assert 5 not in published_seqs
+
+    # 2. Only unknown-provenance frames after warmup -> continues while valid window is fresh,
+    #    then stops with embedding_stale once the freshness budget expires.
+    class _UnknownAfterWarmupCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _ProvenanceFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            if self.seq <= 4:
+                return (
+                    now_s,
+                    _ProvenanceFrame(
+                        np.zeros((4, 4, 3), dtype=np.uint8),
+                        self.seq,
+                        int(now_s * 1000.0),
+                        "source_au",
+                    ),
+                )
+            return (
+                now_s,
+                _ProvenanceFrame(
+                    np.zeros((4, 4, 3), dtype=np.uint8),
+                    self.seq,
+                    None,
+                    "unknown",
+                ),
+            )
+
+    pol2 = parse_policy(f"onnx:{pkg_dir}")
+    pol2.warmup = False
+    res2 = PolicyRunner(
+        armd.client,
+        pol2,
+        _UnknownAfterWarmupCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=150,
+            max_window_span_ms=600,
+        ),
+        camera_clock_mapping=mapping,
+        fps=20,
+        max_steps=20,
+        max_seconds=2.0,
+    ).run()
+    assert res2.reason == "embedding_stale", res2
+    assert res2.frames_unknown_provenance >= 1
+    assert res2.steps >= 1
+
+    # 3. Only unknown-provenance frames from startup -> stops with embedding_stale after warmup budget.
+    class _OnlyUnknownCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _ProvenanceFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            return (
+                now_s,
+                _ProvenanceFrame(
+                    np.zeros((4, 4, 3), dtype=np.uint8),
+                    self.seq,
+                    None,
+                    "unknown",
+                ),
+            )
+
+    pol3 = parse_policy(f"onnx:{pkg_dir}")
+    pol3.warmup = False
+    res3 = PolicyRunner(
+        armd.client,
+        pol3,
+        _OnlyUnknownCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=150,
+            max_window_span_ms=600,
+        ),
+        camera_clock_mapping=mapping,
+        connect_timeout=0.15,
+        fps=20,
+        max_steps=5,
+        max_seconds=2.0,
+    ).run()
+    assert res3.reason == "embedding_stale", res3
+    assert res3.steps == 0
+    assert res3.frames == 0
+    assert res3.frames_unknown_provenance >= 1

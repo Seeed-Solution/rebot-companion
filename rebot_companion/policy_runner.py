@@ -183,6 +183,7 @@ def _policy_replan_every(policy: Any) -> int:
         return raw
     return _policy_chunk_size(policy)
 EMBEDDING_KEY = "observation.embedding"
+_KNOWN_CAPTURE_TIME_SOURCES = frozenset(("source_au", "monotonic_capture", "measured_clock_mapping", "measured"))
 VISION_KEY = "observation.vision"
 EXTRA_KEYS = dict(EXTRAS.values())  # dataset key -> ArmStatus attribute, as rebot-record writes them
 ROBOT_TYPE = "rebot_b601_dm"
@@ -1514,6 +1515,7 @@ class RunResult:
     capture_age_known: bool | None = None
     capture_age_source: str | None = None
     clock_uncertainty_ms: float | None = None
+    frames_unknown_provenance: int = 0
 
     @property
     def ok(self) -> bool:
@@ -2575,12 +2577,7 @@ class PolicyRunner:
     ) -> tuple[float | None, float, str]:
         """Resolve ``(captured_at_monotonic_ms, uncertainty_ms, source)`` without guessing clock domains."""
         cap_src = getattr(frame, "capture_time_source", None)
-        if cap_src is not None and cap_src not in (
-            "source_au",
-            "monotonic_capture",
-            "measured_clock_mapping",
-            "measured",
-        ):
+        if cap_src is not None and cap_src not in _KNOWN_CAPTURE_TIME_SOURCES:
             return (None, 0.0, "unknown")
         raw_unc = getattr(frame, "capture_uncertainty_ms", None)
         unc = 0.0
@@ -2640,6 +2637,13 @@ class PolicyRunner:
         seq = getattr(frame, "seq", None)
         if (seq is not None and seq != self._last_emb_cam_seq) or (seq is None and cam_rx != self._last_emb_cam_rx):
             now_ms = time.monotonic() * 1000.0
+            cap_src = getattr(frame, "capture_time_source", None)
+            if cap_src is not None and cap_src not in _KNOWN_CAPTURE_TIME_SOURCES:
+                self.result.frames_unknown_provenance += 1
+                self._last_emb_cam_seq, self._last_emb_cam_rx = seq, cam_rx
+                if self._emb_capture_age_known and self._last_emb_cam_cap_ms is not None:
+                    self._emb_capture_age_ms = max(0.0, now_ms - self._last_emb_cam_cap_ms) + self._last_emb_cam_unc_ms
+                return
             cap_ms, unc_ms, source = self._resolve_frame_capture_time(frame, now_ms=now_ms)
             if cap_ms is None:
                 self._emb_capture_age_known = False
@@ -3417,6 +3421,7 @@ class PolicyRunner:
             "capture_age_known": self._emb_capture_age_known,
             "capture_age_source": self._emb_capture_age_source,
             "clock_uncertainty_ms": self._emb_clock_uncertainty_ms,
+            "frames_unknown_provenance": int(self.result.frames_unknown_provenance),
             "violations": violations,
             "shadow_run_passed": shadow_run_passed,
             "dry_run": True,
