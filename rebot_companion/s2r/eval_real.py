@@ -295,14 +295,9 @@ def _capture_held_camera_evidence(
     age_s = now - float(rx_s)
     if not math.isfinite(age_s) or age_s > max_frame_age_s or age_s < -0.5:
         return {
-            "ok": False,
-            "error": "camera_frame_stale",
-            "rx_monotonic_s": round(float(rx_s), 6),
-            "age_s": round(age_s, 4) if math.isfinite(age_s) else None,
-            "max_frame_age_s": max_frame_age_s,
-            "frame_count": len(ts_list),
-            "path": None,
-            "sha256": None,
+            "ok": False, "error": "camera_frame_stale", "rx_monotonic_s": round(float(rx_s), 6),
+            "age_s": round(age_s, 4) if math.isfinite(age_s) else None, "max_frame_age_s": max_frame_age_s,
+            "frame_count": len(ts_list), "path": None, "sha256": None,
         }
     try:
         import numpy as np
@@ -331,23 +326,13 @@ def _capture_held_camera_evidence(
         index_path.write_text(json.dumps(index_rec) + "\n", encoding="utf-8")
     except Exception as exc:
         return {
-            "ok": False,
-            "error": "camera_frame_write_failed",
-            "capture_error": str(exc),
-            "rx_monotonic_s": round(float(rx_s), 6),
-            "age_s": round(age_s, 4),
-            "frame_count": len(ts_list),
-            "path": None,
-            "sha256": None,
+            "ok": False, "error": "camera_frame_write_failed", "capture_error": str(exc),
+            "rx_monotonic_s": round(float(rx_s), 6), "age_s": round(age_s, 4),
+            "frame_count": len(ts_list), "path": None, "sha256": None,
         }
     return {
-        "ok": True,
-        "error": None,
-        "rx_monotonic_s": round(float(rx_s), 6),
-        "age_s": round(age_s, 4),
-        "frame_count": max(1, len(ts_list)),
-        "path": str(frame_path),
-        "sha256": sha256_hex,
+        "ok": True, "error": None, "rx_monotonic_s": round(float(rx_s), 6), "age_s": round(age_s, 4),
+        "frame_count": max(1, len(ts_list)), "path": str(frame_path), "sha256": sha256_hex,
         "frame_index_path": str(index_path),
     }
 
@@ -543,33 +528,30 @@ def run_eval_real(
     def _verify_preflight() -> None:
         PolicyRunner(armd_client, policy_obj, **runner_kwargs)._read_arm()
 
-    # Full PolicyRunner preflight (operator presence, live-policy gate, release gate, units, limits)
-    # runs read-only BEFORE opening any motion session or writing --out.
-    try:
-        _verify_preflight()
-    except (RunnerError, ReleaseGateError, ValueError, RebotError) as exc:
-        raise S2REvalError(str(exc)) from exc
-
     scan_positions = _verify_scan_pose_exists(armd_client, schema, placements.scan_pose)
-    owner = ownership or ArmOwnership(
-        armd_client, scan_pose=placements.scan_pose, scan_positions=scan_positions, speed_scale=speed_val,
-        scan_pose_tol_rad=scan_tol_val, connect_timeout=connect_timeout, scan_move_timeout_s=scan_move_timeout_s,
-        park_timeout_s=park_timeout_s, obs_hz=int(max(servo_hz_val, 50)), send_timeout=1.0,
-    )
+    if ownership is not None:
+        owner_speed = _req_float(getattr(ownership, "speed_scale", None), "ownership.speed_scale", positive=True)
+        if not math.isclose(owner_speed, speed_val, rel_tol=0.0, abs_tol=1e-9):
+            raise S2REvalError(
+                f"ownership.speed_scale ({owner_speed:g}) does not match validated speed_scale ({speed_val:g})"
+            )
+        owner = ownership
+    else:
+        owner = ArmOwnership(
+            armd_client, scan_pose=placements.scan_pose, scan_positions=scan_positions, speed_scale=speed_val,
+            scan_pose_tol_rad=scan_tol_val, connect_timeout=connect_timeout, scan_move_timeout_s=scan_move_timeout_s,
+            park_timeout_s=park_timeout_s, obs_hz=int(max(servo_hz_val, 50)), send_timeout=1.0,
+        )
 
     trial_plan = expand_trial_plan(placements)
     started_at_utc = _utc_now_iso()
     hashes = {
-        "placements_sha256": placements.sha256,
-        "policy_sha256": policy_sha256,
-        "policy_hash_kind": policy_hash_kind,
-        "policy_spec": policy_spec,
+        "placements_sha256": placements.sha256, "policy_sha256": policy_sha256,
+        "policy_hash_kind": policy_hash_kind, "policy_spec": policy_spec,
     }
     device_info = {
         "armd_url": getattr(armd_client, "base_url", armd_url(armd_host)),
-        "follower": follower,
-        "profile_id": schema.profile_id,
-        "dof": schema.dof,
+        "follower": follower, "profile_id": schema.profile_id, "dof": schema.dof,
     }
     limits = _build_limits_metadata(
         schema, safety_describe, fps=fps_val, horizon_steps=horizon_val, servo_hz=servo_hz_val,
@@ -584,16 +566,19 @@ def run_eval_real(
     out_file = Path(out_path)
     ev_dir = Path(evidence_dir) if evidence_dir is not None else (out_file.parent / f"{out_file.stem}_evidence")
     trials: list[dict[str, Any]] = []
+    final_report: dict[str, Any] | None = None
 
     def _persist(
         *, completed: bool, aborted: bool = False, abort_reason: str | None = None, abort_detail: str | None = None
     ) -> dict[str, Any]:
+        nonlocal final_report
         report = build_eval_report(
             scene=placements.scene, started_at_utc=started_at_utc, hashes=hashes, device=device_info,
             limits=limits, planned=len(trial_plan), trials=trials, completed=completed,
             aborted=aborted, abort_reason=abort_reason, abort_detail=abort_detail,
         )
         write_eval_report_atomic(out_file, report)
+        final_report = report
         return report
 
     def _abort(
@@ -602,21 +587,25 @@ def run_eval_real(
         trials.append(_aborted_trial(trial_base, reason=reason, detail=detail, safety_fault=safety_fault, **extra))
         return _persist(completed=False, aborted=True, abort_reason=reason, abort_detail=detail)
 
-    # Pre-trial read-only safety/lease gate before starting camera or motion.
-    try:
-        owner.read_safety_observation()
-    except (ArmFaulted, ControlLost) as exc:
-        return _persist(completed=False, aborted=True, abort_reason=exc.reason, abort_detail=exc.detail)
-    except RebotError as exc:
-        raise S2REvalError(f"failed to read initial armd observation: {exc}") from exc
-
     reset_checker = confirm_reset_fn or prompt_reset_confirmation
     rubric_collector = rubric_fn or prompt_operator_rubric
     cam_started = False
 
-    # One SignalGuard + try/finally covers camera startup, initial checkpoint, all trials, and cleanup.
+    # One SignalGuard + try/finally covers initial preflight, initial safety obs, camera startup, trials, and cleanup.
     with SignalGuard() as sig_guard:
         try:
+            try:
+                _verify_preflight()
+            except (RunnerError, ReleaseGateError, ValueError, RebotError) as exc:
+                raise S2REvalError(str(exc)) from exc
+            try:
+                owner.read_safety_observation()
+            except (ArmFaulted, ControlLost) as exc:
+                with sig_guard.shield():
+                    return _persist(completed=False, aborted=True, abort_reason=exc.reason, abort_detail=exc.detail)
+            except RebotError as exc:
+                raise S2REvalError(f"failed to read initial armd observation: {exc}") from exc
+
             if cam_obj is not None and camera is None:
                 if hasattr(cam_obj, "start"):
                     cam_obj.start()
@@ -673,8 +662,7 @@ def run_eval_real(
                             detail = park_out.terminal_detail if park_out.terminal_reason else run_res.detail
                             return _abort(
                                 trial_base, reason, detail, safety_fault=park_out.safety_fault,
-                                reset_confirmation=reset_record, scan_pose_check=scan_check,
-                                runner=run_res_dict, park=park_out.to_park_dict(),
+                                **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
                             )
                     if sig_guard.stop_requested.is_set():
                         raise KeyboardInterrupt
@@ -690,8 +678,8 @@ def run_eval_real(
                             if park_out.terminal_reason is not None:
                                 return _abort(
                                     trial_base, park_out.terminal_reason, park_out.terminal_detail,
-                                    safety_fault=park_out.safety_fault, reset_confirmation=reset_record,
-                                    scan_pose_check=scan_check, runner=run_res_dict, park=park_out.to_park_dict(),
+                                    safety_fault=park_out.safety_fault,
+                                    **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
                                 )
                             trials.append({
                                 **trial_base, "status": "early_stop", "valid": False, "early_stop": True,
@@ -734,29 +722,21 @@ def run_eval_real(
                             park_out = owner.finish("rubric_timeout", park=not no_park)
                             reason = park_out.terminal_reason or "rubric_timeout"
                             detail = (
-                                park_out.terminal_detail
-                                if park_out.terminal_reason
+                                park_out.terminal_detail if park_out.terminal_reason
                                 else f"rubric input timed out after {rubric_to_val:g} s"
                             )
                             return _abort(
                                 trial_base, reason, detail, safety_fault=park_out.safety_fault,
-                                reset_confirmation=reset_record, scan_pose_check=scan_check,
-                                runner=run_res_dict, park=park_out.to_park_dict(),
+                                **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
                                 evidence={"held_observation": held_dict, "final_frame": frame_meta},
                             )
 
                     stages_in, xy_in, meas_xy, binding, default_src = _extract_rubric_parts(raw_rubric)
                     scored = score_trial_evidence(
-                        stages=stages_in,
-                        final_xy_err_mm=xy_in,
-                        held_observation=held_dict,
-                        target_xy_m=placements.target_xy_m,
-                        measured_xy_m=meas_xy,
-                        require_held_observation=True,
-                        camera_required=(cam_obj is not None),
-                        camera_evidence=frame_meta,
-                        rubric_binding=binding,
-                        default_source=default_src,
+                        stages=stages_in, final_xy_err_mm=xy_in, held_observation=held_dict,
+                        target_xy_m=placements.target_xy_m, measured_xy_m=meas_xy, require_held_observation=True,
+                        camera_required=(cam_obj is not None), camera_evidence=frame_meta,
+                        rubric_binding=binding, default_source=default_src,
                     )
 
                     with sig_guard.shield():
@@ -764,9 +744,9 @@ def run_eval_real(
                         if park_out.terminal_reason is not None:
                             return _abort(
                                 trial_base, park_out.terminal_reason, park_out.terminal_detail,
-                                safety_fault=park_out.safety_fault, reset_confirmation=reset_record,
-                                scan_pose_check=scan_check, runner=run_res_dict,
-                                park=park_out.to_park_dict(), evidence=scored["evidence"],
+                                safety_fault=park_out.safety_fault,
+                                **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
+                                evidence=scored["evidence"],
                             )
                         trials.append({
                             **trial_base, **scored, "early_stop": False, "abort_reason": None,
@@ -835,5 +815,11 @@ def run_eval_real(
         finally:
             with sig_guard.shield():
                 owner.finish("run_exit", park=False)
-            if cam_started and cam_obj is not None and hasattr(cam_obj, "close"):
-                cam_obj.close()
+                if cam_started and cam_obj is not None and hasattr(cam_obj, "close"):
+                    try:
+                        cam_obj.close()
+                    except Exception as close_exc:
+                        log.warning("closing eval camera failed: %s", close_exc)
+                        if final_report is not None:
+                            final_report["camera_close_error"] = f"{type(close_exc).__name__}: {close_exc}"
+                            write_eval_report_atomic(out_file, final_report)
