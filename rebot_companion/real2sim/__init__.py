@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .bev import build_metric_bev
+from .camera_parity import CAMERA_PARITY_SCHEMA, CameraParityError, run_camera_parity
 from .compile_mujoco import (
     build_standalone_verify_xml,
     compile_mujoco_scene_pack,
@@ -23,12 +24,14 @@ from .spec import (
     capture_bundle_to_scene_spec,
     validate_se3_matrix,
 )
-from .verify import BodyVerifyResult, VerifyReport, verify_scene_pack
+from .verify import BodyVerifyResult, VerifyReport, compose_overlay_and_compare, verify_scene_pack
 
 __all__ = [
     "AssetMeta",
     "BodyVerifyResult",
+    "CAMERA_PARITY_SCHEMA",
     "CameraIntrinsics",
+    "CameraParityError",
     "CaptureBundle",
     "CaptureEntry",
     "CaptureFrame",
@@ -42,7 +45,9 @@ __all__ = [
     "build_standalone_verify_xml",
     "capture_bundle_to_scene_spec",
     "compile_mujoco_scene_pack",
+    "compose_overlay_and_compare",
     "opencv_cam_to_mujoco_pos_xyaxes",
+    "run_camera_parity",
     "scan_to_sim_asset",
     "validate_se3_matrix",
     "validate_xml_safe",

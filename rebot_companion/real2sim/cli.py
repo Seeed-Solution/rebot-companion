@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .camera_parity import run_camera_parity
 from .compile_mujoco import compile_mujoco_scene_pack
 from .scan2sim import MATERIAL_DENSITY_KG_M3, scan_to_sim_asset
 from .spec import CaptureBundle, SceneSpec, capture_bundle_to_scene_spec, validate_id
@@ -71,6 +72,39 @@ def _cmd_build(args: argparse.Namespace) -> int:
     )
     print(json.dumps({"output_dir": str(out_dir), "scene_id": spec.id, "objects": len(spec.objects)}, indent=2))
     return 0
+
+
+def _parse_image_size(raw: str) -> tuple[int, int]:
+    parts = raw.lower().split("x")
+    if len(parts) != 2:
+        raise ValueError(f"--image-size must have format WxH (e.g. 224x224), got {raw!r}")
+    try:
+        w = int(parts[0].strip())
+        h = int(parts[1].strip())
+    except ValueError as exc:
+        raise ValueError(f"--image-size must have integer WxH (e.g. 224x224), got {raw!r}") from exc
+    if w < 1 or h < 1:
+        raise ValueError(f"--image-size dimensions must be positive integers, got {raw!r}")
+    return (w, h)
+
+
+def _cmd_camera_parity(args: argparse.Namespace) -> int:
+    parsed_size = _parse_image_size(args.image_size) if args.image_size is not None else None
+    report = run_camera_parity(
+        args.pack_dir,
+        args.compare_bundle,
+        args.output,
+        landmarks=args.landmarks,
+        table_z=args.table_z,
+        robot_xml=args.robot_xml,
+        overlay_alpha=args.overlay_alpha,
+        max_render_width=args.max_render_width,
+        preprocess_path=args.preprocess,
+        image_size=parsed_size,
+        expected_intrinsics=args.intrinsics,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if report.get("ok") else 1
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -378,6 +412,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="Blend alpha [0..1] for sim/real overlay renders",
     )
     p_verify.set_defaults(func=_cmd_verify)
+
+    p_parity = sub.add_parser(
+        "camera-parity",
+        help="Offline camera parity comparison between a stationary CaptureBundle and a compiled scene pack",
+    )
+    p_parity.add_argument("pack_dir", help="Compiled scene pack directory")
+    p_parity.add_argument(
+        "--compare-bundle",
+        required=True,
+        help="Stationary CaptureBundle JSON for camera-matched comparison",
+    )
+    p_parity.add_argument(
+        "--output",
+        "-o",
+        required=True,
+        help="Output directory for raw/model-input comparison PNGs and schema-1 JSON report",
+    )
+    p_parity.add_argument(
+        "--landmarks",
+        default=None,
+        help="Path to landmarks JSON (if omitted, reads 'landmarks' from CaptureBundle JSON)",
+    )
+    p_parity.add_argument(
+        "--table-z",
+        type=float,
+        default=None,
+        help="Expected table plane Z height in metres (defaults to bundle table_z)",
+    )
+    p_parity.add_argument(
+        "--robot-xml",
+        default=None,
+        help="Optional robot MJCF XML to include in matched renders",
+    )
+    p_parity.add_argument(
+        "--overlay-alpha",
+        type=float,
+        default=0.45,
+        help="Blend alpha [0..1] for sim/real overlay renders",
+    )
+    p_parity.add_argument(
+        "--max-render-width",
+        type=int,
+        default=640,
+        help="Maximum width in pixels for raw matched renders",
+    )
+    p_parity.add_argument(
+        "--preprocess",
+        default=None,
+        help="Optional preprocess.json specifying target model-input size and resize method",
+    )
+    p_parity.add_argument(
+        "--image-size",
+        default=None,
+        help="Optional target model-input size as WxH (default: 224x224 or preprocess.json)",
+    )
+    p_parity.add_argument(
+        "--intrinsics",
+        default=None,
+        help="Optional expected camera intrinsics JSON to verify against CaptureBundle",
+    )
+    p_parity.set_defaults(func=_cmd_camera_parity)
 
     p_inspect = sub.add_parser(
         "inspect-bundle",

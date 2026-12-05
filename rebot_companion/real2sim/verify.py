@@ -83,6 +83,31 @@ class VerifyReport:
         }
 
 
+def compose_overlay_and_compare(
+    real_rgb: np.ndarray,
+    sim_rgb: np.ndarray,
+    *,
+    alpha: float = 0.45,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Blend ``real_rgb`` and ``sim_rgb`` and concatenate ``[real | sim | overlay]`` horizontally."""
+    if isinstance(alpha, bool) or not math.isfinite(float(alpha)) or not (0.0 <= float(alpha) <= 1.0):
+        raise ValueError(f"overlay_alpha must be in [0.0, 1.0], got {alpha!r}")
+    real_arr = np.asarray(real_rgb, dtype=np.uint8)
+    sim_arr = np.asarray(sim_rgb, dtype=np.uint8)
+    if real_arr.ndim != 3 or real_arr.shape[2] != 3 or sim_arr.shape != real_arr.shape:
+        raise ValueError(
+            f"overlay inputs must be matching (H, W, 3) RGB uint8 arrays, got {real_arr.shape} vs {sim_arr.shape}"
+        )
+    a = float(alpha)
+    overlay_rgb = np.clip(
+        (1.0 - a) * real_arr.astype(np.float32) + a * sim_arr.astype(np.float32),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    compare_rgb = np.concatenate([real_arr, sim_arr, overlay_rgb], axis=1)
+    return overlay_rgb, compare_rgb
+
+
 def _is_within_root(candidate: Path, root: Path) -> bool:
     root_resolved = root.expanduser().resolve()
     cand_resolved = candidate.resolve()
@@ -663,12 +688,7 @@ def verify_scene_pack(
                     m_renderer.update_scene(data_init, camera=spec["cam_name"])
                     sim_rgb = m_renderer.render()
 
-                    overlay_rgb = np.clip(
-                        (1.0 - alpha) * real_virt.astype(np.float32) + alpha * sim_rgb.astype(np.float32),
-                        0.0,
-                        255.0,
-                    ).astype(np.uint8)
-                    compare_rgb = np.concatenate([real_virt, sim_rgb, overlay_rgb], axis=1)
+                    overlay_rgb, compare_rgb = compose_overlay_and_compare(real_virt, sim_rgb, alpha=alpha)
 
                     sim_name = f"sim_{frame.id}.png"
                     overlay_name = f"overlay_{frame.id}.png"
