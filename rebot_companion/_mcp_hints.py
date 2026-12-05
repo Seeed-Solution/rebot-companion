@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 HINTS = {
     "LEASE_BUSY": "the web cockpit or another client holds control; ask the user to release it, "
     "or call take_control(force=true) after the user confirms",
@@ -92,3 +94,59 @@ HINTS = {
     "DROPPED": "object dropped after lift (no automatic retry)",
     "GRASP_TIMEOUT": "grasp exceeded its time budget; stop was sent; check the scene with snapshot",
 }
+
+
+def fault_hint(reason: Any, recoverable: bool) -> str:
+    """Return an MCP hint for an unlisted fault based on its recoverability."""
+    detail = f" ({reason})" if reason else ""
+    if recoverable:
+        return f"recoverable armd fault{detail}; call recover"
+    return (
+        f"armd fault{detail}; not recoverable: stop and ask the user to inspect the arm and clear it "
+        "in the web cockpit"
+    )
+
+
+def fault_active_hint(obs: Any) -> str:
+    """Return an MCP hint for an active fault observation."""
+    code = getattr(obs, "fault_code", None)
+    if code == "COLLISION":
+        return (
+            "repeated collisions latched a fault; "
+            "ask the user to check the workspace and clear it in the web cockpit"
+        )
+    if isinstance(code, str) and code in HINTS:
+        return HINTS[code]
+    return fault_hint(getattr(obs, "fault_reason", None), bool(getattr(obs, "recoverable", False)))
+
+
+def apply_policy_hints(
+    fail: Any,
+    allow_clear_fault: bool,
+    allow_preempt: bool,
+    human_clear_hint: str,
+    human_release_hint: str,
+) -> Any:
+    """Rewrite hints that point at tools this server does not expose."""
+    if (
+        not allow_clear_fault
+        and fail.code in ("ESTOP_ACTIVE", "FAULT", "FAULT_ACTIVE")
+        and (fail.hint is None or "clear_fault" in fail.hint)
+    ):
+        fail.hint = human_clear_hint
+    if not allow_preempt and fail.code == "LEASE_BUSY":
+        fail.hint = human_release_hint
+    return fail
+
+
+def refine_fault_active_hint(ctrl: Any, fail: Any) -> None:
+    """Replace generic ``FAULT_ACTIVE`` hint using the live observation when available."""
+    try:
+        s = getattr(ctrl, "session", None)
+        obs = s.latest_observation() if s is not None else None
+        if obs is None or not obs.faulted:
+            obs = ctrl.client.get_observation()
+        if obs is not None and obs.faulted:
+            fail.hint = fault_active_hint(obs)
+    except Exception:
+        pass

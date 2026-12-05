@@ -273,3 +273,137 @@ def test_arm_enable_and_ready_apply_fault_and_rejection_hints(armd, monkeypatch)
         assert can_en_err.value.code == "CAN_TX_STALLED"
         assert _HINTS["CAN_TX_STALLED"] in can_en_err.value.message
         assert "arm.recover()" not in can_en_err.value.message
+
+
+@pytest.mark.asyncio
+async def test_mcp_non_recoverable_fault_never_suggests_clear_fault_even_with_allow_clear_fault(armd, monkeypatch):
+    pytest.importorskip("mcp")
+    import json
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    from mcp import Client
+
+    from rebot_companion.mcp_server import Controller, apply_policy, build_server, map_exception
+
+    def body(res) -> dict:
+        return json.loads([c.text for c in res.content if c.type == "text"][-1])
+
+    # 1. Unit checks: map_exception + apply_policy with allow_clear_fault=True & False
+    for code in ("BUS_LOSS", "THERMAL_TRIP", "FOLLOWING_ERROR"):
+        obs = ArmStatus.from_dict(
+            {
+                "safety_state": {"Fault": code},
+                "epoch_id": 10,
+                "fault": {"code": code, "message": f"{code.lower()} happened", "recoverable": False},
+            }
+        )
+        for allow_clear in (True, False):
+            fail = map_exception(ArmFaultError(obs))
+            assert fail is not None
+            apply_policy(fail, allow_clear_fault=allow_clear, allow_preempt=True)
+            assert fail.hint is not None
+            assert "clear_fault" not in fail.hint
+            assert "web cockpit" in fail.hint
+            assert "inspect" in fail.hint or "check" in fail.hint
+
+    bus_loss_obs = ArmStatus.from_dict(
+        {
+            "safety_state": {"Fault": "BusLoss"},
+            "epoch_id": 11,
+            "fault": {"code": "BUS_LOSS", "message": "bus lost", "recoverable": False},
+        }
+    )
+    af_status = ActionStatus.from_dict({"id": 22, "kind": "home", "state": "failed", "code": "FAULT"})
+    af_fail = map_exception(ActionFailed("FAULT", "bus lost", af_status, obs=bus_loss_obs))
+    assert af_fail is not None
+    apply_policy(af_fail, allow_clear_fault=True, allow_preempt=True)
+    assert af_fail.hint is not None
+    assert "clear_fault" not in af_fail.hint
+    assert "web cockpit" in af_fail.hint
+
+    # Recoverable unlisted fault suggests recover (not clear_fault) regardless of allow_clear_fault
+    wd_obs = ArmStatus.from_dict(
+        {
+            "safety_state": {"Fault": "WatchdogTimeout"},
+            "epoch_id": 12,
+            "fault": {"code": "WATCHDOG_TIMEOUT", "message": "lease expired", "recoverable": True},
+        }
+    )
+    for allow_clear in (True, False):
+        wd_fail = map_exception(ArmFaultError(wd_obs))
+        assert wd_fail is not None
+        apply_policy(wd_fail, allow_clear_fault=allow_clear, allow_preempt=True)
+        assert wd_fail.hint is not None
+        assert "recover" in wd_fail.hint
+        assert "clear_fault" not in wd_fail.hint
+
+    # 2. End-to-end MCP Client(build_server(ctrl, allow_clear_fault=True)) checks
+    armd.devplat = True
+    orig_devplat = armd.devplat_fields
+    orig_execute = armd.execute
+    custom_fault: dict[str, object] | None = None
+
+    def patched_devplat():
+        out = orig_devplat()
+        if armd.state == "Fault" and custom_fault is not None:
+            out["fault"] = dict(custom_fault)
+        return out
+
+    monkeypatch.setattr(armd, "devplat_fields", patched_devplat)
+
+    ctrl = Controller(armd.client, grabber=MagicMock(), detector=MagicMock(), auto_lease=False)
+    server = build_server(ctrl, allow_clear_fault=True)
+    try:
+        async with Client(server) as c:
+            await c.call_tool("take_control", {})
+            await c.call_tool("enable", {})
+
+            # Mid-motion non-recoverable fault during home -> ArmFaultError / ActionFailed FAULT path
+            custom_fault = {"code": "BUS_LOSS", "message": "bus lost mid-move", "recoverable": False}
+            armd.action_duration = 0.5
+
+            def fault_mid_home(path, cmd_body, conn=None):
+                res = orig_execute(path, cmd_body, conn=conn)
+                if path == "/api/v1/motion/home" and res is None:
+                    def trip():
+                        time.sleep(0.05)
+                        with armd.lock:
+                            armd.trigger_fault("BusLoss")
+                            armd.stop_motion()
+
+                    threading.Thread(target=trip, daemon=True).start()
+                return res
+
+            monkeypatch.setattr(armd, "execute", fault_mid_home)
+            mid_res = await c.call_tool("home", {})
+            assert mid_res.is_error
+            mid_payload = body(mid_res)
+            assert mid_payload["code"] == "FAULT"
+            assert "clear_fault" not in mid_payload["hint"]
+            assert "web cockpit" in mid_payload["hint"]
+            assert "inspect" in mid_payload["hint"] or "check" in mid_payload["hint"]
+
+            # Pre-existing latched BUS_LOSS fault -> enable & home must never suggest clear_fault
+            monkeypatch.setattr(armd, "execute", orig_execute)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                obs = ctrl.session.latest_observation()
+                if obs is not None and obs.fault_code == "BUS_LOSS":
+                    break
+                time.sleep(0.02)
+
+            en_res = await c.call_tool("enable", {})
+            assert en_res.is_error
+            en_payload = body(en_res)
+            assert "clear_fault" not in en_payload["hint"]
+            assert "web cockpit" in en_payload["hint"]
+
+            home_res = await c.call_tool("home", {})
+            assert home_res.is_error
+            home_payload = body(home_res)
+            assert "clear_fault" not in home_payload["hint"]
+            assert "web cockpit" in home_payload["hint"]
+    finally:
+        ctrl.shutdown()

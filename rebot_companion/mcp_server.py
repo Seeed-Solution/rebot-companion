@@ -92,6 +92,7 @@ from rebot.teach import SequenceResult
 from . import calibration, kinematics, units
 from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC, format_adaptive_dry_run
 from ._mcp_hints import HINTS as HINTS
+from ._mcp_hints import apply_policy_hints, fault_active_hint, fault_hint, refine_fault_active_hint
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
 from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
@@ -240,11 +241,7 @@ HUMAN_RELEASE_HINT = (
 
 def apply_policy(fail: ToolFail, allow_clear_fault: bool, allow_preempt: bool) -> ToolFail:
     """Rewrite hints that point at tools this server does not expose."""
-    if not allow_clear_fault and fail.code in ("ESTOP_ACTIVE", "FAULT", "FAULT_ACTIVE"):
-        fail.hint = HUMAN_CLEAR_HINT
-    if not allow_preempt and fail.code == "LEASE_BUSY":
-        fail.hint = HUMAN_RELEASE_HINT
-    return fail
+    return apply_policy_hints(fail, allow_clear_fault, allow_preempt, HUMAN_CLEAR_HINT, HUMAN_RELEASE_HINT)
 
 
 class ToolFail(Exception):
@@ -277,7 +274,7 @@ def map_exception(exc: BaseException) -> ToolFail | None:
     if isinstance(exc, ActionFailed):
         hint = None
         if exc.code == "FAULT":
-            hint = f"armd fault: {exc.message}; call clear_fault then enable"
+            hint = fault_hint(exc.message, bool(getattr(exc.obs, "recoverable", False)))
         return ToolFail(
             exc.code,
             exc.message,
@@ -313,7 +310,7 @@ def map_exception(exc: BaseException) -> ToolFail | None:
             )
         if exc.code in HINTS:
             return ToolFail(exc.code, str(exc))
-        return ToolFail("FAULT", str(exc), f"armd fault: {exc.status.fault_reason}; call clear_fault then enable")
+        return ToolFail("FAULT", str(exc), fault_hint(exc.status.fault_reason, exc.status.recoverable))
     if isinstance(exc, LeaseError):
         if exc.reason == "controller_busy":
             return ToolFail("LEASE_BUSY", str(exc))
@@ -1256,9 +1253,7 @@ class Controller:
         if obs.e_stopped:
             raise ToolFail("ESTOP_ACTIVE", "E-stop is latched")
         if obs.faulted:
-            raise ToolFail(
-                "FAULT_ACTIVE", f"arm is faulted ({obs.fault_reason})", "call clear_fault, then enable again"
-            )
+            raise ToolFail("FAULT_ACTIVE", f"arm is faulted ({obs.fault_reason})", fault_active_hint(obs))
         s = self.actuator()
         ack = s.torque(True)
         return {"safety_state": ack.get("safety_state"), "is_torqued": ack.get("is_torqued")}
@@ -2976,6 +2971,8 @@ def build_server(
                     fail = map_exception(exc)
                     if fail is None:
                         raise
+                    if fail.code == "FAULT_ACTIVE":
+                        await anyio.to_thread.run_sync(refine_fault_active_hint, ctrl, fail)
                     apply_policy(fail, effective_clear_fault, effective_preempt)
                     if fail.code in ("BUSY", "INVALID_ARGUMENT", "PERMISSION_DENIED"):
                         state = ctrl.cached_safety_state()
