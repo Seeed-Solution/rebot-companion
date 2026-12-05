@@ -1,7 +1,11 @@
 """Standalone PolicyRunner session-lifecycle message-trace parity tests.
 
-Recorded BEFORE extracting session lifecycle into ``rebot_companion/policy_session.py``
-and verified identical after extraction.
+Records ordered REST calls, session/camera/worker lifecycle hooks, outbound WS
+control messages, and synchronous inbound WS replies (``lease_granted``,
+``command_ack``, ``lease_released``). Asynchronous background ``heartbeat``
+ticks and subsequent ``servo`` frames are also recorded with their exact trace
+indices and asserted against strict ordering/sequence invariants rather than
+pinned to a fixed count (their exact counts vary with host scheduling).
 """
 
 from __future__ import annotations
@@ -52,17 +56,25 @@ class _TraceImgIOPolicy(Policy):
         return None
 
 
-def _install_trace_hooks(armd, monkeypatch, trace: list[Any], runner_box: dict[str, PolicyRunner]) -> None:
+def _install_trace_hooks(
+    armd,
+    monkeypatch,
+    trace: list[Any],
+    runner_box: dict[str, PolicyRunner],
+) -> dict[str, list[Any]]:
     orig_rest = armd.rest
     orig_handle = armd.handle
     orig_init = ArmSession.__init__
     orig_open = ArmSession.open
+    orig_dispatch = ArmSession._dispatch
     orig_torque = ArmSession.torque
     orig_stop = ArmSession.stop
     orig_unload = ArmSession.unload
     orig_close = ArmSession.close
     orig_worker_close = _InferenceWorker.close
     servo_seen = False
+    req_paths: dict[Any, str] = {}
+    aux: dict[str, list[Any]] = {"servos": [], "heartbeats": []}
 
     def traced_rest(request):
         trace.append(("rest", request.method, request.url.path))
@@ -75,11 +87,26 @@ def _install_trace_hooks(armd, monkeypatch, trace: list[Any], runner_box: dict[s
         elif kind == "release_lease":
             trace.append(("ws", "release_lease", msg.get("client_id")))
         elif kind == "command":
+            req_paths[msg.get("request_id")] = str(msg.get("path"))
             trace.append(("ws", "command", msg.get("path")))
-        elif kind == "servo" and not servo_seen:
-            servo_seen = True
-            trace.append(("ws", "servo_first"))
+        elif kind == "servo":
+            aux["servos"].append((msg.get("sequence_id"), len(trace)))
+            if not servo_seen:
+                servo_seen = True
+                trace.append(("ws", "servo_first"))
+        elif kind == "heartbeat":
+            aux["heartbeats"].append((msg.get("generation"), len(trace)))
         return orig_handle(conn, msg, kind, local_gen, label, last_seq, last_req)
+
+    def traced_dispatch(self, msg):
+        kind = msg.get("type")
+        if kind == "lease_granted":
+            trace.append(("ws_in", "lease_granted"))
+        elif kind == "command_ack":
+            trace.append(("ws_in", "command_ack", req_paths.get(msg.get("request_id"))))
+        elif kind == "lease_released":
+            trace.append(("ws_in", "lease_released"))
+        return orig_dispatch(self, msg)
 
     def traced_init(self, client, **kwargs):
         trace.append(
@@ -126,11 +153,13 @@ def _install_trace_hooks(armd, monkeypatch, trace: list[Any], runner_box: dict[s
     monkeypatch.setattr(armd, "handle", traced_handle)
     monkeypatch.setattr(ArmSession, "__init__", traced_init)
     monkeypatch.setattr(ArmSession, "open", traced_open)
+    monkeypatch.setattr(ArmSession, "_dispatch", traced_dispatch)
     monkeypatch.setattr(ArmSession, "torque", traced_torque)
     monkeypatch.setattr(ArmSession, "stop", traced_stop)
     monkeypatch.setattr(ArmSession, "unload", traced_unload)
     monkeypatch.setattr(ArmSession, "close", traced_close)
     monkeypatch.setattr(_InferenceWorker, "close", traced_worker_close)
+    return aux
 
 
 def test_standalone_arm_session_importable_from_policy_runner():
@@ -141,7 +170,7 @@ def test_standalone_lifecycle_trace_normal_run_with_camera_and_io(armd, monkeypa
     armd.devplat = True
     trace: list[Any] = []
     runner_box: dict[str, PolicyRunner] = {}
-    _install_trace_hooks(armd, monkeypatch, trace, runner_box)
+    aux = _install_trace_hooks(armd, monkeypatch, trace, runner_box)
 
     cam = _TraceCamera(trace)
     policy = _TraceImgIOPolicy()
@@ -183,32 +212,52 @@ def test_standalone_lifecycle_trace_normal_run_with_camera_and_io(armd, monkeypa
         ("session.open", "?obs_hz=50"),
         ("rest", "GET", "/api/v1/observation/schema"),
         ("ws", "acquire_lease", expected_client_id),
+        ("ws_in", "lease_granted"),
         ("session.torque", True, True),
         ("ws", "command", "/api/v1/torque"),
+        ("ws_in", "command_ack", "/api/v1/torque"),
         ("io.send", {"pump": True}),
         ("ws", "servo_first"),
         ("io.send", {"pump": False}),
         ("session.stop",),
         ("ws", "command", "/api/v1/motion/stop"),
+        ("ws_in", "command_ack", "/api/v1/motion/stop"),
         ("session.unload", True, 30.0),
         ("ws", "command", "/api/v1/motion/unload"),
+        ("ws_in", "command_ack", "/api/v1/motion/unload"),
         ("worker.close", 1.0),
         ("session.close", True),
         ("ws", "release_lease", expected_client_id),
+        ("ws_in", "lease_released"),
         ("camera.close",),
     ]
 
     assert res.reason == "max_steps", res
     assert res.parked is True
     assert trace == expected_trace
-    print("NORMAL_TRACE:", trace)
+
+    # Subsequent servo frames: strictly sequential 1..res.frames and strictly between io.send(True) and io.send(False).
+    idx_io_on = trace.index(("io.send", {"pump": True}))
+    idx_io_off = trace.index(("io.send", {"pump": False}))
+    servo_seqs = [seq for seq, _pos in aux["servos"]]
+    assert servo_seqs == list(range(1, res.frames + 1))
+    assert all(idx_io_on < pos <= idx_io_off for _seq, pos in aux["servos"])
+
+    # Heartbeats: strictly after lease_granted and before release_lease (and carrying a valid generation).
+    idx_granted = trace.index(("ws_in", "lease_granted"))
+    idx_released = trace.index(("ws", "release_lease", expected_client_id))
+    assert len(aux["heartbeats"]) >= 1
+    assert all(
+        isinstance(gen, int) and gen >= 1 and idx_granted < pos <= idx_released
+        for gen, pos in aux["heartbeats"]
+    )
 
 
 def test_standalone_lifecycle_trace_pre_stream_exception_parks_and_reraises(armd, monkeypatch):
     armd.devplat = True
     trace: list[Any] = []
     runner_box: dict[str, PolicyRunner] = {}
-    _install_trace_hooks(armd, monkeypatch, trace, runner_box)
+    aux = _install_trace_hooks(armd, monkeypatch, trace, runner_box)
 
     cam = _TraceCamera(trace)
     policy = _TraceImgIOPolicy()
@@ -251,18 +300,29 @@ def test_standalone_lifecycle_trace_pre_stream_exception_parks_and_reraises(armd
         ("session.open", "?obs_hz=50"),
         ("rest", "GET", "/api/v1/observation/schema"),
         ("ws", "acquire_lease", "trace-prestream-client"),
+        ("ws_in", "lease_granted"),
         ("session.torque", True, True),
         ("ws", "command", "/api/v1/torque"),
+        ("ws_in", "command_ack", "/api/v1/torque"),
         ("prepare.boom",),
         ("session.stop",),
         ("ws", "command", "/api/v1/motion/stop"),
+        ("ws_in", "command_ack", "/api/v1/motion/stop"),
         ("session.unload", True, 30.0),
         ("ws", "command", "/api/v1/motion/unload"),
+        ("ws_in", "command_ack", "/api/v1/motion/unload"),
         ("session.close", True),
         ("ws", "release_lease", "trace-prestream-client"),
+        ("ws_in", "lease_released"),
         ("camera.close",),
     ]
 
     assert r.result.parked is True
     assert trace == expected_trace
-    print("PRESTREAM_TRACE:", trace)
+    assert aux["servos"] == []
+    idx_granted = trace.index(("ws_in", "lease_granted"))
+    idx_released = trace.index(("ws", "release_lease", "trace-prestream-client"))
+    assert all(
+        isinstance(gen, int) and gen >= 1 and idx_granted < pos <= idx_released
+        for gen, pos in aux["heartbeats"]
+    )
