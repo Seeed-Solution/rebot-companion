@@ -557,3 +557,197 @@ async def test_mcp_grasp_dry_run_adaptive_and_gates(armd):
     assert tf_server_hint.hint == "try relaxing hard.max_tilt_deg"
     assert tf_server_hint.extra["failing_phase"] == "lift"
     assert tf_server_hint.extra["outcome"] == "infeasible"
+
+
+# --------------------------------------------------------------------------- R1 fixes regression tests
+
+
+@pytest.mark.asyncio
+async def test_m1_malformed_pose_preferences_and_budget_rejected_before_dispatch(armd):
+    pytest.importorskip("mcp")
+    from unittest.mock import MagicMock
+
+    from mcp import Client
+
+    from rebot_companion.mcp_server import Controller, ToolFail, build_server, map_exception
+
+    armd.devplat = True
+    armd.grasp_select_cap = True
+    armd.grasp_select_exec_cap = True
+    armd.grasp_tasks_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+    ]
+    armd.detections = [_banana_raw()]
+    det = _oriented_det()
+
+    bad_prefs = [
+        {"hard": {"max_tilt_deg": 120}},
+        {"hard": {"max_tilt_deg": -1}},
+        {"hard": {"max_tilt_deg": True}},
+        {"hard": {"unknown": 10}},
+        {"hard": "bad"},
+        {"preferred_max_tilt_deg": 95},
+        {"vertical_weight": 2.5},
+        {"vertical_weight": -0.1},
+        {"approach_side": "up"},
+        {"unknown_key": 1},
+        "not_a_dict",
+    ]
+    bad_budgets = [0, -5, 10001]
+    modes: list[dict[str, Any]] = [{}, {"task": "oblique"}, {"strategy": "adaptive"}]
+
+    bad_inputs: list[dict[str, Any]] = [{"pose_preferences": p} for p in bad_prefs] + [
+        {"budget_ms": b} for b in bad_budgets
+    ]
+
+    with open_arm(armd) as arm:
+        n_actions = len(armd.action_bodies)
+        for mode_kw in modes:
+            for bad_kw in bad_inputs:
+                for call in (
+                    lambda mk=mode_kw, bk=bad_kw: armd.client.grasp_dry_run("banana", det.box_norm, **mk, **bk),
+                    lambda mk=mode_kw, bk=bad_kw: armd.client.grasp_dry_run_detail(
+                        "banana", det.box_norm, **mk, **bk
+                    ),
+                    lambda mk=mode_kw, bk=bad_kw: arm.session.grasp("banana", det.box_norm, **mk, **bk),
+                    lambda mk=mode_kw, bk=bad_kw: arm.session.grasp_dry_run("banana", det.box_norm, **mk, **bk),
+                    lambda mk=mode_kw, bk=bad_kw: arm.grasp(det, **mk, **bk),
+                    lambda mk=mode_kw, bk=bad_kw: arm.grasp_dry_run(det, **mk, **bk),
+                    lambda mk=mode_kw, bk=bad_kw: arm.grasp_any("banana", **mk, **bk),
+                ):
+                    with pytest.raises(ValueError):
+                        call()
+        assert armd.rest_grasp_bodies == []
+        assert len(armd.action_bodies) == n_actions
+
+    ctrl = Controller(armd.client, grabber=MagicMock(), detector=MagicMock(), auto_lease=False)
+    server = build_server(ctrl)
+    try:
+        async with Client(server) as c:
+            for mode_kw in modes:
+                for bad_kw in bad_inputs:
+                    with pytest.raises((ValueError, ToolFail)) as exc_info:
+                        ctrl.grasp_dry_run("banana", list(det.box_norm), **mode_kw, **bad_kw)
+                    tf = map_exception(exc_info.value)
+                    assert tf is not None and tf.code == "INVALID_ARGUMENT"
+
+                    res = await c.call_tool(
+                        "grasp_dry_run",
+                        {"label": "banana", "box_norm": list(det.box_norm), **mode_kw, **bad_kw},
+                    )
+                    assert res.is_error
+                    if isinstance(bad_kw.get("pose_preferences"), dict):
+                        assert _mcp_body(res)["code"] == "INVALID_ARGUMENT"
+        assert armd.rest_grasp_bodies == []
+    finally:
+        ctrl.shutdown()
+
+
+def test_m1_pose_preferences_and_budget_require_advertised_capability_and_allow_valid_task(armd):
+    det = _oriented_det()
+    armd.detections = [_banana_raw()]
+    valid_prefs = {"hard": {"max_tilt_deg": 35}}
+
+    # 1. Without grasp_select / grasp_select_exec / available adaptive backend:
+    #    pose_preferences and budget_ms raise UnsupportedError before sending even without strategy.
+    with open_arm(armd) as arm:
+        n = len(armd.action_bodies)
+        for kw in ({"pose_preferences": valid_prefs}, {"budget_ms": 500}):
+            for call in (
+                lambda k=kw: armd.client.grasp_dry_run("banana", det.box_norm, **k),
+                lambda k=kw: arm.grasp(det, **k),
+                lambda k=kw: arm.session.grasp("banana", det.box_norm, **k),
+                lambda k=kw: arm.session.grasp_dry_run("banana", det.box_norm, **k),
+                lambda k=kw: arm.grasp_any("banana", **k),
+            ):
+                with pytest.raises(UnsupportedError):
+                    call()
+        assert armd.rest_grasp_bodies == []
+        assert len(armd.action_bodies) == n
+
+    # 2. Dry-run-only server (grasp_select=True, grasp_select_exec=False):
+    #    dry-run with valid pose_preferences / budget_ms succeeds; live execution raises UnsupportedError.
+    armd.grasp_select_cap = True
+    armd.grasp_select_exec_cap = False
+    armd.dry_run_reply = dict(_ADAPTIVE_SELECTED_REPLY)
+    with open_arm(armd) as arm:
+        assert armd.client.grasp_dry_run_detail("banana", det.box_norm, pose_preferences=valid_prefs, budget_ms=500)[
+            "reachable"
+        ] is True
+        assert arm.grasp_dry_run_detail(det, pose_preferences=valid_prefs, budget_ms=500)["reachable"] is True
+        n = len(armd.action_bodies)
+        for kw in ({"pose_preferences": valid_prefs}, {"budget_ms": 500}):
+            for call in (
+                lambda k=kw: arm.grasp(det, **k),
+                lambda k=kw: arm.session.grasp("banana", det.box_norm, **k),
+                lambda k=kw: arm.grasp_any("banana", **k),
+            ):
+                with pytest.raises(UnsupportedError):
+                    call()
+        assert len(armd.action_bodies) == n
+
+    # 3. 5-DOF server (grasp_tasks=True, adaptive available=False, no grasp_select/exec):
+    #    task without prefs/budget works; task WITH prefs/budget raises UnsupportedError before sending.
+    armd.grasp_select_cap = False
+    armd.grasp_select_exec_cap = False
+    armd.grasp_tasks_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": False, "reason": "needs a 6-DOF arm"},
+    ]
+    armd.dry_run_reply = {"reachable": True, "code": None, "message": None}
+    with open_arm(armd) as arm:
+        assert arm.grasp(det, task="top_down_task").holding is True
+        n = len(armd.action_bodies)
+        with pytest.raises(UnsupportedError):
+            arm.grasp(det, task="top_down_task", pose_preferences=valid_prefs)
+        with pytest.raises(UnsupportedError):
+            arm.grasp(det, task="top_down_task", budget_ms=500)
+        assert len(armd.action_bodies) == n
+
+    # 4. 6-DOF server (grasp_tasks=True, grasp_select=True, grasp_select_exec=True):
+    #    task-based calls with and without prefs/budget both work.
+    armd.grasp_select_cap = True
+    armd.grasp_select_exec_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+    ]
+    with open_arm(armd) as arm:
+        assert arm.grasp(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500).holding is True
+        assert arm.grasp(det, task="oblique").holding is True
+
+    # 5. Server advertising adaptive available in grasp_backends without grasp_select/exec flags:
+    #    task-based adaptive controls work for both dry-run and live execution.
+    armd.grasp_select_cap = False
+    armd.grasp_select_exec_cap = False
+    with open_arm(armd) as arm:
+        assert arm.grasp_dry_run_detail(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500)[
+            "reachable"
+        ] is True
+        assert arm.grasp(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500).holding is True
+
+
+def test_rest_dry_run_task_unsupported_without_message_or_reason_returns_none(armd):
+    from http_mock import Response
+
+    from rebot.client import ArmdClient
+
+    armd.grasp_tasks_cap = True
+    base_transport = armd.transport
+
+    def custom_transport(method, url, body_bytes, headers, timeout):
+        if method == "POST" and url.endswith("/api/v1/action/grasp"):
+            return Response(422, json={"code": "TASK_UNSUPPORTED"})
+        return base_transport(method, url, body_bytes, headers, timeout)
+
+    client = ArmdClient(armd.url, transport=custom_transport)
+    assert client.grasp_dry_run("cup", [0.1, 0.2, 0.3, 0.4], task="t") == (False, "TASK_UNSUPPORTED", None)
+    detail = client.grasp_dry_run_detail("cup", [0.1, 0.2, 0.3, 0.4], task="t")
+    assert detail["reachable"] is False
+    assert detail["code"] == "TASK_UNSUPPORTED"
+    assert detail["task_supported"] is False
+    assert detail["message"] is None
+    assert detail["task_reason"] is None

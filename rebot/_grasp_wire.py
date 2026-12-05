@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Sequence
 
 from . import _http
@@ -10,7 +11,10 @@ from .errors import ArmCommandRejected, UnsupportedError
 from .measure import GRASP_MULTIVIEW_CAPABILITY, resolve_measure_ref
 
 TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: arm planner or vision model/depth cannot serve task
+MAX_BUDGET_MS = 10000
 _GRASP_STRATEGIES = ("legacy", "adaptive")
+_APPROACH_SIDES = ("any", "outward", "inward", "lateral")
+_PREF_KEYS = frozenset({"vertical_weight", "approach_side", "preferred_max_tilt_deg", "hard"})
 
 
 def validate_grasp_strategy(strategy: Any) -> str | None:
@@ -23,12 +27,52 @@ def validate_grasp_strategy(strategy: Any) -> str | None:
 
 
 def validate_budget_ms(budget_ms: Any) -> int | None:
-    """Validate optional ``budget_ms`` (``None`` or non-bool ``int``)."""
+    """Validate optional ``budget_ms`` (``None`` or non-bool ``int`` in ``[1, 10000]``)."""
     if budget_ms is None:
         return None
-    if isinstance(budget_ms, bool) or not isinstance(budget_ms, int):
-        raise ValueError(f"budget_ms must be an int, got {type(budget_ms).__name__}")
+    if isinstance(budget_ms, bool) or not isinstance(budget_ms, int) or not (1 <= budget_ms <= MAX_BUDGET_MS):
+        raise ValueError(f"budget_ms must be an int in [1, {MAX_BUDGET_MS}], got {budget_ms!r}")
     return budget_ms
+
+
+def _check_finite_range(val: Any, name: str, lo: float, hi: float) -> Any:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number in [{lo}, {hi}], got {val!r}")
+    if not (lo <= float(val) <= hi):
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {val!r}")
+    return val
+
+
+def validate_pose_preferences(pose_preferences: Any) -> dict | None:
+    """Validate optional ``pose_preferences`` against armd's ``grasp_select`` schema."""
+    if pose_preferences is None:
+        return None
+    if not isinstance(pose_preferences, dict):
+        raise ValueError(f"pose_preferences must be a dict, got {type(pose_preferences).__name__}")
+    unknown = sorted(str(k) for k in pose_preferences if k not in _PREF_KEYS)
+    if unknown:
+        raise ValueError(f"pose_preferences has unknown key(s): {', '.join(unknown)}")
+    out = dict(pose_preferences)
+    if out.get("vertical_weight") is not None:
+        _check_finite_range(out["vertical_weight"], "pose_preferences.vertical_weight", 0.0, 2.0)
+    if out.get("approach_side") is not None:
+        side = out["approach_side"]
+        if not isinstance(side, str) or side not in _APPROACH_SIDES:
+            raise ValueError(f"pose_preferences.approach_side must be one of {_APPROACH_SIDES}, got {side!r}")
+    if out.get("preferred_max_tilt_deg") is not None:
+        _check_finite_range(out["preferred_max_tilt_deg"], "pose_preferences.preferred_max_tilt_deg", 0.0, 90.0)
+    if out.get("hard") is not None:
+        hard = out["hard"]
+        if not isinstance(hard, dict):
+            raise ValueError(f"pose_preferences.hard must be a dict, got {type(hard).__name__}")
+        unknown_hard = sorted(str(k) for k in hard if k != "max_tilt_deg")
+        if unknown_hard:
+            raise ValueError(f"pose_preferences.hard has unknown key(s): {', '.join(unknown_hard)}")
+        hard_copy = dict(hard)
+        if hard_copy.get("max_tilt_deg") is not None:
+            _check_finite_range(hard_copy["max_tilt_deg"], "pose_preferences.hard.max_tilt_deg", 0.0, 90.0)
+        out["hard"] = hard_copy
+    return out
 
 
 def require_grasp_multiview_evidence(schema: Any) -> None:
@@ -60,6 +104,44 @@ def require_grasp_select_exec(schema: Any) -> None:
             "Live adaptive grasp execution needs a 6-DOF armd that reports capability 'grasp_select_exec'.",
             code="UNSUPPORTED",
         )
+
+
+def _adaptive_backend_available(caps: Any) -> bool:
+    backends = caps.get("grasp_backends") if isinstance(caps, dict) else None
+    if not isinstance(backends, list):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("name") == "adaptive" and entry.get("available") is True
+        for entry in backends
+    )
+
+
+def require_grasp_select_controls(schema: Any, *, require_exec: bool) -> None:
+    """Raise :class:`UnsupportedError` unless armd advertises adaptive ``pose_preferences`` / ``budget_ms``."""
+    caps = getattr(schema, "capabilities", None)
+    if isinstance(caps, dict):
+        if require_exec:
+            if caps.get("grasp_select_exec") is True or (
+                caps.get("grasp_select") is not True
+                and "grasp_select_exec" not in caps
+                and _adaptive_backend_available(caps)
+            ):
+                return
+        elif caps.get("grasp_select") is True or (
+            "grasp_select" not in caps and _adaptive_backend_available(caps)
+        ):
+            return
+    if require_exec:
+        raise UnsupportedError(
+            "Live pose_preferences and budget_ms require a 6-DOF armd that reports 'grasp_select_exec' "
+            "or an available 'adaptive' grasp backend.",
+            code="UNSUPPORTED",
+        )
+    raise UnsupportedError(
+        "pose_preferences and budget_ms require an armd that reports 'grasp_select' "
+        "or an available 'adaptive' grasp backend.",
+        code="UNSUPPORTED",
+    )
 
 
 def adaptive_grasp_kw(
@@ -98,6 +180,7 @@ def unpack_grasp_call(
 ) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
     """Unpack ``Arm.grasp*`` arguments, validate adaptive args, check capabilities, and merge evidence."""
     strat = validate_grasp_strategy(strategy)
+    prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     if isinstance(target, Detection):
         label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
@@ -116,6 +199,8 @@ def unpack_grasp_call(
         schema.require_grasp_tasks()
     if strat == "adaptive":
         (require_grasp_select_exec if require_exec else require_grasp_select)(schema)
+    elif prefs is not None or budget is not None:
+        require_grasp_select_controls(schema, require_exec=require_exec)
     extra: dict[str, Any] = {}
     if measure is not None:
         require_grasp_multiview_evidence(schema)
@@ -131,8 +216,8 @@ def unpack_grasp_call(
         extra["evidence"] = merged
     if strat is not None:
         extra["strategy"] = strat
-    if pose_preferences is not None:
-        extra["pose_preferences"] = pose_preferences
+    if prefs is not None:
+        extra["pose_preferences"] = prefs
     if budget is not None:
         extra["budget_ms"] = budget
     return label, box_norm, frame_id, ts_ms, extra
@@ -158,6 +243,7 @@ def build_grasp_body(
 ) -> dict:
     """Build the ``/api/v1/action/grasp`` JSON payload for REST and WS calls."""
     strat = validate_grasp_strategy(strategy)
+    prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     body: dict = {
         "label": str(label),
@@ -183,8 +269,8 @@ def build_grasp_body(
         ref = resolve_measure_ref(measurement_ref)
         if ref is not None:
             body["measurement_ref"] = ref
-    if pose_preferences is not None:
-        body["pose_preferences"] = dict(pose_preferences)
+    if prefs is not None:
+        body["pose_preferences"] = prefs
     if budget is not None:
         body["budget_ms"] = budget
     return body
@@ -210,13 +296,17 @@ def rest_grasp_dry_run_detail(
 ) -> dict:
     """Execute REST grasp dry-run and return the full reply dict."""
     strat = validate_grasp_strategy(strategy)
+    prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
-    if task is not None or measurement_ref is not None or strat == "adaptive":
+    has_select_controls = prefs is not None or budget is not None
+    if task is not None or measurement_ref is not None or strat == "adaptive" or has_select_controls:
         schema = client.get_schema()
         if task is not None:
             schema.require_grasp_tasks()
         if strat == "adaptive":
             require_grasp_select(schema)
+        elif has_select_controls:
+            require_grasp_select_controls(schema, require_exec=False)
         if measurement_ref is not None:
             require_grasp_multiview_evidence(schema)
     body = build_grasp_body(
@@ -230,7 +320,7 @@ def rest_grasp_dry_run_detail(
         strategy=strat,
         evidence=evidence,
         measurement_ref=measurement_ref,
-        pose_preferences=pose_preferences,
+        pose_preferences=prefs,
         budget_ms=budget,
         dry_run=True,
         include_empty_overrides=True,
@@ -241,14 +331,15 @@ def rest_grasp_dry_run_detail(
         data = json_dict_fn(exc.response)
         if data.get("code") != TASK_UNSUPPORTED:
             raise
-        msg = str(data.get("message") or data.get("task_reason") or "grasp task not supported")
+        raw_msg = data.get("message")
+        raw_reason = data.get("task_reason")
         return {
             **data,
             "reachable": False,
             "code": TASK_UNSUPPORTED,
-            "message": msg,
+            "message": raw_msg if raw_msg is not None else raw_reason,
             "task_supported": False,
-            "task_reason": data.get("task_reason") or data.get("message"),
+            "task_reason": raw_reason if raw_reason is not None else raw_msg,
         }
     return dict(data)
 
@@ -273,13 +364,17 @@ def _prepare_ws_grasp_body(
     vec_fn: Callable[[Sequence[float], int, str], list[float]],
 ) -> dict:
     strat = validate_grasp_strategy(strategy)
+    prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
-    if task is not None or strat == "adaptive" or measurement_ref is not None:
+    has_select_controls = prefs is not None or budget is not None
+    if task is not None or strat == "adaptive" or measurement_ref is not None or has_select_controls:
         schema = session.schema()
         if task is not None:
             schema.require_grasp_tasks()
         if strat == "adaptive":
             (require_grasp_select_exec if require_exec else require_grasp_select)(schema)
+        elif has_select_controls:
+            require_grasp_select_controls(schema, require_exec=require_exec)
         if measurement_ref is not None:
             require_grasp_multiview_evidence(schema)
     return build_grasp_body(
@@ -293,7 +388,7 @@ def _prepare_ws_grasp_body(
         strategy=strat,
         evidence=evidence,
         measurement_ref=measurement_ref,
-        pose_preferences=pose_preferences,
+        pose_preferences=prefs,
         budget_ms=budget,
         dry_run=dry_run,
         vec_fn=vec_fn,

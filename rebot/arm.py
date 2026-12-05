@@ -32,10 +32,12 @@ from ._auth import pin_from_env
 from ._grasp_wire import (
     adaptive_grasp_kw,
     require_grasp_select,
+    require_grasp_select_controls,
     require_grasp_select_exec,
     unpack_grasp_call,
     validate_budget_ms,
     validate_grasp_strategy,
+    validate_pose_preferences,
 )
 from ._hints import (
     _HINTS as _HINTS,
@@ -757,13 +759,17 @@ class Arm:
         before anything is sent. ``strategy="adaptive"`` requires ``grasp_select`` and ``grasp_select_exec``.
         """
         strat = validate_grasp_strategy(strategy)
+        prefs = validate_pose_preferences(pose_preferences)
         budget = validate_budget_ms(budget_ms)
         if task is not None:
             self.schema.require_grasp_tasks()
         if strat == "adaptive":
             require_grasp_select(self.schema)
             require_grasp_select_exec(self.schema)
-        akw = adaptive_grasp_kw(strat, evidence, pose_preferences, budget)
+        elif prefs is not None or budget is not None:
+            require_grasp_select_controls(self.schema, require_exec=False)
+            require_grasp_select_controls(self.schema, require_exec=True)
+        akw = adaptive_grasp_kw(strat, evidence, prefs, budget)
         candidates = self.detect(label=label, min_score=min_score)
         bounded_candidates = candidates[:max(0, int(max_candidates))]
         last_code: Optional[str] = None
