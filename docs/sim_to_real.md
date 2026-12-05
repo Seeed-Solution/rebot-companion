@@ -1,0 +1,120 @@
+English | [中文](./sim_to_real.zh-CN.md)
+
+# Sim-to-Real Policy Loop
+
+Workflow for learned visuomotor policies (ACT-lite and LeRobot ACT): train in simulation, deploy to hardware, record real episodes, fine-tune on mixed data, and redeploy.
+
+See also [lerobot_dataset.md](./lerobot_dataset.md) (LeRobot v3.0 layout) and [real2sim_quickstart.md](./real2sim_quickstart.md) (scene modeling and calibration).
+
+## 1. Loop Overview and Status
+
+| Stage | Tool / Path | Status |
+|---|---|---|
+| Sim training | `collect_demos.py` -> `train_and_export.py` -> ACT-lite bundle (`model.rmlp`, `vision_encoder_cv181x_int8.cvimodel`, `policy.json`, `preprocess.json`, `browser_policy.onnx`) | **Available** |
+| Real recording | `rebot-record` -> LeRobot v3.0 dataset (30 fps, `observation.images.recamera`) | **Available** |
+| Step 1: Format bridge | `rebot-s2r convert` (`.npz` <-> LeRobot v3.0) | **Available** |
+| Step 2: Mixed-data fine-tuning | `train_and_export.py --resume ... --data sim:0.7,real:0.3 --stats-from ...` | **Available** |
+| Step 3: Intervention recording | Leader-arm takeover and flagged segment recording in `rebot-policy` (real-arm DAgger) | **Not yet available** |
+| Step 4: Real-arm eval harness | Fixed placements and sim-equivalent success scoring on hardware | **Not yet available** |
+| Step 5: Camera parity check | `real2sim` calibration render vs real frame comparison and camera pipeline latency measurement | **Not yet available** |
+
+## 2. Commands for Available Steps
+
+### 2.1 Collect Demos and Train Base ACT-Lite in Sim
+
+`collect_demos.py` writes 20 fps, `224x224` RGB episodes in radians (`episodes/ep_XXXX.npz`) together with `meta/info.json` and `meta/stats.json`. It requires a Python environment with both `mujoco` and `rebot_sim` installed (for example, `uv sync --extra real2sim` with `rebot-sim` installed in the same venv, or running with the `rebot-sim` venv Python):
+
+```bash
+MUJOCO_GL=egl <sim_venv_python> examples/scenes/module_assembly/collect_demos.py \
+  --episodes 200 --out-dir <sim_npz_dir>
+```
+
+Train the base ACT-lite policy and export the deployment bundle (omit `--skip-tpu` on hosts with the TPU-MLIR Docker image to also compile `vision_encoder_cv181x_int8.cvimodel`):
+
+```bash
+uv run --with torch --with torchvision --with pillow --with onnx --python 3.12 \
+  python examples/scenes/module_assembly/train_and_export.py \
+  --dataset-dir <sim_npz_dir> \
+  --ckpt-dir <base_ckpt_dir> \
+  --bundle-dir <base_bundle_dir> \
+  --skip-tpu
+```
+
+### 2.2 Record Real Episodes (`rebot-record`)
+
+`rebot-record` is a lease-free observer that reads `armd` observations and the reCamera H.264 stream and writes a LeRobot v3.0 dataset (default 30 fps, `observation.images.recamera`):
+
+```bash
+uv run --extra record rebot-record \
+  --armd 192.168.42.1 \
+  --camera 192.168.42.1 \
+  --repo-id user/real_task \
+  --root <real_lerobot_dir> \
+  --task "pick and place module" \
+  --fps 30 \
+  --episodes 20
+```
+
+### 2.3 Convert Between LeRobot v3.0 and Sim `.npz` (`rebot-s2r convert`)
+
+Real LeRobot v3.0 -> sim `.npz` (for ACT-lite mixed-data fine-tuning):
+
+```bash
+uv run --extra record rebot-s2r convert \
+  <real_lerobot_dir> <real_npz_dir> \
+  --profile b601dm \
+  --fps 20 \
+  --preprocess <base_bundle_dir>/preprocess.json
+```
+
+Sim `.npz` -> LeRobot v3.0 (for LeRobot ACT training or dataset inspection):
+
+```bash
+uv run --extra record rebot-s2r convert \
+  <sim_npz_dir> <sim_lerobot_dir> \
+  --camera-key observation.images.wrist
+```
+
+### 2.4 Mixed-Data Fine-Tuning (ACT-Lite)
+
+Resume from the sim checkpoint on weighted sim + real `.npz` datasets while keeping the base model's normalization statistics frozen (omit `--skip-tpu` on hosts with the TPU-MLIR Docker image to also compile `vision_encoder_cv181x_int8.cvimodel`):
+
+```bash
+uv run --with torch --with torchvision --with pillow --with onnx --python 3.12 \
+  python examples/scenes/module_assembly/train_and_export.py \
+  --data <sim_npz_dir>:0.7,<real_npz_dir>:0.3 \
+  --resume <base_ckpt_dir>/module_assembly_act_lite.pt \
+  --ckpt-dir <ft_ckpt_dir> \
+  --bundle-dir <ft_bundle_dir> \
+  --epochs 30 \
+  --lr-scale 0.3 \
+  --skip-tpu
+```
+
+Notes:
+- `--stats-from` defaults to `--resume` when `--resume` is set, keeping the base model's normalization statistics frozen. If you explicitly pass another compatible `stats.json`, `policy.json`, `.pt` checkpoint, or dataset directory to `--stats-from`, those explicit statistics are used uniformly across training, saved checkpoint metadata, and exported `policy.json`.
+- `--ckpt-dir` and `--bundle-dir` must differ from `--resume` and `--stats-from` paths; in-place overwrite is refused.
+- For full LeRobot ACT training, convert sim `.npz` to LeRobot v3.0 with `rebot-s2r convert` and train with LeRobot directly.
+
+## 3. Image Preprocessing and Aspect-Ratio Handling
+
+When converting real videos to sim `.npz`, `rebot-s2r convert` applies **center crop** to the target aspect ratio (`1:1` for `224x224`) followed by resizing with `preprocess.json`'s `resize_method` (`bilinear` by default, or `nearest` when configured in `preprocess.json`, via `rebot_companion.embedding_publisher._resize_hwc_float32`), rather than letterboxing:
+
+- Sim wrist renders are full-frame square `224x224` with no black borders.
+- Letterboxing `16:9` (`1280x720`) or `4:3` (`640x480`) frames introduces constant-zero bars that were never present in sim and shift MobileNetV3-Small / SpatialSoftmax activations.
+- Center cropping preserves aspect ratio and pixel density across the central gripper and workpiece region.
+
+**Runtime parity caveat:** `rebot_companion/embedding_publisher.py` (`preprocess_rgb_frame`) currently resizes input frames directly to `(height, width)` without center-cropping when fed non-square frames. On live non-square cameras, either capture square frames or apply the same center crop before `preprocess_rgb_frame`. End-to-end camera parity verification is tracked under Step 5 (not yet available).
+
+## 4. Data Conversion Guarantees and Checks
+
+- **Temporal resampling:** `observation.state` and `action` are resampled by linear interpolation; image frames are selected by nearest timestamp, scoped per episode inside packed LeRobot video files.
+- **Units:** State and action vectors are converted to radians (`rad`) according to `unit_mode` (`rad`, `deg`, `so101_norm`). `--unit-mode auto` requires an explicit `unit_mode` field in `meta/info.json` and fails closed if missing.
+- **Joint order:** Joint names are checked against the robot profile (`b601dm`, `so-arm101`, custom JSON profile, or `--joint-names`). Any order mismatch fails closed unless `--reorder-joints` is explicitly passed.
+- **Round-trip fidelity:** Converting sim `.npz` (20 fps, `224x224`, `rad`, `float32`) -> LeRobot v3.0 -> `.npz` preserves `states` and `actions` within `1e-6` and keeps exact image shapes `(T, H, W, 3)` (video pixels undergo MP4 codec re-encoding).
+
+## 5. Not Yet Available (Steps 3–5)
+
+- **Step 3 — Intervention recording (`rebot-policy`):** Leader-arm takeover during policy execution with flagged human-intervention segments saved for real-arm DAgger fine-tuning.
+- **Step 4 — Real-arm evaluation harness:** Reproducible fixed object placements and sim-equivalent task success scoring on physical hardware.
+- **Step 5 — Camera parity check:** Side-by-side comparison of `real2sim` calibrated renders against real camera frames, plus end-to-end camera pipeline latency measurement.

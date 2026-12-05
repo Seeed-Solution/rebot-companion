@@ -12,7 +12,9 @@ import json
 import math
 import struct
 import subprocess
+import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +23,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.models as tvm
-from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from rebot_companion.s2r import finetune as s2r_ft  # noqa: E402
+from rebot_companion.s2r.finetune import (  # noqa: E402, F401
+    WeightedBatchSampler,
+    load_stats_from,
+    parse_data_specs,
+    validate_cross_root_infos,
+    validate_dataset_info,
+)
 
 IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(3, 1, 1)
 IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(3, 1, 1)
@@ -32,23 +46,35 @@ ACT_GELU = 3
 
 
 class EpisodeChunkDataset(Dataset):
-    def __init__(self, dataset_dir: Path, chunk_size: int = 24) -> None:
-        self.chunk_size = int(chunk_size)
-        stats = json.loads((dataset_dir / "meta" / "stats.json").read_text())
+    def __init__(
+        self,
+        dataset_dir: Path,
+        chunk_size: int = 24,
+        stats: dict[str, Any] | None = None,
+        *,
+        _stats_validated: bool = False,
+    ) -> None:
+        self.dataset_dir = Path(dataset_dir)
+        self.chunk_size = s2r_ft._parse_positive_int(chunk_size, "chunk_size")
+        stats = s2r_ft.resolve_dataset_stats(self.dataset_dir, stats, _stats_validated=_stats_validated)
+        self.stats = stats
         self.state_mean = np.asarray(stats["observation.state"]["mean"], dtype=np.float32)
         self.state_std = np.asarray(stats["observation.state"]["std"], dtype=np.float32)
         self.action_mean = np.asarray(stats["action"]["mean"], dtype=np.float32)
         self.action_std = np.asarray(stats["action"]["std"], dtype=np.float32)
 
+        ep_files = sorted((self.dataset_dir / "episodes").glob("ep_*.npz"))
+        if not ep_files:
+            raise ValueError(f"No episode files (ep_*.npz) found in {self.dataset_dir / 'episodes'}")
         self.episodes: list[dict[str, np.ndarray]] = []
         self.index: list[tuple[int, int]] = []
-        for ep_idx, p in enumerate(sorted((dataset_dir / "episodes").glob("ep_*.npz"))):
-            d = np.load(p)
-            states = d["states"].astype(np.float32)
-            actions = d["actions"].astype(np.float32)
-            images = d["images"]
-            self.episodes.append({"states": states, "actions": actions, "images": images})
-            for t in range(len(states)):
+        for ep_idx, p in enumerate(ep_files):
+            ep = s2r_ft.load_validated_episode_npz(
+                p, state_mean=self.state_mean, state_std=self.state_std,
+                action_mean=self.action_mean, action_std=self.action_std,
+            )
+            self.episodes.append(ep)
+            for t in range(len(ep["states"])):
                 self.index.append((ep_idx, t))
 
     def __len__(self) -> int:
@@ -236,17 +262,19 @@ def export_head_rmlp(policy: ModuleAssemblyACTLite, out_path: Path) -> tuple[flo
     return max_err, len(rmlp_bytes)
 
 
-def export_bundles(
+def _write_staged_bundles(
     policy: ModuleAssemblyACTLite,
     dataset_dir: Path,
     bundle_dir: Path,
     *,
     chunk_size: int,
-    replan_every: int = 2,
-    temporal_ensemble_k: float = 0.01,
-    compile_cvimodel: bool = True,
+    replan_every: int,
+    temporal_ensemble_k: float,
+    compile_cvimodel: bool,
+    info: dict[str, Any],
+    stats: dict[str, dict[str, list[float]]],
+    dataset_dirs: Sequence[Path] | None,
 ) -> dict[str, Any]:
-    bundle_dir.mkdir(parents=True, exist_ok=True)
     policy_cpu = policy.cpu().eval()
 
     rmlp_path = bundle_dir / "model.rmlp"
@@ -295,19 +323,7 @@ def export_bundles(
 
     cvimodel_path = bundle_dir / "vision_encoder_cv181x_int8.cvimodel"
     if compile_cvimodel:
-        cali_dir = bundle_dir / "cali_images"
-        cali_dir.mkdir(parents=True, exist_ok=True)
-        saved = 0
-        ep_files = sorted((dataset_dir / "episodes").glob("ep_*.npz"))
-        for ep_p in ep_files[:: max(1, len(ep_files) // 20)]:
-            imgs = np.load(ep_p)["images"]
-            for fidx in (0, len(imgs) // 3, (2 * len(imgs)) // 3):
-                if saved >= 40:
-                    break
-                Image.fromarray(imgs[fidx]).save(cali_dir / f"cali_{saved:03d}.png")
-                saved += 1
-            if saved >= 40:
-                break
+        s2r_ft.save_calibration_images(dataset_dirs or [dataset_dir], bundle_dir / "cali_images")
         work_dir = bundle_dir / "tpu_work"
         work_dir.mkdir(parents=True, exist_ok=True)
         cmd = """
@@ -348,8 +364,6 @@ model_deploy.py --mlir vision_encoder.mlir --quantize INT8 --calibration_table v
     else:
         encoder_sha = hashlib.sha256(vis_onnx.read_bytes()).hexdigest()
 
-    info = json.loads((dataset_dir / "meta" / "info.json").read_text())
-    stats = json.loads((dataset_dir / "meta" / "stats.json").read_text())
     joint_names = list(info["joint_names"])
     action_dim = len(joint_names)
     manifest = {
@@ -413,7 +427,33 @@ model_deploy.py --mlir vision_encoder.mlir --quantize INT8 --calibration_table v
     return report
 
 
-def main() -> int:
+def export_bundles(
+    policy: ModuleAssemblyACTLite,
+    dataset_dir: Path,
+    bundle_dir: Path,
+    *,
+    chunk_size: int,
+    replan_every: int = 2,
+    temporal_ensemble_k: float = 0.01,
+    compile_cvimodel: bool = True,
+    stats: dict[str, dict[str, list[float]]] | None = None,
+    dataset_dirs: Sequence[Path] | None = None,
+    primary_info: dict[str, Any] | None = None,
+    _stats_validated: bool = False,
+) -> dict[str, Any]:
+    s2r_ft._validate_output_dir(bundle_dir, "--bundle-dir")
+    info, resolved_stats = s2r_ft.resolve_export_stats(
+        dataset_dir, stats=stats, primary_info=primary_info, _stats_validated=_stats_validated
+    )
+    with s2r_ft.stage_bundle_dir(bundle_dir) as stage_dir:
+        return _write_staged_bundles(
+            policy, dataset_dir, stage_dir, chunk_size=chunk_size, replan_every=replan_every,
+            temporal_ensemble_k=temporal_ensemble_k, compile_cvimodel=compile_cvimodel,
+            info=info, stats=resolved_stats, dataset_dirs=dataset_dirs,
+        )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset-dir", type=Path, default=Path(__file__).resolve().parent / "dataset")
     parser.add_argument("--ckpt-dir", type=Path, default=Path(__file__).resolve().parent / "checkpoints")
@@ -423,23 +463,48 @@ def main() -> int:
     parser.add_argument("--chunk-size", type=int, default=24)
     parser.add_argument("--hidden-dim", type=int, default=768)
     parser.add_argument("--skip-tpu", action="store_true")
-    args = parser.parse_args()
+    return s2r_ft.add_finetune_args(parser)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    cfg = s2r_ft.prepare_finetune_run(args)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ds = EpisodeChunkDataset(args.dataset_dir, chunk_size=args.chunk_size)
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=(device.type == "cuda"))
-    print(f"Training module_assembly ACT-lite on {device}: {len(ds.episodes)} eps, {len(ds)} frames", flush=True)
+    datasets = [EpisodeChunkDataset(r, args.chunk_size, cfg.stats, _stats_validated=True) for r in cfg.dataset_dirs]
+    pin_memory = device.type == "cuda"
+    if len(datasets) == 1:
+        ds = datasets[0]
+        gen = torch.Generator().manual_seed(cfg.seed) if cfg.seed is not None else None
+        loader = DataLoader(
+            ds, batch_size=args.batch_size, shuffle=True, num_workers=cfg.num_workers,
+            pin_memory=pin_memory, generator=gen,
+        )
+        print(f"Training module_assembly ACT-lite on {device}: {len(ds.episodes)} eps, {len(ds)} frames", flush=True)
+    else:
+        sampler = WeightedBatchSampler([len(d) for d in datasets], cfg.weights, args.batch_size, seed=cfg.seed)
+        loader = DataLoader(
+            ConcatDataset(datasets), batch_sampler=sampler, num_workers=cfg.num_workers, pin_memory=pin_memory
+        )
+        parts = ", ".join(
+            f"{r.name}({len(d.episodes)} eps/{len(d)} frames, w={w:g})" for (r, w), d in zip(cfg.data_specs, datasets)
+        )
+        print(f"Training module_assembly ACT-lite on {device} [mixed]: {parts}", flush=True)
 
-    model = ModuleAssemblyACTLite(chunk_size=args.chunk_size, hidden_dim=args.hidden_dim, pretrained_backbone=True).to(
-        device
-    )
+    model = ModuleAssemblyACTLite(
+        chunk_size=args.chunk_size, hidden_dim=args.hidden_dim, pretrained_backbone=cfg.pretrained_backbone
+    ).to(device)
+    if cfg.resume_ckpt is not None:
+        model.load_state_dict(cfg.resume_ckpt["model_state"], strict=True)
+        s2r_ft._validate_model_finite(model, f"Loaded resume checkpoint {cfg.resume_path}")
     backbone_p, other_p = [], []
     for n, p in model.named_parameters():
         (backbone_p if n.startswith("vision_features.") else other_p).append(p)
     optimizer = torch.optim.AdamW(
-        [{"params": backbone_p, "lr": 1e-4}, {"params": other_p, "lr": 3e-4}], weight_decay=1e-4
+        [{"params": backbone_p, "lr": 1e-4 * cfg.lr_scale}, {"params": other_p, "lr": 3e-4 * cfg.lr_scale}],
+        weight_decay=1e-4,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=6e-6)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=6e-6 * cfg.lr_scale)
     use_bf16 = device.type == "cuda"
 
     t0 = time.perf_counter()
@@ -457,11 +522,14 @@ def main() -> int:
                 pred = model(img, st)
                 mask = (1.0 - is_pad).unsqueeze(-1)
                 loss = (F.l1_loss(pred, tgt, reduction="none") * mask).sum() / (mask.sum() * tgt.shape[-1] + 1e-6)
+            loss_val = float(loss.item())
+            if not math.isfinite(loss_val):
+                raise ValueError(f"Non-finite training loss ({loss_val!r}) encountered at epoch {ep}, batch {nb + 1}")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-            tot += float(loss.item())
+            tot += loss_val
             nb += 1
         scheduler.step()
         final_l1 = tot / max(1, nb)
@@ -472,24 +540,15 @@ def main() -> int:
                 flush=True,
             )
 
-    args.ckpt_dir.mkdir(parents=True, exist_ok=True)
-    stats = json.loads((args.dataset_dir / "meta" / "stats.json").read_text())
-    meta = {
-        "arch": "module_assembly_act_lite",
-        "chunk_size": args.chunk_size,
-        "hidden_dim": args.hidden_dim,
-        "stats": stats,
-        "final_l1": round(final_l1, 5),
-        "train_time_s": round(time.perf_counter() - t0, 1),
-    }
-    ckpt_path = args.ckpt_dir / "module_assembly_act_lite.pt"
-    torch.save({"model_state": model.state_dict(), "meta": meta}, ckpt_path)
+    meta = s2r_ft.build_checkpoint_meta(
+        arch="module_assembly_act_lite", chunk_size=args.chunk_size, hidden_dim=args.hidden_dim,
+        run_cfg=cfg, final_l1=final_l1, train_time_s=time.perf_counter() - t0,
+    )
+    s2r_ft.save_checkpoint_atomic(model, meta, cfg.ckpt_path, final_l1=final_l1)
     report = export_bundles(
-        model,
-        args.dataset_dir,
-        args.bundle_dir,
-        chunk_size=args.chunk_size,
-        compile_cvimodel=not args.skip_tpu,
+        model, cfg.primary_root, args.bundle_dir, chunk_size=args.chunk_size,
+        compile_cvimodel=not args.skip_tpu, stats=cfg.stats, dataset_dirs=cfg.dataset_dirs,
+        primary_info=cfg.primary_info, _stats_validated=True,
     )
     print("Export report:", json.dumps(report, indent=2), flush=True)
     return 0
