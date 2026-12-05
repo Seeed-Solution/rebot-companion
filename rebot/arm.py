@@ -45,6 +45,7 @@ from ._hints import (
 from ._hints import (
     _MEASURE_HINTS,
     _call_with_hints,
+    _fault_error,
 )
 from ._hints import (
     _collision_message as _collision_message,
@@ -401,9 +402,7 @@ class Arm:
         """Before a motion: re-enable after a park; refuse in EStop/Fault with a hint."""
         obs = self.session.latest_observation() or self.session.wait_for_observation()
         if obs.is_stopped:
-            hint = "call arm.recover()" if obs.recoverable else "check the arm, then clear it in the web cockpit"
-            reason = f" ({obs.fault_reason})" if obs.fault_reason else ""
-            raise ArmFaultError(obs, f"arm is in {obs.safety_state}{reason}; {hint}")
+            raise _fault_error(obs, "arm is")
         if not obs.is_operational:
             self._enable()
 
@@ -413,16 +412,17 @@ class Arm:
         """Torque on (holds the current position)."""
         self._run(self._enable)
 
+    def _torque_on_and_wait(self) -> None:
+        self.session.torque(True)
+        self.session._wait_until(self.session._frames, lambda o: o.is_operational, 5.0, "torque on")
+
     def _enable(self) -> None:
         obs = self.session.latest_observation() or self.session.wait_for_observation()
         if obs.is_operational:
             return
         if obs.is_stopped:
-            raise ArmFaultError(
-                obs, f"cannot enable in {obs.safety_state}; call arm.recover() or clear it in the web cockpit"
-            )
-        self.session.torque(True)
-        self.session._wait_until(self.session._frames, lambda o: o.is_operational, 5.0, "torque on")
+            raise _fault_error(obs, "cannot enable")
+        _call_with_hints(self._torque_on_and_wait, "enable")
 
     # ---- motion --------------------------------------------------------------
 

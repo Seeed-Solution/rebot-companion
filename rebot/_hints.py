@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from .errors import ActionFailed, ArmCommandRejected
+from .errors import ActionFailed, ArmCommandRejected, ArmFaultError
 
 _HINTS = {
     "IK_UNREACHABLE": "is out of reach; choose a closer or higher target",
@@ -146,6 +146,21 @@ def _collision_message(exc: ActionFailed) -> str:
     return f"{what}; the arm stopped and resumes by itself when the contact is gone"
 
 
+def _fault_error(obs: Any, what: str) -> ArmFaultError:
+    """Build an :class:`ArmFaultError` carrying any matching fault-code guidance."""
+    code = getattr(obs, "fault_code", None)
+    code_hint = _HINTS.get(code) if isinstance(code, str) else None
+    reason = f" ({obs.fault_reason})" if getattr(obs, "fault_reason", None) else ""
+    if code_hint:
+        return ArmFaultError(obs, f"{what} in {obs.safety_state}{reason}: {code_hint}")
+    hint = (
+        "call arm.recover()"
+        if getattr(obs, "recoverable", False)
+        else "check the arm, then clear it in the web cockpit"
+    )
+    return ArmFaultError(obs, f"{what} in {obs.safety_state}{reason}; {hint}")
+
+
 def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = None) -> Any:
     try:
         return fn()
@@ -160,6 +175,12 @@ def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = N
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raw = dict(exc.raw, message=msg)
             raise type(exc)(raw) from None
+        raise
+    except ArmFaultError as exc:
+        hint = _hint(exc.code, exc.message, hints)
+        if hint and hint not in exc.message:
+            msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
+            raise ArmFaultError(exc.status, msg, exc.code) from None
         raise
     except ActionFailed as exc:
         if exc.code == "COLLISION":

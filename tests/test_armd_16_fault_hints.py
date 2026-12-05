@@ -157,3 +157,119 @@ def test_mcp_hints_and_map_exception_armd_16_codes():
     unhinted_fault = map_exception(ArmFaultError(unhinted_fault_obs))
     assert unhinted_fault is not None
     assert unhinted_fault.code == "FAULT"
+
+
+def test_arm_enable_and_ready_apply_fault_and_rejection_hints(armd, monkeypatch):
+    from fake_armd import open_arm
+
+    from rebot.arm import _HINTS
+
+    armd.devplat = True
+    fault_payload: dict[str, object] | None = None
+    orig_devplat = armd.devplat_fields
+    orig_execute = armd.execute
+
+    def patched_devplat():
+        out = orig_devplat()
+        if armd.state == "Fault" and fault_payload is not None:
+            out["fault"] = dict(fault_payload)
+        return out
+
+    monkeypatch.setattr(armd, "devplat_fields", patched_devplat)
+
+    def wait_for_fault_obs(arm, expected_code: str) -> None:
+        import time
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            obs = arm.session.latest_observation()
+            if obs is not None and obs.is_stopped and obs.fault_code == expected_code:
+                return
+            time.sleep(0.02)
+        raise AssertionError(f"timed out waiting for fault {expected_code}")
+
+    with open_arm(armd, enable=False, park_on_exit=False) as arm:
+        # 1. arm.enable() when /api/v1/torque rejects with ENABLE_FAILED -> ArmCommandRejected with hint
+        def reject_torque(path, body, conn=None):
+            if path == "/api/v1/torque":
+                return 409, "ENABLE_FAILED", {"message": "enable stalled at J3"}
+            return orig_execute(path, body, conn=conn)
+
+        monkeypatch.setattr(armd, "execute", reject_torque)
+        with pytest.raises(ArmCommandRejected) as rej:
+            arm.enable()
+        assert type(rej.value) is ArmCommandRejected
+        assert rej.value.code == "ENABLE_FAILED"
+        for term in ("part-way", "measured position", "cockpit"):
+            assert term in rej.value.message
+        assert _HINTS["ENABLE_FAILED"] in rej.value.message
+        monkeypatch.setattr(armd, "execute", orig_execute)
+
+        # 2a. arm.enable() when /api/v1/torque accepts then observation latches ENABLE_FAILED mid-enable
+        def wait_for_idle_obs(arm) -> None:
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                obs = arm.session.latest_observation()
+                if obs is not None and not obs.is_stopped and not obs.is_operational:
+                    return
+                time.sleep(0.02)
+            raise AssertionError("timed out waiting for Idle obs")
+
+        def latch_enable_failed_on_torque(path, body, conn=None):
+            if path == "/api/v1/torque":
+                armd.trigger_fault("EnableFailed")
+                return None
+            return orig_execute(path, body, conn=conn)
+
+        fault_payload = {"code": "ENABLE_FAILED", "message": "enable failed", "recoverable": False}
+        wait_for_idle_obs(arm)
+        monkeypatch.setattr(armd, "execute", latch_enable_failed_on_torque)
+        with pytest.raises(ArmFaultError) as ef_mid_err:
+            arm.enable()
+        assert type(ef_mid_err.value) is ArmFaultError
+        assert ef_mid_err.value.code == "ENABLE_FAILED"
+        assert _HINTS["ENABLE_FAILED"] in ef_mid_err.value.message
+        monkeypatch.setattr(armd, "execute", orig_execute)
+
+        # 2b. arm.enable() when observation already latched ENABLE_FAILED (non-recoverable fault) -> ArmFaultError
+        armd.trigger_fault("EnableFailed")
+        wait_for_fault_obs(arm, "ENABLE_FAILED")
+        with pytest.raises(ArmFaultError) as ef_err:
+            arm.enable()
+        assert type(ef_err.value) is ArmFaultError
+        assert ef_err.value.code == "ENABLE_FAILED"
+        assert _HINTS["ENABLE_FAILED"] in ef_err.value.message
+
+        # 3. arm.home() (_ready() path) when arm has latched J7_FEEDBACK_STALE (recoverable=True)
+        fault_payload = {"code": "J7_FEEDBACK_STALE", "message": "J7 stale", "recoverable": True}
+        armd.trigger_fault("J7FeedbackStale")
+        wait_for_fault_obs(arm, "J7_FEEDBACK_STALE")
+        with pytest.raises(ArmFaultError) as j7_err:
+            arm.home()
+        assert type(j7_err.value) is ArmFaultError
+        assert j7_err.value.code == "J7_FEEDBACK_STALE"
+        for term in ("J7", "100 ms", "recover"):
+            assert term in j7_err.value.message
+        assert _HINTS["J7_FEEDBACK_STALE"] in j7_err.value.message
+
+        # 4. arm.home() (_ready() path) when arm has latched CAN_TX_STALLED (recoverable=False)
+        fault_payload = {"code": "CAN_TX_STALLED", "message": "CAN TX backlog", "recoverable": False}
+        armd.trigger_fault("CanTxStalled")
+        wait_for_fault_obs(arm, "CAN_TX_STALLED")
+        with pytest.raises(ArmFaultError) as can_home_err:
+            arm.home()
+        assert type(can_home_err.value) is ArmFaultError
+        assert can_home_err.value.code == "CAN_TX_STALLED"
+        for term in ("CAN", "not recoverable"):
+            assert term in can_home_err.value.message
+        assert _HINTS["CAN_TX_STALLED"] in can_home_err.value.message
+
+        # 5. arm.enable() when arm has latched CAN_TX_STALLED -> ArmFaultError without arm.recover()
+        with pytest.raises(ArmFaultError) as can_en_err:
+            arm.enable()
+        assert type(can_en_err.value) is ArmFaultError
+        assert can_en_err.value.code == "CAN_TX_STALLED"
+        assert _HINTS["CAN_TX_STALLED"] in can_en_err.value.message
+        assert "arm.recover()" not in can_en_err.value.message
