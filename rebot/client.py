@@ -1224,7 +1224,7 @@ class ArmdClient:
     def grasp_dry_run_detail(
         self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        strategy: str | None = None, evidence: dict | None = None, measurement_ref: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> dict:
         """Check grasp reachability over REST (no lease required) and return the full reply dict."""
@@ -1237,7 +1237,7 @@ class ArmdClient:
     def grasp_dry_run(
         self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        strategy: str | None = None, evidence: dict | None = None, measurement_ref: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required)."""
@@ -2893,7 +2893,7 @@ class ArmSession:
     def grasp(
         self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        strategy: str | None = None, evidence: dict | None = None, measurement_ref: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> ActionResult:
         """``/api/v1/action/grasp`` over WebSocket under the active control lease."""
@@ -2906,7 +2906,7 @@ class ArmSession:
     def grasp_dry_run_detail(
         self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        strategy: str | None = None, evidence: dict | None = None, measurement_ref: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> dict:
         """Check grasp reachability over WebSocket and return the full ack dict."""
@@ -2919,7 +2919,7 @@ class ArmSession:
     def grasp_dry_run(
         self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        strategy: str | None = None, evidence: dict | None = None, measurement_ref: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message))."""
