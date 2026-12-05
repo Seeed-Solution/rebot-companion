@@ -55,6 +55,7 @@ from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 
 from . import _http, _ws
 from ._auth import TOKEN_ENV, OperatorAuth, auth_reply, insecure_from_env, is_loopback_url, is_operator_required
+from ._grasp_wire import _dry_run_tuple, rest_grasp_dry_run_detail, ws_grasp, ws_grasp_dry_run_detail
 from ._log import _log
 from .errors import (
     ActionFailed,
@@ -72,7 +73,6 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
-from ._grasp_wire import TASK_UNSUPPORTED, _dry_run_tuple, build_grasp_body, require_grasp_multiview_evidence
 from .measure import (
     MEASURE_PATH,
     MULTIVIEW_CAPABILITY,
@@ -1221,42 +1221,31 @@ class ArmdClient:
         """``GET /api/v1/gripper/calibration`` (no lease required)."""
         return dict(self._get("/api/v1/gripper/calibration") or {})
 
-    def grasp_dry_run(
-        self,
-        label: str,
-        box_norm: Sequence[float],
-        frame_id: int | None = None,
-        ts_ms: float | None = None,
-        overrides: dict | None = None,
-        tag: str | None = None,
-        timeout: float | None = None,
-        task: str | None = None,
-        evidence: dict | None = None,
-        measurement_ref: str | None = None,
-    ) -> tuple[bool, str | None, str | None]:
-        """Check grasp reachability over REST (no lease required).
-
-        Predicts refusals from stored task, setup, arm, target geometry, and provider capability;
-        does not predict transient outages, ``VISION_BUSY``, or undeclared catalogue properties.
-        ``task`` needs ``grasp_tasks``; ``measurement_ref`` needs ``grasp_multiview_evidence``.
-        """
-        schema = self.get_schema() if (task is not None or measurement_ref is not None) else None
-        if task is not None:
-            schema.require_grasp_tasks()  # type: ignore[union-attr]
-        if measurement_ref is not None:
-            require_grasp_multiview_evidence(schema)
-        body = build_grasp_body(
-            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
-            tag=tag, task=task, evidence=evidence, measurement_ref=measurement_ref,
-            dry_run=True, include_empty_overrides=True,
+    def grasp_dry_run_detail(
+        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
+        pose_preferences: dict | None = None, budget_ms: int | None = None,
+    ) -> dict:
+        """Check grasp reachability over REST (no lease required) and return the full reply dict."""
+        return rest_grasp_dry_run_detail(
+            self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
+            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, json_dict_fn=_json_dict,
         )
-        try:
-            data = self._post("/api/v1/action/grasp", json=body, timeout=timeout)
-        except _http.HttpStatusError as exc:
-            data = _json_dict(exc.response)
-            if data.get("code") != TASK_UNSUPPORTED:
-                raise
-        return _dry_run_tuple(data)
+
+    def grasp_dry_run(
+        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
+        pose_preferences: dict | None = None, budget_ms: int | None = None,
+    ) -> tuple[bool, str | None, str | None]:
+        """Check grasp reachability over REST (no lease required)."""
+        return _dry_run_tuple(self.grasp_dry_run_detail(
+            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
+            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences, budget_ms=budget_ms,
+        ))
 
     def measure(
         self,
@@ -2902,66 +2891,43 @@ class ArmSession:
             self._unload_pending = False
 
     def grasp(
-        self,
-        label: str,
-        box_norm: Sequence[float],
-        frame_id: int | None = None,
-        ts_ms: float | None = None,
-        overrides: dict | None = None,
-        tag: str | None = None,
-        timeout: float | None = None,
-        task: str | None = None,
-        evidence: dict | None = None,
-        measurement_ref: str | None = None,
+        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
+        pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> ActionResult:
-        """``/api/v1/action/grasp``: armd plans and executes the grasp (``top_down`` or ``adaptive``).
-
-        ``box_norm`` is ``[x0, y0, x1, y1]`` normalised to the detector image. Default timeout 120 s.
-        ``task`` needs ``grasp_tasks``; ``measurement_ref`` needs ``grasp_multiview_evidence``.
-        ``evidence`` forwards optional detection fields (``contour``, ``obb_corners_norm``, ...).
-        """
-        if task is not None:
-            self.schema().require_grasp_tasks()
-        if measurement_ref is not None:
-            require_grasp_multiview_evidence(self.schema())
-        body = build_grasp_body(
-            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
-            tag=tag, task=task, evidence=evidence, measurement_ref=measurement_ref, vec_fn=_vec,
+        """``/api/v1/action/grasp`` over WebSocket under the active control lease."""
+        return ws_grasp(
+            self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
+            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, vec_fn=_vec,
         )
-        return self._action("/api/v1/action/grasp", body, 120.0 if timeout is None else timeout, legacy_wait=None)
+
+    def grasp_dry_run_detail(
+        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
+        pose_preferences: dict | None = None, budget_ms: int | None = None,
+    ) -> dict:
+        """Check grasp reachability over WebSocket and return the full ack dict."""
+        return ws_grasp_dry_run_detail(
+            self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
+            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, vec_fn=_vec,
+        )
 
     def grasp_dry_run(
-        self,
-        label: str,
-        box_norm: Sequence[float],
-        frame_id: int | None = None,
-        ts_ms: float | None = None,
-        overrides: dict | None = None,
-        tag: str | None = None,
-        timeout: float | None = None,
-        task: str | None = None,
-        evidence: dict | None = None,
-        measurement_ref: str | None = None,
+        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
+        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
+        pose_preferences: dict | None = None, budget_ms: int | None = None,
     ) -> tuple[bool, str | None, str | None]:
-        """Check grasp reachability over WebSocket (returns (reachable, code, message)).
-
-        ``task`` needs ``grasp_tasks``; ``measurement_ref`` needs ``grasp_multiview_evidence``.
-        """
-        if task is not None:
-            self.schema().require_grasp_tasks()
-        if measurement_ref is not None:
-            require_grasp_multiview_evidence(self.schema())
-        body = build_grasp_body(
-            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
-            tag=tag, task=task, evidence=evidence, measurement_ref=measurement_ref, dry_run=True, vec_fn=_vec,
-        )
-        try:
-            ack = self.command("/api/v1/action/grasp", body, timeout=timeout)
-        except ArmCommandRejected as exc:
-            if exc.code != TASK_UNSUPPORTED:
-                raise
-            return False, TASK_UNSUPPORTED, str(exc.raw.get("message") or "grasp task not supported")
-        return _dry_run_tuple(ack)
+        """Check grasp reachability over WebSocket (returns (reachable, code, message))."""
+        return _dry_run_tuple(self.grasp_dry_run_detail(
+            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
+            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences, budget_ms=budget_ms,
+        ))
 
     def measure(
         self, label: str | None = None, min_score: float = 0.3, pipelines: Sequence[str] | None = None

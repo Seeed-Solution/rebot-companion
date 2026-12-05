@@ -6,12 +6,27 @@ import json
 from typing import Any
 
 
+def init_grasp_state(armd: Any) -> None:
+    """Initialise grasp capability flags and dry-run state on ``armd``."""
+    armd.grasp_tasks_cap = False
+    armd.grasp_backends_cap = None
+    armd.grasp_select_cap = False
+    armd.grasp_select_exec_cap = False
+    armd.rest_grasp_bodies = []
+    armd.dry_run_reply = {"reachable": True}
+    armd.unsupported_tasks = set()
+
+
 def apply_grasp_caps(caps: dict[str, Any], armd: Any) -> None:
-    """Populate ``grasp_tasks`` and ``grasp_backends`` capability fields on ``caps``."""
+    """Populate grasp capability fields on ``caps``."""
     if armd.grasp_tasks_cap:
         caps["grasp_tasks"] = True
     if armd.grasp_backends_cap is not None:
         caps["grasp_backends"] = list(armd.grasp_backends_cap)
+    if armd.grasp_select_cap:
+        caps["grasp_select"] = True
+    if armd.grasp_select_exec_cap:
+        caps["grasp_select_exec"] = True
 
 
 def maybe_grasp_rest_reply(armd: Any, method: str, path: str, content: bytes) -> tuple[int, dict[str, Any]] | None:
@@ -32,7 +47,16 @@ def maybe_grasp_rest_reply(armd: Any, method: str, path: str, content: bytes) ->
         return 200, reply
     if method == "POST" and path == "/api/v1/action/grasp":
         body = json.loads(content or b"{}")
-        if body.get("dry_run"):
-            reply = dict(armd.dry_run_reply) if armd.dry_run_reply is not None else {"reachable": True, "code": None, "message": None}
+        if body.get("dry_run") is True:
+            armd.rest_grasp_bodies.append(body)
+            if not isinstance(body.get("label"), str) or len(body.get("box_norm") or []) != 4:
+                return 400, {"code": "INVALID_COMMAND", "message": "invalid grasp request"}
+            if body.get("task") in armd.unsupported_tasks:
+                return 422, {"code": "TASK_UNSUPPORTED", "message": "TASK_UNSUPPORTED"}
+            reply = (
+                dict(armd.dry_run_reply)
+                if armd.dry_run_reply is not None
+                else {"reachable": True, "code": None, "message": None}
+            )
             return 200, reply
     return None

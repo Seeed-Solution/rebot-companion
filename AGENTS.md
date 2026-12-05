@@ -66,11 +66,11 @@ with Arm() as arm:  # $REBOT_HOST or 127.0.0.1; takes control, torque on
 | `poses()`, `save_pose(name)`, `delete_pose(name)`, `move_to_pose(name, speed_scale)` | capability `poses` |
 | `place(pose=None, position=None, rpy=None, approach_height_m=0.08, release=True, retreat=True, speed_scale=1.0)` | exactly one of `pose` / `position`; capability `place` |
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | list of `Detection` (`label`, `score`, `box_norm`, `center_norm`, `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `contour_norm`, `mask_focus`) |
-| `grasp(detection, task=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) and selects the grasp planner (`top_down` default, or `adaptive` on 6-DOF; check `capabilities["grasp_backends"]`); when `grasp_backends` is advertised, detection evidence (`contour`, `obb_corners_norm`, `angle_deg`, `angle_conf`, `height_m`) is forwarded |
+| `grasp(detection, task=None, measure=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` | `result.holding` is True when an object is held; `task` names a grasp task stored in armd (capability `grasp_tasks`, else `UnsupportedError`) and selects the grasp planner (`top_down` default, or `adaptive` on 6-DOF; check `capabilities["grasp_backends"]`); `measure` forwards a `MultiViewResult` or `measurement_ref` string (capability `grasp_multiview_evidence`); `strategy="adaptive"` selects and executes an adaptive 6-DOF grasp (capability `grasp_select_exec`, else `UnsupportedError`; omitting `strategy` uses the stored `task`'s explicit planner when present, else `top_down`/`"legacy"`, and if both `task` and `strategy` are explicit, armd accepts agreement and returns `INVALID_COMMAND` on conflict; no automatic retries); detection evidence (`contour`, `obb_corners_norm`, `angle_deg`, `angle_conf`, `height_m`) is forwarded when `grasp_backends` is advertised or `strategy="adaptive"` and merged under explicit `evidence`; `pose_preferences` accepts `vertical_weight`, `approach_side`, `preferred_max_tilt_deg`, `hard.max_tilt_deg` |
 | `measure(label=None, min_score=0.3)` | single-view depth-model estimate, no motion, no lease: `MeasureResult` (`objects` of `MeasuredObject` with `label`, `score`, `box_norm`, `height_m`, `width_m`, `length_m`, `depth_m`, `why`; `table_fit`, `why`, `raw`); see "Measuring objects" |
 | `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, motion=None, axes=None, max_height_m=None, pose_refine=None, settle_min_s=None)` | MOVES THE ARM; triangulates from 2..5 views; `motion` `"orbit"` (default) or `"translate"`, `axes` `"x"` or `"xy"`, `max_height_m` 0.05..0.60 m, `pose_refine` `"auto"` / `"aruco"` / `"off"`, `settle_min_s` 0.5..3.0 s (armd default 1.0; see "Measuring objects"): `MultiViewResult` (`objects` with `centroid_m`, `top_z_m`, `height_m`, `width_m`, `length_m`, `yaw_deg`, `n_points`, `reproj_rms_px`, `views_used`; `table_check`, `views`, `why`, `measurement_ref`; from armd 1.5.0 also `timing`, `settle_min_s`, `camera_hold`, `frame_source`, `pose_refine`, `view_timings`, `view_settle_s`, else None; per object from a newer armd `footprint_source`, `footprint_views`, `length_confidence`, `width_confidence`, else None, see "Measuring objects"); capability `measure_multiview`, else `UnsupportedError` |
-| `grasp_dry_run(detection, task=None)` | `(reachable, code, message)` without moving or lease; `task` selects the planner (`top_down` / `adaptive`) and forwards detection evidence when `grasp_backends` is advertised; an unsupported planner or vision model/depth gives `(False, "TASK_UNSUPPORTED", reason)` |
-| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task` (planner `top_down` / `adaptive`), the first dry-run decides and `TASK_UNSUPPORTED` stops candidate iteration at once |
+| `grasp_dry_run(detection, task=None, measure=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` / `grasp_dry_run_detail(...)` | `(reachable, code, message)` without moving or lease (`grasp_dry_run_detail` returns the full reply dict); omitting `strategy` uses the stored `task`'s explicit planner when present (else `top_down`/`"legacy"`), and when both `task` and `strategy` are explicit, armd accepts agreement and returns `INVALID_COMMAND` on conflict; `measure` forwards `measurement_ref` (capability `grasp_multiview_evidence`), and detection evidence is forwarded when `grasp_backends` is advertised or `strategy="adaptive"`; an unsupported planner or vision model/depth gives `(False, "TASK_UNSUPPORTED", reason)`; `strategy="adaptive"` requires capability `grasp_select` (else `UnsupportedError`) and returns `outcome`, `failing_phase`, `pregrasp_mode`, `expected_duration_s`, `selected_candidate`, `margins`, `search` (`search.budget_ms`), `grasp_selection`, `legacy`, and optional server-checked `hint` |
+| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` | detect, dry-run in order, grasp first reachable; raises `ActionFailed`; with `task` (planner `top_down` / `adaptive`), the first dry-run decides and `TASK_UNSUPPORTED` stops candidate iteration at once; `strategy="adaptive"` requires capabilities `grasp_select` and `grasp_select_exec` |
 | `grasp_search(label, poses=None, speed_scale=0.3, min_score=0.3, task=None, max_poses=4, timeout_s=120)`, `grasp_search_dry_run(...)` | search bounded views (current if still, `inspect`, `scan*` or `poses`; `speed_scale` <= 0.5), rank full-view (>2% margin) > score > visit order, revisit + IoU >= 0.5 reacquire, then `grasp()`; returns `GraspSearchResult` (`holding`, `visited`, `winner`, `grasp`, `code`); `grasp_search_dry_run` does no motion (current view only) |
 | `gripper_open()`, `gripper_close(grasp=True)`, `gripper_move(fraction)` | 0 closed .. 1 open |
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | mechanical zero check; result has `stop_rad`, `offset_rad`, `pass_` (`.passed`) |
@@ -97,9 +97,11 @@ Every call blocks until armd reports the result and raises a `RebotError` subcla
 
 - **Faults.** Never clear a fault or an E-stop in a script. `arm.recover()` is the only allowed
   call: it clears only faults with `recoverable: true` (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`,
-  `HANDOVER_UNSETTLED`) and raises `ArmFaultError` for anything else. When it raises, the script
+  `HANDOVER_UNSETTLED`, `J7_FEEDBACK_STALE`) and raises `ArmFaultError` for anything else. When it raises, the script
   stops and tells the user to check the arm and clear the fault in the web cockpit. Do not retry in
   a loop and do not work around it (for example with `--allow-clear-fault` in the MCP server).
+- **Holding after stop or fault.** After a stop or fault the arm keeps holding; torque is cut only by
+  an accepted disable at the rest pose (or a thermal trip or process exit).
 - **Collision guard** (capability `collision_guard`). With the guard on, contact stops the arm and holds
   it; the arm resumes by itself once the contact is gone, and motion commands are refused with
   `COLLISION_HOLD` meanwhile. The action that was running fails with `COLLISION`. In a program: catch
@@ -276,8 +278,13 @@ enforces it.
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `NOT_HOLDING` | grasp closed on nothing | open the gripper, scan again, continue; count it |
+| `NOT_HOLDING` | grasp closed on nothing; adaptive grasp withdraws with jaws closed and does not retry automatically | open the gripper (legacy) or check the scene, scan again, continue; count it |
+| `DROPPED` | object slipped from the gripper after lift (no automatic retry) | check the scene and grip width/payload before scanning again |
 | `TARGET_LOST` | the object disappeared during the grasp | same as `NOT_HOLDING` |
+| `TARGET_DISPLACED` | target moved, rotated, or became ambiguous before adaptive insertion | re-detect and retry once when the scene is steady |
+| `LIFT_TORQUE` | candidate exceeds derated joint holding torque along separation or lift (`raw["failing_phase"]`, optional checked `hint`) | reduce payload, move the object closer, or follow a server-checked `hint` (e.g. legacy grasp or relaxed `pose_preferences`) |
+| `INSUFFICIENT_EVIDENCE` | adaptive grasp lacks enough geometry or payload evidence (`contour`, `obb_corners_norm`, `height_m`, `payload_kg`) to clear safety checks | supply missing `evidence` or measure the object first |
+| `BUDGET_EXHAUSTED` | adaptive search hit `budget_ms` before finishing checks | increase `budget_ms` or narrow `pose_preferences` |
 | `IK_UNREACHABLE` | target out of reach | move the object or the pose closer; do not loop on the same target. When the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`) |
 | `IK_BRANCH_FLIP` | the straight line to the target needs a joint jump | use `yaw="outward"` or `path="joint"`: when the message says `try yaw: "outward"`, retry once with `move_to(..., yaw="outward")` (MCP: `yaw_outward=true`); when it says `try path: "joint"`, retry once with `move_to(..., path="joint", speed_scale=0.3)` (MCP: `path="joint"`); the gripper then does not move in a straight line, so keep the space between start and target clear. Otherwise move the target closer; do not loop on the same target |
 | `WORKSPACE_VIOLATION` | target outside the workspace or inside a keep-out box | change the target or the box |
@@ -285,30 +292,37 @@ enforces it.
 | `TARGET_NOT_FOUND`, `TARGET_AMBIGUOUS`, `SEARCH_REQUIRED` | `grasp_search` found no matching object in any view, could not uniquely reacquire the winner (0 or >1 boxes with IoU >= 0.5), or `grasp_search_dry_run` requires moving through planned views | check scene/scan poses for `TARGET_NOT_FOUND`, separate duplicate objects or re-scan for `TARGET_AMBIGUOUS`, or run `grasp_search` for `SEARCH_REQUIRED` |
 | `POSE_NOT_FOUND` | pose name not saved | `list_poses`; teach the pose |
 | `TRACKING_STALL` | the arm did not follow, possibly blocked | stop, ask the user to check the scene |
-| `PLACE_TIMEOUT`, `GRIPPER_TIMEOUT`, `MOTION_TIMEOUT` | action did not finish | stop; check the scene before retrying |
+| `PLACE_TIMEOUT`, `GRASP_TIMEOUT`, `GRIPPER_TIMEOUT`, `MOTION_TIMEOUT` | action did not finish | stop; check the scene before retrying |
 | `MOTION_BUSY` | another motion is running | `stop()`, then retry |
 | `NOT_ARMED` | torque is off | `enable()` (the `Arm` methods do this themselves after a park) |
 | `UNSUPPORTED` | armd lacks the capability | tell the user to update rebot-armd on the device |
+| `EXECUTOR_UNSUPPORTED` | this maintenance operation (`set_joint_zero_offsets` / `set_motor_zero`) is unavailable on the RT executor in this armd version | do not retry — check the armd API documentation or use the web cockpit |
 | `WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED` | recoverable faults | `arm.recover()`, then continue |
+| `J7_FEEDBACK_STALE` | the position-force gripper (J7) feedback went stale; armd freezes J7 at its last fresh position and refuses new gripper targets meanwhile (recoverable) | `arm.recover()` once J7 feedback is fresh again (≤100 ms); retry the gripper step once |
 | `COLLISION` (action failed) | the guard stopped the arm on contact; it resumes by itself | `arm.wait_until_clear()`, retry the step once; stop if it happens again |
 | `COLLISION_HOLD` (command rejected) | the arm is holding after a collision | `arm.wait_until_clear()`, then send the command again |
 | `COLLISION` (fault, `ArmFaultError`) | repeated collisions latched a fault; not recoverable | stop; the user checks the workspace and clears it in the cockpit |
 | `TORQUE_LIMIT` | a joint pushed against an obstacle or a stop; the arm holds slightly backed off | stop; check the workspace, then `park()` or move away; do not repeat the same move |
 | `FOLLOWING_ERROR` | arm could not follow the command; the only collision indicator when the guard is off | stop; the user checks the arm and clears it in the cockpit |
 | `ESTOP`, `ESTOP_ACTIVE`, `THERMAL_TRIP`, `BUS_LOSS`, `JOINT_LIMIT`, other fault codes | not recoverable | stop; the user clears it in the cockpit |
+| `TORQUE_OFF_WOULD_DROP` | in Fault / E-stop / stopped states, torque off is allowed only at the rest pose (fresh position evidence, K=3 samples); the arm stays torqued and held | move it to rest (or have the user do it in the cockpit), then disable again; never retry in a loop |
+| `ENABLE_FAILED` | an enable failed part-way; armd does not roll back by cutting torque and holds every joint at its measured position (not recoverable) | stop; have the user inspect the arm and clear it in the cockpit |
+| `CAN_TX_STALLED` | holds or commands could not reach the CAN bus for several ticks (a real TX backlog or errors); not recoverable | stop; check CAN wiring/power |
 | `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE` | another client (the cockpit) holds or took control | ask the user to release control in the cockpit |
 | `GuardTimeout` | the script stopped calling `feed()` and control was released | fix the loop, restart the script |
 | `CONNECTION` | armd not reachable | check `REBOT_HOST` and that armd is running |
 | `OPERATOR_REQUIRED` | armd enforces operator unlock and no PIN is known (or it was refused after an unlock) | set `REBOT_OPERATOR_PIN` (see "Operator PIN"); do not hard-code it |
 | `INSECURE_TRANSPORT` | a PIN or token would go over plain `http://` to a non-loopback host | on a PC driving `192.168.42.1`: `REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1` (see "Operator PIN"); on the device use `127.0.0.1` |
 | `POLICY_REVISION_MISMATCH` | another client changed the same stored configuration (poses, keep-out, collision guard, gripper calibration, sequences) twice while this write was retried | read the current state again (`list_poses`, ...) and decide with the user; do not loop |
+| `CONFIG_BUSY` | another configuration write or a reconciliation is in progress | read the state again and retry later; do not loop |
 | `INVALID_PIN`, `RATE_LIMITED` | the PIN was wrong; repeated failures make armd wait up to 30 s | ask the user to check the PIN; do not loop |
 | `SEQUENCE_NOT_FOUND` | no sequence with that name or id | `sequences()`; create it in the cockpit or with `save_sequence` when the user asks |
 | `SEQUENCE_REF_MISSING` | a step references a pose or episode that does not exist (`raw["step"]`) | teach the pose / record the episode, or fix the step |
 | `SEQUENCE_CONFLICT` | the sequence changed since it was read (`rev`) | read it again with `sequence(name)`, then save |
 | `IN_USE` | a pose or episode is referenced by a sequence (`raw["sequences"]`) | remove the step from those sequences first |
 | `DATA_STALE` | a pose or episode was taught before the joint zero changed | the user checks it in the cockpit; then `allow_stale=True` or teach it again |
-| `CALIBRATION_CHANGED`, `PLAN_STALE` | calibration, workspace or arm state changed during a sequence run | stop; check the arm with the user, then start the run again |
+| `CALIBRATION_CHANGED` | calibration or workspace changed during a sequence run or mid-grasp | stop; check the arm with the user, then start again |
+| `PLAN_STALE` | the start of a prepared motion changed before install, or workspace/grasp/arm state changed after planning (or during a sequence run) | re-issue the command (for a sequence run or mid-grasp abort: check the arm and scene first, then start again) |
 | `RECORDER_BUSY` | another client is recording (`raw["owner"]`) | ask the user to stop that recording |
 | `DATASET_NOT_FOUND` | `record()` / `run_sequence(record=...)` into a dataset that does not exist | `arm.create_dataset(name)` when the user asks, or record into `default` |
 | `RECORDER_NOT_OWNER` | this client did not start the recording | stop it from the client that started it |

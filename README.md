@@ -239,9 +239,9 @@ ssh <user>@192.168.42.1 'cd ~/arm && python3 main.py'
 | `gripper_zero_check(store_offset=False, threshold_rad=0.10)` | mechanical zero check; result has `stop_rad`, `offset_rad`, `pass_` (`.passed`) |
 | `gripper_calibration()`, `set_gripper_calibration(points, offset_rad=None)` | read calibration (GET); write opening table and/or offset (WS) |
 | `detect(label=None, pipelines=("yolo",), min_score=0.3)` | one detector run through armd; list of detections (includes OBB fields `angle_deg`, `angle_conf`, `grasp_width_px`, `obb_corners_norm`, `mask_focus` when available) |
-| `grasp(detection, task=None)` or `grasp("cup", box=(x0, y0, x1, y1))` | armd's grasp action; `.holding` in the result; `task` names a stored grasp task (capability `grasp_tasks`) |
-| `grasp_dry_run(detection, task=None)` | check reachability of a detection without moving or lease; unsupported task gives `(False, "TASK_UNSUPPORTED", reason)` |
-| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None)` | detect, dry-run in order, grasp first reachable target; `TASK_UNSUPPORTED` raises `ActionFailed` once |
+| `grasp(detection, task=None, measure=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` or `grasp("cup", box=(x0, y0, x1, y1), ...)` | armd's grasp action; `.holding` in the result; `task` names a stored grasp task (capability `grasp_tasks`); `measure` forwards multiview measurement (capability `grasp_multiview_evidence`); `strategy="adaptive"` selects and executes an adaptive 6-DOF grasp (capability `grasp_select_exec`; omitting `strategy` uses the stored `task`'s explicit planner when present, else `top_down`/`"legacy"`, and if both `task` and `strategy` are explicit, armd accepts agreement and returns `INVALID_COMMAND` on conflict; no automatic retries) |
+| `grasp_dry_run(detection, task=None, measure=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` / `grasp_dry_run_detail(...)` | check reachability of a detection without moving or lease (`grasp_dry_run_detail` returns the full dict); unsupported task gives `(False, "TASK_UNSUPPORTED", reason)`; `strategy="adaptive"` needs capability `grasp_select` |
+| `grasp_any(label=None, min_score=0.3, max_candidates=5, task=None, strategy=None, evidence=None, pose_preferences=None, budget_ms=None)` | detect, dry-run in order, grasp first reachable target; `TASK_UNSUPPORTED` raises `ActionFailed` once; `strategy="adaptive"` needs capabilities `grasp_select` and `grasp_select_exec` |
 | `measure(label=None, min_score=0.3)` | single-view size estimate from armd's depth model at the current pose; no motion, no lease |
 | `measure_multiview(label=None, target=None, views=None, baseline_m=0.08, speed_scale=0.3, return_to_start=True, min_score=0.3, timeout=None, motion=None, axes=None, debug=False, pose_refine=None, settle_min_s=None)` | **moves the arm** to 2..5 view poses around the object and triangulates its size and position (capability `measure_multiview`); see [AGENTS.md](AGENTS.md#measuring-objects) |
 | `state()` | latest observation (`positions`, `safety_state`, `is_torqued`, `fault`, ...) |
@@ -266,9 +266,10 @@ Behaviour:
   `IK_BRANCH_FLIP: target (0.9, 0, 0.1) needs the arm to flip its elbow; choose a closer or higher
   target (...)` (this text is from the integration test below).
 - `recover()` clears only faults whose observation `fault.recoverable` is true (watchdog timeout,
-  control deadline, unsettled handover). E-stops, other faults, and every fault on an armd without
+  control deadline, unsettled handover, stale J7 gripper feedback). E-stops, other faults, and every fault on an armd without
   fault codes raise `ArmFaultError`; clear those in the web cockpit after checking the arm. Leaving
-  the `with` block does not clear them either.
+  the `with` block does not clear them either. After a stop or fault the arm keeps holding; torque is cut
+  only by an accepted disable at the rest pose (or a thermal trip or process exit).
 - `guard(timeout_s)`: a background thread releases the lease when `feed()` has not been called
   for `timeout_s` seconds. Time inside an `Arm` method does not count, up to that call's own timeout
   plus 15 s (motions `timeout` or 60 s, other calls 30 s); a call is not a feed, so a loop that only
@@ -529,7 +530,7 @@ Tools:
 | `snapshot` | `max_width` (800, 64..1920), `quality` (80, 10..95) | JPEG image + JSON `{width, height, device_ts_ms, age_ms}` |
 | `snapshot_annotated` | `min_score` (0.3), `max_width`, `quality` | JPEG with the latest detector boxes + JSON `{detections, det_frame_id, det_age_vs_frame_ms, note?}` |
 | `detect` | `wait_ms` (2500, 0..5000), `min_score` (0.3), `pipelines` (`yolo` / `aruco` / `both`, default both) | `{frame_id, ts_ms, pipelines, count, detections[{label, score, box_norm, center_norm, track_id, angle_deg?, angle_conf?, grasp_width_px?, obb_corners_norm?, mask_focus?}]}`; uses `POST /api/v1/detection/trigger` with `{"pipelines": [...]}` when the detector reports `per_request_pipelines` (rebot-vision >= 1.3, perception API 2); older detectors run their current mode and `pipelines` in the result is null; on 404: enable inference → `latest` → disable (only if it enabled inference) |
-| `grasp_dry_run` | `label`, `box_norm` (`[x0, y0, x1, y1]`), optional `frame_id`, `ts_ms`, `task`, `timeout_s` | `{reachable, code, message}` via lease-free REST `POST /api/v1/action/grasp` (`dry_run: true`); available under `--read-only` and on real arms without `--allow-real-arm`. Optional `task` needs capability `grasp_tasks` |
+| `grasp_dry_run` | `label`, `box_norm` (`[x0, y0, x1, y1]`), optional `frame_id`, `ts_ms`, `task`, `timeout_s`, `strategy` (`legacy`/`adaptive`), `evidence`, `pose_preferences`, `budget_ms` | via lease-free REST `POST /api/v1/action/grasp` (`dry_run: true`); omitting `strategy` uses the stored `task`'s explicit planner when present (else `top_down`/`legacy`), and explicit `task` + `strategy` accepts agreement and returns `INVALID_COMMAND` on conflict; legacy/top_down replies return `{reachable, code, message}`; `strategy="adaptive"` (capability `grasp_select`) returns `outcome`, `failing_phase`, `pregrasp_mode`, `expected_duration_s`, `selected_candidate`, `margins`, `search` (`search.budget_ms`), `grasp_selection`, `legacy`, and optional server-checked `hint`; available under `--read-only` and on real arms without `--allow-real-arm`. Optional `task` needs capability `grasp_tasks` |
 | `measure_objects` | optional `label`, `min_score` (0.3) | single-view depth-model size estimate (`{frame_id, table_fit, objects, reasons, note}`); no motion, no lease (available under `--read-only`) |
 | `measure_objects_multiview` | optional `label`, `box_norm`, `frame_id`, `min_score` (0.3), `views` (3, 2..5), `baseline_m` (0.08, 0.03..0.12), `speed_scale` (0.3, 0.1..0.5), `return_to_start`, `motion` (`orbit` / `translate`), `axes` (`x` / `xy`), `pose_refine` (`auto` / `aruco` / `off`), `settle_min_s` (armd default 1.0, 0.5..3.0; sent only when given), `timeout_s` | **moves the arm** around the object and triangulates sizes (`measurement`, with `timing`, `settle_min_s`, `camera_hold`, `frame_source`, `pose_refine` from armd 1.5.0, else null); fails with `NOT_SETTLED` / `MOVED` when the arm does not hold still at a view; capability `measure_multiview` |
 | `move_to` | `x, y, z` (m), `roll_deg/pitch_deg/yaw_deg` or `quat`, `speed_mps` (≤ 0.15, default 0.05), `timeout_s` (≤ 60) | `{action_id, state, settled, tcp_after, duration_s}`; straight line of `end_link`; orientation omitted = keep |
@@ -545,7 +546,7 @@ Tools:
 | `place` | `pose` or `x, y, z`; `rpy_deg`, `approach_height_m` (0.08, 0.02..0.30), `release`, `retreat`, `speed_scale` (0.5), `timeout_s` | action result; lift, approach, descend, open, retreat. Capability `place` |
 | `get_keepout` | — | `{boxes[{name, min_m, max_m}], source}`; no lease needed. Capability `keepout` |
 | `set_keepout` | `boxes` (max 16) | replaces the runtime keep-out boxes (`[]` removes them). Changes the device configuration; listed only with `--allow-safety-config`. Capability `keepout` |
-| `recover` | — | clears a fault armd marks recoverable (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED`) and re-enables torque; any other fault or E-stop returns `NOT_RECOVERABLE` and stays latched. Capability `fault_codes` |
+| `recover` | — | clears a fault armd marks recoverable (`WATCHDOG_TIMEOUT`, `CONTROL_DEADLINE`, `HANDOVER_UNSETTLED`, `J7_FEEDBACK_STALE`) and re-enables torque; any other fault or E-stop returns `NOT_RECOVERABLE` and stays latched. Capability `fault_codes` |
 | `collision_guard_status` | — | `{enabled, sensitivity, thresholds_nm}`; no lease needed. `get_state.collision` shows a stop in progress. Capability `collision_guard` |
 | `describe_safety` | — | stops, faults (with `recoverable`), speed and joint limits, timing, `hardware.physical_estop`, plus a one-line `summary`; no lease needed. Capability `safety_describe` |
 | `motor_scan` | — | read-only commissioning motor identity and telemetry scan (no lease, no torque; refused with `MOTOR_SCAN_ARMED` or `MOTION_BUSY` while torqued/moving; `UNSUPPORTED` on drivers without scan support) |
@@ -620,10 +621,12 @@ Lease and safety rules:
 
 Errors come back as `isError` results whose text is JSON `{code, message, hint, safety_state}`;
 codes include `PERMISSION_DENIED`, `LEASE_BUSY`, `LEASE_LOST`, `NO_LEASE`, `ESTOP_ACTIVE`, `FAULT_ACTIVE`,
-`NOT_ARMED`, `WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
+`NOT_ARMED`, `TORQUE_OFF_WOULD_DROP`, `ENABLE_FAILED`, `J7_FEEDBACK_STALE`, `CAN_TX_STALLED`,
+`WORKSPACE_VIOLATION`, `IK_UNREACHABLE`, `IK_BRANCH_FLIP`, `MOTION_BUSY`,
 `MOTION_TIMEOUT` (stop was sent), `TRACKING_STALL`, `STOPPED`, `SUPERSEDED`, `BUSY`,
-`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, `OPERATOR_REQUIRED`,
-`INVALID_PIN`, and for sequences
+`CAMERA_UNAVAILABLE`, `SNAPSHOT_TIMEOUT`, `DETECTOR_UNAVAILABLE`, `UNSUPPORTED`, `EXECUTOR_UNSUPPORTED`,
+`OPERATOR_REQUIRED`, `INVALID_PIN`, `CONFIG_BUSY`, for grasp `LIFT_TORQUE`, `INSUFFICIENT_EVIDENCE`,
+`BUDGET_EXHAUSTED`, `TARGET_DISPLACED`, `NOT_HOLDING`, `DROPPED`, `GRASP_TIMEOUT`, and for sequences
 `SEQUENCE_NOT_FOUND`, `SEQUENCE_REF_MISSING`, `DATA_STALE`, `CALIBRATION_CHANGED`, `PLAN_STALE`,
 `IN_USE`, `RECORDER_BUSY`, `RECORDER_NOT_OWNER`.
 

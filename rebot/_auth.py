@@ -131,6 +131,7 @@ class OperatorAuth:
         timeout: float = 5.0,
         token: Optional[str] = None,
         allow_insecure: bool = False,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._pin_configured = str(pin) if pin else None  # operator_pin / $REBOT_OPERATOR_PIN
@@ -138,10 +139,14 @@ class OperatorAuth:
         self._transport = transport
         self.timeout = timeout
         self.allow_insecure = bool(allow_insecure)
+        self._clock = clock
         self._lock = threading.RLock()
         self._token: Optional[str] = token or None
-        self._expires_at: Optional[float] = None  # time.monotonic()
+        self._expires_at: Optional[float] = None  # self._now()
         self._auth_enforced: Optional[bool] = None  # False once armd reported auth_enforced: false
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     def __repr__(self) -> str:
         return (
@@ -160,7 +165,7 @@ class OperatorAuth:
     def expired(self) -> bool:
         """A token is held but its lifetime (minus a margin) has passed."""
         exp = self._expires_at
-        return self._token is not None and exp is not None and time.monotonic() >= exp
+        return self._token is not None and exp is not None and self._now() >= exp
 
     @property
     def token(self) -> Optional[str]:
@@ -184,7 +189,7 @@ class OperatorAuth:
             exp = None
             if self._token and isinstance(expires_in_s, (int, float)) and not isinstance(expires_in_s, bool):
                 if expires_in_s > 0:
-                    exp = time.monotonic() + max(float(expires_in_s) - _EXPIRY_MARGIN_S, 1.0)
+                    exp = self._now() + max(float(expires_in_s) - _EXPIRY_MARGIN_S, 1.0)
             self._expires_at = exp
 
     def require_secure(self, url: Optional[str] = None) -> None:

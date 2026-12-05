@@ -35,7 +35,6 @@ Built on the mcp 2.x ``MCPServer`` API (the 1.x ``FastMCP`` class was renamed).
 from __future__ import annotations
 
 import argparse
-from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
 import errno
 import functools
 import inspect
@@ -91,6 +90,9 @@ from rebot.measure import MULTIVIEW_CAPABILITY
 from rebot.teach import SequenceResult
 
 from . import calibration, kinematics, units
+from ._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC, format_adaptive_dry_run
+from ._mcp_hints import HINTS as HINTS
+from ._mcp_hints import apply_policy_hints, fault_active_hint, fault_hint, refine_fault_active_hint
 from .onnx_policy import validate_policy_dir
 from .release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
 from .rmlp_export import RmlpExportError, validate_rmlp_against_manifest
@@ -138,62 +140,6 @@ class KeepoutBox(BaseModel):
 
 Step = Annotated[float | None, Field(ge=-MAX_STEP_M, le=MAX_STEP_M)]
 Rot = Annotated[float | None, Field(ge=-MAX_ROT_DEG, le=MAX_ROT_DEG)]
-
-HINTS = {
-    "LEASE_BUSY": "the web cockpit or another client holds control; ask the user to release it, "
-    "or call take_control(force=true) after the user confirms",
-    "LEASE_LOST": "control was taken by another client",
-    "NO_LEASE": "this server does not hold control; call take_control",
-    "PREEMPT_COOLDOWN": "armd refuses another takeover this soon; retry after remaining_ms",
-    "ESTOP_ACTIVE": "check the scene with the user, then clear_fault and enable",
-    "NOT_ARMED": "call enable",
-    "WORKSPACE_VIOLATION": "choose a closer or higher target",
-    "IK_UNREACHABLE": 'choose a closer or higher target; if the message says try yaw: "outward", '
-    "call move_to with yaw_outward=true",
-    "IK_BRANCH_FLIP": 'choose a closer or higher target; if the message says try yaw: "outward", '
-    'call move_to with yaw_outward=true; if it says try path: "joint", call move_to with path="joint"',
-    "MOTION_TIMEOUT": "stop was sent",
-    "TRACKING_STALL": "arm may be blocked; check with snapshot",
-    "EPOCH_MISMATCH": "the arm was e-stopped or faulted meanwhile; check get_state",
-    "BUSY": "another motion tool call is still running",
-    "POSE_NOT_FOUND": "call list_poses; teach the pose with save_pose or in the web cockpit",
-    "PLACE_TIMEOUT": "the place did not finish; stop was sent; check the scene with snapshot",
-    "UNSUPPORTED": "update rebot-armd on the device",
-    "COLLISION": "the arm stopped on contact and resumes by itself; check the workspace, call get_state until "
-    "collision.active is false, then retry once",
-    "COLLISION_HOLD": "the arm is holding after a collision; wait until get_state shows collision.active false, "
-    "then retry",
-    "OPERATOR_REQUIRED": "this operation requires operator authentication; restart rebot-mcp with --operator-token "
-    "(or set REBOT_OPERATOR_TOKEN) after obtaining an operator token, or with --operator-pin / REBOT_OPERATOR_PIN "
-    "set (it unlocks on demand); otherwise ask the user to do the step in the web cockpit. Do not ask the user "
-    "for the PIN",
-    "POLICY_REVISION_MISMATCH": (
-        "configuration changed concurrently on armd; re-read the current configuration and retry"
-    ),
-    "PERSIST_FAILED": "armd failed to persist configuration to disk; check device storage",
-    "POLICY_TOO_SLOW": "inference is slower than the requested fps; use a smaller model or a lower fps "
-    "(the message gives the highest fps the model holds); a shadow run reports too_slow and policy_stats",
-    "SAFETY_PROFILE_INCOMPLETE": (
-        "safety profile on armd is incomplete; check robot safety configuration before retrying"
-    ),
-    "SEQUENCE_NOT_FOUND": "call list_sequences; sequences are created in the web cockpit or with the SDK",
-    "SEQUENCE_REF_MISSING": "a step references a pose or episode that no longer exists; "
-    "fix the sequence in the cockpit",
-    "DATA_STALE": "a pose or episode was taught before the joint zero changed; ask the user to check it in the "
-    "cockpit. Pass allow_stale=true only after the user confirmed it",
-    "CALIBRATION_CHANGED": "the calibration changed during the run; check get_state and start again",
-    "PLAN_STALE": "the workspace or arm state changed during the run; check get_state and start again",
-    "IN_USE": "a sequence references it; remove the reference first",
-    "RECORDER_BUSY": "another client is recording; ask the user to stop that recording first",
-    "RECORDER_NOT_OWNER": "only the client that started the recording can stop it",
-    "IMPORT_INVALID": "armd refused the episode; see reason",
-    "ARM_MOVING": "measure with the arm at rest; wait until the motion has finished",
-    "DETECTION_UNAVAILABLE": "the vision provider did not answer; check the camera and detector, then retry",
-    "TOO_FEW_POINTS": "too few points on the object to triangulate; light it evenly, use more views or a larger "
-    "baseline_m",
-    "TARGET_LOST": "the object left the view; start where the whole object is in view or use a smaller baseline_m",
-    "MOTOR_SCAN_ARMED": "park or disable torque before running motor_scan (refused while torqued or moving)",
-}
 
 SINGLE_VIEW_NOTE = (
     "single-view depth-model estimate based on this frame's table fit; on the real arm the table residual was "
@@ -295,11 +241,7 @@ HUMAN_RELEASE_HINT = (
 
 def apply_policy(fail: ToolFail, allow_clear_fault: bool, allow_preempt: bool) -> ToolFail:
     """Rewrite hints that point at tools this server does not expose."""
-    if not allow_clear_fault and fail.code in ("ESTOP_ACTIVE", "FAULT", "FAULT_ACTIVE"):
-        fail.hint = HUMAN_CLEAR_HINT
-    if not allow_preempt and fail.code == "LEASE_BUSY":
-        fail.hint = HUMAN_RELEASE_HINT
-    return fail
+    return apply_policy_hints(fail, allow_clear_fault, allow_preempt, HUMAN_CLEAR_HINT, HUMAN_RELEASE_HINT)
 
 
 class ToolFail(Exception):
@@ -332,7 +274,7 @@ def map_exception(exc: BaseException) -> ToolFail | None:
     if isinstance(exc, ActionFailed):
         hint = None
         if exc.code == "FAULT":
-            hint = f"armd fault: {exc.message}; call clear_fault then enable"
+            hint = fault_hint(exc.message, bool(getattr(exc.obs, "recoverable", False)))
         return ToolFail(
             exc.code,
             exc.message,
@@ -342,12 +284,18 @@ def map_exception(exc: BaseException) -> ToolFail | None:
         )
     if isinstance(exc, ArmCommandRejected):
         message = str(exc.raw.get("message") or exc.code)
-        hint = None
+        server_hint = exc.raw.get("hint") if isinstance(exc.raw, dict) else None
+        hint = server_hint if isinstance(server_hint, str) and server_hint else None
         if exc.code == "FAULT_ACTIVE":
             hint = "the arm is faulted; check get_state.fault_reason, then clear_fault and enable"
         elif exc.code in ("INVALID_PIN", "RATE_LIMITED"):
             hint = f"the operator PIN configured for rebot-mcp was refused; ask the user to check ${PIN_ENV}"
-        return ToolFail(exc.code, message, hint, **exc.violation_details())
+        extra = dict(exc.violation_details())
+        if isinstance(exc.raw, dict):
+            for k in ("failing_phase", "outcome"):
+                if exc.raw.get(k) is not None:
+                    extra[k] = exc.raw[k]
+        return ToolFail(exc.code, message, hint, **extra)
     if isinstance(exc, MotionTimeout):
         return ToolFail("MOTION_TIMEOUT", str(exc))
     if isinstance(exc, ArmFaultError):
@@ -360,7 +308,9 @@ def map_exception(exc: BaseException) -> ToolFail | None:
                 "repeated collisions latched a fault; "
                 "ask the user to check the workspace and clear it in the web cockpit",
             )
-        return ToolFail("FAULT", str(exc), f"armd fault: {exc.status.fault_reason}; call clear_fault then enable")
+        if exc.code in HINTS:
+            return ToolFail(exc.code, str(exc))
+        return ToolFail("FAULT", str(exc), fault_hint(exc.status.fault_reason, exc.status.recoverable))
     if isinstance(exc, LeaseError):
         if exc.reason == "controller_busy":
             return ToolFail("LEASE_BUSY", str(exc))
@@ -1096,6 +1046,7 @@ class Controller:
             "action_id": a.id if a else None,
             "kind": a.kind if a else None,
             "state": a.state if a else "done",
+            "holding": a.holding if a else None,
             "settled": a.settled if a else None,
             "tcp_after": self.format_tcp(res.status.tcp, res.status.positions),
             "duration_s": _r(res.duration_s, 3),
@@ -1302,9 +1253,7 @@ class Controller:
         if obs.e_stopped:
             raise ToolFail("ESTOP_ACTIVE", "E-stop is latched")
         if obs.faulted:
-            raise ToolFail(
-                "FAULT_ACTIVE", f"arm is faulted ({obs.fault_reason})", "call clear_fault, then enable again"
-            )
+            raise ToolFail("FAULT_ACTIVE", f"arm is faulted ({obs.fault_reason})", fault_active_hint(obs))
         s = self.actuator()
         ack = s.torque(True)
         return {"safety_state": ack.get("safety_state"), "is_torqued": ack.get("is_torqued")}
@@ -1698,6 +1647,10 @@ class Controller:
         ts_ms: float | None = None,
         task: str | None = None,
         timeout_s: float | None = None,
+        strategy: str | None = None,
+        evidence: dict[str, Any] | None = None,
+        pose_preferences: dict[str, Any] | None = None,
+        budget_ms: int | None = None,
     ) -> dict[str, Any]:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
         if not isinstance(label, str) or not label.strip():
@@ -1711,15 +1664,27 @@ class Controller:
             )
         ):
             raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
-        reachable, code, message = self.client.grasp_dry_run(
-            label,
-            [float(v) for v in box_norm],
-            frame_id=frame_id,
-            ts_ms=ts_ms,
-            timeout=timeout_s,
-            task=task,
+        if strategy is not None and strategy not in ("legacy", "adaptive"):
+            raise ToolFail("INVALID_ARGUMENT", "strategy must be 'legacy' or 'adaptive'")
+        if strategy != "adaptive":
+            kw: dict[str, Any] = {}
+            if strategy is not None:
+                kw["strategy"] = strategy
+            if evidence is not None:
+                kw["evidence"] = evidence
+            if pose_preferences is not None:
+                kw["pose_preferences"] = pose_preferences
+            if budget_ms is not None:
+                kw["budget_ms"] = budget_ms
+            reachable, code, message = self.client.grasp_dry_run(
+                label, [float(v) for v in box_norm], frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
+            )
+            return {"reachable": bool(reachable), "code": code, "message": message}
+        data = self.client.grasp_dry_run_detail(
+            label, [float(v) for v in box_norm], frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task,
+            strategy="adaptive", evidence=evidence, pose_preferences=pose_preferences, budget_ms=budget_ms,
         )
-        return {"reachable": bool(reachable), "code": code, "message": message}
+        return format_adaptive_dry_run(data)
 
     # ---- sandbox tools (lease-free) ----------------------------------------
 
@@ -3006,6 +2971,8 @@ def build_server(
                     fail = map_exception(exc)
                     if fail is None:
                         raise
+                    if fail.code == "FAULT_ACTIVE":
+                        await anyio.to_thread.run_sync(refine_fault_active_hint, ctrl, fail)
                     apply_policy(fail, effective_clear_fault, effective_preempt)
                     if fail.code in ("BUSY", "INVALID_ARGUMENT", "PERMISSION_DENIED"):
                         state = ctrl.cached_safety_state()
@@ -3067,8 +3034,15 @@ def build_server(
         ts_ms: float | None = None,
         task: str | None = None,
         timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
+        strategy: Literal["legacy", "adaptive"] | None = None,
+        evidence: dict[str, Any] | None = None,
+        pose_preferences: dict[str, Any] | None = None,
+        budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
     ) -> dict:
-        return await run(ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s)
+        return await run(
+            ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s,
+            strategy, evidence, pose_preferences, budget_ms,
+        )
 
     @tool(
         "Estimate object sizes from ONE camera view with the depth model (no motion, no lease; operator "
@@ -3444,7 +3418,8 @@ def build_server(
                 )
 
         @tool(
-            "Clear a fault that armd marks recoverable (WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED) "
+            "Clear a fault that armd marks recoverable "
+            "(WATCHDOG_TIMEOUT, CONTROL_DEADLINE, HANDOVER_UNSETTLED, J7_FEEDBACK_STALE) "
             "and turn torque on again. Any other fault or an E-stop returns NOT_RECOVERABLE and stays latched "
             "for a person to clear in the web cockpit. Needs capability 'fault_codes'."
         )
