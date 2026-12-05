@@ -792,7 +792,7 @@ class FakeArmd:
     def multiview_body_ok(body: dict) -> bool:
         """Contract §2 body: known keys and ranges."""
         known = {"label", "min_score", "target", "motion", "axes", "views"}
-        known |= {"baseline_m", "speed_scale", "return_to_start", "debug"}
+        known |= {"baseline_m", "speed_scale", "return_to_start", "debug", "max_height_m"}
         if set(body) - known:
             return False
         if body.get("motion", "orbit") not in ("orbit", "translate") or body.get("axes", "x") not in ("x", "xy"):
@@ -800,7 +800,7 @@ class FakeArmd:
         tgt = body.get("target")
         if tgt is not None and (not isinstance(tgt, dict) or len(tgt.get("box_norm") or []) != 4):
             return False
-        ranges = {"min_score": (0.0, 1.0), "views": (2, 5), "baseline_m": (0.03, 0.12), "speed_scale": (0.1, 0.5)}
+        ranges = {"min_score": (0.0, 1.0), "views": (2, 5), "baseline_m": (0.03, 0.12), "speed_scale": (0.1, 0.5), "max_height_m": (0.05, 0.60)}
         return all(lo <= body[k] <= hi for k, (lo, hi) in ranges.items() if k in body)
 
     def stop_motion(self) -> None:

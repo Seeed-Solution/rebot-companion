@@ -72,7 +72,7 @@ from .errors import (
     UnloadFailed,
     UnsupportedError,
 )
-from ._grasp_wire import TASK_UNSUPPORTED, _dry_run_tuple, build_grasp_body
+from ._grasp_wire import TASK_UNSUPPORTED, _dry_run_tuple, build_grasp_body, require_grasp_multiview_evidence
 from .measure import (
     MEASURE_PATH,
     MULTIVIEW_CAPABILITY,
@@ -1225,25 +1225,23 @@ class ArmdClient:
         timeout: float | None = None,
         task: str | None = None,
         evidence: dict | None = None,
+        measurement_ref: str | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required).
 
-        Dry-run predicts refusals following from the stored task, setup, arm, target geometry,
-        and provider capability reported by ``mode_info()`` and the provider catalogue at the
-        time of the call; it does not predict transient conditions (later provider outages,
-        live model-swap admission ``VISION_BUSY``, or undeclared catalogue model properties).
-
-        ``task`` names a stored grasp task (capability ``grasp_tasks``, else :class:`UnsupportedError`),
-        which may select the grasp planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
-        ``capabilities["grasp_backends"]``). An unsupported planner or vision model/depth returns
-        ``(False, "TASK_UNSUPPORTED", reason)``. ``evidence`` passes optional detection fields
-        (``contour``, ``obb_corners_norm``, ``angle_deg``, ``angle_conf``, ``height_m``).
+        Predicts refusals from stored task, setup, arm, target geometry, and provider capability;
+        does not predict transient outages, ``VISION_BUSY``, or undeclared catalogue properties.
+        ``task`` needs ``grasp_tasks``; ``measurement_ref`` needs ``grasp_multiview_evidence``.
         """
+        schema = self.get_schema() if (task is not None or measurement_ref is not None) else None
         if task is not None:
-            self.get_schema().require_grasp_tasks()
+            schema.require_grasp_tasks()  # type: ignore[union-attr]
+        if measurement_ref is not None:
+            require_grasp_multiview_evidence(schema)
         body = build_grasp_body(
             label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
-            tag=tag, task=task, evidence=evidence, dry_run=True, include_empty_overrides=True,
+            tag=tag, task=task, evidence=evidence, measurement_ref=measurement_ref,
+            dry_run=True, include_empty_overrides=True,
         )
         try:
             data = self._post("/api/v1/action/grasp", json=body, timeout=timeout)
@@ -2934,23 +2932,21 @@ class ArmSession:
         timeout: float | None = None,
         task: str | None = None,
         evidence: dict | None = None,
+        measurement_ref: str | None = None,
     ) -> ActionResult:
-        """``/api/v1/action/grasp``: armd plans and executes the grasp (``top_down`` default, or ``adaptive`` via task).
+        """``/api/v1/action/grasp``: armd plans and executes the grasp (``top_down`` or ``adaptive``).
 
-        ``box_norm`` is ``[x0, y0, x1, y1]`` normalised to the detector image. The result's
-        ``action.holding`` tells whether an object is in the gripper. Default timeout 120 s.
-        ``task`` names a stored grasp task (capability ``grasp_tasks``, else :class:`UnsupportedError`)
-        and selects its planner (``top_down`` or ``adaptive``; see ``capabilities["grasp_backends"]``);
-        armd rejects it with ``TASK_UNSUPPORTED`` when the arm cannot serve the planner or the loaded
-        vision model/depth cannot serve the task. ``evidence`` forwards optional detection fields
-        (``contour``, ``obb_corners_norm``, ``angle_deg``, ``angle_conf``, ``height_m``) so an adaptive
-        task plans from full evidence.
+        ``box_norm`` is ``[x0, y0, x1, y1]`` normalised to the detector image. Default timeout 120 s.
+        ``task`` needs ``grasp_tasks``; ``measurement_ref`` needs ``grasp_multiview_evidence``.
+        ``evidence`` forwards optional detection fields (``contour``, ``obb_corners_norm``, ...).
         """
         if task is not None:
             self.schema().require_grasp_tasks()
+        if measurement_ref is not None:
+            require_grasp_multiview_evidence(self.schema())
         body = build_grasp_body(
             label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
-            tag=tag, task=task, evidence=evidence, vec_fn=_vec,
+            tag=tag, task=task, evidence=evidence, measurement_ref=measurement_ref, vec_fn=_vec,
         )
         return self._action("/api/v1/action/grasp", body, 120.0 if timeout is None else timeout, legacy_wait=None)
 
@@ -2965,24 +2961,19 @@ class ArmSession:
         timeout: float | None = None,
         task: str | None = None,
         evidence: dict | None = None,
+        measurement_ref: str | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message)).
 
-        Dry-run predicts refusals following from the stored task, setup, arm, target geometry,
-        and provider capability reported by ``mode_info()`` and the provider catalogue at the
-        time of the call; it does not predict transient conditions (later provider outages,
-        live model-swap admission ``VISION_BUSY``, or undeclared catalogue model properties).
-
-        With ``task`` (capability ``grasp_tasks``, else :class:`UnsupportedError`) the task selects the
-        grasp planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
-        ``capabilities["grasp_backends"]``). An unsupported planner or vision model/depth returns
-        ``(False, "TASK_UNSUPPORTED", reason)``. ``evidence`` forwards optional detection fields.
+        ``task`` needs ``grasp_tasks``; ``measurement_ref`` needs ``grasp_multiview_evidence``.
         """
         if task is not None:
             self.schema().require_grasp_tasks()
+        if measurement_ref is not None:
+            require_grasp_multiview_evidence(self.schema())
         body = build_grasp_body(
             label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides,
-            tag=tag, task=task, evidence=evidence, dry_run=True, vec_fn=_vec,
+            tag=tag, task=task, evidence=evidence, measurement_ref=measurement_ref, dry_run=True, vec_fn=_vec,
         )
         try:
             ack = self.command("/api/v1/action/grasp", body, timeout=timeout)
@@ -3012,21 +3003,18 @@ class ArmSession:
         motion: str | None = None,
         axes: str | None = None,
         debug: bool = False,
+        max_height_m: float | None = None,
     ) -> MultiViewResult:
         """``/api/v1/action/measure_multiview`` (lease, operator session, capability ``measure_multiview``).
 
-        The arm moves slowly (``speed_scale`` 0.1..0.5) from the current pose to ``views`` (2..5) view
-        poses displaced up to ``baseline_m`` (0.03..0.12) sideways around the object, keeping it in view,
-        and triangulates it from the camera intrinsics, the hand-eye mount and the kinematics (no depth
-        model, no depth calibration). ``target``: see :func:`rebot.measure.multiview_body`.
-        ``motion`` / ``axes``: see :func:`rebot.measure.multiview_body` (an armd without them refuses the body).
-        ``return_to_start`` moves back to the start pose. The default timeout is
-        ``2 * expected_duration_s + 5`` without the 60 s cap of single actions.
-
-        A failed run raises :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``,
-        ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability :class:`UnsupportedError`.
+        Moves slowly (``speed_scale`` 0.1..0.5) to ``views`` (2..5) poses up to ``baseline_m`` (0.03..0.12)
+        around the object and triangulates it without a depth model. ``max_height_m`` (0.05..0.60) sets the
+        measurement height ceiling. ``return_to_start`` returns to start and publishes ``measurement_ref``.
         """
-        body = multiview_body(label, target, views, baseline_m, speed_scale, return_to_start, min_score, motion, axes, debug)
+        body = multiview_body(
+            label, target, views, baseline_m, speed_scale, return_to_start, min_score,
+            motion, axes, debug, max_height_m=max_height_m,
+        )
         self._require_measure_multiview()
         res = self._action(MULTIVIEW_PATH, body, timeout, legacy_wait=None, timeout_cap=None, on_ack=on_ack)
         return MultiViewResult.from_dict(res.action.measurement if res.action is not None else None, action=res)

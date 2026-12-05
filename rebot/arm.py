@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from ._auth import pin_from_env
+from ._grasp_wire import unpack_grasp_call
 from ._http import host_url
 from ._log import _log
 from .client import (
@@ -719,43 +720,20 @@ class Arm:
         timeout: Optional[float] = None,
         task: Optional[str] = None,
         tag: Optional[str] = None,
+        measure: Any = None,
     ) -> ActionResult:
         """Pick up a detected object: ``arm.grasp(detection)`` or ``arm.grasp("cup", box=(x0, y0, x1, y1))``.
 
-        armd plans and executes the grasp using the selected planner (``top_down`` default, or ``adaptive``
-        when chosen by ``task`` on a 6-DOF arm; see ``capabilities["grasp_backends"]``). ``result.holding``
-        is True when the object is in the gripper. A lost target raises :class:`ActionFailed`
-        (``TARGET_LOST``, ``NOT_HOLDING``, ...).
-
-        ``task`` names a grasp task stored in armd and selects its planner and vision requirements.
-        Without the ``grasp_tasks`` capability this raises :class:`UnsupportedError`; when the arm cannot
-        serve the task's planner or the loaded vision model/depth cannot serve the task, armd rejects the
-        command with ``TASK_UNSUPPORTED`` (:class:`ArmCommandRejected`) before the arm moves. When armd
-        reports ``grasp_backends`` and ``target`` is a :class:`Detection`, its evidence fields
-        (``contour``, ``obb_corners_norm``, ``angle_deg``, ``angle_conf``, ``height_m``) are forwarded.
+        ``task`` selects a stored grasp task (capability ``grasp_tasks``). ``measure`` forwards a
+        :class:`MultiViewResult` (or ``measurement_ref`` string) as grasp evidence (capability
+        ``grasp_multiview_evidence``). Detection evidence fields are forwarded when ``grasp_backends`` is set.
         """
-        if isinstance(target, Detection):
-            label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
-        else:
-            if box is None:
-                raise ValueError("grasp(label) needs box=(x0, y0, x1, y1); or pass a detection from arm.detect()")
-            label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
-        caps = self.schema.capabilities
-        if caps and caps.get("grasp") is False:
-            raise UnsupportedError(
-                "this armd has no grasp action (needs a profile with kinematics, gripper and grasp setup)"
-            )
-        if task is not None:
-            self.schema.require_grasp_tasks()
-        ev = (
-            detection_evidence(target)
-            if (isinstance(target, Detection) and caps and caps.get("grasp_backends"))
-            else None
+        label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
+            "grasp", target, box, self.schema, task, measure, check_grasp_capability=True
         )
-        ev_kw = {"evidence": ev} if ev else {}
         return self._motion(
             lambda: self.session.grasp(
-                label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **ev_kw, **_tag_kw(tag)
+                label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **extra, **_tag_kw(tag)
             ),
             f"grasp of '{label}'",
             timeout,
@@ -767,42 +745,19 @@ class Arm:
         box: Optional[Sequence[float]] = None,
         timeout: Optional[float] = None,
         task: Optional[str] = None,
+        measure: Any = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
-        """Check reachability of a detection without moving the arm.
+        """Check reachability of a detection without moving the arm; returns ``(reachable, code, message)``.
 
-        Returns (reachable, code, message). Dry-run predicts refusals following from the stored
-        task, setup, arm, target geometry, and provider capability reported by ``mode_info()``
-        and the provider catalogue at the time of the call; it does not predict transient
-        conditions (provider outages after the call, live model-swap admission ``VISION_BUSY``,
-        or model properties not declared in the provider catalogue).
-
-        With ``task`` (capability ``grasp_tasks``, else :class:`UnsupportedError`) the task
-        selects the planner (``top_down`` default, or ``adaptive`` on 6-DOF arms; see
-        ``capabilities["grasp_backends"]``); a task whose planner or vision model/depth cannot
-        be served returns ``(False, "TASK_UNSUPPORTED", reason)``. When armd reports
-        ``grasp_backends`` and ``target`` is a :class:`Detection`, its evidence fields are
-        forwarded.
+        ``task`` needs ``grasp_tasks``; ``measure`` forwards a :class:`MultiViewResult` or ``measurement_ref``
+        string (capability ``grasp_multiview_evidence``).
         """
-        if isinstance(target, Detection):
-            label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
-        else:
-            if box is None:
-                raise ValueError(
-                    "grasp_dry_run(label) needs box=(x0, y0, x1, y1); or pass a detection from arm.detect()"
-                )
-            label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
-        if task is not None:
-            self.schema.require_grasp_tasks()
-        caps = self.schema.capabilities
-        ev = (
-            detection_evidence(target)
-            if (isinstance(target, Detection) and caps and caps.get("grasp_backends"))
-            else None
+        label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
+            "grasp_dry_run", target, box, self.schema, task, measure
         )
-        ev_kw = {"evidence": ev} if ev else {}
         return self._run(
             lambda: self.session.grasp_dry_run(
-                label=label, box_norm=box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **ev_kw
+                label=label, box_norm=box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout, task=task, **extra
             )
         )
 
@@ -1204,6 +1159,7 @@ class Arm:
         motion: Optional[str] = None,
         axes: Optional[str] = None,
         debug: bool = False,
+        max_height_m: Optional[float] = None,
     ) -> MultiViewResult:
         """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
 
@@ -1246,6 +1202,7 @@ class Arm:
                 motion=motion,
                 axes=axes,
                 debug=debug,
+                max_height_m=max_height_m,
             )
 
         return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]
