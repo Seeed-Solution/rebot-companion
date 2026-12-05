@@ -319,10 +319,11 @@ def fit_joint_episode(
     ep: DecodedEpisode, *, joint_index: int, joint_name: str, expected_amplitude_rad: float,
     expected_repeats: int, tick_period_s: float, served_period_s: float | None = None,
     episode_id: str | None = None, same_tick_feedback: bool = False,
+    max_rx_age_s: float = T.DEFAULT_MAX_RX_AGE_S,
 ) -> JointFitResult:
     """Audit, segment, and fit first-order + dead-time + stick-slip dynamics for one joint."""
     audit, u_acc, y_full, fresh, t_rx, dt_step, causal, eff_dt, t_rel, dup_ts = audit_axis_capture(
-        ep, joint_index, tick_period_s, same_tick_feedback=same_tick_feedback
+        ep, joint_index, tick_period_s, same_tick_feedback=same_tick_feedback, max_rx_age_s=max_rx_age_s
     )
     n = int(u_acc.shape[0])
     segs, seg_err = segment_recorded_trials(
@@ -339,6 +340,7 @@ def fit_joint_episode(
         joint_index, joint_name, "refused", audit.timing_evidence,
         [T.CODE_FEEDBACK_CAPTURE_INCOMPLETE] if not cap_ok else [],
         capture_complete=cap_ok, capture_issues=cap_issues, episode_id=episode_id,
+        cmd_time_source=audit.cmd_time_source,
     )
     if seg_err or not segs:
         res.capture_issues.append(f"segmentation failed: {seg_err or 'no_segments'}")

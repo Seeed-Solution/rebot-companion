@@ -30,6 +30,7 @@ def write_test_episode_parquet(
     release_seq: list[int | None] | None = None,
     fb_rx_t: list[list[float | None] | None] | None = None,
     fb_seq: list[list[int | None] | None] | None = None,
+    cmd_submit_t: list[float | None] | None = None,
     include_v2a: bool = True,
 ) -> bytes:
     """Serialize an episode matching armd-servo-id2's 6-column or legacy 3-column Parquet schema."""
@@ -52,6 +53,8 @@ def write_test_episode_parquet(
         cols["fb_seq"] = pa.array(
             fb_seq if fb_seq is not None else [None] * n, type=pa.list_(pa.uint64())
         )
+        if cmd_submit_t is not None:
+            cols["cmd_submit_t"] = pa.array(cmd_submit_t, type=pa.float64())
     table = pa.table(cols)
     sink = pa.BufferOutputStream()
     pq.write_table(table, sink)
@@ -428,3 +431,85 @@ def test_build_proposal_partial_rounding_nonfinal_gripper_and_m3_no_baseline() -
     assert build_proposal(
         joints=[jf_ok], baseline=base, tick_period_s=0.02, arm_dof=6, complete=True, diagnostic_only=True
     ) == (None, None)
+
+
+def test_audit_accepts_legal_hold_and_refuses_expired_hold_with_continuous_release_seq() -> None:
+    dt = 0.02
+    raw = simulate_episode(tau_s=0.185, delay_ticks=1, dt=dt, include_v2a=True)
+    ep = decode_episode_parquet(raw)
+    n = len(ep.timestamps)
+    hold_start = 20
+
+    def _with_hold(hold_ticks: int) -> T.DecodedEpisode:
+        rx = [list(r) if r is not None else None for r in (ep.fb_rx_t or [])]
+        seq = [list(r) if r is not None else None for r in (ep.fb_seq or [])]
+        assert rx[hold_start] is not None and seq[hold_start] is not None
+        held_rx = rx[hold_start][0]
+        held_seq = int(seq[hold_start][0] or 0)
+        cur_seq = held_seq
+        for k in range(hold_start, n):
+            assert rx[k] is not None and seq[k] is not None
+            if k < hold_start + hold_ticks:
+                rx[k][0] = held_rx
+                seq[k][0] = held_seq
+            else:
+                cur_seq += 1
+                seq[k][0] = cur_seq
+        return ep._replace(fb_rx_t=rx, fb_seq=seq)
+
+    # Legal 3-tick hold (~42 ms <= 200 ms budget): passes completeness audit.
+    ep_legal = _with_hold(3)
+    audit_legal, *_ = audit_axis_capture(ep_legal, 0, dt)
+    assert audit_legal.capture_complete is True, f"legal hold rejected: {audit_legal.issues}"
+    res_legal = fit_joint_episode(
+        ep_legal, joint_index=0, joint_name="j1",
+        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt,
+    )
+    assert T.CODE_FEEDBACK_CAPTURE_INCOMPLETE not in res_legal.quality_codes
+
+    # Expired 15-tick hold (~282 ms > 200 ms budget) with continuous release_seq and no seq jump > 1:
+    # must fail completeness with FEEDBACK_CAPTURE_INCOMPLETE.
+    ep_expired = _with_hold(15)
+    audit_exp, *_ = audit_axis_capture(ep_expired, 0, dt)
+    assert audit_exp.capture_complete is False, "expired stale RX hold must fail capture audit"
+    res_exp = fit_joint_episode(
+        ep_expired, joint_index=0, joint_name="j1",
+        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt,
+    )
+    assert res_exp.status == "refused"
+    assert T.CODE_FEEDBACK_CAPTURE_INCOMPLETE in res_exp.quality_codes
+
+
+def test_pre_submit_cmd_submit_t_selects_prior_command_and_legacy_fallback_noted_in_proposal() -> None:
+    # Row 1 submits at 20 ms and returns at 25 ms; Row 2 polls RX at 22 ms.
+    # Using pre-submit cmd_submit_t selects row 1 (prior command), whereas post-submit timestamp skips to row 0.
+    raw = write_test_episode_parquet(
+        timestamps=[0.005, 0.025, 0.045, 0.065],
+        state=[[0.0], [0.0], [0.02], [0.04]],
+        action=[[0.0], [0.02], [0.04], [0.04]],
+        release_seq=[1, 2, 3, 4],
+        fb_rx_t=[[0.000], [0.019], [0.022], [0.042]],
+        fb_seq=[[1], [2], [3], [4]],
+        cmd_submit_t=[0.000, 0.020, 0.040, 0.060],
+        include_v2a=True,
+    )
+    ep = decode_episode_parquet(raw)
+    audit, _u, _y, _fresh, _t_rx, _dt, causal, _eff_dt, t_rel, _dup = audit_axis_capture(ep, 0, 0.020)
+    assert audit.capture_complete is True, f"unexpected issues: {audit.issues}"
+    assert t_rel[1] == pytest.approx(0.020)
+    assert causal[2] == 1, f"expected prior command row 1 for RX=22ms, got {causal[2]}"
+    assert getattr(audit, "cmd_time_source", None) == "cmd_submit_t"
+
+    # Legacy recording without cmd_submit_t falls back to timestamp and notes it in the proposal output.
+    base = _authoritative_b601_baseline()
+    raw_legacy = simulate_episode(tau_s=0.70, delay_ticks=1, dt=0.02, include_v2a=True)
+    res_legacy = fit_joint_episode(
+        decode_episode_parquet(raw_legacy), joint_index=0, joint_name="j1",
+        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02, served_period_s=0.02,
+    )
+    assert res_legacy.status == "identified", f"legacy fit refused: {res_legacy.quality_codes}"
+    assert getattr(res_legacy, "cmd_time_source", None) == "timestamp"
+    prop, err = build_proposal(joints=[res_legacy], baseline=base, tick_period_s=0.02, arm_dof=6, complete=True)
+    assert err is None and prop is not None
+    assert getattr(prop, "cmd_time_source", None) == "timestamp"
+    assert "cmd_submit_t" in prop.rounding_notes and "timestamp" in prop.rounding_notes

@@ -151,6 +151,7 @@ def run_servo_id(
                     expected_repeats=plan.repeats, tick_period_s=plan.tick_period_s,
                     served_period_s=plan.served_period_s, episode_id=rec.episode_id,
                     same_tick_feedback=(plan.follower == "mock"),
+                    max_rx_age_s=plan.max_feedback_age_s,
                 ))
             tev = "strong" if results and all(r.timing_evidence == "strong" for r in results) else "weak"
             final_torqued, post_err = _check_post_state(arm)
