@@ -3082,7 +3082,28 @@ class PolicyRunner:
             return None
         return obs
 
-    def _send_io_update(self, updates: dict[str, Any]) -> None:
+    def _check_embedding_deadline_ms(self, deadline_ms: float | None, context: str) -> bool:
+        """Verify ring freshness and ``deadline_ms`` immediately before an actuation/IO boundary."""
+        if deadline_ms is None:
+            return True
+        try:
+            now_ms = time.monotonic() * 1000.0
+            if self.embedding_publisher is not None:
+                self.embedding_publisher.ring_buffer.assemble(
+                    now_ms=now_ms,
+                    max_staleness_ms=self._emb_max_staleness_ms,
+                    max_window_span_ms=self._emb_max_window_span_ms,
+                )
+            if now_ms > deadline_ms:
+                raise EmbeddingStaleError(
+                    f"Step-0 embedding window expired {context} ({now_ms - deadline_ms:.1f} ms past deadline)"
+                )
+        except EmbeddingError as exc:
+            self.request_stop("embedding_stale", str(exc))
+            return False
+        return True
+
+    def _send_io_update(self, updates: dict[str, Any], *, embedding_deadline_ms: float | None = None) -> None:
         """Send changed IO outputs to armd POST /api/v1/sandbox/io."""
         if not updates or self._stop.is_set():
             return
@@ -3095,6 +3116,8 @@ class PolicyRunner:
         # deduplicate identical consecutive updates
         changed = {k: v for k, v in updates.items() if self._last_io_sent.get(k) != v}
         if not changed:
+            return
+        if not self._check_embedding_deadline_ms(embedding_deadline_ms, "before IO dispatch"):
             return
 
         try:
@@ -3863,27 +3886,15 @@ class PolicyRunner:
             if self._verify_live_control_state() is None:
                 return
             try:
-                self._send_io_update(io_updates)
+                self._send_io_update(io_updates, embedding_deadline_ms=emb_target_deadline_ms)
             except Exception:
+                return
+            if self._stop.is_set():
                 return
 
         stream_t0 = time.monotonic()
-        if emb_target_deadline_ms is not None and self.embedding_publisher is not None:
-            try:
-                stream_ms = stream_t0 * 1000.0
-                self.embedding_publisher.ring_buffer.assemble(
-                    now_ms=stream_ms,
-                    max_staleness_ms=self._emb_max_staleness_ms,
-                    max_window_span_ms=self._emb_max_window_span_ms,
-                )
-                if stream_ms > emb_target_deadline_ms:
-                    raise EmbeddingStaleError(
-                        f"Step-0 embedding window expired before servo start "
-                        f"({stream_ms - emb_target_deadline_ms:.1f} ms past deadline)"
-                    )
-            except EmbeddingError as exc:
-                self.request_stop("embedding_stale", str(exc))
-                return
+        if not self._check_embedding_deadline_ms(emb_target_deadline_ms, "before servo start"):
+            return
 
         self.result.steps = 1
         self._write_log_step(0, 0.0, now - rx, inf, 0.0, first_target, obs.positions)

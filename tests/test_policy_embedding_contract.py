@@ -1915,3 +1915,110 @@ def test_r2_m5_step0_embedding_expired_during_inference_emits_zero_io_and_zero_s
         assert res.frames == 0, case_name
         assert sent_io == [], case_name
         assert armd.servo_log == [], case_name
+
+
+def test_r1_step0_io_expired_immediately_before_dispatch_emits_zero_io_and_stops(
+    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
+
+    enc_w = np.zeros((3 * 4 * 4, 8), dtype=np.float32)
+    enc_b = np.ones((8,), dtype=np.float32)
+    enc_path = tmp_path / "encoder.onnx"
+    enc_path.write_bytes(_build_flatten_linear_encoder_onnx(enc_w, enc_b, chw=(3, 4, 4)))
+    prep_path = tmp_path / "preprocess.json"
+    prep_path.write_text(json.dumps({"height": 4, "width": 4, "layout": "NCHW"}), encoding="utf-8")
+
+    ds = _write_lerobot_dataset(tmp_path / "ds", dof=7, fps=10)
+    w_emb = np.zeros((39, 7), dtype=np.float32)
+    w_emb[:7, :7] = np.eye(7, dtype=np.float32)
+    onnx_emb_bytes = build_linear_onnx_bytes("observation.state", "action", w_emb, np.zeros(7, dtype=np.float32))
+
+    pkg_dir = tmp_path / "m1_pre_io_expiry"
+    export_onnx_policy_package(
+        pkg_dir,
+        onnx_emb_bytes,
+        ds,
+        robot="b601dm",
+        policy_id="m1_pre_io_expiry",
+        vision={
+            "source": "video_embedding",
+            "layout": "embedding_v1",
+            "embedding_dim": 8,
+            "history_len": 4,
+            "max_staleness_ms": 80,
+            "max_window_span_ms": 500,
+            "fps_staleness_budget_ms": 80,
+        },
+        encoder_path=enc_path,
+        preprocess_path=prep_path,
+    )
+
+    @dataclass
+    class _FreshCamFrame:
+        frame: np.ndarray
+        seq: int
+        captured_at_ms: float
+
+    class _ContinuousFreshCamera:
+        def __init__(self) -> None:
+            self.seq = 0
+
+        def latest(self) -> tuple[float, _FreshCamFrame]:
+            self.seq += 1
+            now_s = time.monotonic()
+            return (now_s, _FreshCamFrame(np.zeros((4, 4, 3), dtype=np.uint8), self.seq, now_s * 1000.0))
+
+    pol = parse_policy(f"onnx:{pkg_dir}")
+    pol.warmup = False
+    orig_run_session = pol._run_session
+    infer_calls = 0
+
+    def _fast_run_session_with_io(obs: dict[str, np.ndarray], state: np.ndarray) -> Any:
+        nonlocal infer_calls
+        infer_calls += 1
+        pol.last_io_updates = {"vacuum": True}
+        return orig_run_session(obs, state)
+
+    pol._run_session = _fast_run_session_with_io  # type: ignore[method-assign]
+
+    sent_io: list[dict[str, Any]] = []
+    armd.servo_log.clear()
+    runner = PolicyRunner(
+        armd.client,
+        pol,
+        _ContinuousFreshCamera(),
+        embedding_publisher=EmbeddingPublisher(
+            encoder_path=enc_path,
+            preprocess_path=prep_path,
+            embedding_dim=8,
+            history_len=4,
+            max_staleness_ms=80,
+            max_window_span_ms=500,
+        ),
+        io_sender=lambda u: sent_io.append(dict(u)),
+        ramp_seconds=0.5,
+        max_steps=5,
+        max_seconds=3.0,
+    )
+
+    orig_verify = runner._verify_live_control_state
+    delayed_before_io = False
+
+    def _delay_right_before_io():
+        nonlocal delayed_before_io
+        # Delay once step-0 deadline is committed (after the first check) and right before IO dispatch.
+        if not delayed_before_io and runner._emb_ramp_target_deadline_ms is not None:
+            delayed_before_io = True
+            time.sleep(0.11)
+        return orig_verify()
+
+    runner._verify_live_control_state = _delay_right_before_io  # type: ignore[method-assign]
+    res = runner.run()
+    assert infer_calls >= 1
+    assert delayed_before_io is True
+    assert res.reason == "embedding_stale"
+    assert sent_io == []
+    assert armd.servo_log == []
+    assert res.frames == 0
