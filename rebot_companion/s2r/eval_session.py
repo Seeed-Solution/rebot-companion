@@ -1,16 +1,18 @@
 """Single-owner arm session state machine for ``rebot-s2r eval-real``.
 
 ``ArmOwnership`` is the ONLY module allowed to open an ``ArmSession`` / acquire a lease,
-issue motion (scan pose, policy handoff, park), or gate on safety telemetry during an
-evaluation run.
+issue motion (scan pose, policy handoff via ``owned_session=``, park), or gate on safety
+telemetry during an evaluation run.
 
-State machine:
-    ``IDLE -> OWNED -> (LOST | FAULTED | RELEASED)``
+State machine: ``IDLE -> OWNED -> (LOST | FAULTED | RELEASED)``
 
-``LOST`` and ``FAULTED`` are terminal latches for the entire process run: once latched,
-every motion or session method raises :class:`ControlLost` or :class:`ArmFaulted`
-without touching the arm or reacquiring a lease, and ``finish()`` only releases local
-resources. No path ever issues a fault-clear command.
+Each normal trial opens at most ONE session at ``prepare_scan_pose()``, lends it to
+``PolicyRunner(..., owned_session=...)``, retains it across hold/rubric, and closes it in
+``finish()``. ``LOST`` and ``FAULTED`` are terminal latches for the entire process run:
+once latched from structured SDK errors or the sticky session evidence snapshot, every
+motion or session method raises :class:`ControlLost` or :class:`ArmFaulted` without
+touching the arm or reacquiring a lease, and ``finish()`` only releases local resources.
+No path ever issues a fault-clear command.
 """
 
 from __future__ import annotations
@@ -27,14 +29,50 @@ from enum import Enum
 from typing import Any
 
 from rebot.client import ArmdClient, ArmSession, ArmStatus
-from rebot.errors import LeaseError, RebotError
+from rebot.errors import (
+    ActionFailed,
+    ArmCommandRejected,
+    ArmdRestarted,
+    ArmFaultError,
+    GuardTimeout,
+    LeaseError,
+    RebotError,
+    ServoRejected,
+)
+from rebot.session_evidence import (
+    EVIDENCE_COLLISION,
+    EVIDENCE_DISCONNECT,
+    EVIDENCE_ESTOP,
+    EVIDENCE_FAULT,
+    EVIDENCE_LEASE_LOST,
+    EVIDENCE_SERVO_REJECT,
+    EVIDENCE_UNCONFIRMED_STOP,
+    SessionControlSnapshot,
+)
 
 from ..policy_runner import Policy, PolicyRunner, RunResult
 
 log = logging.getLogger("rebot_companion.s2r.eval_session")
 
 SAFETY_FAULT_REASONS = frozenset({"fault", "estop", "collision_hold", "blocked"})
-_LEASE_ERROR_CODES = frozenset({"LEASE_LOST", "NO_LEASE", "LEASE_BUSY", "CONTROLLER_BUSY"})
+_LEASE_ERROR_CODES = frozenset({
+    "LEASE_LOST", "NO_LEASE", "LEASE_BUSY", "CONTROLLER_BUSY",
+    "PREEMPT_COOLDOWN", "GUARD_TIMEOUT", "ARMD_RESTARTED",
+})
+_ESTOP_ERROR_CODES = frozenset({"ESTOP", "ESTOP_ACTIVE", "E_STOP"})
+_COLLISION_ERROR_CODES = frozenset({"COLLISION", "COLLISION_HOLD"})
+_FAULT_ERROR_CODES = frozenset({
+    "FAULT", "FAULT_ACTIVE", "WATCHDOG", "EPOCH_MISMATCH",
+    "SAFETY_FAULT", "SAFETY_STOP", "FOLLOWING_ERROR", "OVERCURRENT",
+})
+_PRIMARY_FAULT_MAP: dict[str, tuple[str, str]] = {
+    EVIDENCE_ESTOP: ("estop", "E-stop latched"),
+    EVIDENCE_FAULT: ("fault", "arm fault"),
+    EVIDENCE_COLLISION: ("collision_hold", "collision hold"),
+}
+_PRIMARY_EVIDENCE_KINDS = frozenset({
+    EVIDENCE_ESTOP, EVIDENCE_FAULT, EVIDENCE_COLLISION, EVIDENCE_LEASE_LOST, EVIDENCE_DISCONNECT,
+})
 
 
 class OwnershipState(str, Enum):
@@ -63,10 +101,11 @@ class ControlLost(OwnershipError):
 
 
 class ArmFaulted(OwnershipError):
-    """Raised once arm safety state is terminally latched as ``FAULTED``."""
+    """Raised once arm safety/control state is terminally latched as ``FAULTED``."""
 
-    def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(reason, detail, safety_fault=True)
+    def __init__(self, reason: str, detail: str = "", *, safety_fault: bool | None = None) -> None:
+        sf = (reason in SAFETY_FAULT_REASONS) if safety_fault is None else bool(safety_fault)
+        super().__init__(reason, detail, safety_fault=sf)
 
 
 class ScanPoseError(OwnershipError):
@@ -92,31 +131,45 @@ class FinishOutcome:
         return {"requested": self.requested, "parked": self.parked, "detail": self.detail}
 
 
-class SignalGuard:
-    """Single ``try/finally`` manager for SIGINT and SIGTERM across camera start, trials, and cleanup.
+def _park_failed(detail: str, *, terminal_detail: str | None = None) -> FinishOutcome:
+    return FinishOutcome(
+        requested=True,
+        parked=False,
+        detail=detail,
+        terminal_reason="park_failed",
+        terminal_detail=detail if terminal_detail is None else terminal_detail,
+    )
 
-    * First signal sets ``stop_requested`` and raises ``KeyboardInterrupt`` when not shielded.
-    * During shielded sections (``finish()`` and atomic report writes), further SIGINT/SIGTERM
-      signals are recorded in ``signals_received`` and ignored so cleanup and persistence finish.
-    * Always restores original handlers on exit, even if camera startup fails.
-    """
+
+class SignalGuard:
+    """Single ``try/finally`` manager for SIGINT/SIGTERM across camera start, trials, runner, and cleanup."""
 
     def __init__(self) -> None:
         self.stop_requested = threading.Event()
         self.signals_received: list[int] = []
+        self._stop_flag = False
         self._shield_depth = 0
+        self._shield_on_first = False
+        self._cancel_hook: Callable[[], None] | None = None
         self._saved: dict[int, Any] = {}
         self._installed = False
 
     @property
     def is_shielded(self) -> bool:
-        return self._shield_depth > 0
+        return self._shield_depth > 0 or self._cancel_hook is not None
 
     def _handle(self, signum: int, _frame: Any) -> None:
         self.signals_received.append(signum)
+        self._stop_flag = True
+        hook = self._cancel_hook
+        if hook is not None:
+            hook()
+            return
         self.stop_requested.set()
         if self._shield_depth > 0:
             return
+        if self._shield_on_first:
+            self._shield_depth += 1
         raise KeyboardInterrupt
 
     def __enter__(self) -> SignalGuard:
@@ -146,6 +199,29 @@ class SignalGuard:
         finally:
             self._shield_depth -= 1
 
+    @contextlib.contextmanager
+    def delegate_cancel(self, cancel_fn: Callable[[], None] | None) -> Iterator[None]:
+        """Route signals to an async-signal-safe cancel hook (or shield after the first signal)."""
+        if callable(cancel_fn):
+            prev_hook = self._cancel_hook
+            self._cancel_hook = cancel_fn
+            try:
+                if self._stop_flag or self.stop_requested.is_set():
+                    cancel_fn()
+                yield
+            finally:
+                self._cancel_hook = prev_hook
+                if self._stop_flag:
+                    self.stop_requested.set()
+            return
+        prev_depth, prev_first = self._shield_depth, self._shield_on_first
+        self._shield_on_first = True
+        try:
+            yield
+        finally:
+            self._shield_on_first = prev_first
+            self._shield_depth = prev_depth
+
 
 def _is_obs_faulted(obs: ArmStatus | None) -> tuple[bool, str | None, str | None]:
     if obs is None:
@@ -159,15 +235,20 @@ def _is_obs_faulted(obs: ArmStatus | None) -> tuple[bool, str | None, str | None
     return False, None, None
 
 
-def _is_lease_exception(exc: BaseException) -> bool:
-    if isinstance(exc, LeaseError):
-        return True
-    code = str(getattr(exc, "code", "") or "").upper()
-    if code in _LEASE_ERROR_CODES:
-        return True
-    msg = str(exc)
-    msg_upper = msg.upper()
-    return any(tok in msg_upper for tok in _LEASE_ERROR_CODES)
+def _classify_error_code(code: Any) -> tuple[str, str] | None:
+    """Classify a structured SDK/armd error code into ``('lost'|'fault', reason)`` or ``None``."""
+    tok = str(code or "").strip().upper()
+    if not tok:
+        return None
+    if tok in _LEASE_ERROR_CODES:
+        return ("lost", "lease_lost")
+    if tok in _ESTOP_ERROR_CODES or tok.startswith("ESTOP"):
+        return ("fault", "estop")
+    if tok in _COLLISION_ERROR_CODES or tok.startswith("COLLISION"):
+        return ("fault", "collision_hold")
+    if tok in _FAULT_ERROR_CODES or tok.startswith("FAULT"):
+        return ("fault", "fault")
+    return None
 
 
 def _extract_other_lease_holder(raw_obs: Any, own_prefix: str) -> str | None:
@@ -187,9 +268,7 @@ def _extract_other_lease_holder(raw_obs: Any, own_prefix: str) -> str | None:
             return None
     else:
         return str(holder)
-    if holder_str.startswith(own_prefix):
-        return None
-    return holder_str
+    return None if holder_str.startswith(own_prefix) else holder_str
 
 
 class ArmOwnership:
@@ -206,6 +285,8 @@ class ArmOwnership:
         connect_timeout: float = 5.0,
         scan_move_timeout_s: float = 30.0,
         park_timeout_s: float = 30.0,
+        obs_hz: int = 50,
+        send_timeout: float = 1.0,
         client_id_prefix: str | None = None,
         session_factory: Callable[..., Any] = ArmSession,
         runner_factory: Callable[..., Any] = PolicyRunner,
@@ -218,13 +299,16 @@ class ArmOwnership:
         self.connect_timeout = float(connect_timeout)
         self.scan_move_timeout_s = float(scan_move_timeout_s)
         self.park_timeout_s = float(park_timeout_s)
+        self.obs_hz = max(50, int(obs_hz))
+        self.send_timeout = min(1.0, float(send_timeout))
         self.client_id_prefix = client_id_prefix or f"rebot-s2r-eval-{os.getpid()}"
         self._session_factory = session_factory
         self._runner_factory = runner_factory
-
         self.state: OwnershipState = OwnershipState.IDLE
         self.latch_reason: str | None = None
         self.latch_detail: str | None = None
+        self.last_run_result: RunResult | None = None
+        self.last_evidence_snapshot: SessionControlSnapshot | None = None
         self._session: Any = None
         self._seq = 0
 
@@ -236,33 +320,176 @@ class ArmOwnership:
     def has_active_session(self) -> bool:
         return self._session is not None
 
+    @property
+    def _is_safety_fault_latch(self) -> bool:
+        return self.state == OwnershipState.FAULTED and self.latch_reason in SAFETY_FAULT_REASONS
+
     def _latch_lost(self, detail: str) -> None:
-        if self.is_latched:
-            return
-        self.state = OwnershipState.LOST
-        self.latch_reason = "lease_lost"
-        self.latch_detail = detail or "control lease lost"
+        if not self.is_latched:
+            self.state = OwnershipState.LOST
+            self.latch_reason = "lease_lost"
+            self.latch_detail = detail or "control lease lost"
 
     def _latch_fault(self, reason: str, detail: str) -> None:
-        if self.is_latched:
-            return
-        self.state = OwnershipState.FAULTED
-        self.latch_reason = reason
-        self.latch_detail = detail
+        if not self.is_latched:
+            self.state = OwnershipState.FAULTED
+            self.latch_reason = reason
+            self.latch_detail = detail
+
+    def _apply_code_latch(self, code: Any, detail: str) -> bool:
+        classified = _classify_error_code(code)
+        if classified is None:
+            return False
+        kind, reason = classified
+        if kind == "lost":
+            self._latch_lost(detail or str(code))
+        else:
+            self._latch_fault(reason, detail or str(code))
+        return True
 
     def _raise_if_latched(self) -> None:
         if self.state == OwnershipState.FAULTED:
-            raise ArmFaulted(self.latch_reason or "fault", self.latch_detail or "")
+            raise ArmFaulted(
+                self.latch_reason or "fault",
+                self.latch_detail or "",
+                safety_fault=self._is_safety_fault_latch,
+            )
         if self.state == OwnershipState.LOST:
             raise ControlLost(self.latch_detail or "control lease lost")
 
-    def _close_session_local(self) -> None:
-        sess, self._session = self._session, None
-        if sess is None:
+    def _ensure_session(self) -> Any:
+        self._raise_if_latched()
+        self.sync_session_evidence()
+        self._raise_if_latched()
+        if self._session is None:
+            raise ControlLost("no active ownership session")
+        return self._session
+
+    def _apply_evidence_snapshot(self, snap: SessionControlSnapshot) -> None:
+        self.last_evidence_snapshot = snap
+        if self.is_latched:
             return
-        if getattr(sess, "lease_lost", None) is not None:
-            reason = (sess.lease_lost or {}).get("reason") if isinstance(sess.lease_lost, Mapping) else sess.lease_lost
-            self._latch_lost(str(reason or "control lease lost"))
+        primary = sorted(
+            (ev for ev in snap.events if ev.kind in _PRIMARY_EVIDENCE_KINDS),
+            key=lambda ev: ev.monotonic_s,
+        )
+        for ev in primary:
+            if ev.kind in _PRIMARY_FAULT_MAP:
+                reason, fallback = _PRIMARY_FAULT_MAP[ev.kind]
+                self._latch_fault(reason, ev.detail or ev.code or fallback)
+            else:
+                self._latch_lost(ev.detail or ev.code or "control lease lost")
+            return
+
+        servo_ev = snap.first_of(EVIDENCE_SERVO_REJECT)
+        if servo_ev is not None:
+            detail = servo_ev.detail or servo_ev.code or "servo rejected"
+            if not self._apply_code_latch(servo_ev.code, detail):
+                self._latch_fault("servo_rejected", detail)
+            return
+        if snap.pending_servo_error is not None:
+            raw = snap.pending_servo_error
+            code = raw.get("code") or raw.get("error") or raw.get("reason")
+            detail = str(raw.get("message") or raw.get("reason") or code or "servo rejected")
+            if not self._apply_code_latch(code, detail):
+                self._latch_fault("servo_rejected", detail)
+            return
+        if snap.epoch_changed:
+            self._latch_fault("fault", f"armd safety epoch changed ({snap.initial_epoch_id} -> {snap.epoch_id})")
+            return
+        unconf = snap.first_of(EVIDENCE_UNCONFIRMED_STOP)
+        if unconf is not None:
+            self._latch_fault("unconfirmed_stop", unconf.detail or "stop not confirmed")
+            return
+        if snap.lease_lost is not None:
+            msg = snap.lease_lost.get("reason") or snap.lease_lost.get("message") or "control lease lost"
+            self._latch_lost(str(msg))
+        elif snap.closed_reason is not None and not snap.intentional_close:
+            self._latch_lost(snap.closed_reason)
+        elif not snap.has_lease and not snap.intentional_close:
+            self._latch_lost("control lease lost")
+
+    def sync_session_evidence(self) -> SessionControlSnapshot | None:
+        """Consult the active session's sticky evidence snapshot and latch ``LOST``/``FAULTED``."""
+        sess = self._session
+        if sess is None:
+            return self.last_evidence_snapshot
+        snap_fn = getattr(sess, "control_snapshot", None)
+        if callable(snap_fn):
+            snap = snap_fn()
+            if isinstance(snap, SessionControlSnapshot):
+                self._apply_evidence_snapshot(snap)
+                return snap
+        if not self.is_latched:
+            raw_lost = getattr(sess, "lease_lost", None)
+            closed_reason = getattr(sess, "closed_reason", None)
+            if raw_lost is not None or not getattr(sess, "has_lease", True):
+                msg = (raw_lost or {}).get("reason") if isinstance(raw_lost, Mapping) else raw_lost
+                self._latch_lost(str(msg or "control lease lost"))
+            elif closed_reason is not None:
+                self._latch_lost(str(closed_reason))
+        return self.last_evidence_snapshot
+
+    sync_session_latch = sync_session_evidence
+
+    def _classify_action_result(self, res: Any) -> bool:
+        """Classify a non-ok ``ActionResult`` (observation + action code) before any follow-on call."""
+        faulted, f_reason, f_detail = _is_obs_faulted(getattr(res, "status", None))
+        if faulted:
+            self._latch_fault(str(f_reason), str(f_detail))
+            return True
+        act = getattr(res, "action", None)
+        if act is not None:
+            code = getattr(act, "code", None)
+            detail = str(getattr(act, "message", None) or code or getattr(act, "state", "") or "")
+            if self._apply_code_latch(code, detail):
+                return True
+        self.sync_session_evidence()
+        return self.is_latched
+
+    def _classify_sdk_error(self, exc: BaseException) -> bool:
+        """Classify structured SDK errors BEFORE probing REST state or issuing another command."""
+        if isinstance(exc, (LeaseError, GuardTimeout, ArmdRestarted)):
+            self._latch_lost(str(exc))
+            return True
+        if isinstance(exc, ArmFaultError):
+            faulted, f_reason, f_detail = _is_obs_faulted(getattr(exc, "status", None))
+            if faulted:
+                self._latch_fault(str(f_reason), str(f_detail))
+            elif not self._apply_code_latch(getattr(exc, "code", None), str(exc)):
+                self._latch_fault("fault", str(exc))
+            return True
+        if isinstance(exc, ActionFailed):
+            faulted, f_reason, f_detail = _is_obs_faulted(getattr(exc, "obs", None))
+            if faulted:
+                self._latch_fault(str(f_reason), str(f_detail))
+                return True
+            act = getattr(exc, "status", None)
+            if self._apply_code_latch(getattr(exc, "code", None), str(exc)) or (
+                act is not None and self._apply_code_latch(getattr(act, "code", None), str(exc))
+            ):
+                return True
+        elif isinstance(exc, ArmCommandRejected):
+            if self._apply_code_latch(getattr(exc, "code", None), str(exc)):
+                return True
+            state = getattr(exc, "safety_state", None)
+            if state in ("EStop", "Fault"):
+                self._latch_fault("estop" if state == "EStop" else "fault", str(exc))
+                return True
+            if isinstance(exc, ServoRejected):
+                self._latch_fault("servo_rejected", str(exc))
+                return True
+        elif isinstance(exc, RebotError):
+            if self._apply_code_latch(getattr(exc, "code", None), str(exc)):
+                return True
+        self.sync_session_evidence()
+        return self.is_latched
+
+    def _close_session_local(self) -> None:
+        if self._session is None:
+            return
+        self.sync_session_evidence()
+        sess, self._session = self._session, None
         try:
             sess.close()
         except Exception as exc:  # pragma: no cover - defensive
@@ -277,25 +504,16 @@ class ArmOwnership:
         if self._session is not None:
             return self._session
         sess = self._session_factory(
-            self.client,
-            client_id=self._next_client_id(role),
-            safe_exit="off",
-            connect_timeout=self.connect_timeout,
+            self.client, client_id=self._next_client_id(role), safe_exit="off",
+            connect_timeout=self.connect_timeout, obs_hz=self.obs_hz, send_timeout=self.send_timeout,
         )
         try:
             sess.open()
         except BaseException as exc:
-            if _is_lease_exception(exc) or getattr(sess, "lease_lost", None) is not None:
-                self._latch_lost(str(exc))
-                try:
-                    sess.close()
-                except Exception:
-                    pass
-                raise ControlLost(str(exc)) from exc
-            try:
-                sess.close()
-            except Exception:
-                pass
+            self._session = sess
+            self._classify_sdk_error(exc)
+            self._close_session_local()
+            self._raise_if_latched()
             raise
         self._session = sess
         self.state = OwnershipState.OWNED
@@ -342,32 +560,15 @@ class ArmOwnership:
         if other is not None:
             self._latch_lost(f"another client holds control lease: {other!r}")
 
-    def sync_session_latch(self) -> None:
-        """Check current session for lease loss (without opening any session or moving the arm)."""
-        sess = self._session
-        if sess is None or self.is_latched:
-            return
-        if getattr(sess, "lease_lost", None) is not None or not getattr(sess, "has_lease", True):
-            raw = getattr(sess, "lease_lost", None)
-            detail = str((raw or {}).get("reason") if isinstance(raw, Mapping) else (raw or "control lease lost"))
-            self._latch_lost(detail)
-
     def check_session_observation(self, timeout_s: float | None = None) -> ArmStatus:
         """Wait for a fresh observation on the active session and enforce lease + safety latches."""
-        self._raise_if_latched()
-        self.sync_session_latch()
-        self._raise_if_latched()
-        sess = self._session
-        if sess is None:
-            raise ControlLost("no active ownership session")
+        sess = self._ensure_session()
         wait_s = min(self.connect_timeout, 2.0) if timeout_s is None else float(timeout_s)
         try:
             obs = sess.wait_for_observation(wait_s)
         except BaseException as exc:
-            self.sync_session_latch()
-            if _is_lease_exception(exc) or self.state == OwnershipState.LOST:
-                self._latch_lost(str(exc))
-                raise ControlLost(str(exc)) from exc
+            self._classify_sdk_error(exc)
+            self._raise_if_latched()
             self._probe_client_fault_no_lease()
             self._raise_if_latched()
             raise
@@ -375,12 +576,12 @@ class ArmOwnership:
         if faulted:
             self._latch_fault(str(f_reason), str(f_detail))
             raise ArmFaulted(str(f_reason), str(f_detail))
-        self.sync_session_latch()
+        self.sync_session_evidence()
         self._raise_if_latched()
         return obs
 
     def prepare_scan_pose(self) -> dict[str, Any]:
-        """Acquire session, arm if needed, move to ``scan_pose`` at capped speed, and keep session owned."""
+        """Open the trial's single session, arm if needed, move to ``scan_pose`` at capped speed, and keep it."""
         self._raise_if_latched()
         fail_check = {
             "verified": False,
@@ -397,9 +598,7 @@ class ArmOwnership:
                 while not (obs.is_torqued and obs.is_operational):
                     if time.monotonic() > deadline:
                         raise ScanPoseError(
-                            "not_armed",
-                            f"torque on timed out (state {obs.safety_state})",
-                            scan_check=fail_check,
+                            "not_armed", f"torque on timed out (state {obs.safety_state})", scan_check=fail_check
                         )
                     obs = self.check_session_observation(self.connect_timeout)
 
@@ -409,17 +608,14 @@ class ArmOwnership:
                 include_gripper=True,
                 timeout=self.scan_move_timeout_s,
             )
-            obs = self.check_session_observation(self.connect_timeout)
             if not res.ok:
+                self._classify_action_result(res)
+                self._raise_if_latched()
                 act = getattr(res, "action", None)
-                code = str(getattr(act, "code", "") or "").upper()
-                if code in _LEASE_ERROR_CODES:
-                    detail = str(getattr(act, "message", None) or code)
-                    self._latch_lost(detail)
-                    raise ControlLost(detail)
                 detail = str((act.message or act.code or act.state) if act else "move_to_pose failed")
                 raise ScanPoseError("scan_pose_failed", detail, scan_check=fail_check)
 
+            obs = self.check_session_observation(self.connect_timeout)
             max_err = max(abs(float(a) - float(b)) for a, b in zip(obs.positions, self.scan_positions))
             check = {
                 "verified": max_err <= self.scan_pose_tol_rad,
@@ -437,72 +633,63 @@ class ArmOwnership:
         except (ControlLost, ArmFaulted, ScanPoseError):
             raise
         except KeyboardInterrupt:
-            self.sync_session_latch()
+            self.sync_session_evidence()
             if not self.is_latched:
                 try:
                     sess.stop()
+                except RebotError as stop_exc:
+                    self._classify_sdk_error(stop_exc)
+                    if not self.is_latched:
+                        self._probe_client_fault_no_lease()
                 except Exception:
-                    self.sync_session_latch()
+                    self.sync_session_evidence()
             raise
         except RebotError as exc:
-            self.sync_session_latch()
-            if _is_lease_exception(exc) or self.state == OwnershipState.LOST:
-                self._latch_lost(str(exc))
-                raise ControlLost(str(exc)) from exc
+            self._classify_sdk_error(exc)
+            self._raise_if_latched()
             self._probe_client_fault_no_lease()
             self._raise_if_latched()
             raise ScanPoseError("scan_pose_failed", str(exc), scan_check=fail_check) from exc
 
-    def _inspect_runner_result_latches(self, run_res: RunResult) -> None:
-        if run_res.reason == "lease_lost":
-            self._latch_lost(run_res.detail or "policy runner lost control lease")
-            return
-        if run_res.reason in SAFETY_FAULT_REASONS:
-            self._latch_fault(run_res.reason, run_res.detail)
-            return
-        pd = str(getattr(run_res, "park_detail", "") or "")
-        pd_low = pd.lower()
-        if "lease" in pd_low:
-            self._latch_lost(f"late lease loss after policy run: {pd}")
-            return
-        if "collision" in pd_low:
-            self._latch_fault("collision_hold", pd)
-            return
-        if "estop" in pd_low or "e-stop" in pd_low:
-            self._latch_fault("estop", pd)
-            return
-        if "fault" in pd_low:
-            self._latch_fault("fault", pd)
-
-    def run_policy(self, policy_obj: Policy, runner_kwargs: Mapping[str, Any]) -> RunResult:
-        """Hand off ownership to ``PolicyRunner(..., park=False)``, then inspect result for latches."""
-        self._raise_if_latched()
-        self.sync_session_latch()
-        self._raise_if_latched()
-        # Release our setup session cleanly right before PolicyRunner acquires its own lease.
-        self._close_session_local()
-        self._raise_if_latched()
-
+    def run_policy(
+        self,
+        policy_obj: Policy,
+        runner_kwargs: Mapping[str, Any],
+        *,
+        signal_guard: SignalGuard | None = None,
+    ) -> RunResult:
+        """Lend the trial's single owned session to ``PolicyRunner(..., owned_session=...)`` and check evidence."""
+        sess = self._ensure_session()
+        self.last_run_result = None
         runner = self._runner_factory(
             self.client,
             policy_obj,
             client_id=self._next_client_id("policy"),
+            owned_session=sess,
             **dict(runner_kwargs),
         )
+        sig_ctx = (
+            signal_guard.delegate_cancel(getattr(runner, "request_cancel", None))
+            if signal_guard is not None
+            else contextlib.nullcontext()
+        )
         try:
-            run_res = runner.run()
+            with sig_ctx:
+                run_res = runner.run()
         except KeyboardInterrupt:
-            self._probe_client_fault_no_lease()
+            self.sync_session_evidence()
+            if not self.is_latched:
+                self._probe_client_fault_no_lease()
             raise
         except BaseException as exc:
-            if _is_lease_exception(exc):
-                self._latch_lost(str(exc))
-                raise ControlLost(str(exc)) from exc
+            self._classify_sdk_error(exc)
+            self._raise_if_latched()
             self._probe_client_fault_no_lease()
             self._raise_if_latched()
             raise
 
-        self._inspect_runner_result_latches(run_res)
+        self.last_run_result = run_res
+        self.sync_session_evidence()
         self._raise_if_latched()
         if not run_res.ok:
             self._probe_client_fault_no_lease()
@@ -510,123 +697,51 @@ class ArmOwnership:
         return run_res
 
     def acquire_hold(self) -> ArmStatus:
-        """Open the post-policy hold session (active heartbeats) and return the held observation."""
-        self._raise_if_latched()
-        # Read-only check first so another lease holder or fault latches before any acquire_lease.
-        self.read_safety_observation()
-        self._open_session("hold")
+        """Verify the existing held session (zero new lease acquisitions) and return a fresh observation."""
+        self._ensure_session()
         return self.check_session_observation(self.connect_timeout)
 
-    def finish(self, reason: str, *, park: bool = True) -> FinishOutcome:
-        """Single cleanup path for normal end-of-trial, early stop, rubric timeout, and interrupts.
+    def _latched_finish_outcome(self) -> FinishOutcome:
+        return FinishOutcome(
+            requested=False, parked=False, detail=f"not parked: {self.latch_reason}",
+            terminal_reason=self.latch_reason, terminal_detail=self.latch_detail,
+            safety_fault=self._is_safety_fault_latch,
+        )
 
-        * If terminally latched (``LOST`` / ``FAULTED``): never touch the arm; close local session only.
-        * If ``OWNED`` with an active session (or clean post-policy handoff) and ``park=True``:
-          recheck safety & lease, move to ``scan_pose`` at capped ``speed_scale``, then ``unload()``.
-        * Never reacquires after ``LOST`` / ``FAULTED`` and never calls fault clear.
-        """
-        self.sync_session_latch()
+    def finish(self, reason: str, *, park: bool = True) -> FinishOutcome:
+        """Single cleanup path for end-of-trial, early stop, rubric timeout, and interrupts (no reacquisition)."""
+        self.sync_session_evidence()
         if self.is_latched:
             self._close_session_local()
-            return FinishOutcome(
-                requested=False,
-                parked=False,
-                detail=f"not parked: {self.latch_reason}",
-                terminal_reason=self.latch_reason,
-                terminal_detail=self.latch_detail,
-                safety_fault=(self.state == OwnershipState.FAULTED),
-            )
-
+            return self._latched_finish_outcome()
         if self.state != OwnershipState.OWNED:
             self._close_session_local()
             return FinishOutcome(requested=False, parked=False, detail="not owned")
-
-        # If no active session (e.g. PolicyRunner stopped cleanly or via non-latch error/interrupt),
-        # check read-only safety/lease before deciding; never reacquire if latched or another holder exists.
-        if self._session is None:
-            try:
-                obs_http = self.read_safety_observation()
-            except (ControlLost, ArmFaulted) as exc:
-                return FinishOutcome(
-                    requested=False,
-                    parked=False,
-                    detail=f"not parked: {exc.reason}",
-                    terminal_reason=exc.reason,
-                    terminal_detail=exc.detail,
-                    safety_fault=exc.safety_fault,
-                )
-            except RebotError as exc:
-                self.state = OwnershipState.RELEASED
-                return FinishOutcome(
-                    requested=park,
-                    parked=False,
-                    detail=f"observation unavailable: {exc}",
-                    terminal_reason="park_failed" if park else None,
-                    terminal_detail=str(exc) if park else None,
-                )
-            if not park:
-                self.state = OwnershipState.RELEASED
-                return FinishOutcome(requested=False, parked=False, detail="holding (--no-park)")
-            if not obs_http.is_torqued:
-                self.state = OwnershipState.RELEASED
-                return FinishOutcome(requested=True, parked=True, detail="already torque off")
-            try:
-                self._open_session("finish")
-            except ControlLost as exc:
-                return FinishOutcome(
-                    requested=False,
-                    parked=False,
-                    detail=f"not parked: {exc.reason}",
-                    terminal_reason="lease_lost",
-                    terminal_detail=exc.detail,
-                )
-            except RebotError as exc:
-                self._probe_client_fault_no_lease()
-                if self.is_latched:
-                    return FinishOutcome(
-                        requested=False,
-                        parked=False,
-                        detail=f"not parked: {self.latch_reason}",
-                        terminal_reason=self.latch_reason,
-                        terminal_detail=self.latch_detail,
-                        safety_fault=(self.state == OwnershipState.FAULTED),
-                    )
-                self.state = OwnershipState.RELEASED
-                return FinishOutcome(
-                    requested=True,
-                    parked=False,
-                    detail=f"park failed: {exc}",
-                    terminal_reason="park_failed",
-                    terminal_detail=str(exc),
-                )
-
         sess = self._session
+        if sess is None:
+            self.state = OwnershipState.RELEASED
+            return FinishOutcome(requested=False, parked=False, detail="no active session")
+
         try:
             obs = self.check_session_observation(min(self.connect_timeout, 2.0))
             if not park:
                 return FinishOutcome(requested=False, parked=False, detail="holding (--no-park)")
             if not obs.is_torqued:
-                if not obs.is_operational:
-                    detail = f"unexpected state {obs.safety_state} with torque off"
-                    return FinishOutcome(
-                        requested=True, parked=False, detail=detail,
-                        terminal_reason="park_failed", terminal_detail=detail,
-                    )
-                return FinishOutcome(requested=True, parked=True, detail="already torque off")
+                if obs.safety_state == "Idle" or obs.is_operational:
+                    return FinishOutcome(requested=True, parked=True, detail="already torque off")
+                return _park_failed(f"unexpected state {obs.safety_state} with torque off")
             if not obs.is_operational:
-                detail = f"not parked: state {obs.safety_state}"
-                return FinishOutcome(
-                    requested=True, parked=False, detail=detail,
-                    terminal_reason="park_failed", terminal_detail=detail,
-                )
+                return _park_failed(f"not parked: state {obs.safety_state}")
 
-            # Stop any residual motion on interrupt, then return to scan_pose at capped speed before park.
             if reason == "interrupted":
                 try:
                     sess.stop()
-                except RebotError:
-                    self.sync_session_latch()
+                except RebotError as stop_exc:
+                    self._classify_sdk_error(stop_exc)
                     self._raise_if_latched()
+                    self._probe_client_fault_no_lease()
+                    self._raise_if_latched()
+                    return _park_failed(f"stop failed: {stop_exc}", terminal_detail=str(stop_exc))
 
             move_res = sess.move_to_pose(
                 self.scan_pose,
@@ -634,60 +749,40 @@ class ArmOwnership:
                 include_gripper=True,
                 timeout=self.scan_move_timeout_s,
             )
-            self.check_session_observation(min(self.connect_timeout, 2.0))
             if not move_res.ok:
+                self._classify_action_result(move_res)
+                self._raise_if_latched()
                 act = getattr(move_res, "action", None)
-                code = str(getattr(act, "code", "") or "").upper()
-                if code in _LEASE_ERROR_CODES:
-                    detail = str(getattr(act, "message", None) or code)
-                    self._latch_lost(detail)
-                    raise ControlLost(detail)
                 detail = str((act.message or act.code or act.state) if act else "return to scan_pose failed")
-                return FinishOutcome(
-                    requested=True, parked=False, detail=f"park failed: {detail}",
-                    terminal_reason="park_failed", terminal_detail=detail,
-                )
+                return _park_failed(f"park failed: {detail}", terminal_detail=detail)
+            self.check_session_observation(min(self.connect_timeout, 2.0))
 
             unload_res = sess.unload(wait=True, timeout=self.park_timeout_s)
-            after_obs = self.check_session_observation(min(self.connect_timeout, 2.0))
-            if (unload_res is not None and hasattr(unload_res, "ok") and not unload_res.ok) or after_obs.is_torqued:
-                detail = "unload completed without releasing torque"
+            if unload_res is not None and hasattr(unload_res, "ok") and not unload_res.ok:
+                self._classify_action_result(unload_res)
+                self._raise_if_latched()
                 act = getattr(unload_res, "action", None)
-                if act is not None:
-                    detail = str(act.message or act.code or act.state or detail)
-                return FinishOutcome(
-                    requested=True, parked=False, detail=detail,
-                    terminal_reason="park_failed", terminal_detail=detail,
+                return _park_failed(str((act.message or act.code or act.state) if act else "unload failed"))
+            after_obs = self.check_session_observation(min(self.connect_timeout, 2.0))
+            if after_obs.is_torqued or (after_obs.safety_state != "Idle" and not after_obs.is_operational):
+                return _park_failed(
+                    f"unload completed without resting torque-off Idle "
+                    f"(state={after_obs.safety_state}, torqued={after_obs.is_torqued})"
                 )
             return FinishOutcome(requested=True, parked=True, detail="parked")
         except (ControlLost, ArmFaulted) as exc:
             return FinishOutcome(
-                requested=False,
-                parked=False,
-                detail=f"not parked: {exc.reason}",
-                terminal_reason=exc.reason,
-                terminal_detail=exc.detail,
-                safety_fault=exc.safety_fault,
+                requested=False, parked=False, detail=f"not parked: {exc.reason}",
+                terminal_reason=exc.reason, terminal_detail=exc.detail, safety_fault=exc.safety_fault,
             )
         except RebotError as exc:
-            self.sync_session_latch()
-            if _is_lease_exception(exc) or self.state == OwnershipState.LOST:
-                self._latch_lost(str(exc))
-                return FinishOutcome(
-                    requested=False, parked=False, detail="not parked: lease_lost",
-                    terminal_reason="lease_lost", terminal_detail=str(exc),
-                )
+            self._classify_sdk_error(exc)
+            if self.is_latched:
+                return self._latched_finish_outcome()
             self._probe_client_fault_no_lease()
             if self.is_latched:
-                return FinishOutcome(
-                    requested=False, parked=False, detail=f"not parked: {self.latch_reason}",
-                    terminal_reason=self.latch_reason, terminal_detail=self.latch_detail,
-                    safety_fault=(self.state == OwnershipState.FAULTED),
-                )
-            return FinishOutcome(
-                requested=True, parked=False, detail=f"park failed: {exc}",
-                terminal_reason="park_failed", terminal_detail=str(exc),
-            )
+                return self._latched_finish_outcome()
+            return _park_failed(f"park failed: {exc}", terminal_detail=str(exc))
         finally:
             self._close_session_local()
             if not self.is_latched:

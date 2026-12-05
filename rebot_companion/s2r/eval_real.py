@@ -390,6 +390,22 @@ def _call_rubric_with_timeout(
     return "ok", box.get("result")
 
 
+def _trial_extras(
+    park_out: FinishOutcome,
+    reset_record: dict[str, Any] | None,
+    scan_check: dict[str, Any] | None,
+    run_res_dict: dict[str, Any] | None,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {"park": park_out.to_park_dict()}
+    if reset_record is not None:
+        extra["reset_confirmation"] = reset_record
+    if scan_check is not None:
+        extra["scan_pose_check"] = scan_check
+    if run_res_dict is not None:
+        extra["runner"] = run_res_dict
+    return extra
+
+
 def _aborted_trial(
     trial_base: Mapping[str, Any],
     *,
@@ -524,23 +540,21 @@ def run_eval_real(
         "scene_id": scene_id, "tool_id": tool_id, "calibration_digest": calibration_digest,
     }
 
+    def _verify_preflight() -> None:
+        PolicyRunner(armd_client, policy_obj, **runner_kwargs)._read_arm()
+
     # Full PolicyRunner preflight (operator presence, live-policy gate, release gate, units, limits)
     # runs read-only BEFORE opening any motion session or writing --out.
     try:
-        PolicyRunner(armd_client, policy_obj, **runner_kwargs)._read_arm()
+        _verify_preflight()
     except (RunnerError, ReleaseGateError, ValueError, RebotError) as exc:
         raise S2REvalError(str(exc)) from exc
 
     scan_positions = _verify_scan_pose_exists(armd_client, schema, placements.scan_pose)
     owner = ownership or ArmOwnership(
-        armd_client,
-        scan_pose=placements.scan_pose,
-        scan_positions=scan_positions,
-        speed_scale=speed_val,
-        scan_pose_tol_rad=scan_tol_val,
-        connect_timeout=connect_timeout,
-        scan_move_timeout_s=scan_move_timeout_s,
-        park_timeout_s=park_timeout_s,
+        armd_client, scan_pose=placements.scan_pose, scan_positions=scan_positions, speed_scale=speed_val,
+        scan_pose_tol_rad=scan_tol_val, connect_timeout=connect_timeout, scan_move_timeout_s=scan_move_timeout_s,
+        park_timeout_s=park_timeout_s, obs_hz=int(max(servo_hz_val, 50)), send_timeout=1.0,
     )
 
     trial_plan = expand_trial_plan(placements)
@@ -558,23 +572,12 @@ def run_eval_real(
         "dof": schema.dof,
     }
     limits = _build_limits_metadata(
-        schema,
-        safety_describe,
-        fps=fps_val,
-        horizon_steps=horizon_val,
-        servo_hz=servo_hz_val,
-        max_seconds=effective_max_seconds,
-        speed_scale=speed_val,
-        speed_scale_cap=DEFAULT_MAX_FIRST_RUN_SPEED_SCALE,
-        allow_fast=bool(allow_fast),
-        operator_present=bool(operator_present),
-        max_start_gap_rad=max_start_gap_rad,
-        ramp_seconds=ramp_val,
-        ema_alpha=ema_alpha,
-        scan_pose_tol_rad=scan_tol_val,
-        stall_s=stall_s,
-        max_frame_age_s=max_frame_age_s,
-        rubric_timeout_s=rubric_to_val,
+        schema, safety_describe, fps=fps_val, horizon_steps=horizon_val, servo_hz=servo_hz_val,
+        max_seconds=effective_max_seconds, speed_scale=speed_val,
+        speed_scale_cap=DEFAULT_MAX_FIRST_RUN_SPEED_SCALE, allow_fast=bool(allow_fast),
+        operator_present=bool(operator_present), max_start_gap_rad=max_start_gap_rad,
+        ramp_seconds=ramp_val, ema_alpha=ema_alpha, scan_pose_tol_rad=scan_tol_val, stall_s=stall_s,
+        max_frame_age_s=max_frame_age_s, rubric_timeout_s=rubric_to_val,
         target_xy_m=[round(placements.target_xy_m[0], 6), round(placements.target_xy_m[1], 6)],
     )
 
@@ -583,35 +586,18 @@ def run_eval_real(
     trials: list[dict[str, Any]] = []
 
     def _persist(
-        *,
-        completed: bool,
-        aborted: bool = False,
-        abort_reason: str | None = None,
-        abort_detail: str | None = None,
+        *, completed: bool, aborted: bool = False, abort_reason: str | None = None, abort_detail: str | None = None
     ) -> dict[str, Any]:
         report = build_eval_report(
-            scene=placements.scene,
-            started_at_utc=started_at_utc,
-            hashes=hashes,
-            device=device_info,
-            limits=limits,
-            planned=len(trial_plan),
-            trials=trials,
-            completed=completed,
-            aborted=aborted,
-            abort_reason=abort_reason,
-            abort_detail=abort_detail,
+            scene=placements.scene, started_at_utc=started_at_utc, hashes=hashes, device=device_info,
+            limits=limits, planned=len(trial_plan), trials=trials, completed=completed,
+            aborted=aborted, abort_reason=abort_reason, abort_detail=abort_detail,
         )
         write_eval_report_atomic(out_file, report)
         return report
 
     def _abort(
-        trial_base: Mapping[str, Any],
-        reason: str,
-        detail: str | None,
-        *,
-        safety_fault: bool,
-        **extra: Any,
+        trial_base: Mapping[str, Any], reason: str, detail: str | None, *, safety_fault: bool, **extra: Any
     ) -> dict[str, Any]:
         trials.append(_aborted_trial(trial_base, reason=reason, detail=detail, safety_fault=safety_fault, **extra))
         return _persist(completed=False, aborted=True, abort_reason=reason, abort_detail=detail)
@@ -674,8 +660,10 @@ def run_eval_real(
                                 safety_fault=False, reset_confirmation=reset_record,
                             )
 
+                    # Revalidate policy release gate & preflight immediately before each trial's scan motion.
+                    _verify_preflight()
                     scan_check = owner.prepare_scan_pose()
-                    run_res = owner.run_policy(policy_obj, runner_kwargs)
+                    run_res = owner.run_policy(policy_obj, runner_kwargs, signal_guard=sig_guard)
                     run_res_dict = run_res.to_dict()
 
                     if not run_res.ok:
@@ -688,6 +676,8 @@ def run_eval_real(
                                 reset_confirmation=reset_record, scan_pose_check=scan_check,
                                 runner=run_res_dict, park=park_out.to_park_dict(),
                             )
+                    if sig_guard.stop_requested.is_set():
+                        raise KeyboardInterrupt
 
                     # Incomplete horizon: hold & finish (scan -> park), record as early_stop (unscored).
                     if run_res.reason != "max_steps" or run_res.steps < horizon_val:
@@ -793,15 +783,11 @@ def run_eval_real(
                 except (ControlLost, ArmFaulted) as exc:
                     with sig_guard.shield():
                         park_out = owner.finish(exc.reason, park=False)
-                        extra_lat: dict[str, Any] = {"park": park_out.to_park_dict()}
-                        if reset_record is not None:
-                            extra_lat["reset_confirmation"] = reset_record
-                        if scan_check is not None:
-                            extra_lat["scan_pose_check"] = scan_check
-                        if run_res_dict is not None:
-                            extra_lat["runner"] = run_res_dict
+                        if run_res_dict is None and owner.last_run_result is not None:
+                            run_res_dict = owner.last_run_result.to_dict()
                         return _abort(
-                            trial_base, exc.reason, exc.detail, safety_fault=exc.safety_fault, **extra_lat
+                            trial_base, exc.reason, exc.detail, safety_fault=exc.safety_fault,
+                            **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
                         )
                 except ScanPoseError as exc:
                     with sig_guard.shield():
@@ -818,33 +804,34 @@ def run_eval_real(
                         park_out = owner.finish("interrupted", park=not no_park)
                         reason = park_out.terminal_reason or "interrupted"
                         detail = park_out.terminal_detail if park_out.terminal_reason else "Ctrl-C / SIGTERM"
-                        extra_int: dict[str, Any] = {"park": park_out.to_park_dict()}
-                        if reset_record is not None:
-                            extra_int["reset_confirmation"] = reset_record
-                        if scan_check is not None:
-                            extra_int["scan_pose_check"] = scan_check
-                        if run_res_dict is not None:
-                            extra_int["runner"] = run_res_dict
                         return _abort(
-                            trial_base, reason, detail, safety_fault=park_out.safety_fault, **extra_int
+                            trial_base, reason, detail, safety_fault=park_out.safety_fault,
+                            **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
                         )
-                except (RunnerError, RebotError, ValueError) as exc:
+                except (RunnerError, ReleaseGateError, RebotError, ValueError) as exc:
                     with sig_guard.shield():
                         park_out = owner.finish("runner_error", park=not no_park)
                         reason = park_out.terminal_reason or "runner_error"
                         detail = park_out.terminal_detail if park_out.terminal_reason else str(exc)
-                        extra_err: dict[str, Any] = {"park": park_out.to_park_dict()}
-                        if reset_record is not None:
-                            extra_err["reset_confirmation"] = reset_record
-                        if scan_check is not None:
-                            extra_err["scan_pose_check"] = scan_check
-                        if run_res_dict is not None:
-                            extra_err["runner"] = run_res_dict
                         return _abort(
-                            trial_base, reason, detail, safety_fault=park_out.safety_fault, **extra_err
+                            trial_base, reason, detail, safety_fault=park_out.safety_fault,
+                            **_trial_extras(park_out, reset_record, scan_check, run_res_dict),
                         )
 
             return report
+        except KeyboardInterrupt:
+            with sig_guard.shield():
+                park_out = owner.finish("interrupted", park=not no_park)
+                reason = park_out.terminal_reason or "interrupted"
+                detail = park_out.terminal_detail if park_out.terminal_reason else "Ctrl-C / SIGTERM"
+                return _persist(completed=False, aborted=True, abort_reason=reason, abort_detail=detail)
+        except BaseException as exc:
+            with sig_guard.shield():
+                park_out = owner.finish("run_error", park=False)
+                reason = park_out.terminal_reason or "error"
+                detail = park_out.terminal_detail if park_out.terminal_reason else (str(exc) or type(exc).__name__)
+                _persist(completed=False, aborted=True, abort_reason=reason, abort_detail=detail)
+            raise
         finally:
             with sig_guard.shield():
                 owner.finish("run_exit", park=False)
