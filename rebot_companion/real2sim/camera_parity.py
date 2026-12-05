@@ -388,6 +388,7 @@ def run_camera_parity(
     preprocess_path: str | Path | None = None,
     image_size: tuple[int, int] | None = None,
     expected_intrinsics: str | Path | CameraIntrinsics | dict[str, Any] | None = None,
+    latency_pairs: str | Path | None = None,
     bundle_dir: str | Path | None = None,
     allowed_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
@@ -425,6 +426,17 @@ def run_camera_parity(
         input_paths.add(Path(robot_xml).expanduser().resolve())
     if preprocess_path is not None:
         input_paths.add(Path(preprocess_path).expanduser().resolve())
+
+    latency_report_dict: dict[str, Any] | None = None
+    if latency_pairs is not None:
+        from .latency_probe import LatencyProbeError, load_and_analyze_latency_pairs
+
+        lat_path = _check_allowed_roots(Path(latency_pairs).expanduser(), allowed_roots, "latency_pairs")
+        input_paths.add(lat_path.resolve())
+        try:
+            latency_report_dict = load_and_analyze_latency_pairs(lat_path).to_dict()
+        except LatencyProbeError as exc:
+            raise CameraParityError(f"invalid latency pairs: {exc}") from exc
 
     embedded_landmarks: Any = None
     bundle_path_str: str | None = None
@@ -872,6 +884,7 @@ def run_camera_parity(
             "per_landmark": all_lm_details,
         },
         "frames": frame_reports,
+        "latency": latency_report_dict,
     }
     _write_json_atomic(report_path, report)
     return report

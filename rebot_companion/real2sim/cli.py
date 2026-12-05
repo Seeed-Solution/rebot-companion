@@ -102,6 +102,7 @@ def _cmd_camera_parity(args: argparse.Namespace) -> int:
         preprocess_path=args.preprocess,
         image_size=parsed_size,
         expected_intrinsics=args.intrinsics,
+        latency_pairs=args.latency_pairs,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if report.get("ok") else 1
@@ -471,6 +472,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--intrinsics",
         default=None,
         help="Optional expected camera intrinsics JSON to verify against CaptureBundle",
+    )
+    p_parity.add_argument(
+        "--latency-pairs",
+        default=None,
+        metavar="FILE",
+        help="Optional JSON file of host-clock (optical onset, decoded frame ready) pairs for latency stats",
     )
     p_parity.set_defaults(func=_cmd_camera_parity)
 

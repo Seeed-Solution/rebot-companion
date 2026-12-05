@@ -10,6 +10,14 @@ from .compile_mujoco import (
     opencv_cam_to_mujoco_pos_xyaxes,
     validate_xml_safe,
 )
+from .latency_probe import (
+    LatencyProbeError,
+    LatencyReport,
+    LatencySample,
+    analyze_latency_pairs,
+    load_and_analyze_latency_pairs,
+    pair_onset_and_ready_edges,
+)
 from .model_input_parity import ModelInputParityResult, compare_model_input_paths
 from .scan2sim import MATERIAL_DENSITY_KG_M3, scan_to_sim_asset
 from .spec import (
@@ -36,6 +44,9 @@ __all__ = [
     "CaptureBundle",
     "CaptureEntry",
     "CaptureFrame",
+    "LatencyProbeError",
+    "LatencyReport",
+    "LatencySample",
     "MATERIAL_DENSITY_KG_M3",
     "ModelInputParityResult",
     "RobotMountSpec",
@@ -43,13 +54,16 @@ __all__ = [
     "SceneRobotSpec",
     "SceneSpec",
     "VerifyReport",
+    "analyze_latency_pairs",
     "build_metric_bev",
     "build_standalone_verify_xml",
     "capture_bundle_to_scene_spec",
     "compare_model_input_paths",
     "compile_mujoco_scene_pack",
     "compose_overlay_and_compare",
+    "load_and_analyze_latency_pairs",
     "opencv_cam_to_mujoco_pos_xyaxes",
+    "pair_onset_and_ready_edges",
     "run_camera_parity",
     "scan_to_sim_asset",
     "validate_se3_matrix",
