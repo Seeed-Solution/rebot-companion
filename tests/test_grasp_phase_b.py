@@ -28,7 +28,15 @@ _ADAPTIVE_SELECTED_REPLY: dict[str, Any] = {
     "expected_duration_s": 4.25,
     "selected_candidate": {"id": "side_0", "approach_side": "outward", "tilt_deg": 18.0},
     "margins": {"torque_ratio": 0.42, "clearance_m": 0.015},
-    "budget": {"nominal_total_s": 4.25, "recovery_total_s": 1.1, "is_pos_force_close": True},
+    "search": {"chords": 12, "generated": 48, "fully_checked": 6, "elapsed_ms": 18.4, "budget_ms": 500},
+    "grasp_selection": {
+        "snapshot_id": 42,
+        "outcome": "selected",
+        "selected_route": "chord",
+        "selected_candidate_id": "side_0",
+        "elapsed_ms": 18.4,
+        "budget_ms": 500,
+    },
     "legacy": {"reachable": True, "code": None, "message": None},
 }
 
@@ -136,7 +144,9 @@ def test_rest_grasp_dry_run_adaptive_body_and_result(armd):
     assert detail["pregrasp_mode"] == "cartesian"
     assert detail["expected_duration_s"] == pytest.approx(4.25)
     assert detail["selected_candidate"]["id"] == "side_0"
-    assert detail["budget"]["is_pos_force_close"] is True
+    assert detail["search"]["budget_ms"] == 500
+    assert detail["grasp_selection"]["selected_route"] == "chord"
+    assert "budget" not in detail
     assert armd.rest_grasp_bodies[-1] == {
         "label": "banana",
         "box_norm": [0.35, 0.40, 0.65, 0.58],
@@ -466,10 +476,7 @@ async def test_mcp_grasp_dry_run_adaptive_and_gates(armd):
             assert armd.rest_grasp_bodies[-1]["strategy"] == "legacy"
             assert armd.rest_grasp_bodies[-1]["budget_ms"] == 200
 
-            armd.dry_run_reply = dict(
-                _ADAPTIVE_SELECTED_REPLY,
-                grasp_selection={"candidates_evaluated": 4, "selected_id": "side_0"},
-            )
+            armd.dry_run_reply = dict(_ADAPTIVE_SELECTED_REPLY)
             ad_dry = await c.call_tool(
                 "grasp_dry_run",
                 {
@@ -490,8 +497,9 @@ async def test_mcp_grasp_dry_run_adaptive_and_gates(armd):
             assert ad_body["expected_duration_s"] == pytest.approx(4.25)
             assert ad_body["selected_candidate"]["id"] == "side_0"
             assert ad_body["margins"]["clearance_m"] == pytest.approx(0.015)
-            assert ad_body["budget"]["is_pos_force_close"] is True
-            assert ad_body["grasp_selection"] == {"candidates_evaluated": 4, "selected_id": "side_0"}
+            assert ad_body["search"]["budget_ms"] == 500
+            assert ad_body["grasp_selection"]["selected_route"] == "chord"
+            assert "budget" not in ad_body
             assert "hint" not in ad_body  # omitted when server did not verify an alternative
             assert armd.rest_grasp_bodies[-1]["strategy"] == "adaptive"
             assert armd.rest_grasp_bodies[-1]["budget_ms"] == 500
@@ -728,6 +736,18 @@ def test_m1_pose_preferences_and_budget_require_advertised_capability_and_allow_
             "reachable"
         ] is True
         assert arm.grasp(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500).holding is True
+
+
+def test_grasp_dry_run_tool_desc_matches_wire_and_task_resolution():
+    import re
+
+    from rebot_companion._grasp_tool_docs import GRASP_DRY_RUN_TOOL_DESC
+
+    # Must not claim top-level "budget" output field (only budget_ms input / search.budget_ms)
+    assert re.search(r"\bbudget\b", GRASP_DRY_RUN_TOOL_DESC) is None
+    assert "search" in GRASP_DRY_RUN_TOOL_DESC and "grasp_selection" in GRASP_DRY_RUN_TOOL_DESC
+    assert "INVALID_COMMAND" in GRASP_DRY_RUN_TOOL_DESC
+    assert "omitted" in GRASP_DRY_RUN_TOOL_DESC and "task" in GRASP_DRY_RUN_TOOL_DESC
 
 
 def test_rest_dry_run_task_unsupported_without_message_or_reason_returns_none(armd):
