@@ -11,6 +11,7 @@ from rebot import (
     ActionFailed,
     ArmCommandRejected,
     MeasureResult,
+    MultiViewObject,
     MultiViewResult,
     OperatorRequired,
     UnsupportedError,
@@ -148,6 +149,55 @@ def test_measure_multiview_sends_the_contract_body_and_parses_the_result(armd):
     assert (obj.yaw_deg, obj.n_points, obj.reproj_rms_px, obj.views_used) == (12.5, 143, 0.8, 3)
     assert res.action is not None and res.action.ok and res.action.action.kind == "measure_multiview"
     assert res.to_dict()["objects"][0]["centroid_m"] == [0.25, 0.02, 0.018]
+    # an armd without the footprint fields: None
+    assert (obj.footprint_source, obj.footprint_views, obj.length_confidence, obj.width_confidence) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert res.to_dict()["objects"][0]["footprint_source"] is None
+
+
+def test_measure_multiview_footprint_fields():
+    new = {
+        "label": "banana",
+        "score": 0.85,
+        "centroid_m": [0.366, 0.101, 0.028],
+        "top_z_m": 0.045,
+        "height_m": 0.0346,
+        "width_m": 0.0686,
+        "length_m": 0.1927,
+        "yaw_deg": 31.2,
+        "n_points": 29,
+        "reproj_rms_px": 0.35,
+        "views_used": 3,
+        "footprint_source": "classical_mask",
+        "footprint_views": 3,
+        "length_confidence": "medium",
+        "width_confidence": "low",
+    }
+    obj = MultiViewObject.from_dict(new)
+    assert (obj.footprint_source, obj.footprint_views, obj.length_confidence, obj.width_confidence) == (
+        "classical_mask",
+        3,
+        "medium",
+        "low",
+    )
+    assert obj.raw == new and obj.length_m == 0.1927 and obj.height_m == 0.0346
+    d = obj.to_dict()
+    assert {k: d[k] for k in ("footprint_source", "footprint_views", "length_confidence", "width_confidence")} == {
+        "footprint_source": "classical_mask",
+        "footprint_views": 3,
+        "length_confidence": "medium",
+        "width_confidence": "low",
+    }
+    assert "raw" not in d
+    # wrong types are dropped, not raised
+    bad = MultiViewObject.from_dict({**new, "footprint_source": 3, "footprint_views": "x", "length_confidence": None})
+    assert (bad.footprint_source, bad.footprint_views, bad.length_confidence) == (None, None, None)
+    # positional construction of the old fields is unchanged
+    assert MultiViewObject("cup", 0.5).footprint_source is None
 
 
 def test_measure_multiview_targets(armd):
@@ -191,6 +241,55 @@ def test_measure_multiview_validates_before_sending(armd, kw):
         with pytest.raises(ValueError):
             arm.measure_multiview(**kw)
         assert len(armd.action_bodies) == n
+
+
+def test_measure_multiview_settle_min_s_is_sent_only_when_given(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.measure_multiview("banana")
+        assert "settle_min_s" not in armd.action_bodies[-1][1], "older armd refuses unknown fields"
+        arm.measure_multiview("banana", settle_min_s=1.0)
+        assert armd.action_bodies[-1][1]["settle_min_s"] == 1.0
+        arm.measure_multiview("banana", settle_min_s=3)
+        assert armd.action_bodies[-1][1]["settle_min_s"] == 3.0
+
+
+@pytest.mark.parametrize("bad", [0.4, 3.01, -1.0, float("nan"), float("inf"), "1", True])
+def test_measure_multiview_settle_min_s_out_of_range_is_refused_before_sending(armd, bad):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        n = len(armd.action_bodies)
+        with pytest.raises(ValueError, match="settle_min_s"):
+            arm.measure_multiview("banana", settle_min_s=bad)
+        assert len(armd.action_bodies) == n
+    assert multiview_body(settle_min_s=0.5)["settle_min_s"] == 0.5
+
+
+def test_measure_multiview_surfaces_timing_and_settle_fields(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        res = arm.measure_multiview("banana")
+        # the fake's default measurement has none of the newer fields: None, not an error
+        assert (res.timing, res.settle_min_s, res.camera_hold, res.frame_source, res.pose_refine) == (None,) * 5
+        assert res.view_timings == [None] * 3 and res.view_settle_s == [None] * 3
+        m = dict(armd.multiview_measurement)
+        m["views"] = [dict(v, settle_s=2.31, timing={"motion_ms": 0.0, "settle_ms": 2310.0}) for v in m["views"]]
+        m.update(
+            timing={"total_ms": 31234.5, "settle_ms": 6900.0},
+            settle_min_s=2.0,
+            camera_hold="held",
+            frame_source="gray",
+            pose_refine={"mode": "auto", "applied": True},
+        )
+        armd.multiview_measurement = m
+        res = arm.measure_multiview("banana")
+    assert res.timing == {"total_ms": 31234.5, "settle_ms": 6900.0} and res.settle_min_s == 2.0
+    assert (res.camera_hold, res.frame_source) == ("held", "gray") and res.pose_refine["applied"] is True
+    assert res.view_settle_s == [2.31] * 3 and res.view_timings[0]["settle_ms"] == 2310.0
+    d = res.to_dict()
+    assert d["timing"]["total_ms"] == 31234.5 and d["camera_hold"] == "held" and d["settle_min_s"] == 2.0
 
 
 def test_measure_multiview_needs_the_capability(armd):
@@ -293,3 +392,20 @@ def test_measure_multiview_sends_motion_and_axes(armd):
 def test_multiview_body_debug():
     assert "debug" not in multiview_body()
     assert multiview_body(debug=True)["debug"] is True
+
+
+def test_multiview_body_pose_refine():
+    assert "pose_refine" not in multiview_body()
+    for mode in ("auto", "aruco", "off"):
+        assert multiview_body(pose_refine=mode)["pose_refine"] == mode
+    with pytest.raises(ValueError):
+        multiview_body(pose_refine="markers")
+
+
+def test_measure_multiview_sends_pose_refine(armd):
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.measure_multiview("banana", pose_refine="aruco")
+        _, body = armd.action_bodies[-1]
+    assert body["pose_refine"] == "aruco"

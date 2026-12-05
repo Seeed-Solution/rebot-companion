@@ -7,13 +7,21 @@ Converts pure-MLP ONNX models (``MatMul`` + optional ``Add``, or ``Gemm``, with 
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
 import math
 import os
+import stat
 import struct
 import tempfile
+import threading
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -1220,35 +1228,107 @@ def _write_paired_bytes_atomic(
     second_target: Path,
     second_payload: bytes,
 ) -> None:
-    """Atomically stage two files with fsync and replace ``first_target`` before ``second_target``."""
+    """Atomically stage two files with fsync and replace ``first_target`` before ``second_target``.
+
+    Backs up an existing ``first_target`` (preserving mode and best-effort owner) and restores it
+    if replacing ``second_target`` fails, or removes newly created ``first_target``.
+    """
     first_target.parent.mkdir(parents=True, exist_ok=True)
     second_target.parent.mkdir(parents=True, exist_ok=True)
-    open_fds: list[int] = []
-    staged: list[Path | None] = []
+    fd_1: int | None = None
+    fd_2: int | None = None
+    fd_bak: int | None = None
+    tmp_1: Path | None = None
+    tmp_2: Path | None = None
+    backup_1: Path | None = None
+    retain_backup = False
     try:
-        for target, payload in ((first_target, first_payload), (second_target, second_payload)):
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=str(target.parent))
-            open_fds.append(fd)
-            staged.append(Path(tmp_name))
-            with os.fdopen(fd, "wb") as fh:
-                open_fds.pop()
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-        for idx, target in enumerate((first_target, second_target)):
-            tmp_path = staged[idx]
-            assert tmp_path is not None
-            os.replace(tmp_path, target)
-            staged[idx] = None
+        had_existing_first = first_target.exists()
+        if had_existing_first:
+            orig_stat = first_target.stat()
+            orig_mode = stat.S_IMODE(orig_stat.st_mode)
+            orig_first_bytes = first_target.read_bytes()
+            fd_bak, backup_1_name = tempfile.mkstemp(
+                prefix=f".{first_target.name}.bak-",
+                dir=str(first_target.parent),
+            )
+            backup_1 = Path(backup_1_name)
+            with os.fdopen(fd_bak, "wb") as fb:
+                fd_bak = None
+                fb.write(orig_first_bytes)
+                fb.flush()
+                bak_fd = fb.fileno()
+                if hasattr(os, "fchown"):
+                    try:
+                        os.fchown(bak_fd, orig_stat.st_uid, orig_stat.st_gid)
+                    except OSError:
+                        pass
+                elif hasattr(os, "chown"):
+                    try:
+                        os.chown(backup_1, orig_stat.st_uid, orig_stat.st_gid)
+                    except OSError:
+                        pass
+                if hasattr(os, "fchmod"):
+                    os.fchmod(bak_fd, orig_mode)
+                else:
+                    os.chmod(backup_1, orig_mode)
+                os.fsync(bak_fd)
+
+        fd_1, tmp_1_name = tempfile.mkstemp(prefix=f".{first_target.name}.tmp-", dir=str(first_target.parent))
+        tmp_1 = Path(tmp_1_name)
+        with os.fdopen(fd_1, "wb") as f1:
+            fd_1 = None
+            f1.write(first_payload)
+            f1.flush()
+            os.fsync(f1.fileno())
+        fd_2, tmp_2_name = tempfile.mkstemp(prefix=f".{second_target.name}.tmp-", dir=str(second_target.parent))
+        tmp_2 = Path(tmp_2_name)
+        with os.fdopen(fd_2, "wb") as f2:
+            fd_2 = None
+            f2.write(second_payload)
+            f2.flush()
+            os.fsync(f2.fileno())
+
+        os.replace(tmp_1, first_target)
+        tmp_1 = None
+        try:
+            os.replace(tmp_2, second_target)
+            tmp_2 = None
+        except BaseException as replace_exc:
+            if had_existing_first and backup_1 is not None:
+                try:
+                    os.replace(backup_1, first_target)
+                    backup_1 = None
+                except OSError as restore_exc:
+                    retain_backup = True
+                    raise RmlpExportError(
+                        f"{second_target.name} replace failed ({replace_exc}); failed to restore {first_target} "
+                        f"({restore_exc}); recovery copy retained at {backup_1}"
+                    ) from replace_exc
+            else:
+                try:
+                    first_target.unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    raise RmlpExportError(
+                        f"{second_target.name} replace failed ({replace_exc}); "
+                        f"failed to remove newly written {first_target} ({unlink_exc}); "
+                        f"inconsistent model retained at {first_target}"
+                    ) from replace_exc
+            raise
+
+        _fsync_dir_best_effort(first_target.parent)
+        if second_target.parent != first_target.parent:
+            _fsync_dir_best_effort(second_target.parent)
     finally:
-        for fd in open_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        for tmp_path in staged:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+        for fd in (fd_1, fd_2, fd_bak):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        for leftover in (tmp_1, tmp_2, None if retain_backup else backup_1):
+            if leftover is not None:
+                leftover.unlink(missing_ok=True)
 
 
 def _resolve_manifest_state_dim(manifest_dict: dict[str, Any], action_dim: int) -> int:
@@ -1289,6 +1369,68 @@ def _compute_file_sha256(path: str | Path, label: str, *, require_json_dict: boo
     return hashlib.sha256(data).hexdigest()
 
 
+_EXPORT_DIR_LOCKS_GUARD = threading.Lock()
+_EXPORT_DIR_LOCKS: dict[Path, list[Any]] = {}
+
+
+@contextlib.contextmanager
+def _export_dir_lock(directory: Path) -> Iterator[None]:
+    resolved = directory.resolve()
+    with _EXPORT_DIR_LOCKS_GUARD:
+        entry = _EXPORT_DIR_LOCKS.get(resolved)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _EXPORT_DIR_LOCKS[resolved] = entry
+        entry[1] += 1
+        thread_lock: threading.Lock = entry[0]
+
+    try:
+        with thread_lock:
+            lock_fd: int | None = None
+            if fcntl is not None:
+                digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+                lock_path = Path(tempfile.gettempdir()) / f"rebot-rmlp-export-{digest}.lock"
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(lock_fd)
+                    raise
+            try:
+                yield
+            finally:
+                if lock_fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(lock_fd)
+    finally:
+        with _EXPORT_DIR_LOCKS_GUARD:
+            cur = _EXPORT_DIR_LOCKS.get(resolved)
+            if cur is entry:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    _EXPORT_DIR_LOCKS.pop(resolved, None)
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    if os.name != "posix":
+        return
+    dir_fd: int | None = None
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
 def export_rmlp_for_policy_dir(
     policy_dir: str | Path,
     *,
@@ -1308,90 +1450,97 @@ def export_rmlp_for_policy_dir(
         raise RmlpExportError("Both encoder_path and preprocess_path must be provided together")
 
     try:
-        dir_path, policy_json_path, _pj_bytes, _model_rel, model_path, onnx_bytes = _resolve_policy_dir_files(
-            policy_dir
-        )
-    except ReleaseGateError as exc:
-        raise RmlpExportError(str(exc)) from exc
+        lock_dir = Path(policy_dir).expanduser().resolve()
+    except OSError as exc:
+        raise RmlpExportError(f"Cannot resolve policy directory {policy_dir!r}: {exc}") from exc
 
-    target_path = (dir_path / rel_out).resolve()
-    try:
-        out_rel_posix = target_path.relative_to(dir_path).as_posix()
-    except ValueError:
-        raise RmlpExportError(f"out_name {out_name!r} escapes {dir_path}") from None
-    forbidden_targets = {model_path.resolve(), policy_json_path.resolve()}
-    if encoder_path is not None:
-        forbidden_targets.add(Path(encoder_path).expanduser().resolve())
-    if preprocess_path is not None:
-        forbidden_targets.add(Path(preprocess_path).expanduser().resolve())
-    if target_path in forbidden_targets:
-        raise RmlpExportError(f"out_name {out_name!r} must not overwrite {target_path.name}")
-
-    manifest_dict = copy.deepcopy(_manifest_dict(_pj_bytes))
-    vision_cfg = manifest_dict.get("vision")
-    update_manifest_hashes = False
-    if encoder_path is not None and preprocess_path is not None:
-        if not isinstance(vision_cfg, dict) or (
-            vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != EMBEDDING_V1_LAYOUT
-        ):
-            raise RmlpExportError(
-                "encoder_path and preprocess_path require vision.source='video_embedding' in policy.json"
+    with _export_dir_lock(lock_dir):
+        try:
+            dir_path, policy_json_path, _pj_bytes, _model_rel, model_path, onnx_bytes = _resolve_policy_dir_files(
+                policy_dir
             )
-        enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
-        prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
-        for key, actual_sha, arg_label in (
-            ("encoder_artifact_sha256", enc_sha, "encoder_path"),
-            ("preprocess_config_sha256", prep_sha, "preprocess_path"),
-        ):
-            existing = vision_cfg.get(key)
-            if existing is not None and str(existing).strip().lower() != actual_sha:
+        except ReleaseGateError as exc:
+            raise RmlpExportError(str(exc)) from exc
+
+        target_path = (dir_path / rel_out).resolve()
+        try:
+            out_rel_posix = target_path.relative_to(dir_path).as_posix()
+        except ValueError:
+            raise RmlpExportError(f"out_name {out_name!r} escapes {dir_path}") from None
+        forbidden_targets = {model_path.resolve(), policy_json_path.resolve()}
+        if encoder_path is not None:
+            forbidden_targets.add(Path(encoder_path).expanduser().resolve())
+        if preprocess_path is not None:
+            forbidden_targets.add(Path(preprocess_path).expanduser().resolve())
+        if target_path in forbidden_targets:
+            raise RmlpExportError(f"out_name {out_name!r} must not overwrite {target_path.name}")
+
+        manifest_dict = copy.deepcopy(_manifest_dict(_pj_bytes))
+        vision_cfg = manifest_dict.get("vision")
+        update_manifest_hashes = False
+        if encoder_path is not None and preprocess_path is not None:
+            if not isinstance(vision_cfg, dict) or (
+                vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != EMBEDDING_V1_LAYOUT
+            ):
                 raise RmlpExportError(
-                    f"Existing policy.json vision.{key} ({existing}) does not match supplied {arg_label} ({actual_sha})"
+                    "encoder_path and preprocess_path require vision.source='video_embedding' in policy.json"
                 )
-            if existing is None:
-                vision_cfg[key] = actual_sha
-                update_manifest_hashes = True
+            enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
+            prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
+            for key, actual_sha, arg_label in (
+                ("encoder_artifact_sha256", enc_sha, "encoder_path"),
+                ("preprocess_config_sha256", prep_sha, "preprocess_path"),
+            ):
+                existing = vision_cfg.get(key)
+                if existing is not None and str(existing).strip().lower() != actual_sha:
+                    raise RmlpExportError(
+                        f"Existing policy.json vision.{key} ({existing}) does not match "
+                        f"supplied {arg_label} ({actual_sha})"
+                    )
+                if existing is None:
+                    vision_cfg[key] = actual_sha
+                    update_manifest_hashes = True
+            if update_manifest_hashes:
+                manifest_dict["vision"] = vision_cfg
+
+        if vision_cfg is not None:
+            raw_action_dim = manifest_dict.get("action_dim")
+            if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
+                raise RmlpExportError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
+            state_dim = _resolve_manifest_state_dim(manifest_dict, int(raw_action_dim))
+            try:
+                manifest_dict["vision"] = validate_vision_spec(vision_cfg, state_dim=state_dim)
+            except ValueError as exc:
+                raise RmlpExportError(str(exc)) from exc
+
+        if verify_ort:
+            require_ort_for_verification()
+
+        artifact = extract_mlp_from_onnx_bytes(onnx_bytes)
+        rmlp_bytes = artifact.to_rmlp_bytes()
+        decode_rmlp_bytes(rmlp_bytes)
+
+        if vision_cfg is not None:
+            try:
+                validate_rmlp_against_manifest(rmlp_bytes, manifest_dict)
+            except ValueError as exc:
+                raise RmlpExportError(str(exc)) from exc
+
+        max_abs_diff: float | None = None
+        if verify_ort:
+            # every check runs before the output file is replaced
+            max_abs_diff = verify_onnx_rmlp_equivalence(
+                onnx_bytes,
+                rmlp_bytes,
+                extra_samples=boundary_probe_inputs(manifest_dict, artifact.input_dim),
+            )
+
         if update_manifest_hashes:
-            manifest_dict["vision"] = vision_cfg
-
-    if vision_cfg is not None:
-        raw_action_dim = manifest_dict.get("action_dim")
-        if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
-            raise RmlpExportError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
-        state_dim = _resolve_manifest_state_dim(manifest_dict, int(raw_action_dim))
-        try:
-            manifest_dict["vision"] = validate_vision_spec(vision_cfg, state_dim=state_dim)
-        except ValueError as exc:
-            raise RmlpExportError(str(exc)) from exc
-
-    if verify_ort:
-        require_ort_for_verification()
-
-    artifact = extract_mlp_from_onnx_bytes(onnx_bytes)
-    rmlp_bytes = artifact.to_rmlp_bytes()
-    decode_rmlp_bytes(rmlp_bytes)
-
-    if vision_cfg is not None:
-        try:
-            validate_rmlp_against_manifest(rmlp_bytes, manifest_dict)
-        except ValueError as exc:
-            raise RmlpExportError(str(exc)) from exc
-
-    max_abs_diff: float | None = None
-    if verify_ort:
-        # every check runs before the output file is replaced
-        max_abs_diff = verify_onnx_rmlp_equivalence(
-            onnx_bytes,
-            rmlp_bytes,
-            extra_samples=boundary_probe_inputs(manifest_dict, artifact.input_dim),
-        )
-
-    if update_manifest_hashes:
-        manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        # Publish .rmlp before policy.json so the manifest never points to an unpublished binary.
-        _write_paired_bytes_atomic(target_path, rmlp_bytes, policy_json_path.resolve(), manifest_bytes)
-    else:
-        _write_bytes_atomic(target_path, rmlp_bytes)
+            manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            # Publish .rmlp before policy.json so the manifest never points to an unpublished binary.
+            _write_paired_bytes_atomic(target_path, rmlp_bytes, policy_json_path.resolve(), manifest_bytes)
+        else:
+            _write_bytes_atomic(target_path, rmlp_bytes)
 
     prov: dict[str, Any] = {
         "rmlp_file": out_rel_posix,

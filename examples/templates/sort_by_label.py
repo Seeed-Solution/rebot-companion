@@ -50,7 +50,7 @@ def run(arm, cfg):
         print("These poses are not saved yet:", ", ".join(sorted(set(missing))))
         return 0, 0
 
-    arm.guard(cfg["guard_s"])  # if the loop below stops calling arm methods, control is released
+    arm.guard(cfg["guard_s"])  # if the loop below stops calling arm.feed(), control is released
     speed = cfg["speed_scale"]
     successes = failures = empty = 0
 

@@ -280,6 +280,7 @@ class Arm:
         self.detector = DetectionClient(self.url, transport=transport, auth=self.client.auth)
         self.exit_outcome: Optional[str] = None
         self._busy_until: dict = {}  # call token -> monotonic deadline of its guard exemption
+        self._busy_since: Optional[float] = None  # start of the current run of overlapping calls
         self._busy_ids = iter(range(1, 1 << 62))
         self._busy_lock = threading.Lock()
         self._busy_tls = threading.local()  # token of the call running on this thread
@@ -402,10 +403,13 @@ class Arm:
         """Release control if the program stops calling :meth:`feed` for ``timeout_s`` seconds.
 
         Protects against a hung main loop: the SDK's heartbeat thread would otherwise keep the
-        lease alive. Time spent inside an ``Arm`` method counts as fed, but only up to that call's
-        own timeout (motions: ``timeout`` or 60 s; other calls: 30 s) plus a 15 s margin; a call
-        stuck longer trips the guard too. After a trip every call raises :class:`GuardTimeout`;
-        armd's lease watchdog handles the arm. ``None`` disables it.
+        lease alive. Time spent inside an ``Arm`` method does not count (the guard's clock pauses),
+        but only up to that call's own timeout (motions: ``timeout`` or 60 s; other calls: 30 s) plus a
+        15 s margin; a call stuck longer trips the guard too. Calling a method is not a :meth:`feed`:
+        a loop that only polls (``state()``, ``poses()``, ``detect()`` ...) waiting for a condition must
+        still call :meth:`feed` each cycle, else it trips after ``timeout_s`` of time outside calls.
+        After a trip every call raises :class:`GuardTimeout`; armd's lease watchdog handles the arm.
+        ``None`` disables it.
         """
         self._guard_timeout = None if timeout_s is None else float(timeout_s)
         self.feed()
@@ -451,6 +455,8 @@ class Arm:
         exempt = (GUARD_CALL_BUDGET_S if budget is None else budget) + GUARD_BUSY_MARGIN_S
         with self._busy_lock:
             token = next(self._busy_ids)
+            if not self._busy_until:
+                self._busy_since = time.monotonic()
             self._busy_until[token] = time.monotonic() + exempt
         outer = getattr(self._busy_tls, "token", None)
         self._busy_tls.token = token
@@ -464,7 +470,13 @@ class Arm:
             self._busy_tls.token = outer
             with self._busy_lock:
                 self._busy_until.pop(token, None)
-            self._last_feed = time.monotonic()
+                if not self._busy_until and self._busy_since is not None:
+                    # time inside calls does not count against the guard, but a call is not a
+                    # feed(): shift the last feed by the part of this busy run after it, so a loop
+                    # that only polls (state(), poses(), detect() ...) still trips the guard
+                    now = time.monotonic()
+                    self._last_feed += max(0.0, now - max(self._busy_since, self._last_feed))
+                    self._busy_since = None
 
     def _extend_busy(self, budget: float) -> None:
         """Give the call running on this thread ``budget`` seconds (plus the margin) from now."""
@@ -1160,6 +1172,8 @@ class Arm:
         axes: Optional[str] = None,
         debug: bool = False,
         max_height_m: Optional[float] = None,
+        pose_refine: Optional[str] = None,
+        settle_min_s: Optional[float] = None,
     ) -> MultiViewResult:
         """Measure an object by moving the camera around it and triangulating (capability ``measure_multiview``).
 
@@ -1179,12 +1193,23 @@ class Arm:
         image x axis) or ``"xy"`` (default for translate; offsets on a circle, so edges of every direction are
         measured: better for plain objects). ``views`` default: 3 with ``"x"``, 5 with ``"xy"`` (3..5).
 
+        ``pose_refine``: ``"auto"`` (armd default: each view's camera rotation is corrected from the table
+        texture, plus ArUco marker corners when the camera sees markers), ``"aruco"`` (from marker corners only;
+        ``MARKERS_UNAVAILABLE`` without enough markers) or ``"off"`` (the arm's kinematic poses).
+
+        ``settle_min_s``: the wait (s) at each view pose after the motion before armd checks that the joints are
+        still (0.5..3.0; armd default 1.0). A shorter wait saves time per view and can make more captures retry or
+        fail with ``MOVED``. None leaves it to armd (an armd without the field keeps working). ``max_height_m``
+        (0.05..0.60) sets the measurement height ceiling; with ``return_to_start=True`` armd publishes
+        ``measurement_ref`` on the returned :class:`rebot.measure.MultiViewResult`.
+
         Returns :class:`rebot.measure.MultiViewResult`: ``objects`` (``centroid_m``, ``top_z_m``,
         ``height_m``, ``width_m``, ``length_m``, ``yaw_deg``, ``n_points``, ``reproj_rms_px``,
         ``views_used``; base frame, metres), ``table_check`` (table points vs the calibrated table plane,
-        a self-check of the calibration), ``views`` and ``why``. A failed run raises :class:`ActionFailed`
-        (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``IK_UNREACHABLE``, ``WORKSPACE_VIOLATION``, motion and fault
-        codes); without the capability :class:`UnsupportedError`.
+        a self-check of the calibration), ``views`` and ``why``; from a newer armd also ``timing``,
+        ``settle_min_s``, ``camera_hold``, ``frame_source``, ``pose_refine`` (None otherwise). A failed run raises
+        :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``NOT_SETTLED``, ``MOVED``, ``IK_UNREACHABLE``,
+        ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability :class:`UnsupportedError`.
         """
         what = f"multi-view measurement of '{label}'" if label else "multi-view measurement"
 
@@ -1203,6 +1228,8 @@ class Arm:
                 axes=axes,
                 debug=debug,
                 max_height_m=max_height_m,
+                pose_refine=pose_refine,
+                settle_min_s=settle_min_s,
             )
 
         return self._motion(go, what, timeout, hints=_MEASURE_HINTS)  # type: ignore[return-value]

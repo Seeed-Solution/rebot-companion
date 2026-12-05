@@ -3004,16 +3004,38 @@ class ArmSession:
         axes: str | None = None,
         debug: bool = False,
         max_height_m: float | None = None,
+        pose_refine: str | None = None,
+        settle_min_s: float | None = None,
     ) -> MultiViewResult:
         """``/api/v1/action/measure_multiview`` (lease, operator session, capability ``measure_multiview``).
 
-        Moves slowly (``speed_scale`` 0.1..0.5) to ``views`` (2..5) poses up to ``baseline_m`` (0.03..0.12)
-        around the object and triangulates it without a depth model. ``max_height_m`` (0.05..0.60) sets the
-        measurement height ceiling. ``return_to_start`` returns to start and publishes ``measurement_ref``.
+        The arm moves slowly (``speed_scale`` 0.1..0.5) from the current pose to ``views`` (2..5) view
+        poses displaced up to ``baseline_m`` (0.03..0.12) sideways around the object, keeping it in view,
+        and triangulates it from the camera intrinsics, the hand-eye mount and the kinematics (no depth
+        model, no depth calibration). ``target``: see :func:`rebot.measure.multiview_body`.
+        ``motion`` / ``axes`` / ``max_height_m`` (0.05..0.60) / ``pose_refine`` / ``settle_min_s``: see
+        :func:`rebot.measure.multiview_body` (an armd without them refuses the body; None leaves them out).
+        ``return_to_start`` moves back to the start pose and publishes ``measurement_ref``. The default
+        timeout is ``2 * expected_duration_s + 5`` without the 60 s cap of single actions.
+
+        A failed run raises :class:`ActionFailed` (``TARGET_LOST``, ``TOO_FEW_POINTS``, ``NOT_SETTLED``, ``MOVED``,
+        ``IK_UNREACHABLE``, ``WORKSPACE_VIOLATION``, motion and fault codes); without the capability
+        :class:`UnsupportedError`.
         """
         body = multiview_body(
-            label, target, views, baseline_m, speed_scale, return_to_start, min_score,
-            motion, axes, debug, max_height_m=max_height_m,
+            label,
+            target,
+            views,
+            baseline_m,
+            speed_scale,
+            return_to_start,
+            min_score,
+            motion,
+            axes,
+            debug,
+            max_height_m=max_height_m,
+            pose_refine=pose_refine,
+            settle_min_s=settle_min_s,
         )
         self._require_measure_multiview()
         res = self._action(MULTIVIEW_PATH, body, timeout, legacy_wait=None, timeout_cap=None, on_ack=on_ack)
