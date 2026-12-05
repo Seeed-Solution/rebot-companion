@@ -4,7 +4,7 @@ OperatorRequired without a PIN. Runs against the in-process fake armd (``operato
 from __future__ import annotations
 
 import logging
-import time
+from types import SimpleNamespace
 
 import pytest
 from fake_armd import open_arm
@@ -129,14 +129,62 @@ def test_server_side_expiry_reunlocks_once(op_armd):
         assert op_armd.unlocks == [PIN, PIN]
 
 
-def test_client_side_expiry_unlocks_before_sending(op_armd):
+def test_client_side_expiry_unlocks_before_sending(op_armd, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("rebot._auth.time", SimpleNamespace(monotonic=lambda: now[0]))
     with open_arm(op_armd, enable=False, park_on_exit=False, operator_pin=PIN) as arm:
         arm.unlock()
-        arm.client.auth._expires_at = time.monotonic() - 1  # past expires_in_s minus the margin
+        assert not arm.client.auth.expired
+        assert arm.client.auth.token is not None
+        arm.detect()
+        assert op_armd.unlocks == [PIN]  # valid token reused without re-unlocking
+
+        now[0] += 1800.0  # past expires_in_s minus the margin
+        assert arm.client.auth.expired
+        assert arm.client.auth.token is None
         n = len(op_armd.op_rejects)
         arm.detect()
         assert op_armd.unlocks == [PIN, PIN]
         assert len(op_armd.op_rejects) == n  # refreshed before the call, no 403 round trip
+        assert not arm.client.auth.expired
+        assert arm.client.auth.token is not None
+
+
+def test_operator_auth_custom_clock():
+    now = [500.0]
+    unlock_count = 0
+    seen_auth_headers = []
+
+    def handler(req):
+        nonlocal unlock_count
+        if req.url.path == "/api/v1/auth/unlock":
+            unlock_count += 1
+            return Response(200, json={"role": "operator", "token": f"tok-{unlock_count}", "expires_in_s": 60})
+        seen_auth_headers.append(req.headers.get("authorization"))
+        return Response(200, json={"ok": True})
+
+    t = MockTransport(handler)
+    auth = OperatorAuth("http://127.0.0.1:8765", pin=PIN, transport=t, clock=lambda: now[0])
+    auth.unlock()
+    assert not auth.expired
+    assert auth.token == "tok-1"
+
+    now[0] = 554.9  # just before 500 + (60 - 5) = 555.0
+    assert not auth.expired
+    assert auth.token == "tok-1"
+    assert auth.headers() == {"Authorization": "Bearer tok-1"}
+
+    now[0] = 555.0  # at expiry threshold (60 - 5 s margin)
+    assert auth.expired
+    assert auth.token is None
+    assert auth.headers() == {}
+
+    res = auth.call(lambda hdrs: request("GET", "http://127.0.0.1:8765/api/v1/test", transport=t, headers=hdrs), "test")
+    assert res.status_code == 200
+    assert unlock_count == 2
+    assert seen_auth_headers == ["Bearer tok-2"]
+    assert not auth.expired
+    assert auth.token == "tok-2"
 
 
 def test_still_refused_after_unlock_raises(op_armd, monkeypatch):
