@@ -181,10 +181,10 @@ def test_eval_real_happy_path_captures_held_evidence_before_park(armd: Any, tmp_
     assert report["summary"]["latch_rate"] == round(2 / 3, 4)
     assert report["summary"]["success_median_xy_err_mm"] == 4.0  # median([3.2, 4.8])
 
-    # Evidence was captured while held BEFORE park on every trial.
+    # Evidence was captured while held BEFORE park on every trial; finish() moves to scan_pose before unload.
     assert park_count_at_rubric == [0, 1, 2]
     assert armd.commands.count("/api/v1/motion/unload") == 3
-    assert armd.commands.count("/api/v1/action/move_to_pose") == 3
+    assert armd.commands.count("/api/v1/action/move_to_pose") == 6
     assert "/api/v1/safety/clear_fault" not in armd.commands
     assert not cam.closed  # borrowed camera is not closed by harness
 

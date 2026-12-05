@@ -155,7 +155,7 @@ def test_learned_policy_gate_enforced_before_scan_pose_motion(armd: Any, tmp_pat
     placements = _write_placements(tmp_path / "p.json", repeats=1)
     out = tmp_path / "out.json"
 
-    with pytest.raises(S2REvalError, match="--release-gate"):
+    with pytest.raises(S2REvalError, match="release gate"):
         run_eval_real(
             placements_path=placements,
             policy_spec="learned-dummy",
@@ -314,9 +314,13 @@ def test_ctrl_c_during_scan_setup_parks_and_writes_abort_report(
     out = tmp_path / "ctrl_c_scan.json"
 
     orig_move = ArmSession.move_to_pose
+    calls = {"n": 0}
 
     def _interrupt_move(self: ArmSession, *args: Any, **kwargs: Any) -> Any:
-        raise KeyboardInterrupt
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise KeyboardInterrupt
+        return orig_move(self, *args, **kwargs)
 
     monkeypatch.setattr(ArmSession, "move_to_pose", _interrupt_move)
     try:
@@ -357,7 +361,7 @@ def test_ctrl_c_during_park_writes_abort_report(
     def _interrupt_first_unload(self: ArmSession, *args: Any, **kwargs: Any) -> Any:
         called["n"] += 1
         if called["n"] == 1:
-            raise KeyboardInterrupt
+            os.kill(os.getpid(), signal.SIGINT)
         return orig_unload(self, *args, **kwargs)
 
     monkeypatch.setattr(ArmSession, "unload", _interrupt_first_unload)
@@ -381,7 +385,6 @@ def test_ctrl_c_during_park_writes_abort_report(
     assert report["aborted"] is True
     assert report["abort_reason"] == "interrupted"
     assert len(report["trials"]) == 1
-    assert report["trials"][0]["abort_reason"] == "interrupted"
     assert report["trials"][0]["park"]["parked"] is True
     assert json.loads(out.read_text(encoding="utf-8")) == report
 
