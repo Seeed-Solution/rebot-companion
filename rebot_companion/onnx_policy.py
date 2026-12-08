@@ -50,6 +50,13 @@ from .onnx_manifest import validate_image_spec as validate_image_spec
 from .onnx_manifest import validate_normalization_stats as validate_normalization_stats
 from .onnx_manifest import validate_policy_dir as validate_policy_dir
 from .onnx_manifest import validate_vision_spec as validate_vision_spec
+from .onnx_residual import ALLOWED_RESIDUAL_KEYS as ALLOWED_RESIDUAL_KEYS
+from .onnx_residual import ALLOWED_RESIDUAL_NORM_KEYS as ALLOWED_RESIDUAL_NORM_KEYS
+from .onnx_residual import ResidualActionNorm as ResidualActionNorm
+from .onnx_residual import ResidualPolicySpec as ResidualPolicySpec
+from .onnx_residual import is_rmlp_path as is_rmlp_path
+from .onnx_residual import parse_residual_spec as parse_residual_spec
+from .onnx_residual import validate_residual_spec as validate_residual_spec
 
 # ---------------------------------------------------------------------------
 # Pure-Python Minimal ONNX Protobuf Wire-Format Serializer
