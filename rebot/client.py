@@ -298,9 +298,8 @@ def _opt_num_map(raw: Any, float_keys: tuple, int_keys: tuple = ()) -> dict | No
 
 
 def parse_policy_stats(raw: Any) -> dict | None:
-    """armd's ``policy_stats`` of a ``policy`` action: ``{steps, overruns, skipped, infer_us: {p50, p99, max},
-    period_us}`` with numbers checked (a missing or malformed value is None); None when absent (older armd).
-    ``overruns`` counts ticks whose inference took longer than ``period_us``."""
+    """armd's ``policy_stats``: ``{steps, overruns, skipped, infer_us: {p50, p99, max}, period_us, residual_enabled}``
+    (numbers checked, malformed -> None, ``residual_enabled`` defaults to False); None when absent."""
     if not isinstance(raw, dict):
         return None
     return {
@@ -309,6 +308,7 @@ def parse_policy_stats(raw: Any) -> dict | None:
         "skipped": _opt_int(raw.get("skipped")),
         "infer_us": _opt_num_map(raw.get("infer_us"), ("p50", "p99", "max")),
         "period_us": _opt_float(raw.get("period_us")),
+        "residual_enabled": raw.get("residual_enabled") is True,
     }
 
 

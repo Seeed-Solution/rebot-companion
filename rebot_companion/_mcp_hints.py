@@ -38,6 +38,12 @@ HINTS = {
     "PERSIST_FAILED": "armd failed to persist configuration to disk; check device storage",
     "POLICY_TOO_SLOW": "inference is slower than the requested fps; use a smaller model or a lower fps "
     "(the message gives the highest fps the model holds); a shadow run reports too_slow and policy_stats",
+    "POLICY_TOO_LARGE": (
+        "the policy (or combined base + residual pair) exceeds the device parameter/MAC budget; use a smaller model"
+    ),
+    "NON_FINITE": (
+        "policy inference produced a non-finite (NaN/Inf) value; check normalization stats, residual scale, and weights"
+    ),
     "SAFETY_PROFILE_INCOMPLETE": (
         "safety profile on armd is incomplete; check robot safety configuration before retrying"
     ),
