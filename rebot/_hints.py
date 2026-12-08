@@ -55,6 +55,14 @@ _HINTS = {
         "was refused because inference is slower than the requested fps; "
         "use a smaller model or a lower fps (the message gives the highest fps the model holds)"
     ),
+    "POLICY_TOO_LARGE": (
+        "was refused because the policy (or combined base + residual pair) exceeds the device parameter/MAC budget; "
+        "use a smaller model"
+    ),
+    "NON_FINITE": (
+        "stopped because policy inference produced a non-finite (NaN/Inf) value; "
+        "check normalization stats, residual scale, and model weights"
+    ),
     "OBSERVATION_UNAVAILABLE": "observation not ready yet; wait and retry once",
     "TORQUE_OFF_WOULD_DROP": (
         "was refused because in Fault/E-stop/stopped states torque off is allowed only at the rest pose "

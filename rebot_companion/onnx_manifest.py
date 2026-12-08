@@ -11,6 +11,24 @@ from typing import Any
 
 import numpy as np
 
+from .onnx_residual import (
+    ALLOWED_RESIDUAL_KEYS as ALLOWED_RESIDUAL_KEYS,
+)
+from .onnx_residual import (
+    ALLOWED_RESIDUAL_NORM_KEYS as ALLOWED_RESIDUAL_NORM_KEYS,
+)
+from .onnx_residual import (
+    ResidualActionNorm,
+    ResidualPolicySpec,
+    is_rmlp_path,
+    validate_lexical_relative_path,
+    validate_residual_file_in_dir,
+    validate_residual_spec,
+)
+from .onnx_residual import (
+    parse_residual_spec as parse_residual_spec,
+)
+
 ONNX_POLICY_FORMAT = "rebot-onnx-policy/v1"
 SUPPORTED_ROBOTS = ("b601dm", "so-arm101")
 SUPPORTED_UNIT_MODES = ("rad", "so101_norm")
@@ -543,9 +561,54 @@ class OnnxPolicyManifest:
     joint_names: tuple[str, ...] | None = None
     vision: dict[str, Any] | None = None
     chunking: dict[str, Any] | None = None
+    residual: dict[str, Any] | None = None
     has_explicit_action_space: bool = field(default=True, repr=False, compare=False)
     has_explicit_unit_mode: bool = field(default=True, repr=False, compare=False)
     has_explicit_fps: bool = field(default=True, repr=False, compare=False)
+    has_explicit_inputs: bool = field(default=True, repr=False, compare=False)
+    has_explicit_outputs: bool = field(default=True, repr=False, compare=False)
+
+    @property
+    def is_residual(self) -> bool:
+        return isinstance(self.residual, dict)
+
+    @property
+    def residual_spec(self) -> ResidualPolicySpec | None:
+        if not isinstance(self.residual, dict):
+            return None
+        norm_raw = self.residual.get("normalization")
+        norm = (
+            ResidualActionNorm(
+                action_mean=tuple(float(v) for v in norm_raw["action_mean"]),
+                action_std=tuple(float(v) for v in norm_raw["action_std"]),
+            )
+            if isinstance(norm_raw, dict)
+            else None
+        )
+        return ResidualPolicySpec(
+            model_file=str(self.residual["model_file"]),
+            scale=tuple(float(v) for v in self.residual["scale"]),
+            max_residual=tuple(float(v) for v in self.residual["max_residual"]),
+            input_includes_base_action=bool(self.residual["input_includes_base_action"]),
+            normalization=norm,
+        )
+
+    @property
+    def state_dim(self) -> int:
+        state_spec = self.inputs.get("state") if isinstance(self.inputs, dict) else None
+        shape = state_spec.get("shape", []) if isinstance(state_spec, dict) else []
+        return int(shape[-1]) if shape else int(self.action_dim)
+
+    @property
+    def expected_base_input_dim(self) -> int:
+        return self.state_dim + self.vision_dim
+
+    @property
+    def residual_expected_input_dim(self) -> int | None:
+        spec = self.residual_spec
+        if spec is None:
+            return None
+        return spec.expected_input_dim(self.expected_base_input_dim, self.action_dim)
 
     @property
     def is_video_embedding(self) -> bool:
@@ -589,9 +652,12 @@ class OnnxPolicyManifest:
             "has_explicit_action_space",
             "has_explicit_unit_mode",
             "has_explicit_fps",
+            "has_explicit_inputs",
+            "has_explicit_outputs",
             "joint_names",
             "vision",
             "chunking",
+            "residual",
         }
         if not self.has_explicit_action_space:
             excluded.add("action_space")
@@ -599,6 +665,10 @@ class OnnxPolicyManifest:
             excluded.add("unit_mode")
         if not self.has_explicit_fps:
             excluded.add("fps")
+        if not self.has_explicit_inputs:
+            excluded.add("inputs")
+        if not self.has_explicit_outputs:
+            excluded.add("outputs")
         d = {k: v for k, v in asdict(self).items() if k not in excluded}
         if self.joint_names is not None:
             d["joint_names"] = list(self.joint_names)
@@ -606,6 +676,8 @@ class OnnxPolicyManifest:
             d["vision"] = copy.deepcopy(self.vision)
         if self.chunking is not None:
             d["chunking"] = copy.deepcopy(self.chunking)
+        if self.residual is not None:
+            d["residual"] = copy.deepcopy(self.residual)
         return d
 
     @classmethod
@@ -663,9 +735,13 @@ class OnnxPolicyManifest:
         if model_path.is_absolute() or any(part == ".." for part in model_path.parts):
             raise ValueError(f"model_file must be a safe relative path, got {model_file!r}")
 
-        inputs = data.get("inputs")
-        if not isinstance(inputs, dict):
-            raise ValueError("inputs must be a dictionary")
+        has_explicit_inputs = "inputs" in data and data["inputs"] is not None
+        if not has_explicit_inputs and is_rmlp_path(model_file):
+            inputs: dict[str, Any] = {"state": {"name": "observation.state", "shape": [1, action_dim]}}
+        else:
+            inputs = data.get("inputs")
+            if not isinstance(inputs, dict):
+                raise ValueError("inputs must be a dictionary")
         if "state" not in inputs or not isinstance(inputs["state"], dict):
             raise ValueError("inputs must declare a 'state' dictionary")
         state_in = inputs["state"]
@@ -685,9 +761,13 @@ class OnnxPolicyManifest:
                 validate_chunking_horizon(chunking, fps)
         chunk_size = int(chunking["chunk_size"]) if chunking is not None else 1
 
-        outputs = data.get("outputs")
-        if not isinstance(outputs, dict):
-            raise ValueError("outputs must be a dictionary")
+        has_explicit_outputs = "outputs" in data and data["outputs"] is not None
+        if not has_explicit_outputs and is_rmlp_path(model_file):
+            outputs: dict[str, Any] = {"action": {"name": "action", "shape": [1, action_dim * chunk_size]}}
+        else:
+            outputs = data.get("outputs")
+            if not isinstance(outputs, dict):
+                raise ValueError("outputs must be a dictionary")
         if "action" not in outputs or not isinstance(outputs["action"], dict):
             raise ValueError("outputs must declare an 'action' dictionary")
         act_out = outputs["action"]
@@ -773,6 +853,26 @@ class OnnxPolicyManifest:
             action_space = "joint_positions"
         image_y_up = bool(data.get("image_y_up", False))
 
+        vision_dim = 0
+        if isinstance(vision, dict):
+            if vision.get("source") == VIDEO_EMBEDDING_SOURCE:
+                vision_dim = int(vision["embedding_dim"]) * int(vision["history_len"])
+            elif vision.get("layout") == TOP1_BOX_NORM_V1_LAYOUT:
+                vision_dim = 6
+
+        residual_raw = data.get("residual")
+        residual: dict[str, Any] | None = None
+        if residual_raw is not None:
+            validate_lexical_relative_path(model_file, "model_file")
+            residual = validate_residual_spec(
+                residual_raw,
+                base_model_file=model_file,
+                action_dim=action_dim,
+                action_space=action_space,
+                chunk_size=chunk_size,
+                base_expected_input_dim=state_dim + vision_dim,
+            )
+
         return cls(
             format=fmt,
             name=name,
@@ -790,9 +890,12 @@ class OnnxPolicyManifest:
             joint_names=joint_names,
             vision=vision,
             chunking=chunking,
+            residual=residual,
             has_explicit_action_space=has_explicit_action_space,
             has_explicit_unit_mode=has_explicit_unit_mode,
             has_explicit_fps=has_explicit_fps,
+            has_explicit_inputs=has_explicit_inputs,
+            has_explicit_outputs=has_explicit_outputs,
         )
 
     def save(self, path: str | Path) -> Path:
@@ -911,6 +1014,15 @@ def load_onnx_manifest(path: str | Path) -> OnnxPolicyManifest:
     if p.is_dir() and not model_path.is_file():
         raise FileNotFoundError(f"Model file declared in manifest not found: {model_path}")
 
+    if manifest.is_residual:
+        assert manifest.residual is not None
+        validate_residual_file_in_dir(
+            policy_dir,
+            manifest.model_file,
+            str(manifest.residual["model_file"]),
+            must_exist=p.is_dir(),
+        )
+
     return manifest
 
 
@@ -934,7 +1046,18 @@ def validate_policy_dir(path: str | Path, *, check_runtime: bool = True) -> Onnx
     if model_path.stat().st_size == 0:
         raise ValueError(f"Model file is empty: {model_path}")
 
-    if not check_runtime:
+    if manifest.is_residual:
+        assert manifest.residual is not None
+        res_path, _ = validate_residual_file_in_dir(
+            dir_path,
+            manifest.model_file,
+            str(manifest.residual["model_file"]),
+            must_exist=True,
+        )
+        if res_path.stat().st_size == 0:
+            raise ValueError(f"Residual model file is empty: {res_path}")
+
+    if not check_runtime or manifest.is_residual:
         return manifest
 
     try:

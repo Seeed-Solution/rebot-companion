@@ -129,6 +129,7 @@ from .policy_models import (
     _effective_embedding_staleness_ms,
     _is_video_embedding_policy,
     _ManifestPolicyBase,
+    stop_reason_for_exception,
     to_image,
 )
 from .policy_models import (
@@ -1703,7 +1704,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
                 self._stopping = True
                 if not self._streaming:
                     raise
-                self.request_stop("error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}")
+                self.request_stop(*stop_reason_for_exception(exc))
             finally:
                 self._stopping = True
                 self._poll_cancel()
@@ -1778,10 +1779,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
                 self._stopping = True
                 self._stop.set()
                 if not self.result.reason:
-                    self.result.reason = "error"
-                    self.result.detail = (
-                        str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}"
-                    )
+                    self.result.reason, self.result.detail = stop_reason_for_exception(exc)
             finally:
                 self._stopping = True
                 self._stop.set()
@@ -2129,9 +2127,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
                         min(self._deadline - time.monotonic(), self.stall_s),
                     )
                 except Exception as exc:
-                    self.request_stop(
-                        "error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}"
-                    )
+                    self.request_stop(*stop_reason_for_exception(exc))
                     return
                 inf = time.perf_counter() - t_inf
                 if not ok:
@@ -2191,7 +2187,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
             try:
                 ok, raw_action = self._infer((o, 0, 0.0), min(self._deadline - time.monotonic(), self.stall_s))
             except Exception as exc:
-                self.request_stop("error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}")
+                self.request_stop(*stop_reason_for_exception(exc))
                 return
             inf = time.perf_counter() - t_inf
             if not ok:

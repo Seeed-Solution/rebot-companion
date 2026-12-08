@@ -1034,6 +1034,28 @@ no detector `model_generation`, stop/lease events come from the SDK session, and
 enforce armd's onboard `4 MiB` / `8 MiB + 4 KiB` pack byte limits. Without `"chunking"`, single-step
 behaviour is unchanged.
 
+**Residual RL packages (`residual` in `policy.json`).** Joint-space residual bundles pair two `.rmlp`
+models (`action_space: "joint_positions"`, `chunk_size == 1`) under an optional top-level `"residual"`
+object: `model_file` (safe relative `.rmlp` path, distinct from the base model and `policy.json`),
+`scale` (finite `f32 >= 0`, scalar or `action_dim` array), `max_residual` (finite `f32 > 0`, scalar or
+`action_dim` array), `input_includes_base_action` (bool; residual input width is `base_in + action_dim`
+when true, else `base_in`), and optional output-only `normalization` (`action_mean`, `action_std`).
+Package a base + residual pair with:
+
+```bash
+rebot-scene export-rmlp <policy_dir> --residual <residual.onnx|residual.rmlp> \
+  --scale 0.5 --max-residual 0.1 [--input-includes-base-action]
+```
+
+Combined base + residual limits are 2M parameters / 4M MACs hard (`POLICY_TOO_LARGE`), with a warning
+above the 100k parameter / 100k MAC SG2002 launch ceiling. The release-gate digest hashes three entries
+in order `policy.json` -> base -> residual (non-residual 2-entry digests are unchanged). At runtime,
+`RmlpPolicy` / `rebot-policy` matches `armd`: base inference -> residual inference (even when
+`scale == 0`) -> independent denormalization -> `base + clamp(scale * residual, -max_residual, +max_residual)`
+in `f32`, checking finiteness before clamping and stopping with `NON_FINITE` on any bad value.
+`ActionStatus.policy_stats["residual_enabled"]` reports whether a policy run used a residual branch
+(default `False`).
+
 Timing: policy steps run at `--fps`; inference runs on a worker thread and the main loop waits for it
 at most until the deadline or `--stall-s`, then stops, parks and releases the lease (a call that never
 returns is abandoned; the warm-up call may take up to 120 s). A sender thread streams servo frames at
