@@ -57,6 +57,7 @@ from . import _http, _ws
 from ._auth import TOKEN_ENV, OperatorAuth, auth_reply, insecure_from_env, is_loopback_url, is_operator_required
 from ._grasp_wire import _dry_run_tuple, rest_grasp_dry_run_detail, ws_grasp, ws_grasp_dry_run_detail
 from ._log import _log
+from ._timeouts import action_timeout_for, motion_timeout_for
 from .errors import (
     ActionFailed,
     ArmCommandRejected,
@@ -2578,6 +2579,7 @@ class ArmSession:
         wait: bool = True,
         timeout: float | None = None,
         tolerance: float | Sequence[float | None] | None = None,
+        on_ack: Callable[[dict, float], Any] | None = None,
     ) -> ArmStatus | None:
         """Plan a quintic trajectory to joint targets (``/api/v1/motion/jog``) and wait for arrival.
 
@@ -2606,11 +2608,8 @@ class ArmSession:
         body: dict = {"target_positions": target}
         if duration is not None:
             body["duration_secs"] = _checked_finite_float(duration, "duration", positive=True)
-        watch = self._motion_watch("joint_move")
-        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/jog", body)))
-        if not wait:
-            return None
-        return self._wait_motion(frames_at_ack, target, self._timeout_for(duration, timeout), tolerance, watch)
+        return self._run_motion("joint_move", "/api/v1/motion/jog", body,
+                                duration, timeout, wait, target, tolerance, on_ack)
 
     jog = move_to
 
@@ -2619,11 +2618,19 @@ class ArmSession:
         body = {}
         if duration is not None:
             body["duration_secs"] = _checked_finite_float(duration, "duration", positive=True)
-        watch = self._motion_watch("home")
-        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/home", body)))
-        if not wait:
-            return None
-        return self._wait_motion(frames_at_ack, None, self._timeout_for(duration, timeout), None, watch)
+        return self._run_motion("home", "/api/v1/motion/home", body, duration, timeout, wait)
+
+    def _run_motion(
+        self, kind: str, path: str, body: dict, duration: float | None, timeout: float | None, wait: bool,
+        target: list[float] | None = None, tolerance: Any = None, on_ack: Callable[[dict, float], Any] | None = None,
+    ) -> ArmStatus | None:
+        watch = self._motion_watch(kind)
+        ack: dict = {}
+        frames_at_ack = self._frames_after(lambda: ack.update(watch.ack(self.command(path, body))))
+        wait_timeout = self._timeout_for(duration, timeout, ack)
+        if on_ack is not None:
+            on_ack(dict(ack), float(wait_timeout))
+        return self._wait_motion(frames_at_ack, target, wait_timeout, tolerance, watch) if wait else None
 
     def unload(self, wait: bool = True, timeout: float = 30.0) -> ArmStatus | None:
         """Normal unload: return to the resting pose, settle, then cut torque (state ends ``Idle``).
@@ -3316,10 +3323,7 @@ class ArmSession:
 
         frames_at_ack = self._frames_after(send)
         action_id = ack.get("action_id")
-        expected = ack.get("expected_duration_s")
-        if timeout is None:
-            cap = math.inf if timeout_cap is None else timeout_cap
-            timeout = min(2.0 * float(expected) + 5.0, cap) if expected else ACTION_MAX_TIMEOUT_S
+        timeout = action_timeout_for(ack, timeout, timeout_cap, ACTION_MAX_TIMEOUT_S)
         if on_ack is not None:
             on_ack(dict(ack), float(timeout))
         if not isinstance(action_id, int):
@@ -3794,11 +3798,7 @@ class ArmSession:
         with self._state:
             return self._frames
 
-    @staticmethod
-    def _timeout_for(duration: float | None, timeout: float | None) -> float:
-        if timeout is not None:
-            return timeout
-        return 30.0 if duration is None else 2.0 * float(duration) + 5.0
+    _timeout_for = staticmethod(motion_timeout_for)
 
     def _tolerances(self, target: Sequence[float], tolerance: Any) -> list[float | None]:
         if tolerance is None:
