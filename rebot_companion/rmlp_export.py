@@ -22,9 +22,17 @@ import numpy as np
 from .onnx_policy import (
     EMBEDDING_V1_LAYOUT,
     VIDEO_EMBEDDING_SOURCE,
+    OnnxPolicyManifest,
+    is_rmlp_path,
     validate_vision_spec,
 )
-from .release_gate import ReleaseGateError, _resolve_policy_dir_files, reject_external_onnx_data
+from .onnx_residual import validate_lexical_relative_path
+from .release_gate import (
+    ReleaseGateError,
+    _resolve_policy_dir_files,
+    compute_residual_policy_bundle_digest_bytes,
+    reject_external_onnx_data,
+)
 from .rmlp_package import (
     _ACTIVATION_TO_TAG as _ACTIVATION_TO_TAG,
 )
@@ -56,6 +64,7 @@ from .rmlp_package import (
     _validate_layer_sequence,
     _write_bytes_atomic,
     _write_paired_bytes_atomic,
+    _write_staged_files_atomic,
     decode_rmlp_bytes,
     encode_rmlp_bytes,
     preflight_rmlp_budget,
@@ -988,6 +997,247 @@ def require_ort_for_verification() -> None:
         )
 
 
+def _convert_or_load_rmlp_source(
+    source_path: Path,
+    source_bytes: bytes,
+    *,
+    label: str,
+    verify_ort: bool,
+    extra_probe_samples: np.ndarray | None = None,
+) -> tuple[bytes, RmlpBudget, str | None, float | None]:
+    """Convert an ``.onnx`` artifact to ``RMLP\\x01`` or validate an existing ``.rmlp`` artifact."""
+    low = source_path.name.lower()
+    if low.endswith(".rmlp"):
+        budget = preflight_rmlp_budget(source_bytes)
+        decode_rmlp_bytes(source_bytes)
+        return bytes(source_bytes), budget, None, None
+    if low.endswith(".onnx"):
+        if verify_ort:
+            require_ort_for_verification()
+        artifact = extract_mlp_from_onnx_bytes(source_bytes)
+        rmlp_bytes = artifact.to_rmlp_bytes()
+        budget = preflight_rmlp_budget(rmlp_bytes)
+        decode_rmlp_bytes(rmlp_bytes)
+        max_abs_diff: float | None = None
+        if verify_ort:
+            max_abs_diff = verify_onnx_rmlp_equivalence(
+                source_bytes,
+                rmlp_bytes,
+                extra_samples=extra_probe_samples,
+            )
+        return rmlp_bytes, budget, artifact.source_onnx_sha256, max_abs_diff
+    raise RmlpExportError(f"UNSUPPORTED_BACKEND: {label} must be an .onnx or .rmlp file, got {source_path.name!r}")
+
+
+def export_residual_rmlp_for_policy_dir(
+    policy_dir: str | Path,
+    residual_path: str | Path,
+    *,
+    out_name: str | None = None,
+    residual_out_name: str = "residual.rmlp",
+    scale: float | Sequence[float] | None = None,
+    max_residual: float | Sequence[float] | None = None,
+    input_includes_base_action: bool = False,
+    residual_normalization: dict[str, Any] | None = None,
+    verify_ort: bool = True,
+    encoder_path: str | Path | None = None,
+    preprocess_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Package a base + residual ``RMLP\\x01`` pair inside ``policy_dir`` and update ``policy.json``.
+
+    Accepts ``.onnx`` or ``.rmlp`` for both the base model (referenced by ``policy.json``) and
+    ``residual_path``. Enforces the combined 2M param / 4M MAC hard ceiling (``POLICY_TOO_LARGE``),
+    emits warnings above the 100k param / 100k MAC SG2002 launch ceiling, validates the resulting
+    manifest + model widths, and writes binaries before replacing ``policy.json`` atomically.
+    """
+    if (encoder_path is not None) != (preprocess_path is not None):
+        raise RmlpExportError("Both encoder_path and preprocess_path must be provided together")
+
+    try:
+        res_src_path = Path(residual_path).expanduser().resolve()
+    except OSError as exc:
+        raise RmlpExportError(f"Cannot resolve residual_path {residual_path!r}: {exc}") from exc
+    if not res_src_path.is_file():
+        raise RmlpExportError(f"Residual model file not found: {res_src_path}")
+    try:
+        res_src_bytes = res_src_path.read_bytes()
+    except OSError as exc:
+        raise RmlpExportError(f"Failed to read residual model {res_src_path}: {exc}") from exc
+    if not res_src_bytes:
+        raise RmlpExportError(f"Residual model file is empty: {res_src_path}")
+
+    try:
+        lock_dir = Path(policy_dir).expanduser().resolve()
+    except OSError as exc:
+        raise RmlpExportError(f"Cannot resolve policy directory {policy_dir!r}: {exc}") from exc
+
+    with _export_dir_lock(lock_dir):
+        try:
+            dir_path, policy_json_path, pj_bytes, model_rel, model_path, base_src_bytes = _resolve_policy_dir_files(
+                policy_dir
+            )
+        except ReleaseGateError as exc:
+            raise RmlpExportError(str(exc)) from exc
+
+        eff_base_out = out_name.strip() if isinstance(out_name, str) and out_name.strip() else (
+            model_rel if is_rmlp_path(model_rel) else "model.rmlp"
+        )
+        eff_res_out = residual_out_name.strip() if isinstance(residual_out_name, str) else ""
+        try:
+            validate_lexical_relative_path(eff_base_out, "out_name")
+            validate_lexical_relative_path(eff_res_out, "residual_out_name")
+        except ValueError as exc:
+            raise RmlpExportError(str(exc)) from exc
+        if not is_rmlp_path(eff_base_out):
+            raise RmlpExportError(f"UNSUPPORTED_BACKEND: out_name must end with .rmlp, got {eff_base_out!r}")
+        if not is_rmlp_path(eff_res_out):
+            raise RmlpExportError(f"UNSUPPORTED_BACKEND: residual_out_name must end with .rmlp, got {eff_res_out!r}")
+
+        base_target = (dir_path / Path(eff_base_out)).resolve()
+        res_target = (dir_path / Path(eff_res_out)).resolve()
+        try:
+            base_rel_posix = base_target.relative_to(dir_path).as_posix()
+        except ValueError:
+            raise RmlpExportError(f"out_name {eff_base_out!r} escapes {dir_path}") from None
+        try:
+            res_rel_posix = res_target.relative_to(dir_path).as_posix()
+        except ValueError:
+            raise RmlpExportError(f"residual_out_name {eff_res_out!r} escapes {dir_path}") from None
+        if base_target == res_target or base_rel_posix == res_rel_posix:
+            raise RmlpExportError(
+                f"INVALID_POLICY: residual_out_name {res_rel_posix!r} must not alias base out_name {base_rel_posix!r}"
+            )
+        policy_json_canon = policy_json_path.resolve()
+        if base_target == policy_json_canon or res_target == policy_json_canon:
+            raise RmlpExportError("INVALID_POLICY: model output paths must not overwrite policy.json")
+
+        manifest_dict = copy.deepcopy(_manifest_dict(pj_bytes))
+        vision_cfg = manifest_dict.get("vision")
+        if encoder_path is not None and preprocess_path is not None:
+            if not isinstance(vision_cfg, dict) or (
+                vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != EMBEDDING_V1_LAYOUT
+            ):
+                raise RmlpExportError(
+                    "encoder_path and preprocess_path require vision.source='video_embedding' in policy.json"
+                )
+            enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
+            prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
+            for key, actual_sha, arg_label in (
+                ("encoder_artifact_sha256", enc_sha, "encoder_path"),
+                ("preprocess_config_sha256", prep_sha, "preprocess_path"),
+            ):
+                existing = vision_cfg.get(key)
+                if existing is not None and str(existing).strip().lower() != actual_sha:
+                    raise RmlpExportError(
+                        f"Existing policy.json vision.{key} ({existing}) does not match "
+                        f"supplied {arg_label} ({actual_sha})"
+                    )
+                if existing is None:
+                    vision_cfg[key] = actual_sha
+            manifest_dict["vision"] = vision_cfg
+
+        base_rmlp_bytes, base_budget, base_onnx_sha, base_max_abs_diff = _convert_or_load_rmlp_source(
+            model_path,
+            base_src_bytes,
+            label="base model",
+            verify_ort=verify_ort,
+            extra_probe_samples=(
+                boundary_probe_inputs(manifest_dict, extract_mlp_from_onnx_bytes(base_src_bytes).input_dim)
+                if model_path.name.lower().endswith(".onnx") and verify_ort
+                else None
+            ),
+        )
+        res_rmlp_bytes, res_budget, res_onnx_sha, res_max_abs_diff = _convert_or_load_rmlp_source(
+            res_src_path,
+            res_src_bytes,
+            label="residual model",
+            verify_ort=verify_ort,
+        )
+
+        existing_res = manifest_dict.get("residual") if isinstance(manifest_dict.get("residual"), dict) else {}
+        eff_scale = scale if scale is not None else existing_res.get("scale")
+        eff_max_res = max_residual if max_residual is not None else existing_res.get("max_residual")
+        if eff_scale is None:
+            raise RmlpExportError("INVALID_POLICY: residual scale is required (pass scale / --scale)")
+        if eff_max_res is None:
+            raise RmlpExportError(
+                "INVALID_POLICY: residual max_residual is required (pass max_residual / --max-residual)"
+            )
+        eff_scale_json = (
+            list(eff_scale) if isinstance(eff_scale, Sequence) and not isinstance(eff_scale, str) else eff_scale
+        )
+        eff_max_json = (
+            list(eff_max_res) if isinstance(eff_max_res, Sequence) and not isinstance(eff_max_res, str) else eff_max_res
+        )
+
+        residual_entry: dict[str, Any] = {
+            "model_file": res_rel_posix,
+            "scale": eff_scale_json,
+            "max_residual": eff_max_json,
+            "input_includes_base_action": bool(input_includes_base_action),
+        }
+        eff_norm = residual_normalization if residual_normalization is not None else existing_res.get("normalization")
+        if eff_norm is not None:
+            residual_entry["normalization"] = copy.deepcopy(eff_norm)
+
+        manifest_dict["model_file"] = base_rel_posix
+        manifest_dict["residual"] = residual_entry
+
+        try:
+            OnnxPolicyManifest.from_dict(manifest_dict)
+            _, _, warnings = validate_rmlp_pair_against_manifest(base_rmlp_bytes, res_rmlp_bytes, manifest_dict)
+        except ValueError as exc:
+            raise RmlpExportError(str(exc)) from exc
+
+        manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        policy_sha256 = compute_residual_policy_bundle_digest_bytes(
+            manifest_bytes,
+            base_rmlp_bytes,
+            base_rel_posix,
+            res_rmlp_bytes,
+            res_rel_posix,
+        )
+
+        staged_entries: list[tuple[Path, bytes]] = []
+        if base_target != model_path.resolve() or base_rmlp_bytes != base_src_bytes:
+            staged_entries.append((base_target, base_rmlp_bytes))
+        if res_target != res_src_path or res_rmlp_bytes != res_src_bytes:
+            staged_entries.append((res_target, res_rmlp_bytes))
+        staged_entries.append((policy_json_canon, manifest_bytes))
+        _write_staged_files_atomic(staged_entries)
+
+    prov: dict[str, Any] = {
+        "rmlp_file": base_rel_posix,
+        "rmlp_sha256": hashlib.sha256(base_rmlp_bytes).hexdigest(),
+        "source_onnx_sha256": base_onnx_sha,
+        "converter_version": CONVERTER_VERSION,
+        "input_dim": base_budget.input_dim,
+        "output_dim": base_budget.output_dim,
+        "num_layers": base_budget.num_layers,
+        "max_abs_diff": base_max_abs_diff,
+        "residual_rmlp_file": res_rel_posix,
+        "residual_rmlp_sha256": hashlib.sha256(res_rmlp_bytes).hexdigest(),
+        "residual_source_onnx_sha256": res_onnx_sha,
+        "residual_input_dim": res_budget.input_dim,
+        "residual_output_dim": res_budget.output_dim,
+        "residual_num_layers": res_budget.num_layers,
+        "residual_max_abs_diff": res_max_abs_diff,
+        "base_params": base_budget.params,
+        "base_macs": base_budget.macs,
+        "residual_params": res_budget.params,
+        "residual_macs": res_budget.macs,
+        "combined_params": base_budget.params + res_budget.params,
+        "combined_macs": base_budget.macs + res_budget.macs,
+        "policy_sha256": policy_sha256,
+        "warnings": warnings,
+    }
+    vis = manifest_dict.get("vision")
+    if isinstance(vis, dict) and vis.get("source") == VIDEO_EMBEDDING_SOURCE:
+        prov["encoder_artifact_sha256"] = vis["encoder_artifact_sha256"]
+        prov["preprocess_config_sha256"] = vis["preprocess_config_sha256"]
+    return prov
+
+
 def export_rmlp_for_policy_dir(
     policy_dir: str | Path,
     *,
@@ -995,8 +1245,28 @@ def export_rmlp_for_policy_dir(
     verify_ort: bool = True,
     encoder_path: str | Path | None = None,
     preprocess_path: str | Path | None = None,
+    residual_path: str | Path | None = None,
+    residual_out_name: str = "residual.rmlp",
+    scale: float | Sequence[float] | None = None,
+    max_residual: float | Sequence[float] | None = None,
+    input_includes_base_action: bool = False,
+    residual_normalization: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert ``policy_dir``'s referenced ONNX model to ``RMLP\\x01`` and return provenance metadata."""
+    if residual_path is not None:
+        return export_residual_rmlp_for_policy_dir(
+            policy_dir,
+            residual_path,
+            out_name=out_name,
+            residual_out_name=residual_out_name,
+            scale=scale,
+            max_residual=max_residual,
+            input_includes_base_action=input_includes_base_action,
+            residual_normalization=residual_normalization,
+            verify_ort=verify_ort,
+            encoder_path=encoder_path,
+            preprocess_path=preprocess_path,
+        )
     if not isinstance(out_name, str) or not out_name.strip():
         raise RmlpExportError(f"out_name must be a non-empty relative path, got {out_name!r}")
     rel_out = Path(out_name.strip())
@@ -1134,6 +1404,7 @@ __all__ = [
     "decode_rmlp_bytes",
     "encode_rmlp_bytes",
     "eval_rmlp_numpy",
+    "export_residual_rmlp_for_policy_dir",
     "export_rmlp_for_policy_dir",
     "extract_mlp_from_onnx_bytes",
     "preflight_rmlp_budget",

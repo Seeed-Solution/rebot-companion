@@ -532,6 +532,78 @@ def _write_paired_bytes_atomic(
                 leftover.unlink(missing_ok=True)
 
 
+def _write_staged_files_atomic(entries: Sequence[tuple[Path, bytes]]) -> None:
+    """Atomically stage and commit N files in order, rolling back earlier writes on failure.
+
+    Callers should pass model binaries before ``policy.json`` so the manifest is never
+    published pointing at missing artifacts.
+    """
+    if not entries:
+        return
+    if len(entries) == 1:
+        _write_bytes_atomic(entries[0][0], entries[0][1])
+        return
+    if len(entries) == 2:
+        _write_paired_bytes_atomic(entries[0][0], entries[0][1], entries[1][0], entries[1][1])
+        return
+
+    staged: list[tuple[Path, Path, Path | None, bool]] = []
+    committed: list[tuple[Path, Path | None, bool]] = []
+    try:
+        for target, payload in entries:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            had_existing = target.exists()
+            backup: Path | None = None
+            if had_existing:
+                orig_stat = target.stat()
+                orig_mode = stat.S_IMODE(orig_stat.st_mode)
+                fd_bak, bak_name = tempfile.mkstemp(prefix=f".{target.name}.bak-", dir=str(target.parent))
+                backup = Path(bak_name)
+                with os.fdopen(fd_bak, "wb") as fb:
+                    fb.write(target.read_bytes())
+                    fb.flush()
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fb.fileno(), orig_mode)
+                    else:
+                        os.chmod(backup, orig_mode)
+                    os.fsync(fb.fileno())
+            fd_tmp, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=str(target.parent))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd_tmp, "wb") as ft:
+                ft.write(payload)
+                ft.flush()
+                os.fsync(ft.fileno())
+            staged.append((target, tmp_path, backup, had_existing))
+
+        for idx, (target, tmp_path, backup, had_existing) in enumerate(staged):
+            try:
+                os.replace(tmp_path, target)
+            except BaseException:
+                for prev_target, prev_bak, prev_had in reversed(committed):
+                    try:
+                        if prev_had and prev_bak is not None:
+                            os.replace(prev_bak, prev_target)
+                        else:
+                            prev_target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            staged[idx] = (target, Path(""), backup, had_existing)
+            committed.append((target, backup, had_existing))
+
+        seen_dirs: set[Path] = set()
+        for target, _ in entries:
+            if target.parent not in seen_dirs:
+                _fsync_dir_best_effort(target.parent)
+                seen_dirs.add(target.parent)
+    finally:
+        for _target, tmp_path, backup, _had in staged:
+            if str(tmp_path):
+                tmp_path.unlink(missing_ok=True)
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+
+
 def _resolve_manifest_state_dim(manifest_dict: dict[str, Any], action_dim: int) -> int:
     raw_inputs = manifest_dict.get("inputs")
     if isinstance(raw_inputs, dict) and isinstance(raw_inputs.get("state"), dict):

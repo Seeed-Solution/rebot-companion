@@ -178,10 +178,51 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_scalar_or_csv_floats(raw: str | None, label: str) -> float | list[float] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"{label} must be a number or comma-separated numbers, got {raw!r}")
+    vals = [float(p) for p in parts]
+    return vals[0] if len(vals) == 1 else vals
+
+
 def _cmd_export_rmlp(args: argparse.Namespace) -> int:
-    from ..rmlp_export import export_rmlp_for_policy_dir
+    from ..rmlp_export import export_residual_rmlp_for_policy_dir, export_rmlp_for_policy_dir
 
     verify_ort = not args.no_verify_ort
+    if args.residual is not None:
+        res_norm = None
+        if args.residual_norm is not None:
+            res_norm = json.loads(Path(args.residual_norm).read_text(encoding="utf-8"))
+        res = export_residual_rmlp_for_policy_dir(
+            args.policy_dir,
+            args.residual,
+            out_name=args.out,
+            residual_out_name=args.residual_out,
+            scale=_parse_scalar_or_csv_floats(args.scale, "--scale"),
+            max_residual=_parse_scalar_or_csv_floats(args.max_residual, "--max-residual"),
+            input_includes_base_action=bool(args.input_includes_base_action),
+            residual_normalization=res_norm,
+            verify_ort=verify_ort,
+        )
+        ort_verified = res.get("max_abs_diff") is not None or res.get("residual_max_abs_diff") is not None
+        payload = {**res, "ort_verified": ort_verified}
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        print(
+            f"Exported residual RMLP pair: base={res['rmlp_file']} "
+            f"({res['base_params']} params, {res['base_macs']} MACs), "
+            f"residual={res['residual_rmlp_file']} ({res['residual_params']} params, {res['residual_macs']} MACs)"
+        )
+        print(f"  combined budget:    {res['combined_params']} params, {res['combined_macs']} MACs")
+        print(f"  policy_sha256:      {res['policy_sha256']}")
+        for warn in res.get("warnings") or ():
+            print(f"WARNING: {warn}", file=sys.stderr)
+        return 0
+
     res = export_rmlp_for_policy_dir(args.policy_dir, out_name=args.out, verify_ort=verify_ort)
     max_abs_diff = res.get("max_abs_diff")
     ort_verified = max_abs_diff is not None
@@ -477,6 +518,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_rmlp = sub.add_parser("export-rmlp", help="Convert an ONNX MLP policy directory to RMLP\\x01 binary format")
     p_rmlp.add_argument("policy_dir", help="Path to local policy directory containing policy.json")
     p_rmlp.add_argument("--out", default="model.rmlp", help="Relative output filename inside policy_dir")
+    p_rmlp.add_argument(
+        "--residual",
+        default=None,
+        help="Optional residual .onnx or .rmlp model to package as a base + residual RMLP pair",
+    )
+    p_rmlp.add_argument(
+        "--residual-out",
+        default="residual.rmlp",
+        help="Relative output filename inside policy_dir for the residual RMLP (default: residual.rmlp)",
+    )
+    p_rmlp.add_argument(
+        "--scale",
+        "--residual-scale",
+        dest="scale",
+        default=None,
+        help="Residual scale: scalar >= 0 or comma-separated per-axis values",
+    )
+    p_rmlp.add_argument(
+        "--max-residual",
+        default=None,
+        help="Per-axis residual clamp > 0: scalar or comma-separated per-axis values",
+    )
+    p_rmlp.add_argument(
+        "--input-includes-base-action",
+        action="store_true",
+        help="Residual model input concatenates [obs_in, base_raw_action]",
+    )
+    p_rmlp.add_argument(
+        "--residual-norm",
+        default=None,
+        help="Optional JSON file with output-only residual normalization {action_mean, action_std}",
+    )
     p_rmlp.add_argument(
         "--no-verify-ort",
         action="store_true",

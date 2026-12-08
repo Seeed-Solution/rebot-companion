@@ -862,9 +862,10 @@ def _validate_policy_artifact_bytes(
     check_onnx_runtime: bool = True,
     manifest_dict: dict[str, Any] | None = None,
 ) -> None:
-    """Validate a policy model artifact dispatched by file extension."""
+    """Validate a policy model artifact (or residual RMLP pair) dispatched by file extension."""
     from ..onnx_policy import validate_policy_dir
-    from ..rmlp_export import validate_rmlp_against_manifest
+    from ..onnx_residual import validate_residual_file_in_dir
+    from ..rmlp_export import validate_rmlp_against_manifest, validate_rmlp_pair_against_manifest
 
     low = model_rel_posix.lower()
     if low.endswith(".rmlp"):
@@ -874,6 +875,13 @@ def _validate_policy_artifact_bytes(
             if manifest_dict is not None
             else json.loads((policy_dir / "policy.json").read_text(encoding="utf-8"))
         )
+        res_cfg = raw_manifest.get("residual") if isinstance(raw_manifest, dict) else None
+        if res_cfg is not None:
+            res_path, _ = validate_residual_file_in_dir(
+                policy_dir, model_rel_posix, str(res_cfg["model_file"]), must_exist=True
+            )
+            validate_rmlp_pair_against_manifest(model_bytes, res_path.read_bytes(), raw_manifest)
+            return
         validate_rmlp_against_manifest(model_bytes, raw_manifest)
         return
     if low.endswith(".mlp.json"):
@@ -893,6 +901,9 @@ def _verify_release_gate_bytes(
     policy_json_bytes: bytes,
     model_bytes: bytes,
     model_rel_posix: str,
+    *,
+    residual_bytes: bytes | None = None,
+    residual_rel_posix: str | None = None,
 ) -> None:
     """Parse ``rebot-release-gate/v1`` bytes and verify its policy digest matches verbatim."""
     from ..release_gate import ReleaseGate, ReleaseGateError, compute_policy_bundle_digest_bytes
@@ -902,7 +913,13 @@ def _verify_release_gate_bytes(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ReleaseGateError(f"Invalid JSON in release gate: {exc}") from exc
     gate = ReleaseGate.from_dict(gate_data)
-    actual_digest = compute_policy_bundle_digest_bytes(policy_json_bytes, model_bytes, model_rel_posix)
+    actual_digest = compute_policy_bundle_digest_bytes(
+        policy_json_bytes,
+        model_bytes,
+        model_rel_posix,
+        residual_bytes=residual_bytes,
+        residual_rel_posix=residual_rel_posix,
+    )
     if gate.policy_sha256 != actual_digest:
         raise ReleaseGateError(
             f"Release gate policy_sha256 ({gate.policy_sha256}) does not match "
@@ -1177,9 +1194,30 @@ class ArmdSandboxClient:
                     (staged_dir / "release_gate.json").write_bytes(gate_bytes)
                     upload_files["release_gate.json"] = gate_bytes
         else:
-            # the gate check (digest, external ONNX tensor data) runs before onnxruntime loads the model
+            res_rel_posix: str | None = None
+            res_bytes: bytes | None = None
+            if manifest.is_residual:
+                from ..onnx_residual import validate_residual_file_in_dir
+
+                assert manifest.residual is not None
+                res_path, res_rel_posix = validate_residual_file_in_dir(
+                    root, model_rel_posix, str(manifest.residual["model_file"]), must_exist=True
+                )
+                if res_rel_posix not in raw_files:
+                    raise FileNotFoundError(f"Residual model file declared in manifest not found: {res_path}")
+                res_bytes = raw_files[res_rel_posix]
+                if not res_bytes:
+                    raise ValueError(f"Residual model file is empty: {res_path}")
+            # the gate check (digest, external ONNX tensor data) runs before model decoding
             if gate_bytes is not None:
-                _verify_release_gate_bytes(gate_bytes, policy_json_bytes, model_bytes, model_rel_posix)
+                _verify_release_gate_bytes(
+                    gate_bytes,
+                    policy_json_bytes,
+                    model_bytes,
+                    model_rel_posix,
+                    residual_bytes=res_bytes,
+                    residual_rel_posix=res_rel_posix,
+                )
             _validate_policy_artifact_bytes(
                 root, model_rel_posix, model_bytes, check_onnx_runtime=True, manifest_dict=raw_manifest
             )
