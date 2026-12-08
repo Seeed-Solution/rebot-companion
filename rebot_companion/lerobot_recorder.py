@@ -1160,7 +1160,7 @@ class LeRobotRecorder:
         }
         if self.limits:
             info["normalization_bounds"] = {
-                "limits": [[float(l.min_position), float(l.max_position)] for l in self.limits],
+                "limits": [[float(lim.min_position), float(lim.max_position)] for lim in self.limits],
                 "closed_rad": self.closed_rad,
                 "open_rad": self.open_rad,
             }

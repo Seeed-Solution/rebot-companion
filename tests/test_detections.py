@@ -646,7 +646,7 @@ def test_annotate_obb_angle_label():
         obb_corners_norm=[(0.2, 0.4), (0.4, 0.2), (0.6, 0.4), (0.4, 0.6)],
     )
     out = annotate(snap, [det])
-    res = pil.open(io.BytesIO(out.jpeg)).convert("RGB")
+    pil.open(io.BytesIO(out.jpeg)).convert("RGB")
     assert out.width == 200 and out.height == 100
 
     # Near-90 deg angle wrapping check: 89.9 wraps to -90deg display

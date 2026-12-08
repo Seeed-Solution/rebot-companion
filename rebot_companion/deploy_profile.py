@@ -205,8 +205,8 @@ def validate_deploy_profile(raw: dict[str, Any], source_path: Path | None = None
     if isinstance(vp_z_raw, bool) or not isinstance(vp_z_raw, (int, float)):
         try:
             via_point_z = float(vp_z_raw)
-        except (ValueError, TypeError):
-            raise ValueError(f"via_point_z ({vp_z_raw!r}) must be a finite float")
+        except (ValueError, TypeError) as err:
+            raise ValueError(f"via_point_z ({vp_z_raw!r}) must be a finite float") from err
     else:
         via_point_z = float(vp_z_raw)
     if not math.isfinite(via_point_z):

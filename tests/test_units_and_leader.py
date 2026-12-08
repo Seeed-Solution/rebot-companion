@@ -2692,7 +2692,7 @@ def test_leader_bridge_velocity_bounded_ramp_and_settle():
             assert delta <= 0.3001, f"Frame {i} joint {j} jumped {delta:.4f} > 0.30 rad"
 
     # Verify converged to leader target (gap <= 0.08 rad)
-    final_gap = max(abs(l - f) for l, f in zip(bridge.read_leader_target()[:5], mock_obs.positions[:5]))
+    final_gap = max(abs(ldr - flw) for ldr, flw in zip(bridge.read_leader_target()[:5], mock_obs.positions[:5]))
     assert final_gap <= 0.0801
 
 

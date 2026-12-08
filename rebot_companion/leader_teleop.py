@@ -1082,7 +1082,7 @@ class LeaderTeleopBridge:
                 f"expected 6 DOF for SO-ARM101 ({stage}: got follower={len(follower_positions)}, leader={len(leader_target)})"
             )
         arm_gap = max(
-            (abs(l - f) for i, (l, f) in enumerate(zip(leader_target, follower_positions)) if i != self.gripper_joint),
+            (abs(ldr - flw) for i, (ldr, flw) in enumerate(zip(leader_target, follower_positions)) if i != self.gripper_joint),
             default=0.0,
         )
         overall_gap = max(abs(ldr - flw) for ldr, flw in zip(leader_target, follower_positions))
@@ -1115,10 +1115,10 @@ class LeaderTeleopBridge:
             if val is not None:
                 try:
                     v = float(val)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as err:
                     raise LeaderTeleopError(
                         f"follower joint {i + 1} ({getattr(lim, 'name', f'j{i+1}')}) has non-numeric max_velocity: {val}"
-                    )
+                    ) from err
                 if not math.isfinite(v) or v <= 0:
                     raise LeaderTeleopError(
                         f"follower joint {i + 1} ({getattr(lim, 'name', f'j{i+1}')}) has non-finite or non-positive max_velocity: {val}"
@@ -1359,7 +1359,7 @@ class LeaderTeleopBridge:
             cur_follower = cur_obs.positions
             cur_leader = self.read_leader_target()
             arm_gap = max(
-                (abs(l - f) for i, (l, f) in enumerate(zip(cur_leader, cur_follower)) if i != self.gripper_joint),
+                (abs(ldr - flw) for i, (ldr, flw) in enumerate(zip(cur_leader, cur_follower)) if i != self.gripper_joint),
                 default=0.0,
             )
             if arm_gap > 0.08:
@@ -1385,7 +1385,7 @@ class LeaderTeleopBridge:
                     if self._stop:
                         break
                     arm_gap = max(
-                        (abs(l - f) for i, (l, f) in enumerate(zip(cur_leader, cur_follower)) if i != self.gripper_joint),
+                        (abs(ldr - flw) for i, (ldr, flw) in enumerate(zip(cur_leader, cur_follower)) if i != self.gripper_joint),
                         default=0.0,
                     )
                     if arm_gap <= 0.08:

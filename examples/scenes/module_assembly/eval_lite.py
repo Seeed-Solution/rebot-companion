@@ -125,7 +125,6 @@ def main() -> int:
     )
     arm_qpos_idx = env.indexer.qpos[:6]
     arm_dof_idx = env.indexer.qvel[:6]
-    scan_xyz = np.array([0.25, -0.09, 0.21], dtype=np.float64)
 
     rows: list[dict[str, Any]] = []
     try:
