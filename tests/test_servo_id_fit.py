@@ -44,15 +44,9 @@ def write_test_episode_parquet(
     }
     if include_v2a:
         n = len(ts_list)
-        cols["release_seq"] = pa.array(
-            release_seq if release_seq is not None else [None] * n, type=pa.uint64()
-        )
-        cols["fb_rx_t"] = pa.array(
-            fb_rx_t if fb_rx_t is not None else [None] * n, type=pa.list_(pa.float64())
-        )
-        cols["fb_seq"] = pa.array(
-            fb_seq if fb_seq is not None else [None] * n, type=pa.list_(pa.uint64())
-        )
+        cols["release_seq"] = pa.array(release_seq if release_seq is not None else [None] * n, type=pa.uint64())
+        cols["fb_rx_t"] = pa.array(fb_rx_t if fb_rx_t is not None else [None] * n, type=pa.list_(pa.float64()))
+        cols["fb_seq"] = pa.array(fb_seq if fb_seq is not None else [None] * n, type=pa.list_(pa.uint64()))
         if cmd_submit_t is not None:
             cols["cmd_submit_t"] = pa.array(cmd_submit_t, type=pa.float64())
     table = pa.table(cols)
@@ -226,7 +220,10 @@ def simulate_episode(
         return write_test_episode_parquet(ts, state, action, include_v2a=True)
     if include_v2a:
         return write_test_episode_parquet(
-            ts, state, action, release_seq=rel,
+            ts,
+            state,
+            action,
+            release_seq=rel,
             fb_rx_t=None if omit_fb_rx_t else fb_rx_t,
             fb_seq=None if omit_fb_seq else fb_seq,
             include_v2a=True,
@@ -252,8 +249,13 @@ def test_parquet_roundtrip_strong_requires_both_rx_and_seq_and_mid_interval_scor
     ):
         raw_w = simulate_episode(tau_s=0.70, delay_ticks=1, dt=0.02, **kw)
         res = fit_joint_episode(
-            decode_episode_parquet(raw_w), joint_index=0, joint_name="joint_1",
-            expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02, served_period_s=0.02,
+            decode_episode_parquet(raw_w),
+            joint_index=0,
+            joint_name="joint_1",
+            expected_amplitude_rad=0.02,
+            expected_repeats=2,
+            tick_period_s=0.02,
+            served_period_s=0.02,
         )
         assert res.timing_evidence == "weak"
         assert res.status == "identified", f"weak mode refused ({kw}): {res.quality_codes}"
@@ -266,8 +268,13 @@ def test_parquet_roundtrip_strong_requires_both_rx_and_seq_and_mid_interval_scor
         tau_s=0.185, delay_ticks=2, dt=0.02, amp=0.02, repeats=2, rx_offset_s=0.012, include_v2a=True
     )
     res_mid = fit_joint_episode(
-        decode_episode_parquet(raw_mid), joint_index=0, joint_name="joint_4",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02, served_period_s=0.02,
+        decode_episode_parquet(raw_mid),
+        joint_index=0,
+        joint_name="joint_4",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=0.02,
+        served_period_s=0.02,
     )
     assert res_mid.status == "identified", f"mid-interval fit refused: {res_mid.quality_codes}"
     assert res_mid.timing_evidence == "strong"
@@ -284,8 +291,12 @@ def test_corrupt_telemetry_refuses_fit() -> None:
     bad_rel = list(ep.release_seq or [])
     bad_rel[n // 2] = int(bad_rel[n // 2] or 0) + 5
     res_gap = fit_joint_episode(
-        ep._replace(release_seq=bad_rel), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02,
+        ep._replace(release_seq=bad_rel),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=0.02,
     )
     assert res_gap.status == "refused" and T.CODE_FEEDBACK_CAPTURE_INCOMPLETE in res_gap.quality_codes
 
@@ -293,8 +304,12 @@ def test_corrupt_telemetry_refuses_fit() -> None:
     assert bad_seq[10] is not None
     bad_seq[10][0] = int(bad_seq[9][0] or 0) + 3  # type: ignore[index]
     res_seq = fit_joint_episode(
-        ep._replace(fb_seq=bad_seq), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02,
+        ep._replace(fb_seq=bad_seq),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=0.02,
     )
     assert res_seq.status == "refused" and T.CODE_FEEDBACK_CAPTURE_INCOMPLETE in res_seq.quality_codes
 
@@ -302,8 +317,12 @@ def test_corrupt_telemetry_refuses_fit() -> None:
     assert bad_rx[15] is not None
     bad_rx[15][0] = float(ep.timestamps[15]) + 0.05
     res_rx = fit_joint_episode(
-        ep._replace(fb_rx_t=bad_rx), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02,
+        ep._replace(fb_rx_t=bad_rx),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=0.02,
     )
     assert res_rx.status == "refused" and T.CODE_FEEDBACK_CAPTURE_INCOMPLETE in res_rx.quality_codes
 
@@ -313,12 +332,24 @@ def test_synthetic_damiao_20_seeds_noisy(true_tau: float, true_d: int, max_rel_e
     dt, quantum = 0.02, 2.0 * math.pi / 65536.0
     for seed in range(20):
         raw = simulate_episode(
-            tau_s=true_tau, delay_ticks=true_d, dt=dt, amp=0.02, repeats=2,
-            sigma_rad=5e-4, quantum_rad=quantum, seed=seed, include_v2a=True,
+            tau_s=true_tau,
+            delay_ticks=true_d,
+            dt=dt,
+            amp=0.02,
+            repeats=2,
+            sigma_rad=5e-4,
+            quantum_rad=quantum,
+            seed=seed,
+            include_v2a=True,
         )
         res = fit_joint_episode(
-            decode_episode_parquet(raw), joint_index=0, joint_name="j1",
-            expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt, served_period_s=dt,
+            decode_episode_parquet(raw),
+            joint_index=0,
+            joint_name="j1",
+            expected_amplitude_rad=0.02,
+            expected_repeats=2,
+            tick_period_s=dt,
+            served_period_s=dt,
         )
         assert res.status == "identified", f"seed {seed} refused: {res.quality_codes}"
         assert res.timing_evidence == "strong"
@@ -332,22 +363,49 @@ def test_synthetic_damiao_20_seeds_noisy(true_tau: float, true_d: int, max_rel_e
 def test_so_like_deadband_refusal_and_recovery() -> None:
     dt = 0.02
     raw_small = simulate_episode(
-        tau_s=0.06, delay_ticks=1, dead_band_rad=0.02, break_away_rad=0.024,
-        dt=dt, amp=0.015, repeats=2, feedback_hold_ticks=2, include_v2a=True,
+        tau_s=0.06,
+        delay_ticks=1,
+        dead_band_rad=0.02,
+        break_away_rad=0.024,
+        dt=dt,
+        amp=0.015,
+        repeats=2,
+        feedback_hold_ticks=2,
+        include_v2a=True,
     )
     res_small = fit_joint_episode(
-        decode_episode_parquet(raw_small), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.015, expected_repeats=2, tick_period_s=dt, served_period_s=0.04,
+        decode_episode_parquet(raw_small),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.015,
+        expected_repeats=2,
+        tick_period_s=dt,
+        served_period_s=0.04,
     )
     assert res_small.status == "refused" and T.CODE_INSUFFICIENT_EXCITATION in res_small.quality_codes
 
     raw_big = simulate_episode(
-        tau_s=0.12, delay_ticks=1, dead_band_rad=0.015, break_away_rad=0.018,
-        dt=dt, amp=0.05, repeats=2, speed_rad_s=0.6, feedback_hold_ticks=2, sigma_rad=2e-4, seed=7, include_v2a=True,
+        tau_s=0.12,
+        delay_ticks=1,
+        dead_band_rad=0.015,
+        break_away_rad=0.018,
+        dt=dt,
+        amp=0.05,
+        repeats=2,
+        speed_rad_s=0.6,
+        feedback_hold_ticks=2,
+        sigma_rad=2e-4,
+        seed=7,
+        include_v2a=True,
     )
     res_big = fit_joint_episode(
-        decode_episode_parquet(raw_big), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.05, expected_repeats=2, tick_period_s=dt, served_period_s=0.04,
+        decode_episode_parquet(raw_big),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.05,
+        expected_repeats=2,
+        tick_period_s=dt,
+        served_period_s=0.04,
     )
     assert res_big.status == "identified", f"unexpected refusal: {res_big.quality_codes}"
     assert res_big.dead_band_rad is not None and abs(res_big.dead_band_rad - 0.015) < 0.005
@@ -358,22 +416,34 @@ def test_refusal_gates_non_repeatable_poor_fit_and_unidentifiable_delay() -> Non
     dt = 0.02
     raw_nr = simulate_episode(tau_s=[0.12, 0.65], delay_ticks=1, dt=dt, amp=0.025, repeats=2, include_v2a=True)
     res_nr = fit_joint_episode(
-        decode_episode_parquet(raw_nr), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.025, expected_repeats=2, tick_period_s=dt,
+        decode_episode_parquet(raw_nr),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.025,
+        expected_repeats=2,
+        tick_period_s=dt,
     )
     assert res_nr.status == "refused" and T.CODE_NON_REPEATABLE in res_nr.quality_codes
 
     raw_pf = simulate_episode(tau_s=0.25, delay_ticks=1, dt=dt, amp=0.02, repeats=2, sigma_rad=0.008, seed=11)
     res_pf = fit_joint_episode(
-        decode_episode_parquet(raw_pf), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt,
+        decode_episode_parquet(raw_pf),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=dt,
     )
     assert res_pf.status == "refused" and T.CODE_POOR_FIT in res_pf.quality_codes
 
     raw_ud = simulate_episode(tau_s=0.185, delay_ticks=T.MAX_FIT_DELAY_TICKS, dt=dt, amp=0.02, repeats=2)
     res_ud = fit_joint_episode(
-        decode_episode_parquet(raw_ud), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt,
+        decode_episode_parquet(raw_ud),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=dt,
     )
     assert res_ud.status == "refused" and T.CODE_UNIDENTIFIABLE_DELAY in res_ud.quality_codes
 
@@ -392,9 +462,14 @@ def test_derive_joint_lag_cap_and_authoritative_baseline() -> None:
 
     bad_kin = {
         "snapshot": {
-            "arm_dof": 6, "servo_max_lead_rad": 0.35, "served_period_s": 0.02,
+            "arm_dof": 6,
+            "servo_max_lead_rad": 0.35,
+            "served_period_s": 0.02,
             "jog_lag": {
-                "tau_s": [0.7] * 6, "dead_band_rad": [0.0] * 6, "feedback_age_s": 0.05, "max_velocity": [9.9] * 6,
+                "tau_s": [0.7] * 6,
+                "dead_band_rad": [0.0] * 6,
+                "feedback_age_s": 0.05,
+                "max_velocity": [9.9] * 6,
             },
         }
     }
@@ -405,14 +480,29 @@ def test_build_proposal_partial_rounding_nonfinal_gripper_and_m3_no_baseline() -
     base = _authoritative_b601_baseline()
     arm_joints = [0, 1, 3, 4, 5, 6]
     jf_ok = T.JointFitResult(
-        joint_index=3, joint_name="j4", status="identified", timing_evidence="strong",
-        tau_s=0.61234, delay_s=0.04001, delay_uncertainty_s=0.01001, dead_band_rad=0.0,
+        joint_index=3,
+        joint_name="j4",
+        status="identified",
+        timing_evidence="strong",
+        tau_s=0.61234,
+        delay_s=0.04001,
+        delay_uncertainty_s=0.01001,
+        dead_band_rad=0.0,
     )
     jf_ref = T.JointFitResult(
-        joint_index=0, joint_name="j1", status="refused", timing_evidence="strong", quality_codes=[T.CODE_POOR_FIT],
+        joint_index=0,
+        joint_name="j1",
+        status="refused",
+        timing_evidence="strong",
+        quality_codes=[T.CODE_POOR_FIT],
     )
     prop, err = build_proposal(
-        joints=[jf_ok, jf_ref], baseline=base, tick_period_s=0.02, arm_dof=6, arm_joints=arm_joints, complete=True,
+        joints=[jf_ok, jf_ref],
+        baseline=base,
+        tick_period_s=0.02,
+        arm_dof=6,
+        arm_joints=arm_joints,
+        complete=True,
     )
     assert err is None and prop is not None
     assert prop.partial_axes is True and prop.identified_axes == [3]
@@ -423,7 +513,11 @@ def test_build_proposal_partial_rounding_nonfinal_gripper_and_m3_no_baseline() -
 
     # M3: without authoritative armd baseline, proposal is None with explicit reason.
     p_none, e_none = build_proposal(
-        joints=[jf_ok], baseline=None, tick_period_s=0.02, arm_dof=6, complete=True,
+        joints=[jf_ok],
+        baseline=None,
+        tick_period_s=0.02,
+        arm_dof=6,
+        complete=True,
         baseline_reason="authoritative armd jog_lag baseline unavailable",
     )
     assert p_none is None and e_none == "authoritative armd jog_lag baseline unavailable"
@@ -462,8 +556,12 @@ def test_audit_accepts_legal_hold_and_refuses_expired_hold_with_continuous_relea
     audit_legal, *_ = audit_axis_capture(ep_legal, 0, dt)
     assert audit_legal.capture_complete is True, f"legal hold rejected: {audit_legal.issues}"
     res_legal = fit_joint_episode(
-        ep_legal, joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt,
+        ep_legal,
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=dt,
     )
     assert T.CODE_FEEDBACK_CAPTURE_INCOMPLETE not in res_legal.quality_codes
 
@@ -473,8 +571,12 @@ def test_audit_accepts_legal_hold_and_refuses_expired_hold_with_continuous_relea
     audit_exp, *_ = audit_axis_capture(ep_expired, 0, dt)
     assert audit_exp.capture_complete is False, "expired stale RX hold must fail capture audit"
     res_exp = fit_joint_episode(
-        ep_expired, joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=dt,
+        ep_expired,
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=dt,
     )
     assert res_exp.status == "refused"
     assert T.CODE_FEEDBACK_CAPTURE_INCOMPLETE in res_exp.quality_codes
@@ -504,8 +606,13 @@ def test_pre_submit_cmd_submit_t_selects_prior_command_and_legacy_fallback_noted
     base = _authoritative_b601_baseline()
     raw_legacy = simulate_episode(tau_s=0.70, delay_ticks=1, dt=0.02, include_v2a=True)
     res_legacy = fit_joint_episode(
-        decode_episode_parquet(raw_legacy), joint_index=0, joint_name="j1",
-        expected_amplitude_rad=0.02, expected_repeats=2, tick_period_s=0.02, served_period_s=0.02,
+        decode_episode_parquet(raw_legacy),
+        joint_index=0,
+        joint_name="j1",
+        expected_amplitude_rad=0.02,
+        expected_repeats=2,
+        tick_period_s=0.02,
+        served_period_s=0.02,
     )
     assert res_legacy.status == "identified", f"legacy fit refused: {res_legacy.quality_codes}"
     assert getattr(res_legacy, "cmd_time_source", None) == "timestamp"

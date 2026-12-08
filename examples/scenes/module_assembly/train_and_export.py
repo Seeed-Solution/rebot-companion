@@ -70,8 +70,11 @@ class EpisodeChunkDataset(Dataset):
         self.index: list[tuple[int, int]] = []
         for ep_idx, p in enumerate(ep_files):
             ep = s2r_ft.load_validated_episode_npz(
-                p, state_mean=self.state_mean, state_std=self.state_std,
-                action_mean=self.action_mean, action_std=self.action_std,
+                p,
+                state_mean=self.state_mean,
+                state_std=self.state_std,
+                action_mean=self.action_mean,
+                action_std=self.action_std,
             )
             self.episodes.append(ep)
             for t in range(len(ep["states"])):
@@ -447,9 +450,16 @@ def export_bundles(
     )
     with s2r_ft.stage_bundle_dir(bundle_dir) as stage_dir:
         return _write_staged_bundles(
-            policy, dataset_dir, stage_dir, chunk_size=chunk_size, replan_every=replan_every,
-            temporal_ensemble_k=temporal_ensemble_k, compile_cvimodel=compile_cvimodel,
-            info=info, stats=resolved_stats, dataset_dirs=dataset_dirs,
+            policy,
+            dataset_dir,
+            stage_dir,
+            chunk_size=chunk_size,
+            replan_every=replan_every,
+            temporal_ensemble_k=temporal_ensemble_k,
+            compile_cvimodel=compile_cvimodel,
+            info=info,
+            stats=resolved_stats,
+            dataset_dirs=dataset_dirs,
         )
 
 
@@ -477,8 +487,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         ds = datasets[0]
         gen = torch.Generator().manual_seed(cfg.seed) if cfg.seed is not None else None
         loader = DataLoader(
-            ds, batch_size=args.batch_size, shuffle=True, num_workers=cfg.num_workers,
-            pin_memory=pin_memory, generator=gen,
+            ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=cfg.num_workers,
+            pin_memory=pin_memory,
+            generator=gen,
         )
         print(f"Training module_assembly ACT-lite on {device}: {len(ds.episodes)} eps, {len(ds)} frames", flush=True)
     else:
@@ -541,14 +555,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
     meta = s2r_ft.build_checkpoint_meta(
-        arch="module_assembly_act_lite", chunk_size=args.chunk_size, hidden_dim=args.hidden_dim,
-        run_cfg=cfg, final_l1=final_l1, train_time_s=time.perf_counter() - t0,
+        arch="module_assembly_act_lite",
+        chunk_size=args.chunk_size,
+        hidden_dim=args.hidden_dim,
+        run_cfg=cfg,
+        final_l1=final_l1,
+        train_time_s=time.perf_counter() - t0,
     )
     s2r_ft.save_checkpoint_atomic(model, meta, cfg.ckpt_path, final_l1=final_l1)
     report = export_bundles(
-        model, cfg.primary_root, args.bundle_dir, chunk_size=args.chunk_size,
-        compile_cvimodel=not args.skip_tpu, stats=cfg.stats, dataset_dirs=cfg.dataset_dirs,
-        primary_info=cfg.primary_info, _stats_validated=True,
+        model,
+        cfg.primary_root,
+        args.bundle_dir,
+        chunk_size=args.chunk_size,
+        compile_cvimodel=not args.skip_tpu,
+        stats=cfg.stats,
+        dataset_dirs=cfg.dataset_dirs,
+        primary_info=cfg.primary_info,
+        _stats_validated=True,
     )
     print("Export report:", json.dumps(report, indent=2), flush=True)
     return 0

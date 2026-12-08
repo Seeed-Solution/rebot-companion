@@ -282,7 +282,13 @@ def _obb_geometry(item: Any, raw_fmt: str | None = None) -> tuple[list[tuple[flo
         fmt = item.get("format") or raw_fmt
         if fmt not in ("obb", "rbox"):
             return None
-        bbox = item.get("rbox") if isinstance(item.get("rbox"), list) else item.get("bbox") if isinstance(item.get("bbox"), list) else item.get("box")
+        bbox = (
+            item.get("rbox")
+            if isinstance(item.get("rbox"), list)
+            else item.get("bbox")
+            if isinstance(item.get("bbox"), list)
+            else item.get("box")
+        )
         bbox = bbox if isinstance(bbox, list) and len(bbox) >= 5 else None
         if bbox:
             vals = [_opt_float(v) for v in bbox[:5]]

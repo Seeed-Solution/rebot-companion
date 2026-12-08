@@ -189,13 +189,9 @@ def _collect_pack_raw_bytes(
                 if ext == ".urdf":
                     raise ValueError(URDF_UNSUPPORTED_MESSAGE)
                 if ext == ".xml" and file_size > SCENE_TOOL_MAX_XML_BYTES:
-                    raise ValueError(
-                        f"{rel_posix}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit"
-                    )
+                    raise ValueError(f"{rel_posix}: XML file exceeds {SCENE_TOOL_MAX_XML_BYTES} byte (512 KiB) limit")
                 if ext in MESH_EXTENSIONS and file_size > SCENE_TOOL_MAX_MESH_BYTES:
-                    raise ValueError(
-                        f"{rel_posix}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit"
-                    )
+                    raise ValueError(f"{rel_posix}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit")
             if max_total_bytes is not None:
                 remaining = max_total_bytes - total_bytes
                 if file_size > remaining:
@@ -328,8 +324,7 @@ def validate_msh_bytes(rel_path: str, data: bytes) -> int:
     nvert, nnorm, ntex, nface = struct.unpack_from("<4i", data, 0)
     if nvert <= 0 or nnorm < 0 or ntex < 0 or nface < 0:
         raise ValueError(
-            f"{rel_path}: MSH header has invalid counts (vertex={nvert}, normal={nnorm}, "
-            f"texcoord={ntex}, face={nface})"
+            f"{rel_path}: MSH header has invalid counts (vertex={nvert}, normal={nnorm}, texcoord={ntex}, face={nface})"
         )
     if nnorm not in (0, nvert) or ntex not in (0, nvert):
         raise ValueError(f"{rel_path}: MSH normal/texcoord counts must be 0 or equal to the vertex count")
@@ -414,9 +409,7 @@ def validate_obj_bytes(rel_path: str, data: bytes) -> int:
         except ValueError as exc:
             raise ValueError(f"{rel_path}: invalid OBJ {kind_label} index {raw_idx!r}") from exc
         if idx == 0 or (idx > 0 and idx > count) or (idx < 0 and -idx > count):
-            raise ValueError(
-                f"{rel_path}: OBJ {kind_label} index {idx} out of bounds (count={count})"
-            )
+            raise ValueError(f"{rel_path}: OBJ {kind_label} index {idx} out of bounds (count={count})")
 
     for face_tokens in faces:
         for tok in face_tokens:
@@ -495,8 +488,10 @@ def decode_inline_pack_files(
                     buf.extend(encoded_chunk)
                 raw_bytes = bytes(buf)
         else:
-            msg = non_str_msg.format(rel=rel, raw_val=raw_val) if non_str_msg else (
-                f"{field_name}[{rel!r}] must be str or bytes, got {type(raw_val).__name__}"
+            msg = (
+                non_str_msg.format(rel=rel, raw_val=raw_val)
+                if non_str_msg
+                else (f"{field_name}[{rel!r}] must be str or bytes, got {type(raw_val).__name__}")
             )
             raise ValueError(msg)
         remaining -= len(raw_bytes)
@@ -626,9 +621,7 @@ def _validate_inline_mesh_elem(rel: str, elem: ET.Element) -> int:
             except ValueError as exc:
                 raise ValueError(f"{rel}: inline <mesh face> has non-integer index {tok!r}") from exc
             if fidx < 0 or fidx >= inline_vcount:
-                raise ValueError(
-                    f"{rel}: inline <mesh face> index {fidx} out of bounds (vertices={inline_vcount})"
-                )
+                raise ValueError(f"{rel}: inline <mesh face> index {fidx} out of bounds (vertices={inline_vcount})")
     return inline_vcount
 
 
@@ -731,9 +724,7 @@ def validate_scene_tool_pack_files(
 
     total_bytes = sum(len(data) for data in decoded.values())
     if total_bytes > SCENE_TOOL_MAX_TOTAL_BYTES:
-        raise ValueError(
-            f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte (10 MiB) limit ({total_bytes} bytes)"
-        )
+        raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_BYTES} byte (10 MiB) limit ({total_bytes} bytes)")
 
     manifest_name = "scene.json" if kind == "scene" else "tool.json"
     if manifest_name not in decoded:
@@ -750,9 +741,7 @@ def validate_scene_tool_pack_files(
         if not isinstance(raw_manifest_id, str) or (
             raw_manifest_id != "" and not SANDBOX_PACK_ID_RE.fullmatch(raw_manifest_id)
         ):
-            raise ValueError(
-                f"Invalid {kind} pack id {raw_manifest_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}"
-            )
+            raise ValueError(f"Invalid {kind} pack id {raw_manifest_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}")
         manifest_id = raw_manifest_id
     else:
         manifest_id = ""
@@ -763,9 +752,7 @@ def validate_scene_tool_pack_files(
         effective_id = pack_id
     else:
         if not manifest_id:
-            raise ValueError(
-                f"Invalid {kind} pack id {manifest_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}"
-            )
+            raise ValueError(f"Invalid {kind} pack id {manifest_id!r}; expected {SANDBOX_PACK_ID_RE.pattern}")
         effective_id = manifest_id
 
     staging_meta = _normalize_manifest_assets(manifest_name, meta)
@@ -801,9 +788,7 @@ def validate_scene_tool_pack_files(
             if mesh_count > SCENE_TOOL_MAX_MESH_COUNT:
                 raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_MESH_COUNT} mesh file limit")
             if len(data) > SCENE_TOOL_MAX_MESH_BYTES:
-                raise ValueError(
-                    f"{rel}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit"
-                )
+                raise ValueError(f"{rel}: mesh file exceeds {SCENE_TOOL_MAX_MESH_BYTES} byte (4 MiB) limit")
             if ext == ".stl":
                 total_vertices += validate_stl_bytes(rel, data)
             elif ext == ".obj":
@@ -825,9 +810,7 @@ def validate_scene_tool_pack_files(
         )
 
     if total_vertices > SCENE_TOOL_MAX_TOTAL_VERTICES:
-        raise ValueError(
-            f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_VERTICES} total vertex limit ({total_vertices})"
-        )
+        raise ValueError(f"{kind} pack exceeds {SCENE_TOOL_MAX_TOTAL_VERTICES} total vertex limit ({total_vertices})")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_root = Path(tmpdir).resolve()
@@ -922,8 +905,7 @@ def _verify_release_gate_bytes(
     )
     if gate.policy_sha256 != actual_digest:
         raise ReleaseGateError(
-            f"Release gate policy_sha256 ({gate.policy_sha256}) does not match "
-            f"policy bundle digest ({actual_digest})"
+            f"Release gate policy_sha256 ({gate.policy_sha256}) does not match policy bundle digest ({actual_digest})"
         )
 
 
@@ -1158,9 +1140,7 @@ class ArmdSandboxClient:
 
         if export_rmlp:
             if not model_rel_posix.lower().endswith(".onnx"):
-                raise ValueError(
-                    f"export_rmlp=True requires an ONNX model_file, got {model_rel_posix!r}"
-                )
+                raise ValueError(f"export_rmlp=True requires an ONNX model_file, got {model_rel_posix!r}")
             if verify_ort:
                 require_ort_for_verification()  # before anything is staged or uploaded
             validate_policy_dir(root, check_runtime=True)
@@ -1178,9 +1158,7 @@ class ArmdSandboxClient:
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 staged_dir = Path(tmpdir)
-                staged_policy_bytes = (
-                    json.dumps(staged_manifest, indent=2, ensure_ascii=False) + "\n"
-                ).encode("utf-8")
+                staged_policy_bytes = (json.dumps(staged_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
                 (staged_dir / "policy.json").write_bytes(staged_policy_bytes)
                 (staged_dir / "model.rmlp").write_bytes(rmlp_bytes)
 

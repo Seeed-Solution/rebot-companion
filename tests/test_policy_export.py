@@ -645,7 +645,6 @@ def test_cli_rebot_policy_export_outputs_sha256_and_handles_errors(tmp_path: Pat
     assert "joint_positions" in err_out
 
 
-
 def _build_external_data_onnx_bytes(*, location: str = "initializer") -> bytes:
     """Build an ONNX ModelProto referencing external tensor data (data_location=1)."""
     # StringStringEntryProto: key=1, value=2
@@ -774,10 +773,7 @@ def _build_custom_linear_onnx_bytes(
     )
     opset = _encode_string(1, "") + _encode_int(2, 13)
     return (
-        _encode_int(1, 8)
-        + _encode_string(2, "rebot-companion")
-        + _encode_message(7, graph)
-        + _encode_message(8, opset)
+        _encode_int(1, 8) + _encode_string(2, "rebot-companion") + _encode_message(7, graph) + _encode_message(8, opset)
     )
 
 

@@ -55,24 +55,45 @@ from ..policy_runner import Policy, PolicyRunner, RunResult
 log = logging.getLogger("rebot_companion.s2r.eval_session")
 
 SAFETY_FAULT_REASONS = frozenset({"fault", "estop", "collision_hold", "blocked"})
-_LEASE_ERROR_CODES = frozenset({
-    "LEASE_LOST", "NO_LEASE", "LEASE_BUSY", "CONTROLLER_BUSY",
-    "PREEMPT_COOLDOWN", "GUARD_TIMEOUT", "ARMD_RESTARTED",
-})
+_LEASE_ERROR_CODES = frozenset(
+    {
+        "LEASE_LOST",
+        "NO_LEASE",
+        "LEASE_BUSY",
+        "CONTROLLER_BUSY",
+        "PREEMPT_COOLDOWN",
+        "GUARD_TIMEOUT",
+        "ARMD_RESTARTED",
+    }
+)
 _ESTOP_ERROR_CODES = frozenset({"ESTOP", "ESTOP_ACTIVE", "E_STOP"})
 _COLLISION_ERROR_CODES = frozenset({"COLLISION", "COLLISION_HOLD"})
-_FAULT_ERROR_CODES = frozenset({
-    "FAULT", "FAULT_ACTIVE", "WATCHDOG", "EPOCH_MISMATCH",
-    "SAFETY_FAULT", "SAFETY_STOP", "FOLLOWING_ERROR", "OVERCURRENT",
-})
+_FAULT_ERROR_CODES = frozenset(
+    {
+        "FAULT",
+        "FAULT_ACTIVE",
+        "WATCHDOG",
+        "EPOCH_MISMATCH",
+        "SAFETY_FAULT",
+        "SAFETY_STOP",
+        "FOLLOWING_ERROR",
+        "OVERCURRENT",
+    }
+)
 _PRIMARY_FAULT_MAP: dict[str, tuple[str, str]] = {
     EVIDENCE_ESTOP: ("estop", "E-stop latched"),
     EVIDENCE_FAULT: ("fault", "arm fault"),
     EVIDENCE_COLLISION: ("collision_hold", "collision hold"),
 }
-_PRIMARY_EVIDENCE_KINDS = frozenset({
-    EVIDENCE_ESTOP, EVIDENCE_FAULT, EVIDENCE_COLLISION, EVIDENCE_LEASE_LOST, EVIDENCE_DISCONNECT,
-})
+_PRIMARY_EVIDENCE_KINDS = frozenset(
+    {
+        EVIDENCE_ESTOP,
+        EVIDENCE_FAULT,
+        EVIDENCE_COLLISION,
+        EVIDENCE_LEASE_LOST,
+        EVIDENCE_DISCONNECT,
+    }
+)
 
 
 class OwnershipState(str, Enum):
@@ -508,8 +529,12 @@ class ArmOwnership:
         if self._session is not None:
             return self._session
         sess = self._session_factory(
-            self.client, client_id=self._next_client_id(role), safe_exit="off",
-            connect_timeout=self.connect_timeout, obs_hz=self.obs_hz, send_timeout=self.send_timeout,
+            self.client,
+            client_id=self._next_client_id(role),
+            safe_exit="off",
+            connect_timeout=self.connect_timeout,
+            obs_hz=self.obs_hz,
+            send_timeout=self.send_timeout,
         )
         try:
             sess.open()
@@ -590,7 +615,10 @@ class ArmOwnership:
         """Open the trial's single session, arm if needed, move to ``scan_pose`` at capped speed, and keep it."""
         self._raise_if_latched()
         fail_check = {
-            "verified": False, "pose_name": self.scan_pose, "max_err_rad": None, "tol_rad": self.scan_pose_tol_rad
+            "verified": False,
+            "pose_name": self.scan_pose,
+            "max_err_rad": None,
+            "tol_rad": self.scan_pose_tol_rad,
         }
         sess = self._open_session("scan")
         try:
@@ -618,8 +646,10 @@ class ArmOwnership:
             obs = self.check_session_observation(self.connect_timeout)
             max_err = max(abs(float(a) - float(b)) for a, b in zip(obs.positions, self.scan_positions))
             check = {
-                "verified": max_err <= self.scan_pose_tol_rad, "pose_name": self.scan_pose,
-                "max_err_rad": round(max_err, 6), "tol_rad": self.scan_pose_tol_rad,
+                "verified": max_err <= self.scan_pose_tol_rad,
+                "pose_name": self.scan_pose,
+                "max_err_rad": round(max_err, 6),
+                "tol_rad": self.scan_pose_tol_rad,
             }
             if max_err > self.scan_pose_tol_rad:
                 raise ScanPoseError(
@@ -695,14 +725,21 @@ class ArmOwnership:
 
     def _finish_outcome_for_exc(self, exc: OwnershipError) -> FinishOutcome:
         return FinishOutcome(
-            requested=False, parked=False, detail=f"not parked: {exc.reason}",
-            terminal_reason=exc.reason, terminal_detail=exc.detail, safety_fault=exc.safety_fault,
+            requested=False,
+            parked=False,
+            detail=f"not parked: {exc.reason}",
+            terminal_reason=exc.reason,
+            terminal_detail=exc.detail,
+            safety_fault=exc.safety_fault,
         )
 
     def _latched_finish_outcome(self) -> FinishOutcome:
         return FinishOutcome(
-            requested=False, parked=False, detail=f"not parked: {self.latch_reason}",
-            terminal_reason=self.latch_reason, terminal_detail=self.latch_detail,
+            requested=False,
+            parked=False,
+            detail=f"not parked: {self.latch_reason}",
+            terminal_reason=self.latch_reason,
+            terminal_detail=self.latch_detail,
             safety_fault=self._is_safety_fault_latch,
         )
 
@@ -742,7 +779,9 @@ class ArmOwnership:
                         outcome = _park_failed(f"stop failed: {stop_exc}", terminal_detail=str(stop_exc))
                 if outcome is None:
                     move_res = sess.move_to_pose(
-                        self.scan_pose, speed_scale=self.speed_scale, include_gripper=True,
+                        self.scan_pose,
+                        speed_scale=self.speed_scale,
+                        include_gripper=True,
                         timeout=self.scan_move_timeout_s,
                     )
                     if not move_res.ok:

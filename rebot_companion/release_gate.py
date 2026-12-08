@@ -154,13 +154,10 @@ def _check_tensor_proto(buf: memoryview) -> None:
     label = f" {tensor_name!r}" if tensor_name else ""
     if data_location is not None and data_location != 0:
         raise ReleaseGateError(
-            f"ONNX tensor{label} declares data_location={data_location} (EXTERNAL); "
-            "external tensor data is forbidden"
+            f"ONNX tensor{label} declares data_location={data_location} (EXTERNAL); external tensor data is forbidden"
         )
     if has_external_data:
-        raise ReleaseGateError(
-            f"ONNX tensor{label} declares external_data; external tensor data is forbidden"
-        )
+        raise ReleaseGateError(f"ONNX tensor{label} declares external_data; external tensor data is forbidden")
 
 
 def _check_sparse_tensor_proto(buf: memoryview) -> None:
@@ -381,8 +378,8 @@ def _resolve_policy_dir_bundle(
     reject_external_onnx: bool | None = None,
 ) -> PolicyBundleSnapshot:
     """Read ``policy.json``, base model, and optional residual model once and compute the bundle digest."""
-    dir_path, policy_json_path, policy_json_bytes, model_rel_posix, model_path, model_bytes = (
-        _resolve_policy_dir_files(policy_dir)
+    dir_path, policy_json_path, policy_json_bytes, model_rel_posix, model_path, model_bytes = _resolve_policy_dir_files(
+        policy_dir
     )
     raw_manifest = json.loads(policy_json_bytes.decode("utf-8"))
     raw_residual = raw_manifest.get("residual")
@@ -426,8 +423,10 @@ def _resolve_policy_dir_bundle(
             f"policy.json residual.model_file {res_model_file!r} must not alias base model_file {model_rel_posix!r}"
         )
     policy_json_canon = policy_json_path.resolve()
-    if res_path == policy_json_canon or res_rel_posix == "policy.json" or same_file_identity(
-        policy_json_canon, res_path
+    if (
+        res_path == policy_json_canon
+        or res_rel_posix == "policy.json"
+        or same_file_identity(policy_json_canon, res_path)
     ):
         raise ReleaseGateError("policy.json residual.model_file must not alias policy.json")
     if not res_path.is_file():
@@ -580,8 +579,7 @@ class ReleaseGate:
         schema_version = _require_non_empty_str(raw.get("schema_version"), "schema_version")
         if schema_version != RELEASE_GATE_SCHEMA_VERSION:
             raise ReleaseGateError(
-                f"Unsupported release gate schema_version {schema_version!r}; "
-                f"expected {RELEASE_GATE_SCHEMA_VERSION!r}"
+                f"Unsupported release gate schema_version {schema_version!r}; expected {RELEASE_GATE_SCHEMA_VERSION!r}"
             )
 
         authorization_tier = _require_non_empty_str(raw.get("authorization_tier"), "authorization_tier")
@@ -735,9 +733,7 @@ def _verify_shadow_evidence_file(
     if expected_ev_sha is not None:
         actual_ev_sha = hashlib.sha256(ev_bytes).hexdigest()
         if actual_ev_sha != expected_ev_sha:
-            raise ReleaseGateError(
-                f"Shadow evidence SHA-256 mismatch: expected {expected_ev_sha}, got {actual_ev_sha}"
-            )
+            raise ReleaseGateError(f"Shadow evidence SHA-256 mismatch: expected {expected_ev_sha}, got {actual_ev_sha}")
 
     try:
         ev_data = json.loads(ev_bytes.decode("utf-8"))
@@ -747,9 +743,7 @@ def _verify_shadow_evidence_file(
 
     ev_schema = _require_non_empty_str(ev_dict.get("schema_version"), "shadow_evidence.schema_version")
     if ev_schema != SHADOW_EVIDENCE_SCHEMA_VERSION:
-        raise ReleaseGateError(
-            f"Shadow evidence schema_version {ev_schema!r} != {SHADOW_EVIDENCE_SCHEMA_VERSION!r}"
-        )
+        raise ReleaseGateError(f"Shadow evidence schema_version {ev_schema!r} != {SHADOW_EVIDENCE_SCHEMA_VERSION!r}")
     if _require_bool(ev_dict.get("dry_run"), "shadow_evidence.dry_run") is not True:
         raise ReleaseGateError("Shadow evidence dry_run must be True")
     if _require_bool(ev_dict.get("shadow_run_passed"), "shadow_evidence.shadow_run_passed") is not True:
@@ -785,9 +779,7 @@ def _verify_shadow_evidence_file(
         if ev_violations != 0:
             raise ReleaseGateError(f"Shadow evidence violations must be 0, got {ev_violations}")
     else:
-        raise ReleaseGateError(
-            f"Shadow evidence violations must be an empty list or 0, got {ev_violations!r}"
-        )
+        raise ReleaseGateError(f"Shadow evidence violations must be an empty list or 0, got {ev_violations!r}")
 
 
 def record_video_embedding_digests(
@@ -890,9 +882,7 @@ def verify_release_gate(
             raise ReleaseGateError("Either (policy_sha256, manifest) or policy_dir is required")
         snap = _resolve_policy_dir_bundle(policy_dir)
         actual_digest = (
-            _require_sha256_hex(policy_sha256, "runtime policy_sha256")
-            if policy_sha256 is not None
-            else snap.digest
+            _require_sha256_hex(policy_sha256, "runtime policy_sha256") if policy_sha256 is not None else snap.digest
         )
         if manifest is not None:
             resolved_manifest = manifest
@@ -1017,8 +1007,7 @@ def verify_release_gate(
         )
     if resolved_manifest.fps is not None and int(resolved_manifest.fps) != rc["fps"]:
         raise ReleaseGateError(
-            f"ONNX manifest fps ({resolved_manifest.fps}) does not match "
-            f"release gate runner_config.fps ({rc['fps']})"
+            f"ONNX manifest fps ({resolved_manifest.fps}) does not match release gate runner_config.fps ({rc['fps']})"
         )
 
     # 4. Mandatory scene_id, tool_id, and calibration_digest bindings
@@ -1030,27 +1019,20 @@ def verify_release_gate(
 
     runtime_tool_id = _require_non_empty_str(tool_id, "runtime tool_id")
     if runtime_tool_id != validated.tool_id:
-        raise ReleaseGateError(
-            f"Runtime tool_id {runtime_tool_id!r} does not match release gate {validated.tool_id!r}"
-        )
+        raise ReleaseGateError(f"Runtime tool_id {runtime_tool_id!r} does not match release gate {validated.tool_id!r}")
 
     runtime_calib = _require_non_empty_str(calibration_digest, "runtime calibration_digest")
     if runtime_calib != validated.calibration_digest:
         raise ReleaseGateError(
-            f"Runtime calibration_digest {runtime_calib!r} does not match "
-            f"release gate {validated.calibration_digest!r}"
+            f"Runtime calibration_digest {runtime_calib!r} does not match release gate {validated.calibration_digest!r}"
         )
 
     # 5. Verify simulation evaluation gate
     sim = validated.sim_eval
     if sim["seeds_total"] < MIN_SIM_EVAL_SEEDS:
-        raise ReleaseGateError(
-            f"sim_eval.seeds_total ({sim['seeds_total']}) must be >= {MIN_SIM_EVAL_SEEDS}"
-        )
+        raise ReleaseGateError(f"sim_eval.seeds_total ({sim['seeds_total']}) must be >= {MIN_SIM_EVAL_SEEDS}")
     if sim["seeds_passed"] < 0 or sim["seeds_passed"] > sim["seeds_total"]:
-        raise ReleaseGateError(
-            f"sim_eval.seeds_passed ({sim['seeds_passed']}) out of range [0, {sim['seeds_total']}]"
-        )
+        raise ReleaseGateError(f"sim_eval.seeds_passed ({sim['seeds_passed']}) out of range [0, {sim['seeds_total']}]")
     success_rate = sim["seeds_passed"] / sim["seeds_total"]
     if success_rate + 1e-12 < sim["min_success_rate"]:
         raise ReleaseGateError(

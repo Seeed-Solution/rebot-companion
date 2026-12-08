@@ -367,6 +367,7 @@ async def test_mcp_non_recoverable_fault_never_suggests_clear_fault_even_with_al
             def fault_mid_home(path, cmd_body, conn=None):
                 res = orig_execute(path, cmd_body, conn=conn)
                 if path == "/api/v1/motion/home" and res is None:
+
                     def trip():
                         time.sleep(0.05)
                         with armd.lock:

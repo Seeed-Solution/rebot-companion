@@ -33,6 +33,8 @@ def read_json_bounded(path: str | Path, max_bytes: int | None = None) -> Any:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"{p.name}: invalid JSON: {exc}") from exc
+
+
 VALID_POSE_ANCHORS = frozenset({"bottom", "center"})
 VALID_UP_AXES = ("z", "y", "x", "-z", "-y", "-x")
 VALID_DIST_LENGTHS = frozenset({0, 4, 5, 8})
@@ -242,9 +244,7 @@ class CameraIntrinsics:
         if not isinstance(value, Sequence):
             raise ValueError(f"CameraIntrinsics.dist must be a sequence of floats, got {value!r}")
         if len(value) not in VALID_DIST_LENGTHS:
-            raise ValueError(
-                f"CameraIntrinsics.dist length must be in {sorted(VALID_DIST_LENGTHS)}, got {len(value)}"
-            )
+            raise ValueError(f"CameraIntrinsics.dist length must be in {sorted(VALID_DIST_LENGTHS)}, got {len(value)}")
         self._dist = tuple(_finite_float(v, f"dist[{idx}]") for idx, v in enumerate(value))
 
     @property
@@ -384,9 +384,7 @@ class RobotMountSpec:
             if r[0] >= r[1]:
                 raise ValueError(f"RobotMountSpec.range_m must satisfy min < max for linear_rail, got {r}")
             if not (r[0] <= self._initial_pos_m <= r[1]):
-                raise ValueError(
-                    f"RobotMountSpec.initial_pos_m={self._initial_pos_m} must lie within range_m={r}"
-                )
+                raise ValueError(f"RobotMountSpec.initial_pos_m={self._initial_pos_m} must lie within range_m={r}")
         elif r[0] > r[1]:
             raise ValueError(f"RobotMountSpec.range_m must satisfy min <= max, got {r}")
         self._range_m = tuple(r)
@@ -399,9 +397,7 @@ class RobotMountSpec:
     def initial_pos_m(self, value: Any) -> None:
         pos = _finite_float(value, "initial_pos_m")
         if self._kind == "linear_rail" and not (self._range_m[0] <= pos <= self._range_m[1]):
-            raise ValueError(
-                f"RobotMountSpec.initial_pos_m={pos} must lie within range_m={list(self._range_m)}"
-            )
+            raise ValueError(f"RobotMountSpec.initial_pos_m={pos} must lie within range_m={list(self._range_m)}")
         self._initial_pos_m = pos
 
     def is_default(self) -> bool:
@@ -720,9 +716,7 @@ class CompositePartSpec:
             )
         self.pos = _finite_float_list(self.pos, 3, f"parts[{self.name!r}].pos")
         self.euler_rad = _finite_float_list(self.euler_rad, 3, f"parts[{self.name!r}].euler_rad")
-        self.size_m = _finite_float_list(
-            self.size_m, 3, f"parts[{self.name!r}].size_m", strictly_positive=True
-        )
+        self.size_m = _finite_float_list(self.size_m, 3, f"parts[{self.name!r}].size_m", strictly_positive=True)
         if self.shape == "cylinder" and abs(self.size_m[0] - self.size_m[1]) > 1e-6:
             raise ValueError(
                 f"Composite cylinder part {self.name!r} requires equal XY diameters "
@@ -735,9 +729,7 @@ class CompositePartSpec:
                 raise ValueError(f"parts[{self.name!r}].mass_ratio must be > 0, got {mr}")
             self.mass_ratio = mr
         if self.rgba is not None:
-            self.rgba = _finite_float_list(
-                self.rgba, 4, f"parts[{self.name!r}].rgba", min_value=0.0, max_value=1.0
-            )
+            self.rgba = _finite_float_list(self.rgba, 4, f"parts[{self.name!r}].rgba", min_value=0.0, max_value=1.0)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> CompositePartSpec:
@@ -800,9 +792,7 @@ class SceneObjectSpec:
         if self.kind not in VALID_OBJECT_KINDS:
             raise ValueError(f"Invalid object kind {self.kind!r}; expected one of {sorted(VALID_OBJECT_KINDS)}")
         if self.pose_anchor not in VALID_POSE_ANCHORS:
-            raise ValueError(
-                f"Invalid pose_anchor {self.pose_anchor!r}; expected one of {sorted(VALID_POSE_ANCHORS)}"
-            )
+            raise ValueError(f"Invalid pose_anchor {self.pose_anchor!r}; expected one of {sorted(VALID_POSE_ANCHORS)}")
         if self.kind == "asset":
             if not self.asset_id:
                 raise ValueError(f"Object {self.id!r} with kind='asset' requires non-empty asset_id")
@@ -845,21 +835,17 @@ class SceneObjectSpec:
         if self.kind == "composite":
             if not (1 <= len(self.parts) <= MAX_COMPOSITE_PARTS):
                 raise ValueError(
-                    f"Composite object {self.id!r} must have 1..{MAX_COMPOSITE_PARTS} parts, "
-                    f"got {len(self.parts)}"
+                    f"Composite object {self.id!r} must have 1..{MAX_COMPOSITE_PARTS} parts, got {len(self.parts)}"
                 )
             seen_part_names: set[str] = set()
             for part in self.parts:
                 if part.name in seen_part_names:
-                    raise ValueError(
-                        f"Composite object {self.id!r} has duplicate part name {part.name!r}"
-                    )
+                    raise ValueError(f"Composite object {self.id!r} has duplicate part name {part.name!r}")
                 seen_part_names.add(part.name)
             has_ratio = [p.mass_ratio is not None for p in self.parts]
             if any(has_ratio) and not all(has_ratio):
                 raise ValueError(
-                    f"Composite object {self.id!r} parts must either ALL specify mass_ratio "
-                    f"or NONE specify mass_ratio"
+                    f"Composite object {self.id!r} parts must either ALL specify mass_ratio or NONE specify mass_ratio"
                 )
         elif self.parts:
             raise ValueError(f"Object {self.id!r} with kind={self.kind!r} cannot specify parts")
@@ -943,11 +929,7 @@ class SceneSpec:
         if not isinstance(raw, dict):
             raise ValueError("SceneSpec must be a JSON object")
         robots_raw = raw.get("robots")
-        robots = (
-            [SceneRobotSpec.from_dict(r) for r in robots_raw]
-            if robots_raw is not None
-            else [SceneRobotSpec()]
-        )
+        robots = [SceneRobotSpec.from_dict(r) for r in robots_raw] if robots_raw is not None else [SceneRobotSpec()]
         objects_raw = raw.get("objects", [])
         if not isinstance(objects_raw, list):
             raise ValueError("SceneSpec 'objects' must be a list")
@@ -1330,9 +1312,7 @@ class CaptureBundle:
         expected_rail_pos: float | None = None
         if self.robot_mount is not None:
             if self.robot_mount.kind == "linear_rail":
-                expected_rail_pos = (
-                    self.rail_pos_m if self.rail_pos_m is not None else self.robot_mount.initial_pos_m
-                )
+                expected_rail_pos = self.rail_pos_m if self.rail_pos_m is not None else self.robot_mount.initial_pos_m
                 expected_b2w = self.robot_mount.base_to_world_matrix(expected_rail_pos)
             else:
                 expected_b2w = self.robot_mount.base_to_world_matrix(None)
@@ -1360,9 +1340,7 @@ class CaptureBundle:
                     rtol=0.0,
                     atol=1e-4,
                 ):
-                    raise ValueError(
-                        f"Frame {validated_frame.id!r} t_base_to_world conflicts with bundle robot_mount"
-                    )
+                    raise ValueError(f"Frame {validated_frame.id!r} t_base_to_world conflicts with bundle robot_mount")
 
         self.frames = validated_frames
         _reject_raw_sequence_types(self.table_checks, "CaptureBundle.table_checks")

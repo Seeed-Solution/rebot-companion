@@ -108,8 +108,7 @@ def fault_hint(reason: Any, recoverable: bool) -> str:
     if recoverable:
         return f"recoverable armd fault{detail}; call recover"
     return (
-        f"armd fault{detail}; not recoverable: stop and ask the user to inspect the arm and clear it "
-        "in the web cockpit"
+        f"armd fault{detail}; not recoverable: stop and ask the user to inspect the arm and clear it in the web cockpit"
     )
 
 
@@ -118,8 +117,7 @@ def fault_active_hint(obs: Any) -> str:
     code = getattr(obs, "fault_code", None)
     if code == "COLLISION":
         return (
-            "repeated collisions latched a fault; "
-            "ask the user to check the workspace and clear it in the web cockpit"
+            "repeated collisions latched a fault; ask the user to check the workspace and clear it in the web cockpit"
         )
     if isinstance(code, str) and code in HINTS:
         return HINTS[code]

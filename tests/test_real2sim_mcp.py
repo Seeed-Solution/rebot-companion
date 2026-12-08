@@ -495,10 +495,10 @@ def _write_test_bundle(bundle_dir: Path, *, frame_image_targets: dict[str, Path]
 def _write_test_robot_xml(path: Path, *, body_pos: str = "-0.25 0.0 0.10", extra_xml: str = "") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     xml = (
-        "<mujoco model=\"test_robot\">\n"
+        '<mujoco model="test_robot">\n'
         "  <worldbody>\n"
-        f"    <body name=\"arm_base\" pos=\"{body_pos}\">\n"
-        "      <geom name=\"link0\" type=\"box\" size=\"0.03 0.03 0.05\" contype=\"1\" conaffinity=\"1\"/>\n"
+        f'    <body name="arm_base" pos="{body_pos}">\n'
+        '      <geom name="link0" type="box" size="0.03 0.03 0.05" contype="1" conaffinity="1"/>\n'
         "    </body>\n"
         "  </worldbody>\n"
         f"{extra_xml}"
@@ -513,9 +513,7 @@ def _write_test_robot_xml(path: Path, *, body_pos: str = "-0.25 0.0 0.10", extra
     ("server_ro", "ctrl_ro"),
     [(False, False), (False, True), (True, False), (True, True)],
 )
-async def test_real2sim_inspect_bundle_readonly_matrix(
-    make_ctrl, tmp_path: Path, server_ro: bool, ctrl_ro: bool
-):
+async def test_real2sim_inspect_bundle_readonly_matrix(make_ctrl, tmp_path: Path, server_ro: bool, ctrl_ro: bool):
     allowed_root = tmp_path / "allowed"
     bpath = _write_test_bundle(allowed_root / "bundle")
     bev_out = allowed_root / "nonexistent_dir" / "bev.png"
@@ -644,9 +642,9 @@ async def test_real2sim_transitive_bundle_and_xml_attacks(make_ctrl, tmp_path: P
         # 2. Transitive XML attacks: out-of-root mesh and <include>
         evil_xml_mesh = allowed_root / "robot_evil_mesh.xml"
         evil_xml_mesh.write_text(
-            "<mujoco model=\"evil\">\n"
-            "  <asset><mesh name=\"m\" file=\"../outside/evil.stl\"/></asset>\n"
-            "  <worldbody><body><geom type=\"mesh\" mesh=\"m\"/></body></worldbody>\n"
+            '<mujoco model="evil">\n'
+            '  <asset><mesh name="m" file="../outside/evil.stl"/></asset>\n'
+            '  <worldbody><body><geom type="mesh" mesh="m"/></body></worldbody>\n'
             "</mujoco>\n",
             encoding="utf-8",
         )
@@ -666,9 +664,9 @@ async def test_real2sim_transitive_bundle_and_xml_attacks(make_ctrl, tmp_path: P
 
         evil_xml_include = allowed_root / "robot_evil_include.xml"
         evil_xml_include.write_text(
-            "<mujoco model=\"evil_inc\">\n"
-            "  <include file=\"../outside/other.xml\"/>\n"
-            "  <worldbody><body><geom type=\"box\" size=\"0.02 0.02 0.02\"/></body></worldbody>\n"
+            '<mujoco model="evil_inc">\n'
+            '  <include file="../outside/other.xml"/>\n'
+            '  <worldbody><body><geom type="box" size="0.02 0.02 0.02"/></body></worldbody>\n'
             "</mujoco>\n",
             encoding="utf-8",
         )
@@ -805,7 +803,7 @@ async def test_real2sim_m1_cross_container_symlinks_and_snapshot_path(make_ctrl,
     sibling_dir.mkdir()
 
     sibling_xml = sibling_dir / "world.xml"
-    sibling_xml.write_text("<mujoco model=\"sib\"><worldbody/></mujoco>\n", encoding="utf-8")
+    sibling_xml.write_text('<mujoco model="sib"><worldbody/></mujoco>\n', encoding="utf-8")
     sibling_snap = sibling_dir / "secret_snap.jpg"
     Image.new("RGB", (64, 48), color=(10, 20, 30)).save(sibling_snap)
 
@@ -1055,4 +1053,3 @@ def test_real2sim_r2_memory_error_cleans_dirs_and_propagates(make_ctrl, tmp_path
     with pytest.raises(MemoryError, match="simulated oom"):
         ctrl.real2sim_inspect_bundle(str(bpath), bev_output_path=str(nested_bev))
     assert not (allowed_root / "mem_err_a").exists()
-

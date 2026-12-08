@@ -39,12 +39,14 @@ def _make_fake_session(ack: dict, target: list[float], arrive_at_s: float, monke
     s._closed_reason = None
     s._lease_lost = None
     s._gripper_joint = None
-    s._obs = ArmStatus.from_dict({
-        "positions": [0.0] * len(target),
-        "safety_state": "Moving",
-        "is_torqued": True,
-        "epoch_id": 1,
-    })
+    s._obs = ArmStatus.from_dict(
+        {
+            "positions": [0.0] * len(target),
+            "safety_state": "Moving",
+            "is_torqued": True,
+            "epoch_id": 1,
+        }
+    )
 
     def fake_command(path: str, body: dict | None = None) -> dict:
         return dict(ack)
@@ -57,12 +59,14 @@ def _make_fake_session(ack: dict, target: list[float], arrive_at_s: float, monke
         clock[0] += 1.0
         s._frames += 1
         if clock[0] >= arrive_at_s:
-            s._obs = ArmStatus.from_dict({
-                "positions": list(target),
-                "safety_state": "Armed",
-                "is_torqued": True,
-                "epoch_id": 1,
-            })
+            s._obs = ArmStatus.from_dict(
+                {
+                    "positions": list(target),
+                    "safety_state": "Armed",
+                    "is_torqued": True,
+                    "epoch_id": 1,
+                }
+            )
             s._frames += 2
         return True
 

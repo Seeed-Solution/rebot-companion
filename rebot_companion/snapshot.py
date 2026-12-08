@@ -384,9 +384,7 @@ class VideoGrabber:
         if latest is not None and (time.monotonic() * 1000.0) - latest[3] <= max_age_ms:
             jpeg, w, h = _encode_jpeg(latest[0], quality, width)
             src = "source_au" if latest[1] is not None else "unknown"
-            return Snapshot(
-                jpeg, w, h, latest[1], latest[2], host_rx_monotonic_ms=latest[3], capture_time_source=src
-            )
+            return Snapshot(jpeg, w, h, latest[1], latest[2], host_rx_monotonic_ms=latest[3], capture_time_source=src)
         return snapshot_once(self.url, timeout, self.backend, quality, width)
 
     def start(self) -> None:

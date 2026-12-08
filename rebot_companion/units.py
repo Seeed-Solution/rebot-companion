@@ -38,8 +38,7 @@ def _first_non_none(entry: Mapping[str, Any], *keys: str) -> Any:
 
 def _is_bool(val: Any) -> bool:
     return isinstance(val, bool) or (
-        type(val).__name__ in ("bool", "bool_")
-        and type(val).__module__.split(".")[0] == "numpy"
+        type(val).__name__ in ("bool", "bool_") and type(val).__module__.split(".")[0] == "numpy"
     )
 
 
@@ -115,9 +114,7 @@ def _resolve_gripper_bounds(
     # 2. If both explicitly provided and equal, raise ValueError
     if c_explicit is not None and o_explicit is not None:
         if abs(o_explicit - c_explicit) <= 1e-9:
-            raise ValueError(
-                f"gripper closed_rad ({c_explicit}) and open_rad ({o_explicit}) cannot be equal"
-            )
+            raise ValueError(f"gripper closed_rad ({c_explicit}) and open_rad ({o_explicit}) cannot be equal")
         return c_explicit, o_explicit
 
     # 3. Check declared limits for gripper joint if present
@@ -265,7 +262,8 @@ def resolve_unit_mode(
                                     if abs(fv) > threshold:
                                         raise ValueError(
                                             "cannot infer unit mode 'auto' from non-radian stats without 'unit_mode' "
-                                            "in metadata; pass --action-units / --state-units explicitly ('so101_norm' or 'deg')"
+                                            "in metadata; pass --action-units / --state-units explicitly "
+                                            "('so101_norm' or 'deg')"
                                         )
                             except (TypeError, ValueError) as exc:
                                 if "cannot infer unit mode" in str(exc):
@@ -430,11 +428,7 @@ def load_lerobot_norm_bounds(
         raise ValueError(f"calibration file {p} must contain a JSON object, got {type(data).__name__}")
 
     joint_names = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
-    feetech_joints = (
-        getattr(schema, "feetech_joints", None)
-        if schema is not None
-        else None
-    )
+    feetech_joints = getattr(schema, "feetech_joints", None) if schema is not None else None
     if feetech_joints is None and isinstance(schema, dict):
         feetech_joints = schema.get("feetech_joints")
 
@@ -449,9 +443,7 @@ def load_lerobot_norm_bounds(
         alt_name = f"joint_{i + 1}"
         entry = data.get(name) or data.get(alt_name)
         if entry is None or not isinstance(entry, dict):
-            raise ValueError(
-                f"missing required joint key '{name}' or '{alt_name}' in calibration file {p}"
-            )
+            raise ValueError(f"missing required joint key '{name}' or '{alt_name}' in calibration file {p}")
         if "range_min" not in entry or "range_max" not in entry:
             raise ValueError(f"{name}: missing required 'range_min' or 'range_max' in {entry}")
 
@@ -499,7 +491,8 @@ def load_lerobot_norm_bounds(
                     )
             elif homing_applied:
                 log.warning(
-                    "%s: homing_applied_in_hw=True means EEPROM homing_offset cannot be cross-verified against homing_offset_steps",
+                    "%s: homing_applied_in_hw=True means EEPROM homing_offset cannot be "
+                    "cross-verified against homing_offset_steps",
                     name,
                 )
             else:
@@ -595,7 +588,8 @@ def load_lerobot_norm_bounds(
                 )
         elif g_homing_applied:
             log.warning(
-                "gripper: homing_applied_in_hw=True means EEPROM homing_offset cannot be cross-verified against homing_offset_steps"
+                "gripper: homing_applied_in_hw=True means EEPROM homing_offset cannot be "
+                "cross-verified against homing_offset_steps"
             )
         else:
             log.warning(
@@ -614,9 +608,7 @@ def load_lerobot_norm_bounds(
     open_rad = float(g_armd_sign * (g_tick_open - g_effective_zero) * (2.0 * math.pi / 4096.0))
 
     if not (math.isfinite(closed_rad) and math.isfinite(open_rad)) or abs(open_rad - closed_rad) <= 1e-9:
-        raise ValueError(
-            f"gripper: resolved invalid bounds: closed_rad={closed_rad!r}, open_rad={open_rad!r}"
-        )
+        raise ValueError(f"gripper: resolved invalid bounds: closed_rad={closed_rad!r}, open_rad={open_rad!r}")
 
     limits.append((closed_rad, open_rad))
     return limits, closed_rad, open_rad

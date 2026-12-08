@@ -141,10 +141,7 @@ def _build_reshaped_chunk_onnx_bytes(
     )
     opset = _encode_string(1, "") + _encode_int(2, 13)
     return (
-        _encode_int(1, 8)
-        + _encode_string(2, "rebot-companion")
-        + _encode_message(7, graph)
-        + _encode_message(8, opset)
+        _encode_int(1, 8) + _encode_string(2, "rebot-companion") + _encode_message(7, graph) + _encode_message(8, opset)
     )
 
 
@@ -1019,9 +1016,7 @@ def test_policy_runner_overrunning_replan_and_live_ensemble(armd, tmp_path: Path
     ).run()
     assert res_b2.reason == "max_steps", res_b2
     assert res_b2.steps == 1
-    rows_b2 = [
-        r for r in (json.loads(line) for line in log_b2.read_text(encoding="utf-8").splitlines()) if "step" in r
-    ]
+    rows_b2 = [r for r in (json.loads(line) for line in log_b2.read_text(encoding="utf-8").splitlines()) if "step" in r]
     assert len(rows_b2) == 1
     assert rows_b2[0]["action"][0] == pytest.approx(0.55, abs=1e-4)
     assert pol_b2.chunk_buffer_len() == 0

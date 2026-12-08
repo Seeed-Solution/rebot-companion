@@ -250,9 +250,7 @@ def _parse_tensor_proto(buf: memoryview) -> tuple[str, np.ndarray]:
     else:
         arr = np.concatenate(float_chunks).astype(np.float32, copy=False)
         if arr.size != expected_numel:
-            raise RmlpExportError(
-                f"ONNX initializer{label} float_data length {arr.size} != expected {expected_numel}"
-            )
+            raise RmlpExportError(f"ONNX initializer{label} float_data length {arr.size} != expected {expected_numel}")
 
     if not np.all(np.isfinite(arr)):
         raise RmlpExportError(f"ONNX initializer{label} contains non-finite (NaN/Inf) values")
@@ -306,9 +304,7 @@ def _parse_value_info(buf: memoryview, role: str) -> tuple[str, tuple[int, ...]]
             shape_buf = val
 
     if elem_type != _ONNX_FLOAT:
-        raise RmlpExportError(
-            f"ONNX graph {role} {name!r} has elem_type={elem_type}; only FLOAT (1) is supported"
-        )
+        raise RmlpExportError(f"ONNX graph {role} {name!r} has elem_type={elem_type}; only FLOAT (1) is supported")
     if shape_buf is None:
         raise RmlpExportError(f"ONNX graph {role} {name!r} is missing static TensorShapeProto")
 
@@ -318,9 +314,7 @@ def _parse_value_info(buf: memoryview, role: str) -> tuple[str, tuple[int, ...]]
             dims.append(_parse_dimension(val, f"{role} {name!r}"))
 
     if len(dims) != 2 or dims[0] != 1:
-        raise RmlpExportError(
-            f"ONNX graph {role} {name!r} must have static 2D shape [1, dim], got {dims}"
-        )
+        raise RmlpExportError(f"ONNX graph {role} {name!r} must have static 2D shape [1, dim], got {dims}")
     return name, (dims[0], dims[1])
 
 
@@ -395,8 +389,7 @@ def _parse_node_proto(buf: memoryview) -> _OnnxNode:
         raise RmlpExportError(f"ONNX NodeProto {name!r} is missing op_type")
     if op_type not in _WHITELISTED_OPS:
         raise RmlpExportError(
-            f"Unsupported ONNX op {op_type!r} (node {name!r}); "
-            f"only {sorted(_WHITELISTED_OPS)} are supported"
+            f"Unsupported ONNX op {op_type!r} (node {name!r}); only {sorted(_WHITELISTED_OPS)} are supported"
         )
     if len(outputs) != 1 or not outputs[0]:
         raise RmlpExportError(f"ONNX node {name or op_type!r} must have exactly 1 non-empty output, got {outputs!r}")
@@ -417,9 +410,7 @@ def _extract_bias_1d(arr: np.ndarray, out_dim: int, label: str) -> np.ndarray:
         return np.ascontiguousarray(arr.reshape((out_dim,)), dtype=np.float32)
     if arr.shape in ((), (1,), (1, 1)):
         return np.full((out_dim,), np.float32(arr.reshape(-1)[0]), dtype=np.float32)
-    raise RmlpExportError(
-        f"Bias tensor {label!r} shape {arr.shape} is incompatible with out_dim={out_dim}"
-    )
+    raise RmlpExportError(f"Bias tensor {label!r} shape {arr.shape} is incompatible with out_dim={out_dim}")
 
 
 def _parse_gemm_attrs(node: _OnnxNode) -> tuple[float, float, int]:
@@ -468,9 +459,7 @@ def _parse_activation_node(node: _OnnxNode, expected_input: str) -> RmlpActivati
                     f"Gelu node {node.name!r} uses unsupported approximate={attr.s!r}; only 'none' is supported"
                 )
     elif node.attrs:
-        raise RmlpExportError(
-            f"{node.op_type} node {node.name!r} has unsupported attributes {sorted(node.attrs)}"
-        )
+        raise RmlpExportError(f"{node.op_type} node {node.name!r} has unsupported attributes {sorted(node.attrs)}")
     return _OP_TO_ACTIVATION[node.op_type]
 
 
@@ -496,13 +485,9 @@ def _check_layer_budget(
 ) -> tuple[int, int, int]:
     new_layers = running_layers + 1
     if new_layers > MAX_LAYERS:
-        raise RmlpExportError(
-            f"MLP layer count {new_layers} must be in 1..=MAX_LAYERS ({MAX_LAYERS})"
-        )
+        raise RmlpExportError(f"MLP layer count {new_layers} must be in 1..=MAX_LAYERS ({MAX_LAYERS})")
     if in_dim <= 0 or in_dim > MAX_DIM or out_dim <= 0 or out_dim > MAX_DIM:
-        raise RmlpExportError(
-            f"Layer {layer_idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
-        )
+        raise RmlpExportError(f"Layer {layer_idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})")
     macs = in_dim * out_dim
     new_macs = running_macs + macs
     new_params = running_params + macs + out_dim
@@ -545,9 +530,7 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
                         f"ONNX ModelProto default-domain opset_import must have version >= 1, got {version!r}"
                     )
                 if default_opset is not None:
-                    raise RmlpExportError(
-                        "ONNX ModelProto contains duplicate default-domain opset_import entries"
-                    )
+                    raise RmlpExportError("ONNX ModelProto contains duplicate default-domain opset_import entries")
                 default_opset = version
     if graph_buf is None:
         raise RmlpExportError("ONNX ModelProto is missing top-level graph")
@@ -589,9 +572,7 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
             f"MLP ONNX graph must have exactly 1 runtime input, got {[n for n, _ in runtime_inputs]!r}"
         )
     if len(graph_outputs) != 1:
-        raise RmlpExportError(
-            f"MLP ONNX graph must have exactly 1 output, got {[n for n, _ in graph_outputs]!r}"
-        )
+        raise RmlpExportError(f"MLP ONNX graph must have exactly 1 output, got {[n for n, _ in graph_outputs]!r}")
     if not nodes:
         raise RmlpExportError("ONNX graph contains no compute nodes")
 
@@ -780,9 +761,7 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
         raise RmlpExportError(f"ONNX graph contains unused/disconnected nodes: {unused}")
 
     if current_dim != output_dim:
-        raise RmlpExportError(
-            f"Final layer output dim ({current_dim}) does not match graph output dim ({output_dim})"
-        )
+        raise RmlpExportError(f"Final layer output dim ({current_dim}) does not match graph output dim ({output_dim})")
 
     validated = _validate_layer_sequence(layers)
     total_macs = sum(layer.in_dim * layer.out_dim for layer in validated)
@@ -810,9 +789,7 @@ def _erf_f64_abramowitz_stegun(x: np.ndarray) -> np.ndarray:
     sign = np.where(x < 0.0, -1.0, 1.0)
     ax = np.abs(x)
     t = 1.0 / (1.0 + 0.3275911 * ax)
-    poly = (
-        ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592
-    ) * t
+    poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
     return sign * (1.0 - poly * np.exp(-ax * ax))
 
 
@@ -882,9 +859,7 @@ def verify_onnx_rmlp_equivalence(
     try:
         import onnxruntime as ort
     except ImportError as exc:
-        raise RmlpExportError(
-            "onnxruntime is required for ONNX/RMLP numerical equivalence verification"
-        ) from exc
+        raise RmlpExportError("onnxruntime is required for ONNX/RMLP numerical equivalence verification") from exc
 
     layers = decode_rmlp_bytes(rmlp_bytes)
     in_dim = layers[0].in_dim
@@ -1079,8 +1054,10 @@ def export_residual_rmlp_for_policy_dir(
         except ReleaseGateError as exc:
             raise RmlpExportError(str(exc)) from exc
 
-        eff_base_out = out_name.strip() if isinstance(out_name, str) and out_name.strip() else (
-            model_rel if is_rmlp_path(model_rel) else "model.rmlp"
+        eff_base_out = (
+            out_name.strip()
+            if isinstance(out_name, str) and out_name.strip()
+            else (model_rel if is_rmlp_path(model_rel) else "model.rmlp")
         )
         eff_res_out = residual_out_name.strip() if isinstance(residual_out_name, str) else ""
         try:

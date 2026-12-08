@@ -267,12 +267,16 @@ def test_residual_symlink_escape_and_alias_rejected(tmp_path: Path) -> None:
 
     # Symlink escape
     (pol_dir / "policy.json").write_text(
-        json.dumps(_minimal_residual_manifest(residual={
-            "model_file": "escape.rmlp",
-            "scale": 0.5,
-            "max_residual": 0.1,
-            "input_includes_base_action": False,
-        })),
+        json.dumps(
+            _minimal_residual_manifest(
+                residual={
+                    "model_file": "escape.rmlp",
+                    "scale": 0.5,
+                    "max_residual": 0.1,
+                    "input_includes_base_action": False,
+                }
+            )
+        ),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="outside policy directory"):
@@ -282,12 +286,16 @@ def test_residual_symlink_escape_and_alias_rejected(tmp_path: Path) -> None:
 
     # Symlink alias of base model
     (pol_dir / "policy.json").write_text(
-        json.dumps(_minimal_residual_manifest(residual={
-            "model_file": "alias_base.rmlp",
-            "scale": 0.5,
-            "max_residual": 0.1,
-            "input_includes_base_action": False,
-        })),
+        json.dumps(
+            _minimal_residual_manifest(
+                residual={
+                    "model_file": "alias_base.rmlp",
+                    "scale": 0.5,
+                    "max_residual": 0.1,
+                    "input_includes_base_action": False,
+                }
+            )
+        ),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="must not alias base"):
@@ -303,12 +311,16 @@ def test_residual_model_dimension_mismatch_rejected(tmp_path: Path) -> None:
     # input_includes_base_action=True requires residual input dim 12, give 6 instead
     (pol_dir / "residual.rmlp").write_bytes(_identity_rmlp(6, 6))
     (pol_dir / "policy.json").write_text(
-        json.dumps(_minimal_residual_manifest(residual={
-            "model_file": "residual.rmlp",
-            "scale": 0.5,
-            "max_residual": 0.1,
-            "input_includes_base_action": True,
-        })),
+        json.dumps(
+            _minimal_residual_manifest(
+                residual={
+                    "model_file": "residual.rmlp",
+                    "scale": 0.5,
+                    "max_residual": 0.1,
+                    "input_includes_base_action": True,
+                }
+            )
+        ),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="residual RMLP input_dim"):
@@ -675,9 +687,7 @@ def test_export_residual_pair_onnx_roundtrip_and_cli(tmp_path: Path, capsys: pyt
     pol_dir2 = tmp_path / "pkg_rmlp"
     pol_dir2.mkdir()
     (pol_dir2 / "base.rmlp").write_bytes((pol_dir / "base.rmlp").read_bytes())
-    (pol_dir2 / "policy.json").write_text(
-        json.dumps(_minimal_residual_manifest(residual=None)), encoding="utf-8"
-    )
+    (pol_dir2 / "policy.json").write_text(json.dumps(_minimal_residual_manifest(residual=None)), encoding="utf-8")
     prov2 = export_rmlp_for_policy_dir(
         pol_dir2,
         out_name="base.rmlp",

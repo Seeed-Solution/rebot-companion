@@ -228,7 +228,12 @@ def test_reset_refusal_aborts_before_arming(armd: Any, tmp_path: Path) -> None:
     assert report["aborted"] is True
     assert report["abort_reason"] == "reset_refused"
     assert report["denominators"] == {
-        "planned": 3, "attempted": 1, "evaluated": 0, "early_stop": 0, "invalid": 0, "aborted": 1
+        "planned": 3,
+        "attempted": 1,
+        "evaluated": 0,
+        "early_stop": 0,
+        "invalid": 0,
+        "aborted": 1,
     }
     assert report["trials"][0]["reset_confirmation"]["confirmed"] is False
     assert report["trials"][0]["safety_fault"] is False
@@ -269,7 +274,12 @@ def test_fault_mid_run_stops_never_clears_and_preserves_partial_results(armd: An
     assert report["aborted"] is True
     assert report["abort_reason"] == "fault"
     assert report["denominators"] == {
-        "planned": 3, "attempted": 2, "evaluated": 1, "early_stop": 0, "invalid": 0, "aborted": 1
+        "planned": 3,
+        "attempted": 2,
+        "evaluated": 1,
+        "early_stop": 0,
+        "invalid": 0,
+        "aborted": 1,
     }
     assert report["summary"]["latched_count"] == 1
     assert report["summary"]["latch_rate"] == 1.0
@@ -323,7 +333,12 @@ def test_missing_evidence_invalidates_single_trial_without_aborting_run(armd: An
     assert report["completed"] is True
     assert report["aborted"] is False
     assert report["denominators"] == {
-        "planned": 2, "attempted": 2, "evaluated": 1, "early_stop": 0, "invalid": 1, "aborted": 0
+        "planned": 2,
+        "attempted": 2,
+        "evaluated": 1,
+        "early_stop": 0,
+        "invalid": 1,
+        "aborted": 0,
     }
     assert report["trials"][0]["valid"] is True
     assert report["trials"][1]["valid"] is False
@@ -396,9 +411,7 @@ def test_preexisting_estop_stops_immediately_without_clearing(armd: Any, tmp_pat
 
 def test_cli_defaults_and_invalid_placements_refusal(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     parser = _build_parser()
-    args = parser.parse_args(
-        ["eval-real", "--placements", "p.json", "--policy", "sine:1:0.02:2.0", "--out", "r.json"]
-    )
+    args = parser.parse_args(["eval-real", "--placements", "p.json", "--policy", "sine:1:0.02:2.0", "--out", "r.json"])
     assert args.fps == 20
     assert args.horizon_steps == 200
     assert args.yes is False
@@ -537,7 +550,12 @@ def test_cli_e2e_against_live_mock_armd(tmp_path: Path, monkeypatch: pytest.Monk
             assert report["aborted"] is False
             assert report["device"]["follower"] == "mock"
             assert report["denominators"] == {
-                "planned": 1, "attempted": 1, "evaluated": 1, "early_stop": 0, "invalid": 0, "aborted": 0
+                "planned": 1,
+                "attempted": 1,
+                "evaluated": 1,
+                "early_stop": 0,
+                "invalid": 0,
+                "aborted": 0,
             }
             assert report["summary"]["latch_rate"] == 1.0
             assert report["summary"]["success_median_xy_err_mm"] == 2.4

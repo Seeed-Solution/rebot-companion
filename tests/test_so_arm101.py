@@ -534,7 +534,9 @@ def test_mcp_server_move_to_2_dof_orientation():
 
     # 1. All angles omitted on 2-DOF arm with auto_yaw: True -> auto_yaw=True, derives roll/pitch from current
     ctrl.move_to(0.25, 0.0, 0.15, None, None, None, None, None, None)
-    session.move_pose.assert_called_with([0.25, 0.0, 0.15], rpy=[0.0, 0.5, 0.0], quat=None, linear_speed=None, timeout=None, auto_yaw=True)
+    session.move_pose.assert_called_with(
+        [0.25, 0.0, 0.15], rpy=[0.0, 0.5, 0.0], quat=None, linear_speed=None, timeout=None, auto_yaw=True
+    )
 
     # 2. Only pitch_deg specified, yaw_deg omitted on 2-DOF arm with auto_yaw: True -> auto_yaw=True
     ctrl.move_to(0.25, 0.0, 0.15, None, 45.0, None, None, None, None)
@@ -544,10 +546,17 @@ def test_mcp_server_move_to_2_dof_orientation():
     assert session.move_pose.call_args[1]["auto_yaw"] is True
 
     # 3. auto_yaw omitted/None in capabilities raises UNSUPPORTED
-    no_auto_yaw_sch = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "orientation_dof": 2,
-        "profile_id": "so-arm101", "capabilities": {"version": 7}, "limits": [],
-    })
+    no_auto_yaw_sch = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "orientation_dof": 2,
+            "profile_id": "so-arm101",
+            "capabilities": {"version": 7},
+            "limits": [],
+        }
+    )
     client.get_schema.return_value = no_auto_yaw_sch
     ctrl._schema = no_auto_yaw_sch
     with pytest.raises(ToolFail) as exc_info:
@@ -555,10 +564,17 @@ def test_mcp_server_move_to_2_dof_orientation():
     assert exc_info.value.code == "UNSUPPORTED"
 
     # 4. auto_yaw False in capabilities raises UNSUPPORTED
-    false_auto_yaw_sch = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "orientation_dof": 2,
-        "profile_id": "so-arm101", "capabilities": {"version": 7, "auto_yaw": False}, "limits": [],
-    })
+    false_auto_yaw_sch = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "orientation_dof": 2,
+            "profile_id": "so-arm101",
+            "capabilities": {"version": 7, "auto_yaw": False},
+            "limits": [],
+        }
+    )
     client.get_schema.return_value = false_auto_yaw_sch
     ctrl._schema = false_auto_yaw_sch
     with pytest.raises(ToolFail) as exc_info:
@@ -567,6 +583,7 @@ def test_mcp_server_move_to_2_dof_orientation():
 
     # 5. Arm.move_to(..., auto_yaw=True) raises UnsupportedError when absent/False
     from rebot import Arm, UnsupportedError
+
     real_arm = object.__new__(Arm)
     real_arm.schema = no_auto_yaw_sch
     with pytest.raises(UnsupportedError) as exc_arm:
@@ -645,13 +662,15 @@ def test_pipeline_refuses_b601_ik_on_non_b601_arm():
 
 
 def test_pipeline_eye_in_hand_fails_closed_before_cam_to_base_on_so_arm101():
-    so_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "profile_id": "so-arm101",
-        "limits": [],
-    })
+    so_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "profile_id": "so-arm101",
+            "limits": [],
+        }
+    )
     arm = MagicMock(spec=ArmdClient)
     arm.get_schema.return_value = so_schema
     arm.get_observation.return_value = ArmStatus(
@@ -682,7 +701,10 @@ def test_pipeline_eye_in_hand_fails_closed_before_cam_to_base_on_so_arm101():
     res = pipeline.run_cycle()
     assert res.success is False
     assert res.stage == "frame_transform"
-    assert "Camera pose unavailable: Local B601 kinematics cannot be used for arm with profile_id 'so-arm101'" in res.error_message
+    assert (
+        "Camera pose unavailable: Local B601 kinematics cannot be used for arm with profile_id 'so-arm101'"
+        in res.error_message
+    )
     hand_eye.cam_to_base.assert_not_called()
 
 
@@ -739,13 +761,15 @@ def test_schema_fallback_unlabeled_6dof_fails_b601_compatibility():
 
 def test_gripper_zero_check_raises_unsupported_on_so_arm101():
     # 1. capabilities.gripper_zero is False
-    sch_disabled_zero = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [],
-        "capabilities": {"gripper_zero": False},
-    })
+    sch_disabled_zero = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [],
+            "capabilities": {"gripper_zero": False},
+        }
+    )
     mock_session = MagicMock()
     mock_session._schema = sch_disabled_zero
     mock_session.schema.return_value = sch_disabled_zero
@@ -760,14 +784,16 @@ def test_gripper_zero_check_raises_unsupported_on_so_arm101():
         assert "gripper mechanical zero check is not supported" in str(exc_info.value)
 
         # 2. gripper_policy zero_check_supported is False
-        sch_disabled_policy = ObservationSchema.from_dict({
-            "dof": 6,
-            "arm_dof": 5,
-            "gripper_joint": 5,
-            "limits": [],
-            "capabilities": {},
-            "gripper_policy": {"zero_check_supported": False},
-        })
+        sch_disabled_policy = ObservationSchema.from_dict(
+            {
+                "dof": 6,
+                "arm_dof": 5,
+                "gripper_joint": 5,
+                "limits": [],
+                "capabilities": {},
+                "gripper_policy": {"zero_check_supported": False},
+            }
+        )
         mock_session._schema = sch_disabled_policy
         with pytest.raises(UnsupportedError) as exc_info2:
             arm.gripper_zero_check()
@@ -778,7 +804,6 @@ def test_gripper_zero_check_raises_unsupported_on_so_arm101():
 
 def test_armsession_open_heartbeat_starts_immediately_after_acquire_lease():
     from unittest.mock import patch
-
 
     client = MagicMock(spec=ArmdClient)
     client.base_url = "http://127.0.0.1:8765"
@@ -838,17 +863,25 @@ def test_armsession_open_heartbeat_starts_immediately_after_acquire_lease():
 @needs_mcp
 def test_mcp_server_auto_yaw_unsupported_when_explicitly_false():
     mock_client = MagicMock()
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "orientation_dof": 2,
-        "capabilities": {"version": 6, "auto_yaw": False},
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "orientation_dof": 2,
+            "capabilities": {"version": 6, "auto_yaw": False},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_client.get_schema.return_value = mock_schema
     mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
 
@@ -866,7 +899,9 @@ def test_mcp_server_auto_yaw_unsupported_when_explicitly_false():
 
     # yaw_deg is None on orient_dof == 2 with auto_yaw: False must raise ToolFail("UNSUPPORTED")
     with pytest.raises(ToolFail) as exc_info:
-        ctrl.move_to(0.2, 0.0, 0.2, roll_deg=10.0, pitch_deg=20.0, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None)
+        ctrl.move_to(
+            0.2, 0.0, 0.2, roll_deg=10.0, pitch_deg=20.0, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None
+        )
     assert exc_info.value.code == "UNSUPPORTED"
     assert "armd does not advertise auto_yaw capability" in exc_info.value.message
 
@@ -882,13 +917,19 @@ def test_safe_exit_fault_recovery_respects_capabilities():
     s.clear_fault = MagicMock()
     s.unload = MagicMock()
     s.torque = MagicMock()
-    s._schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "capabilities": {"version": 6, "fault_codes": True}, "limits": []
-    })
+    s._schema = ObservationSchema.from_dict(
+        {"dof": 6, "arm_dof": 5, "capabilities": {"version": 6, "fault_codes": True}, "limits": []}
+    )
 
     obs_nonrec = ArmStatus(
-        timestamp=1.0, positions=[0.0] * 6, velocities=[0.0] * 6, torques=[0.0] * 6,
-        temperatures=[25.0] * 6, is_torqued=True, safety_state="Fault", epoch_id=2,
+        timestamp=1.0,
+        positions=[0.0] * 6,
+        velocities=[0.0] * 6,
+        torques=[0.0] * 6,
+        temperatures=[25.0] * 6,
+        is_torqued=True,
+        safety_state="Fault",
+        epoch_id=2,
         fault={"code": "FOLLOWING_ERROR", "message": "stall", "recoverable": False},
     )
     s.wait_for_observation = MagicMock(return_value=obs_nonrec)
@@ -902,13 +943,25 @@ def test_safe_exit_fault_recovery_respects_capabilities():
 
     # 2. Recoverable fault (WATCHDOG_TIMEOUT, recoverable: True) DOES send clear_fault and unloads.
     obs_rec = ArmStatus(
-        timestamp=1.0, positions=[0.0] * 6, velocities=[0.0] * 6, torques=[0.0] * 6,
-        temperatures=[25.0] * 6, is_torqued=True, safety_state="Fault", epoch_id=3,
+        timestamp=1.0,
+        positions=[0.0] * 6,
+        velocities=[0.0] * 6,
+        torques=[0.0] * 6,
+        temperatures=[25.0] * 6,
+        is_torqued=True,
+        safety_state="Fault",
+        epoch_id=3,
         fault={"code": "WATCHDOG_TIMEOUT", "message": "heartbeat timeout", "recoverable": True},
     )
     obs_idle = ArmStatus(
-        timestamp=1.1, positions=[0.0] * 6, velocities=[0.0] * 6, torques=[0.0] * 6,
-        temperatures=[25.0] * 6, is_torqued=True, safety_state="Armed", epoch_id=4,
+        timestamp=1.1,
+        positions=[0.0] * 6,
+        velocities=[0.0] * 6,
+        torques=[0.0] * 6,
+        temperatures=[25.0] * 6,
+        is_torqued=True,
+        safety_state="Armed",
+        epoch_id=4,
     )
     s.wait_for_observation = MagicMock(side_effect=[obs_rec, obs_idle])
     outcome = s._safe_exit(timeout=10.0)
@@ -952,6 +1005,7 @@ def test_schema_gripper_joint_and_tolerances():
     # ArmSession.servo checks joint 6 when schema.gripper_joint is None
     import threading
     import time
+
     s._state = threading.Condition()
     s._servo_error = None
     s._last_servo = (time.monotonic(), [0.0] * 7)
@@ -963,6 +1017,7 @@ def test_schema_gripper_joint_and_tolerances():
     s._last_cmd = [0.0] * 7
     s.latest_observation = MagicMock(return_value=None)
     from rebot import ServoJumpError
+
     with pytest.raises(ServoJumpError, match="servo frame joint 7 steps"):
         s.servo([0.0] * 6 + [0.40])
 
@@ -971,12 +1026,20 @@ def test_recorder_error_and_arm_dof_none(tmp_path: Path):
     from rebot_companion.lerobot_recorder import LeRobotRecorder, RecorderError
 
     # Schema fetch failure raises RecorderError in non-rad mode
-    rec = LeRobotRecorder(tmp_path / "rec", "test/repo", unit_mode="so101_norm", armd_host="invalid.host.nonexistent:9999", connect_timeout=0.01)
+    rec = LeRobotRecorder(
+        tmp_path / "rec",
+        "test/repo",
+        unit_mode="so101_norm",
+        armd_host="invalid.host.nonexistent:9999",
+        connect_timeout=0.01,
+    )
     with pytest.raises(RecorderError):
         rec._fetch_schema()
 
     # When schema is None, add_frame keeps arm_dof as None
-    rec_rad = LeRobotRecorder(tmp_path / "rec2", "test/repo2", unit_mode="rad", armd_host=None, camera_url=None, task="t")
+    rec_rad = LeRobotRecorder(
+        tmp_path / "rec2", "test/repo2", unit_mode="rad", armd_host=None, camera_url=None, task="t"
+    )
     assert rec_rad.schema is None
     rec_rad.start_episode(sample=False)
     rec_rad.add_frame(state=[0.0] * 6, action=[0.0] * 6)

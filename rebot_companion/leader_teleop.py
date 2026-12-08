@@ -71,8 +71,7 @@ _DisjointLeadError = LeaderTeleopError
 
 def _is_bool(val: Any) -> bool:
     return isinstance(val, bool) or (
-        type(val).__name__ in ("bool", "bool_")
-        and type(val).__module__.split(".")[0] == "numpy"
+        type(val).__name__ in ("bool", "bool_") and type(val).__module__.split(".")[0] == "numpy"
     )
 
 
@@ -208,9 +207,7 @@ class PosixSerialTransport(LeaderTransport):
                     f"failed to set custom baud {baud} on macOS for {self.port}: {exc}; install pyserial"
                 ) from exc
         else:
-            raise LeaderError(
-                f"custom baud {baud} is unsupported on {sys.platform} without pyserial; install pyserial"
-            )
+            raise LeaderError(f"custom baud {baud} is unsupported on {sys.platform} without pyserial; install pyserial")
 
     def write(self, data: bytes) -> None:
         view = memoryview(data)
@@ -320,13 +317,9 @@ def auto_detect_leader_port(
     servo_ids: Sequence[int] = (1, 2, 3, 4, 5, 6),
 ) -> str:
     """Find a connected Feetech USB leader device on Linux or macOS by probing expected servo IDs."""
-    candidates = sorted(
-        set(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*") + glob.glob("/dev/cu.usbmodem*"))
-    )
+    candidates = sorted(set(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*") + glob.glob("/dev/cu.usbmodem*")))
     if not candidates:
-        raise LeaderError(
-            "no USB serial candidate ports found (/dev/ttyACM*, /dev/ttyUSB*, /dev/cu.usbmodem*)"
-        )
+        raise LeaderError("no USB serial candidate ports found (/dev/ttyACM*, /dev/ttyUSB*, /dev/cu.usbmodem*)")
 
     expected = set(servo_ids)
     for port in candidates:
@@ -371,9 +364,7 @@ class FeetechSerialBus:
         s_id, _err, _params, _rem = decode_packet(resp)
         return s_id == servo_id
 
-    def ping_ids(
-        self, servo_ids: Sequence[int] = (1, 2, 3, 4, 5, 6), timeout: float = 0.02
-    ) -> list[int]:
+    def ping_ids(self, servo_ids: Sequence[int] = (1, 2, 3, 4, 5, 6), timeout: float = 0.02) -> list[int]:
         """Ping expected servo IDs and return the list of IDs that responded."""
         return [sid for sid in servo_ids if self.ping(sid, timeout=timeout)]
 
@@ -482,7 +473,8 @@ def _parse_joint_calib(entry: dict, name: str) -> JointCalib:
             center = DEFAULT_CENTER_TICK
             explicit_center = True
             log.info(
-                "%s: found 'homing_offset' (%s) without 'center'; assuming homing_offset was written to servo EEPROM and using center=%d",
+                "%s: found 'homing_offset' (%s) without 'center'; assuming homing_offset was written to "
+                "servo EEPROM and using center=%d",
                 name,
                 ho,
                 DEFAULT_CENTER_TICK,
@@ -605,9 +597,7 @@ class LeaderCalibration:
             "servo_ids",
         }
         if not any(k in d for k in RECOGNIZED_TOP_KEYS):
-            raise LeaderError(
-                f"calibration data contains no recognized keys ({sorted(RECOGNIZED_TOP_KEYS)})"
-            )
+            raise LeaderError(f"calibration data contains no recognized keys ({sorted(RECOGNIZED_TOP_KEYS)})")
 
         if "joints" in d:
             if not isinstance(d["joints"], list):
@@ -674,7 +664,8 @@ class LeaderCalibration:
 
         if not (0 <= g_closed <= 4095) or not (0 <= g_open <= 4095) or g_closed == g_open:
             raise LeaderError(
-                f"gripper closed_tick ({g_closed}) and open_tick ({g_open}) must be in 0..4095 and closed_tick != open_tick"
+                f"gripper closed_tick ({g_closed}) and open_tick ({g_open}) must be in 0..4095 and "
+                "closed_tick != open_tick"
             )
         gripper = GripperCalib(closed_tick=g_closed, open_tick=g_open)
 
@@ -702,9 +693,7 @@ class LeaderCalibration:
             # and map continuously to negative angles without jumping to +47 rad.
             # Any magnitude outside [-4095, 4095] indicates corrupt bus data and must be rejected.
             if not (-4095 <= tick <= 4095):
-                raise LeaderError(
-                    f"joint {i + 1} (servo {sid}) position tick out of range [-4095, 4095]: got {tick}"
-                )
+                raise LeaderError(f"joint {i + 1} (servo {sid}) position tick out of range [-4095, 4095]: got {tick}")
             cal = self.joints[i]
             rad = cal.sign * (tick - cal.center) * (2.0 * math.pi / TICKS_PER_REV)
             if i == 4:  # wrist_roll
@@ -718,9 +707,7 @@ class LeaderCalibration:
         grip_sid = self.servo_ids[5]
         g_tick = ticks.get(grip_sid, self.gripper.closed_tick)
         if not (-4095 <= g_tick <= 4095):
-            raise LeaderError(
-                f"gripper (servo {grip_sid}) position tick out of range [-4095, 4095]: got {g_tick}"
-            )
+            raise LeaderError(f"gripper (servo {grip_sid}) position tick out of range [-4095, 4095]: got {g_tick}")
         c_tick = self.gripper.closed_tick
         o_tick = self.gripper.open_tick
         if o_tick == c_tick:
@@ -914,8 +901,8 @@ class LeaderTeleopBridge:
 
         if follower not in ("mock", "sim") and getattr(self.calib, "has_defaulted_joints", False):
             raise LeaderError(
-                f"Leader teleop cannot use defaulted/uncalibrated joint settings on non-mock/sim follower {follower or 'hardware'!r}; "
-                "calibrate all joints or run against mock/sim"
+                f"Leader teleop cannot use defaulted/uncalibrated joint settings on non-mock/sim follower "
+                f"{follower or 'hardware'!r}; calibrate all joints or run against mock/sim"
             )
 
         # Clone joints cleanly so we do not mutate caller's LeaderCalibration unexpectedly
@@ -948,7 +935,8 @@ class LeaderTeleopBridge:
                     if cal.sign != armd_sign:
                         raise LeaderError(
                             f"joint_{i + 1} direction mismatch: leader calibration specifies explicit sign={cal.sign}, "
-                            f"but follower schema.feetech_joints[{i}] has drive_mode_invert={fj.get('drive_mode_invert')} (expected sign={armd_sign})"
+                            f"but follower schema.feetech_joints[{i}] has drive_mode_invert="
+                            f"{fj.get('drive_mode_invert')} (expected sign={armd_sign})"
                         )
                 else:
                     cal.sign = armd_sign
@@ -1008,10 +996,12 @@ class LeaderTeleopBridge:
             raise LeaderError("no observation received from follower")
         if getattr(obs, "is_stopped", False) or getattr(obs, "safety_state", None) in ("EStop", "Fault"):
             state = getattr(obs, "safety_state", "Fault")
-            reason = (obs.fault or {}).get("code") if isinstance(getattr(obs, "fault", None), dict) else getattr(obs, "fault_reason", None)
-            raise LeaderError(
-                f"follower is in {state} ({reason}); check it and clear the fault in the cockpit"
+            reason = (
+                (obs.fault or {}).get("code")
+                if isinstance(getattr(obs, "fault", None), dict)
+                else getattr(obs, "fault_reason", None)
             )
+            raise LeaderError(f"follower is in {state} ({reason}); check it and clear the fault in the cockpit")
         collision = getattr(obs, "collision", None)
         if collision and collision.get("active"):
             raise LeaderError("follower collision hold active; wait until it resumes")
@@ -1052,7 +1042,8 @@ class LeaderTeleopBridge:
                 stale_threshold = max(0.5, 5.0 / self.fps)
                 if (now - self._last_obs_time) > stale_threshold:
                     raise LeaderError(
-                        f"follower telemetry is stale (unchanged for {now - self._last_obs_time:.2f}s > {stale_threshold:.2f}s)"
+                        f"follower telemetry is stale (unchanged for {now - self._last_obs_time:.2f}s > "
+                        f"{stale_threshold:.2f}s)"
                     )
 
     def stop(self) -> None:
@@ -1079,10 +1070,15 @@ class LeaderTeleopBridge:
     ) -> float:
         if len(leader_target) != 6 or len(follower_positions) != 6:
             raise LeaderError(
-                f"expected 6 DOF for SO-ARM101 ({stage}: got follower={len(follower_positions)}, leader={len(leader_target)})"
+                f"expected 6 DOF for SO-ARM101 ({stage}: got follower={len(follower_positions)}, "
+                f"leader={len(leader_target)})"
             )
         arm_gap = max(
-            (abs(ldr - flw) for i, (ldr, flw) in enumerate(zip(leader_target, follower_positions)) if i != self.gripper_joint),
+            (
+                abs(ldr - flw)
+                for i, (ldr, flw) in enumerate(zip(leader_target, follower_positions))
+                if i != self.gripper_joint
+            ),
             default=0.0,
         )
         overall_gap = max(abs(ldr - flw) for ldr, flw in zip(leader_target, follower_positions))
@@ -1117,11 +1113,13 @@ class LeaderTeleopBridge:
                     v = float(val)
                 except (ValueError, TypeError) as err:
                     raise LeaderTeleopError(
-                        f"follower joint {i + 1} ({getattr(lim, 'name', f'j{i+1}')}) has non-numeric max_velocity: {val}"
+                        f"follower joint {i + 1} ({getattr(lim, 'name', f'j{i + 1}')}) has non-numeric "
+                        f"max_velocity: {val}"
                     ) from err
                 if not math.isfinite(v) or v <= 0:
                     raise LeaderTeleopError(
-                        f"follower joint {i + 1} ({getattr(lim, 'name', f'j{i+1}')}) has non-finite or non-positive max_velocity: {val}"
+                        f"follower joint {i + 1} ({getattr(lim, 'name', f'j{i + 1}')}) has non-finite or "
+                        f"non-positive max_velocity: {val}"
                     )
                 caps.append(v)
             else:
@@ -1175,9 +1173,7 @@ class LeaderTeleopBridge:
             0.30, 0.25 * abs(float(self.follower_gripper_open) - float(self.follower_gripper_closed))
         )
         if not math.isfinite(max_gripper_step) or max_gripper_step < 0:
-            raise LeaderError(
-                f"max_gripper_step must be non-negative finite float, got {max_gripper_step!r}"
-            )
+            raise LeaderError(f"max_gripper_step must be non-negative finite float, got {max_gripper_step!r}")
 
         follower_limits = getattr(self, "follower_limits", None) or self.limits
         gj = self.gripper_joint if self.gripper_joint is not None else 5
@@ -1359,7 +1355,11 @@ class LeaderTeleopBridge:
             cur_follower = cur_obs.positions
             cur_leader = self.read_leader_target()
             arm_gap = max(
-                (abs(ldr - flw) for i, (ldr, flw) in enumerate(zip(cur_leader, cur_follower)) if i != self.gripper_joint),
+                (
+                    abs(ldr - flw)
+                    for i, (ldr, flw) in enumerate(zip(cur_leader, cur_follower))
+                    if i != self.gripper_joint
+                ),
                 default=0.0,
             )
             if arm_gap > 0.08:
@@ -1385,7 +1385,11 @@ class LeaderTeleopBridge:
                     if self._stop:
                         break
                     arm_gap = max(
-                        (abs(ldr - flw) for i, (ldr, flw) in enumerate(zip(cur_leader, cur_follower)) if i != self.gripper_joint),
+                        (
+                            abs(ldr - flw)
+                            for i, (ldr, flw) in enumerate(zip(cur_leader, cur_follower))
+                            if i != self.gripper_joint
+                        ),
                         default=0.0,
                     )
                     if arm_gap <= 0.08:
@@ -1396,7 +1400,9 @@ class LeaderTeleopBridge:
                     dt = min(max(now - prev_t, 1e-3), 3.0 * period)
                     prev_t = now
                     if len(ref) < len(settle_cmd):
-                        raise LeaderError(f"follower reference length ({len(ref)}) < command length ({len(settle_cmd)})")
+                        raise LeaderError(
+                            f"follower reference length ({len(ref)}) < command length ({len(settle_cmd)})"
+                        )
                     for j in range(min(len(settle_cmd), len(ref))):
                         if j != self.gripper_joint and j < 5:
                             max_step = v_cap * dt
@@ -1476,7 +1482,9 @@ class LeaderTeleopBridge:
                     prev = self._last_servo_cmd or list(ref)
                     saturated = False
                     if len(ref) < len(clamped_target):
-                        raise LeaderError(f"follower reference length ({len(ref)}) < target length ({len(clamped_target)})")
+                        raise LeaderError(
+                            f"follower reference length ({len(ref)}) < target length ({len(clamped_target)})"
+                        )
                     for j in range(min(len(clamped_target), len(ref))):
                         if j != self.gripper_joint and j < 5:
                             orig_val = clamped_target[j]
@@ -1504,9 +1512,12 @@ class LeaderTeleopBridge:
 
                     if saturated:
                         self._lead_clamp_consecutive += 1
-                        if self._lead_clamp_consecutive in (1, 10, 50, 100) or (self._lead_clamp_consecutive % 100 == 0):
+                        if self._lead_clamp_consecutive in (1, 10, 50, 100) or (
+                            self._lead_clamp_consecutive % 100 == 0
+                        ):
                             log.warning(
-                                "leader teleop: lead clamping active for %d consecutive frames (arm target clamped to ±%.2f rad from follower commanded/measured)",
+                                "leader teleop: lead clamping active for %d consecutive frames "
+                                "(arm target clamped to ±%.2f rad from follower commanded/measured)",
                                 self._lead_clamp_consecutive,
                                 self.arm_lead,
                             )
@@ -1577,7 +1588,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument(
         "--i-am-at-the-arm",
         action="store_true",
-        help="required on real hardware (non-mock/sim follower): confirms operator is standing at the follower arm with a way to cut power",
+        help=(
+            "required on real hardware (non-mock/sim follower): confirms operator is standing at the "
+            "follower arm with a way to cut power"
+        ),
     )
     p.add_argument(
         "--max-gap-rad",
@@ -1654,7 +1668,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if follower not in ("mock", "sim") and not args.i_am_at_the_arm:
             print(
                 f"rebot-teleop-leader: follower is {follower or 'unknown'} (not mock/sim): "
-                "leader teleop will move a real arm. Stand at the arm with a way to cut power and pass --i-am-at-the-arm.",
+                "leader teleop will move a real arm. Stand at the arm with a way to cut power "
+                "and pass --i-am-at-the-arm.",
                 file=sys.stderr,
             )
             return 1

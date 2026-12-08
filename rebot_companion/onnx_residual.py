@@ -179,9 +179,7 @@ def _parse_scalar_or_vec(
         raise ValueError(f"INVALID_POLICY: missing required field '{label}'")
     if isinstance(raw, (list, tuple)):
         if len(raw) != action_dim:
-            raise ValueError(
-                f"INVALID_POLICY: {label} length ({len(raw)}) does not match action_dim ({action_dim})"
-            )
+            raise ValueError(f"INVALID_POLICY: {label} length ({len(raw)}) does not match action_dim ({action_dim})")
         return tuple(
             _parse_bounded_f32(item, f"{label}[{idx}]", strictly_positive=strictly_positive)
             for idx, item in enumerate(raw)
@@ -189,18 +187,14 @@ def _parse_scalar_or_vec(
     if not isinstance(raw, bool) and isinstance(raw, (int, float)):
         val = _parse_bounded_f32(raw, label, strictly_positive=strictly_positive)
         return tuple([val] * action_dim)
-    raise ValueError(
-        f"INVALID_POLICY: {label} must be a finite number or an array of {action_dim} finite numbers"
-    )
+    raise ValueError(f"INVALID_POLICY: {label} must be a finite number or an array of {action_dim} finite numbers")
 
 
 def _parse_residual_normalization(raw: Any, action_dim: int) -> ResidualActionNorm | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError(
-            f"INVALID_POLICY: residual.normalization must be a JSON object, got {type(raw).__name__}"
-        )
+        raise ValueError(f"INVALID_POLICY: residual.normalization must be a JSON object, got {type(raw).__name__}")
     for key in raw:
         if key not in _ALLOWED_RESIDUAL_NORM_KEY_SET:
             raise ValueError(
@@ -210,15 +204,9 @@ def _parse_residual_normalization(raw: Any, action_dim: int) -> ResidualActionNo
     mean_raw = raw.get("action_mean")
     std_raw = raw.get("action_std")
     if mean_raw is None or std_raw is None:
-        raise ValueError(
-            "INVALID_POLICY: residual.normalization requires paired 'action_mean' and 'action_std'"
-        )
-    action_mean = _parse_f32_vec(
-        mean_raw, "residual.normalization.action_mean", action_dim, strictly_positive=False
-    )
-    action_std = _parse_f32_vec(
-        std_raw, "residual.normalization.action_std", action_dim, strictly_positive=True
-    )
+        raise ValueError("INVALID_POLICY: residual.normalization requires paired 'action_mean' and 'action_std'")
+    action_mean = _parse_f32_vec(mean_raw, "residual.normalization.action_mean", action_dim, strictly_positive=False)
+    action_std = _parse_f32_vec(std_raw, "residual.normalization.action_std", action_dim, strictly_positive=True)
     return ResidualActionNorm(action_mean=action_mean, action_std=action_std)
 
 
@@ -266,9 +254,7 @@ def parse_residual_spec(
         raise ValueError("INVALID_POLICY: missing required field 'residual.input_includes_base_action'")
     incl_base = raw["input_includes_base_action"]
     if not isinstance(incl_base, bool):
-        raise ValueError(
-            f"INVALID_POLICY: residual.input_includes_base_action must be a boolean, got {incl_base!r}"
-        )
+        raise ValueError(f"INVALID_POLICY: residual.input_includes_base_action must be a boolean, got {incl_base!r}")
 
     normalization = _parse_residual_normalization(raw.get("normalization"), action_dim)
 
@@ -277,9 +263,7 @@ def parse_residual_spec(
             f"INVALID_POLICY: residual policies require action_space 'joint_positions', got {action_space!r}"
         )
     if int(chunk_size) != 1:
-        raise ValueError(
-            f"INVALID_POLICY: residual policies require chunking.chunk_size == 1, got {chunk_size}"
-        )
+        raise ValueError(f"INVALID_POLICY: residual policies require chunking.chunk_size == 1, got {chunk_size}")
 
     spec = ResidualPolicySpec(
         model_file=model_file,
@@ -296,9 +280,7 @@ def parse_residual_spec(
         )
 
     if not is_rmlp_path(base_model_file):
-        raise ValueError(
-            f"UNSUPPORTED_BACKEND: residual policies require .rmlp base model, got {base_model_file!r}"
-        )
+        raise ValueError(f"UNSUPPORTED_BACKEND: residual policies require .rmlp base model, got {base_model_file!r}")
     if not is_rmlp_path(spec.model_file):
         raise ValueError(
             f"UNSUPPORTED_BACKEND: residual policies require .rmlp residual model, got {spec.model_file!r}"
@@ -342,9 +324,7 @@ def resolve_safe_bundle_file(
     try:
         rel_posix = candidate.relative_to(dir_canon).as_posix()
     except ValueError:
-        raise ValueError(
-            f"INVALID_POLICY: {label} {rel!r} resolves outside policy directory {dir_canon}"
-        ) from None
+        raise ValueError(f"INVALID_POLICY: {label} {rel!r} resolves outside policy directory {dir_canon}") from None
     if not rel_posix or rel_posix == ".":
         raise ValueError(f"INVALID_POLICY: {label} {rel!r} is not a file inside policy directory")
     if must_exist and not candidate.is_file():
@@ -362,9 +342,7 @@ def validate_residual_file_in_dir(
     """Verify residual model path containment and non-aliasing against base model and ``policy.json``."""
     dir_canon = policy_dir.resolve()
     policy_json_canon = (dir_canon / "policy.json").resolve()
-    base_canon, base_rel = resolve_safe_bundle_file(
-        dir_canon, base_model_file, "model_file", must_exist=must_exist
-    )
+    base_canon, base_rel = resolve_safe_bundle_file(dir_canon, base_model_file, "model_file", must_exist=must_exist)
     res_canon, res_rel = resolve_safe_bundle_file(
         dir_canon, residual_model_file, "residual.model_file", must_exist=must_exist
     )

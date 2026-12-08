@@ -1078,9 +1078,7 @@ async def test_rmlp_dimension_mismatch_rejected_by_cli_and_mcp(
 
         # Matching 13 -> 7 RMLP passes CLI validate and MCP upload
         w13 = np.zeros((7, 13), dtype=np.float32)
-        rmlp_13x7 = encode_rmlp_bytes(
-            [RmlpLayer(13, 7, RmlpActivation.NONE, w13, np.zeros(7, dtype=np.float32))]
-        )
+        rmlp_13x7 = encode_rmlp_bytes([RmlpLayer(13, 7, RmlpActivation.NONE, w13, np.zeros(7, dtype=np.float32))])
         (pol_dir / "model.rmlp").write_bytes(rmlp_13x7)
         assert scene_cli_main(["validate", str(pol_dir)]) == 0
         res_vis_ok = await c.call_tool(
@@ -1235,9 +1233,7 @@ async def test_mcp_policy_tools_report_policy_stats_and_warmup(
     ctrl.start()
     try:
         async with Client(build_server(ctrl)) as c:
-            res = await c.call_tool(
-                "run_onboard_policy", {"policy_id": "pol_t", "mode": "shadow", "max_seconds": 1.0}
-            )
+            res = await c.call_tool("run_onboard_policy", {"policy_id": "pol_t", "mode": "shadow", "max_seconds": 1.0})
             assert not res.is_error, res.content
             d = _body(res)
             assert d["policy_stats"]["overruns"] == 2 and d["policy_stats"]["infer_us"]["p99"] == 1500.0

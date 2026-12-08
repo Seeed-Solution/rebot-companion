@@ -10,8 +10,7 @@
             if arm.grasp(obj).holding:
                 arm.move_to_pose("bin_a")
                 arm.gripper_open()
-    # leaving the block parks the arm (torque off where armd allows it) and releases control,
-    # also after an exception or Ctrl+C
+    # leaving the block parks the arm (torque off if armd allows) and releases control, even on error/Ctrl+C
 
 Every method blocks until armd reports the result and raises a :class:`rebot.RebotError`
 (``.code``, ``.message``) when something goes wrong. Units: metres, radians, seconds.
@@ -104,6 +103,7 @@ def _path_kw(path: Optional[str], speed_scale: Optional[float]) -> dict:
 def _tag_kw(tag: Optional[str]) -> dict:
     """Forward ``tag`` only when provided so mocks asserting exact kwargs stay compatible."""
     return {"tag": tag} if tag is not None else {}
+
 
 # Loop guard: time inside an Arm method counts as fed only up to the call's own budget plus this
 # margin (enable, command round trips). A call stuck past that trips the guard like a hung loop.
@@ -309,8 +309,7 @@ class Arm:
         15 s margin; a call stuck longer trips the guard too. Calling a method is not a :meth:`feed`:
         a loop that only polls (``state()``, ``poses()``, ``detect()`` ...) waiting for a condition must
         still call :meth:`feed` each cycle, else it trips after ``timeout_s`` of time outside calls.
-        After a trip every call raises :class:`GuardTimeout`; armd's lease watchdog handles the arm.
-        ``None`` disables it.
+        After a trip calls raise :class:`GuardTimeout`; armd's lease watchdog handles the arm. ``None`` disables it.
         """
         self._guard_timeout = None if timeout_s is None else float(timeout_s)
         self.feed()
@@ -461,8 +460,7 @@ class Arm:
     ) -> ActionResult:
         """Straight-line move of the gripper to ``xyz`` (metres, arm base frame: x forward, y left, z up).
 
-        ``rpy``: orientation in radians (roll, pitch, yaw); None keeps the current one.
-        ``speed``: m/s (armd default 0.05).
+        ``rpy``: orientation in radians (roll, pitch, yaw); None keeps current. ``speed``: m/s (armd default 0.05).
         ``auto_yaw``: when True on 5-DOF arms (orient_dof=2), armd solves yaw from position.
         ``yaw="outward"``: the gripper points away from the base: armd replaces the yaw of ``rpy``
         (or of the current orientation) with atan2(y, x) of ``xyz``, keeps roll and pitch, and keeps
@@ -470,8 +468,7 @@ class Arm:
         ``path="joint"``: armd solves the joint angles for the target and moves all joints together, as
         :meth:`move_to_pose` does; the gripper reaches the target but does not travel in a straight line.
         Use it for large moves between poses that the straight line refuses with ``IK_BRANCH_FLIP``.
-        Speed is ``speed_scale`` 0.1..1.0 (armd default 1.0), not ``speed`` (capability ``move_path_joint``,
-        else ``UnsupportedError``).
+        Speed is ``speed_scale`` 0.1..1.0 (default 1.0), not ``speed`` (``move_path_joint`` capability).
         """
         if auto_yaw is not None and not isinstance(auto_yaw, bool):
             raise ValueError(f"auto_yaw must be bool or None, got {type(auto_yaw).__name__}: {auto_yaw!r}")
@@ -619,14 +616,11 @@ class Arm:
     ) -> dict:
         """Write gripper calibration over WebSocket under the lease.
 
-        points: sequence of (j7_rad, opening_m) pairs or dict.
-        offset_rad: optional zero offset in radians.
+        points: sequence of (j7_rad, opening_m) pairs or dict. offset_rad: optional zero offset in radians.
         expected_revision: optional config revision guard for optimistic concurrency.
         """
         rev_kw = {"expected_revision": expected_revision} if expected_revision is not None else {}
-        return self._run(
-            lambda: self.session.set_gripper_calibration(points=points, offset_rad=offset_rad, **rev_kw)
-        )
+        return self._run(lambda: self.session.set_gripper_calibration(points=points, offset_rad=offset_rad, **rev_kw))
 
     def grasp(
         self,
@@ -774,7 +768,7 @@ class Arm:
             require_grasp_select_controls(self.schema, require_exec=True)
         akw = adaptive_grasp_kw(strat, evidence, prefs, budget)
         candidates = self.detect(label=label, min_score=min_score)
-        bounded_candidates = candidates[:max(0, int(max_candidates))]
+        bounded_candidates = candidates[: max(0, int(max_candidates))]
         last_code: Optional[str] = None
         last_message: Optional[str] = None
         for d in bounded_candidates:
@@ -803,8 +797,14 @@ class Arm:
     ) -> GraspSearchResult:
         """Search bounded views for ``label`` and grasp from the best view."""
         return run_grasp_search(
-            self, label, poses=poses, speed_scale=speed_scale, min_score=min_score,
-            task=task, max_poses=max_poses, timeout_s=timeout_s,
+            self,
+            label,
+            poses=poses,
+            speed_scale=speed_scale,
+            min_score=min_score,
+            task=task,
+            max_poses=max_poses,
+            timeout_s=timeout_s,
         )
 
     def grasp_search_dry_run(
@@ -818,8 +818,13 @@ class Arm:
     ) -> GraspSearchDryRunResult:
         """No-motion dry-run of :meth:`grasp_search` on the current view."""
         return run_grasp_search_dry_run(
-            self, label, poses=poses, speed_scale=speed_scale, min_score=min_score,
-            task=task, max_poses=max_poses,
+            self,
+            label,
+            poses=poses,
+            speed_scale=speed_scale,
+            min_score=min_score,
+            task=task,
+            max_poses=max_poses,
         )
 
     def place(
@@ -1126,13 +1131,11 @@ class Arm:
         frame and returns :class:`rebot.measure.MeasureResult`: ``objects`` (``label``, ``score``,
         ``box_norm``, ``height_m``, ``width_m``, ``length_m``, ``depth_m``, ``why`` when an object could
         not be measured), ``table_fit`` and ``why`` (the table fit's failure reason). Hold the arm still:
-        armd refuses with ``ARM_MOVING`` while it moves. Needs the operator session when armd enforces
-        the PIN, like :meth:`detect`.
+        armd refuses with ``ARM_MOVING`` while moving. Needs operator session if PIN-enforced (like :meth:`detect`).
 
         This is an ESTIMATE that relies on a per-frame table calibration of a depth model. On the real
         arm the table residual was 4-19 mm and a toy banana's height read 32-54 mm across views. Check it
-        against an object of known size before relying on it; prefer :meth:`measure_multiview` for
-        accurate sizes.
+        against an object of known size before relying on it; prefer :meth:`measure_multiview` for accuracy.
         """
         return self._run(lambda: self.client.measure(label=label, min_score=min_score))
 
@@ -1218,8 +1221,7 @@ class Arm:
         """Start an operator session on armd (``pin`` defaults to ``operator_pin`` / ``$REBOT_OPERATOR_PIN``).
 
         Returns ``{"role", "expires_in_s", "auth_enforced"}``; the token stays in memory. A wrong PIN raises
-        ``ArmCommandRejected`` with code ``INVALID_PIN``. Calling it is optional when a PIN is configured:
-        operator-only calls unlock on demand.
+        ``ArmCommandRejected`` (``INVALID_PIN``). Optional when PIN is set: operator calls unlock on demand.
         """
         reply = self.client.unlock_operator(pin)
         out = {k: v for k, v in reply.items() if k != "token"}
@@ -1406,8 +1408,7 @@ class Arm:
     ) -> dict:
         """Switch the collision guard on/off and/or set ``sensitivity`` ("low", "medium", "high").
 
-        The guard is off by default and its thresholds are uncalibrated placeholders.
-        Returns the effective configuration.
+        The guard is off by default with uncalibrated placeholder thresholds. Returns the effective configuration.
         """
         if sensitivity is not None and sensitivity not in SENSITIVITIES:
             raise ValueError(f"sensitivity must be one of {', '.join(SENSITIVITIES)}")
@@ -1424,8 +1425,7 @@ class Arm:
         """After a COLLISION: block until the arm has resumed (``collision.active`` is false).
 
         Raises :class:`ArmFaultError` (code ``COLLISION``) when repeated collisions escalated to a fault
-        that needs a person, and :class:`MotionTimeout` after ``timeout_s``. Returns at once when the
-        guard is off.
+        that needs a person, and :class:`MotionTimeout` after ``timeout_s``. Returns immediately when guard is off.
         """
 
         def clear(o: ArmStatus) -> bool:

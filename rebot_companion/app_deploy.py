@@ -122,11 +122,7 @@ def _check_python38_annotations(tree: ast.AST, filename: str, has_future_annotat
                     f"{filename}:{lineno}: union type syntax 'X | Y' in annotations requires Python 3.10+ "
                     "or 'from __future__ import annotations' (use typing.Union / typing.Optional for Python 3.8)."
                 )
-            if (
-                isinstance(sub, ast.Subscript)
-                and isinstance(sub.value, ast.Name)
-                and sub.value.id in _PEP585_BUILTINS
-            ):
+            if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and sub.value.id in _PEP585_BUILTINS:
                 lineno = getattr(sub, "lineno", "?")
                 raise AppValidationError(
                     f"{filename}:{lineno}: builtin generic '{sub.value.id}[...]' in annotations requires "
@@ -260,14 +256,16 @@ def _scp_command(
     cmd = ["scp"]
     if recursive:
         cmd.append("-r")
-    cmd.extend([
-        "-P",
-        str(port),
-        "-o",
-        f"ConnectTimeout={connect_timeout}",
-        str(local_path),
-        f"{user}@{host}:{remote_path}",
-    ])
+    cmd.extend(
+        [
+            "-P",
+            str(port),
+            "-o",
+            f"ConnectTimeout={connect_timeout}",
+            str(local_path),
+            f"{user}@{host}:{remote_path}",
+        ]
+    )
     return cmd
 
 

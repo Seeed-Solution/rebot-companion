@@ -244,16 +244,18 @@ def test_ik_adapter_returns_full_armd_vector():
         ik(Transform.from_rot_trans(np.eye(3), [2.0, 0.0, 0.1]))
 
 
-B601_SCHEMA = ObservationSchema.from_dict({
-    "dof": 7,
-    "arm_dof": 6,
-    "gripper_joint": 6,
-    "profile_id": "rebot-b601dm",
-    "limits": [
-        {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-        for i in range(7)
-    ],
-})
+B601_SCHEMA = ObservationSchema.from_dict(
+    {
+        "dof": 7,
+        "arm_dof": 6,
+        "gripper_joint": 6,
+        "profile_id": "rebot-b601dm",
+        "limits": [
+            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
+            for i in range(7)
+        ],
+    }
+)
 
 
 def test_pipeline_with_ik_adapter_moves_seven_joint_targets():
@@ -298,17 +300,25 @@ def test_eye_in_hand_uses_arm_pose_at_detection():
 
 
 def test_eye_in_hand_prefers_schema_model_joint_map():
-    schema_with_map = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 6,
-        "gripper_joint": 6,
-        "profile_id": "rebot-b601dm",
-        "model_joint_map": [{"sign": 1.0, "offset_rad": 0.0}] * 5 + [{"sign": 1.0, "offset_rad": 0.5}],
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(7)
-        ],
-    })
+    schema_with_map = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "gripper_joint": 6,
+            "profile_id": "rebot-b601dm",
+            "model_joint_map": [{"sign": 1.0, "offset_rad": 0.0}] * 5 + [{"sign": 1.0, "offset_rad": 0.5}],
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(7)
+            ],
+        }
+    )
     arm = MagicMock(spec=ArmdClient)
     arm.get_schema.return_value = schema_with_map
     arm.get_observation.return_value = status("Armed", torqued=True, positions=Q_DET)
@@ -326,17 +336,25 @@ def test_eye_in_hand_prefers_schema_model_joint_map():
     assert not np.allclose(res.target_pose_base.matrix, default_res.matrix, atol=1e-4)
 
     # Malformed model_joint_map in schema fails closed rather than falling back to default.
-    bad_schema = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 6,
-        "gripper_joint": 6,
-        "profile_id": "rebot-b601dm",
-        "model_joint_map": [{"sign": 2.0, "offset_rad": 0.0}] * 6,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(7)
-        ],
-    })
+    bad_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "gripper_joint": 6,
+            "profile_id": "rebot-b601dm",
+            "model_joint_map": [{"sign": 2.0, "offset_rad": 0.0}] * 6,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(7)
+            ],
+        }
+    )
     arm.get_schema.return_value = bad_schema
     bad_res = DeterministicPickPlacePipeline(
         marker_scene(), arm, HandEyeResult("eye_in_hand", X_EIH), PipelineConfig(max_allowed_distance=5.0)
@@ -392,14 +410,18 @@ def test_dynamic_gripper_bounds_in_pipeline():
     so_limits = [
         {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
         for i in range(5)
-    ] + [{"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}]
-    so_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "profile_id": "so-arm101",
-        "limits": so_limits,
-    })
+    ] + [
+        {"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}
+    ]
+    so_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "profile_id": "so-arm101",
+            "limits": so_limits,
+        }
+    )
     arm = MagicMock(spec=ArmdClient)
     arm.get_schema.return_value = so_schema
     arm.get_observation.return_value = status("Idle", positions=[0.0] * 6)
@@ -442,9 +464,9 @@ def test_pipeline_toolless_7dof_schema():
 
     schema = ObservationSchema(
         dof=7,
-        joint_names=[f"joint_{i+1}" for i in range(7)],
+        joint_names=[f"joint_{i + 1}" for i in range(7)],
         limits=[
-            JointLimit(name=f"j{i+1}", min_position=-3.14, max_position=3.14, max_velocity=2.0, max_acceleration=5.0)
+            JointLimit(name=f"j{i + 1}", min_position=-3.14, max_position=3.14, max_velocity=2.0, max_acceleration=5.0)
             for i in range(7)
         ],
         fields=[],

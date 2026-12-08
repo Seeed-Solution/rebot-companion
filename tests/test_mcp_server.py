@@ -474,8 +474,10 @@ async def test_sequence_and_episode_tools(armd, make_ctrl):
             "id": "01J00000000000000000000500",
             "name": "demo",
             "description": "",
-            "steps": [{"type": "pose", "pose_id": pose_id, "speed_scale": 0.4, "gripper": "keep"},
-                      {"type": "wait", "s": 1.0}],
+            "steps": [
+                {"type": "pose", "pose_id": pose_id, "speed_scale": 0.4, "gripper": "keep"},
+                {"type": "wait", "s": 1.0},
+            ],
             "rev": 1,
         }
         seqs = body(await c.call_tool("list_sequences", {}))
@@ -487,8 +489,10 @@ async def test_sequence_and_episode_tools(armd, make_ctrl):
         assert r["kind"] == "sequence" and r["state"] == "done" and r["repeats"] == 2
         assert [(st["repeat_index"], st["step_index"]) for st in r["steps_seen"]] == [(0, 0), (0, 1), (1, 0), (1, 1)]
         sent = armd.action_bodies[-1]
-        assert sent == ("/api/v1/action/run_sequence",
-                        {"id": "01J00000000000000000000500", "repeat": 2, "record": {"dataset": "pick"}})
+        assert sent == (
+            "/api/v1/action/run_sequence",
+            {"id": "01J00000000000000000000500", "repeat": 2, "record": {"dataset": "pick"}},
+        )
         eps = body(await c.call_tool("list_episodes", {"dataset": "pick"}))
         assert eps["count"] == 2 and {e["source"] for e in eps["episodes"]} == {"sequence"}
         assert body(await c.call_tool("run_sequence", {"sequence": "nope"}))["code"] == "SEQUENCE_NOT_FOUND"
@@ -709,87 +713,101 @@ def test_describe_safety_geometry_and_collision_notes():
     }
 
     # Missing workspace geometry (limits.workspace is null or limits.geometry_coverage == "none")
-    d_null_ws = run_describe({
-        **base,
-        "limits": {**base["limits"], "workspace": None},
-    })
+    d_null_ws = run_describe(
+        {
+            **base,
+            "limits": {**base["limits"], "workspace": None},
+        }
+    )
     assert "Workspace geometry: missing." in d_null_ws["summary"]
 
-    d_none_top = run_describe({
-        **base,
-        "limits": {**base["limits"], "geometry_coverage": "none"},
-    })
+    d_none_top = run_describe(
+        {
+            **base,
+            "limits": {**base["limits"], "geometry_coverage": "none"},
+        }
+    )
     assert "Workspace geometry: missing." in d_none_top["summary"]
 
     # Exact armd payload: geometry_coverage="end_only", camera_mount_covered=False, calibrated=False
-    d_end_only = run_describe({
-        **base,
-        "stops": [
-            {"id": "e_stop", "available": True},
-            {"id": "collision_protective_stop", "available": True, "enabled": False, "calibrated": False},
-        ],
-        "limits": {
-            **base["limits"],
-            "geometry_coverage": "end_only",
-            "camera_mount_covered": False,
-            "workspace": {"geometry_coverage": "end_only", "camera_mount_covered": False},
-        },
-    })
+    d_end_only = run_describe(
+        {
+            **base,
+            "stops": [
+                {"id": "e_stop", "available": True},
+                {"id": "collision_protective_stop", "available": True, "enabled": False, "calibrated": False},
+            ],
+            "limits": {
+                **base["limits"],
+                "geometry_coverage": "end_only",
+                "camera_mount_covered": False,
+                "workspace": {"geometry_coverage": "end_only", "camera_mount_covered": False},
+            },
+        }
+    )
     assert "end-effector only (arm links not checked)" in d_end_only["summary"]
     assert "camera mount not covered" in d_end_only["summary"]
     assert "Collision guard: disabled, uncalibrated." in d_end_only["summary"]
 
     # Workspace dict with geometry_coverage="none" (when top-level limits.geometry_coverage is absent)
-    d_ws_none = run_describe({
-        **base,
-        "limits": {
-            **base["limits"],
-            "workspace": {"geometry_coverage": "none"},
-        },
-    })
+    d_ws_none = run_describe(
+        {
+            **base,
+            "limits": {
+                **base["limits"],
+                "workspace": {"geometry_coverage": "none"},
+            },
+        }
+    )
     assert "incomplete coverage" in d_ws_none["summary"]
 
     # Dict-keyed stops fallback + calibrated/enabled healthy fields -> no warnings
-    d_healthy = run_describe({
-        **base,
-        "stops": {
-            "e_stop": {"available": True},
-            "collision_protective_stop": {"available": True, "enabled": True, "calibrated": True},
-        },
-        "limits": {
-            **base["limits"],
-            "geometry_coverage": "full",
-            "camera_mount_covered": True,
-            "workspace": {"geometry_coverage": "full", "camera_mount_covered": True},
-        },
-    })
+    d_healthy = run_describe(
+        {
+            **base,
+            "stops": {
+                "e_stop": {"available": True},
+                "collision_protective_stop": {"available": True, "enabled": True, "calibrated": True},
+            },
+            "limits": {
+                **base["limits"],
+                "geometry_coverage": "full",
+                "camera_mount_covered": True,
+                "workspace": {"geometry_coverage": "full", "camera_mount_covered": True},
+            },
+        }
+    )
     assert "Workspace geometry:" not in d_healthy["summary"]
     assert "Collision guard:" not in d_healthy["summary"]
 
     # P1b: geometry_coverage == "end_and_links" (both top-level and workspace) is healthy/covered
-    d_end_and_links = run_describe({
-        **base,
-        "stops": {
-            "e_stop": {"available": True},
-            "collision_protective_stop": {"available": True, "enabled": True, "calibrated": True},
-        },
-        "limits": {
-            **base["limits"],
-            "geometry_coverage": "end_and_links",
-            "camera_mount_covered": True,
-            "workspace": {"geometry_coverage": "end_and_links", "camera_mount_covered": True},
-        },
-    })
+    d_end_and_links = run_describe(
+        {
+            **base,
+            "stops": {
+                "e_stop": {"available": True},
+                "collision_protective_stop": {"available": True, "enabled": True, "calibrated": True},
+            },
+            "limits": {
+                **base["limits"],
+                "geometry_coverage": "end_and_links",
+                "camera_mount_covered": True,
+                "workspace": {"geometry_coverage": "end_and_links", "camera_mount_covered": True},
+            },
+        }
+    )
     assert "Workspace geometry:" not in d_end_and_links["summary"]
     assert "incomplete" not in d_end_and_links["summary"]
 
-    d_ws_end_and_links = run_describe({
-        **base,
-        "limits": {
-            **base["limits"],
-            "workspace": {"geometry_coverage": "end_and_links"},
-        },
-    })
+    d_ws_end_and_links = run_describe(
+        {
+            **base,
+            "limits": {
+                **base["limits"],
+                "workspace": {"geometry_coverage": "end_and_links"},
+            },
+        }
+    )
     assert "Workspace geometry:" not in d_ws_end_and_links["summary"]
 
 
@@ -798,14 +816,16 @@ def test_map_exception_exposes_structured_workspace_violation_fields():
     from rebot_companion.mcp_server import map_exception
 
     # ArmCommandRejected with structured violation fields
-    rej = ArmCommandRejected({
-        "code": "WORKSPACE_VIOLATION",
-        "message": "target hits keepout",
-        "constraint_id": "keepout:bin_wall",
-        "geometry_id": "camera_mount",
-        "violation_phase": "plan",
-        "reason": "camera mount inside bin_wall",
-    })
+    rej = ArmCommandRejected(
+        {
+            "code": "WORKSPACE_VIOLATION",
+            "message": "target hits keepout",
+            "constraint_id": "keepout:bin_wall",
+            "geometry_id": "camera_mount",
+            "violation_phase": "plan",
+            "reason": "camera mount inside bin_wall",
+        }
+    )
     fail_rej = map_exception(rej)
     assert fail_rej is not None
     payload_rej = fail_rej.payload("Armed")
@@ -817,17 +837,19 @@ def test_map_exception_exposes_structured_workspace_violation_fields():
     assert payload_rej["reason"] == "camera mount inside bin_wall"
 
     # ActionFailed with structured violation fields preserves action_id and hint
-    status = ActionStatus.from_dict({
-        "id": 7,
-        "kind": "move_to",
-        "state": "failed",
-        "code": "WORKSPACE_VIOLATION",
-        "message": "sweep hit floor",
-        "constraint_id": "floor_z",
-        "geometry_id": "end_origin",
-        "violation_phase": "sweep",
-        "reason": "z < 0.0",
-    })
+    status = ActionStatus.from_dict(
+        {
+            "id": 7,
+            "kind": "move_to",
+            "state": "failed",
+            "code": "WORKSPACE_VIOLATION",
+            "message": "sweep hit floor",
+            "constraint_id": "floor_z",
+            "geometry_id": "end_origin",
+            "violation_phase": "sweep",
+            "reason": "z < 0.0",
+        }
+    )
     af = ActionFailed("WORKSPACE_VIOLATION", "sweep hit floor", status)
     fail_af = map_exception(af)
     assert fail_af is not None
@@ -857,17 +879,25 @@ async def test_move_to_5dof_omitted_orientation_auto_yaw():
 
     mock_client = MagicMock()
     mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "orientation_dof": 2,
-        "capabilities": {"auto_yaw": True, "version": 6},
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "orientation_dof": 2,
+            "capabilities": {"auto_yaw": True, "version": 6},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_client.get_schema.return_value = mock_schema
 
     ctrl = Controller(mock_client, grabber=MagicMock(), detector=MagicMock())
@@ -881,8 +911,15 @@ async def test_move_to_5dof_omitted_orientation_auto_yaw():
     mock_obs.positions = [0.0] * 6
     mock_session.latest_observation.return_value = mock_obs
     mock_session.move_pose.return_value = MagicMock(
-        code="OK", message="", position=[0.25, 0.0, 0.20], rpy=[0.15, -0.25, 0.0],
-        success=True, duration_s=1.0, positions=[0.0] * 6, collision=False, error=None,
+        code="OK",
+        message="",
+        position=[0.25, 0.0, 0.20],
+        rpy=[0.15, -0.25, 0.0],
+        success=True,
+        duration_s=1.0,
+        positions=[0.0] * 6,
+        collision=False,
+        error=None,
     )
 
     # When roll, pitch, and yaw are all omitted on 5-DOF arm with auto_yaw: True:
@@ -963,9 +1000,7 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
 
     # Default Controller (no configured pack roots) denies pack_dir
     async with Client(build_server(make_ctrl(start=False))) as c_no_root:
-        denied = await c_no_root.call_tool(
-            "upload_sandbox_pack", {"kind": "scene", "pack_dir": str(dir_scene)}
-        )
+        denied = await c_no_root.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(dir_scene)})
         assert denied.is_error is True
         assert body(denied)["code"] == "PERMISSION_DENIED"
 
@@ -996,16 +1031,12 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
         assert armd.sandbox_stored_files["scenes"]["custom_cell"]["token.txt"] == b"YWJjZGVm"
 
         # Upload tool via allowed pack_dir
-        up_tool = body(
-            await c.call_tool("upload_sandbox_pack", {"kind": "tool", "pack_dir": str(dir_tool)})
-        )
+        up_tool = body(await c.call_tool("upload_sandbox_pack", {"kind": "tool", "pack_dir": str(dir_tool)}))
         assert up_tool["id"] == "custom_tool"
         assert "custom_tool" in armd.sandbox_tools
 
         # Outside pack_dir is denied even though manifest is valid
-        denied_out = await c.call_tool(
-            "upload_sandbox_pack", {"kind": "scene", "pack_dir": str(outside_scene)}
-        )
+        denied_out = await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(outside_scene)})
         assert denied_out.is_error is True
         assert body(denied_out)["code"] == "PERMISSION_DENIED"
         assert "outside_scene" not in armd.sandbox_scenes
@@ -1077,14 +1108,10 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
         for idx in range(10):
             (cache_dir / "__pycache__" / f"c_{idx}.pyc").write_bytes(b"pyc")
             (cache_dir / f".dot_{idx}").write_text("hidden", encoding="utf-8")
-        up_cache = body(
-            await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(cache_dir)})
-        )
+        up_cache = body(await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(cache_dir)}))
         assert up_cache["id"] == "cache_ok"
 
-        up2 = body(
-            await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(dir_scene)})
-        )
+        up2 = body(await c.call_tool("upload_sandbox_pack", {"kind": "scene", "pack_dir": str(dir_scene)}))
         assert up2["id"] == "dir_scene"
 
         cat1 = body(await c.call_tool("sandbox_catalog", {}))
@@ -1110,9 +1137,7 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
         assert act["auto_start_policy"] is False
 
         # Omitting auto_start_policy preserves False
-        act_keep = body(
-            await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "dir_scene", "seed": 9})
-        )
+        act_keep = body(await c.call_tool("activate_sandbox", {"mode": "wasm", "scene": "dir_scene", "seed": 9}))
         assert act_keep["auto_start_policy"] is False
         assert armd.sandbox_auto_start_policy is False
 
@@ -1130,9 +1155,7 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
         # WITHOUT mutating mode/scene/policy on armd
         armd.sandbox_active_policy = "pol_real_id"
         armd.sandbox_honors_policy_null_clear = False
-        un_clr = await c.call_tool(
-            "activate_sandbox", {"mode": "sim", "scene": "custom_cell", "policy": ""}
-        )
+        un_clr = await c.call_tool("activate_sandbox", {"mode": "sim", "scene": "custom_cell", "policy": ""})
         assert un_clr.is_error is True
         assert body(un_clr)["code"] == "UNSUPPORTED"
         assert armd.sandbox_mode == "wasm"
@@ -1196,7 +1219,7 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
                 "kind": "scene",
                 "files": {
                     "scene.json": json.dumps(inline_scene),
-                    "world.xml": '<!DOCTYPE foo><mujoco><worldbody/></mujoco>',
+                    "world.xml": "<!DOCTYPE foo><mujoco><worldbody/></mujoco>",
                 },
             },
             {
@@ -1221,10 +1244,14 @@ async def test_sandbox_tools_lifecycle_and_negative_validation(armd, make_ctrl, 
                 },
             },
             {"kind": "scene", "pack_id": "conflicting_id", "files": valid_files},
-            {"kind": "policy", "pack_id": "conflict_pol", "files": {
-                "policy.json": json.dumps(pol_manifest),
-                "model.onnx": "base64:" + base64.b64encode(onnx_bytes).decode("ascii"),
-            }},
+            {
+                "kind": "policy",
+                "pack_id": "conflict_pol",
+                "files": {
+                    "policy.json": json.dumps(pol_manifest),
+                    "model.onnx": "base64:" + base64.b64encode(onnx_bytes).decode("ascii"),
+                },
+            },
             {"kind": "scene", "files": {**valid_files, "big.bin": "base64:" + "A" * (23 * 1024 * 1024)}},
             {"kind": "scene", "files": {**valid_files, "emoji.txt": "\U0001f600" * (5 * 1024 * 1024)}},
             {"kind": "scene", "files": {**valid_files, "wire_big.bin": f"base64:{wire_oversize}"}},
@@ -1533,28 +1560,30 @@ def test_mcp_cli_blank_root_and_client_sandbox_error_mapping():
         mcp_main(["--sandbox-pack-root", ""])
 
     schema_caps = {"version": 9, "sandbox_policy_clear": True}
-    responses = iter([
-        Response(404, json={"error": "Not Found"}),  # /catalog JSON 404 -> UnsupportedError!
-        Response(404),  # /activate plain 404 -> UnsupportedError
-        Response(404, json={"error": "Not Found"}),  # /activate generic "Not Found" JSON 404 -> UnsupportedError!
-        Response(404, json={"code": "SCENE_NOT_FOUND"}),  # /activate code-only 404 preserves explicit code!
-        Response(404, json={"error": "Scene pack 'missing' not found"}),  # /activate JSON 404 -> SANDBOX_NOT_FOUND
-        Response(503, json={"code": "SIM_NOT_CONFIGURED", "error": "ARMD_SIM_URL not set"}),
-        Response(404, json={"error": "rebot-sim error: no such route", "sim_url": "http://127.0.0.1:9900"}),
-        Response(405, json={"error": "rebot-sim error: method disabled", "sim_url": "http://127.0.0.1:9900"}),
-        Response(429, json={"error": "err_429"}),
-        Response(413, json={"error": "err_413"}),
-        Response(422, json={"error": "err_422"}),
-        Response(504, json={"error": "err_504"}),
-        Response(302),
-        HttpResponse(200, b"<html>not json</html>"),
-        Response(200, json=[1, 2, 3]),
-        Response(200, json={"mode": "wasm", "active_policy": None}),
-        Response(200, json={"mode": "wasm", "active_policy": "retained_pol"}),
-        Response(200, json={"mode": "wasm"}),  # omits active_policy
-        Response(200, json={"mode": "wasm", "active_scene": "default"}),
-        Response(200, json={"id": "pol1"}),
-    ])
+    responses = iter(
+        [
+            Response(404, json={"error": "Not Found"}),  # /catalog JSON 404 -> UnsupportedError!
+            Response(404),  # /activate plain 404 -> UnsupportedError
+            Response(404, json={"error": "Not Found"}),  # /activate generic "Not Found" JSON 404 -> UnsupportedError!
+            Response(404, json={"code": "SCENE_NOT_FOUND"}),  # /activate code-only 404 preserves explicit code!
+            Response(404, json={"error": "Scene pack 'missing' not found"}),  # /activate JSON 404 -> SANDBOX_NOT_FOUND
+            Response(503, json={"code": "SIM_NOT_CONFIGURED", "error": "ARMD_SIM_URL not set"}),
+            Response(404, json={"error": "rebot-sim error: no such route", "sim_url": "http://127.0.0.1:9900"}),
+            Response(405, json={"error": "rebot-sim error: method disabled", "sim_url": "http://127.0.0.1:9900"}),
+            Response(429, json={"error": "err_429"}),
+            Response(413, json={"error": "err_413"}),
+            Response(422, json={"error": "err_422"}),
+            Response(504, json={"error": "err_504"}),
+            Response(302),
+            HttpResponse(200, b"<html>not json</html>"),
+            Response(200, json=[1, 2, 3]),
+            Response(200, json={"mode": "wasm", "active_policy": None}),
+            Response(200, json={"mode": "wasm", "active_policy": "retained_pol"}),
+            Response(200, json={"mode": "wasm"}),  # omits active_policy
+            Response(200, json={"mode": "wasm", "active_scene": "default"}),
+            Response(200, json={"id": "pol1"}),
+        ]
+    )
     captured: list[tuple[str, str, bytes | None, float | None]] = []
 
     def transport(method, url, body_bytes, headers, timeout):
@@ -1934,10 +1963,7 @@ async def test_default_real_arm_and_reconnect_zero_lease_and_motion(armd, camera
     assert armd.ws_paths == []
     assert armd.commands == []
     assert armd.action_bodies == []
-    assert not any(
-        m == "POST" and ("/api/v1/sandbox/" in url)
-        for m, url, _ in http_calls
-    )
+    assert not any(m == "POST" and ("/api/v1/sandbox/" in url) for m, url, _ in http_calls)
 
     # Reconnect verification: start on mock (1 acquire), then follower switches to real arm
     armd.devplat = True
@@ -2721,8 +2747,8 @@ async def test_p1_2_custom_3d_pack_upload_mcp_and_scenes_client(armd, make_ctrl,
     }
     scene_xml = (
         '<mujoco model="asym_block_scene">'
-        "<asset><mesh name=\"asym_part\" file=\"part.stl\"/></asset>"
-        "<worldbody><body name=\"asym_part\" pos=\"0.25 0.0 0.02\">"
+        '<asset><mesh name="asym_part" file="part.stl"/></asset>'
+        '<worldbody><body name="asym_part" pos="0.25 0.0 0.02">'
         '<geom type="mesh" mesh="asym_part"/>'
         "</body></worldbody></mujoco>"
     )
@@ -3148,7 +3174,7 @@ async def test_p1_2_codex_r1_fixes_c1_through_c9(armd, make_ctrl, tmp_path, monk
     for bad_xml_name, bad_xml_body in (
         ("world.xml", '<robot name="r"><link name="base"/></robot>'),
         ("world.xml", '<urdf name="r"/>'),
-        ("world.xml", '<mujoco><worldbody/><urdf/></mujoco>'),
+        ("world.xml", "<mujoco><worldbody/><urdf/></mujoco>"),
         ("world.mjcf", '<robot name="r"/>'),
     ):
         with pytest.raises(ValueError, match="UNSUPPORTED_FORMAT"):
@@ -3317,5 +3343,3 @@ async def test_p1_2_codex_r1_fixes_c1_through_c9(armd, make_ctrl, tmp_path, monk
         )
 
     assert len(posted) == posts_before
-
-

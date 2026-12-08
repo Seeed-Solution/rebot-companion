@@ -13,9 +13,7 @@ import numpy as np
 
 EXPECTED_STATE_DIM = 7
 EXPECTED_IMAGE_HW = (224, 224)
-_B601_ARM_JOINT_ALIASES: tuple[frozenset[str], ...] = tuple(
-    frozenset({f"joint{i}", f"joint_{i}"}) for i in range(1, 7)
-)
+_B601_ARM_JOINT_ALIASES: tuple[frozenset[str], ...] = tuple(frozenset({f"joint{i}", f"joint_{i}"}) for i in range(1, 7))
 
 
 def _parse_positive_int(raw: Any, label: str) -> int:
@@ -65,9 +63,7 @@ def _validate_b601_joint_order(joint_names: Sequence[str], source_label: str) ->
             )
     gripper_joint = joint_names[6].lower()
     if not (
-        gripper_joint in {"gripper", "joint7", "joint_7", "jaw"}
-        or "gripper" in gripper_joint
-        or "jaw" in gripper_joint
+        gripper_joint in {"gripper", "joint7", "joint_7", "jaw"} or "gripper" in gripper_joint or "jaw" in gripper_joint
     ):
         raise ValueError(
             f"{source_label} 7th joint {joint_names[6]!r} must be a gripper joint "
@@ -500,11 +496,7 @@ def resolve_export_stats(
     _stats_validated: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, list[float]]]]:
     """Resolve primary dataset info and validated normalization stats for bundle export."""
-    info = (
-        primary_info
-        if primary_info is not None
-        else validate_dataset_info(dataset_dir, expected_dim=expected_dim)
-    )
+    info = primary_info if primary_info is not None else validate_dataset_info(dataset_dir, expected_dim=expected_dim)
     joint_names = list(info["joint_names"])
     action_dim = len(joint_names)
     if stats is None:

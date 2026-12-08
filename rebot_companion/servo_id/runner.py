@@ -19,12 +19,18 @@ from .types import AbortError, JointFitResult, PreflightPlan, ServoIdConfig, Ser
 
 def _check_obs(obs: Any, base: Sequence[float], aj: int | None, plan: PreflightPlan) -> None:
     bad = (
-        obs.is_stopped or not obs.is_torqued or (obs.collision or {}).get("active")
-        or obs.gravity_compensated or obs.disable_pending or not obs.feedback_valid
+        obs.is_stopped
+        or not obs.is_torqued
+        or (obs.collision or {}).get("active")
+        or obs.gravity_compensated
+        or obs.disable_pending
+        or not obs.feedback_valid
     )
     if bad:
-        code = "ABORT_ARM_STOPPED" if obs.is_stopped else (
-            "ABORT_TORQUE_OFF" if not obs.is_torqued else "ABORT_UNSAFE_STATE"
+        code = (
+            "ABORT_ARM_STOPPED"
+            if obs.is_stopped
+            else ("ABORT_TORQUE_OFF" if not obs.is_torqued else "ABORT_UNSAFE_STATE")
         )
         raise AbortError(code, f"unsafe arm state ({obs.safety_state}, torqued={obs.is_torqued})")
     for k in range(plan.dof):
@@ -77,14 +83,19 @@ def _check_post_state(arm: Arm) -> tuple[bool | None, str | None]:
         return None, f"post-run state check failed: {exc}"
     torqued = bool(getattr(st, "is_torqued", False))
     s_low = str(getattr(st, "safety_state", "")).lower()
-    if getattr(st, "is_stopped", False) or getattr(st, "fault", None) or getattr(st, "fault_reason", None) or s_low in (
-        "fault", "estop", "e_stop"
+    if (
+        getattr(st, "is_stopped", False)
+        or getattr(st, "fault", None)
+        or getattr(st, "fault_reason", None)
+        or s_low in ("fault", "estop", "e_stop")
     ):
         return torqued, f"post-run state check failed: fault/stopped ({getattr(st, 'safety_state', 'unknown')})"
     if (getattr(st, "collision", None) or {}).get("active"):
         return torqued, "post-run state check failed: collision active"
-    return (torqued, None) if getattr(arm.session, "has_lease", True) is True else (
-        torqued, "post-run state check failed: control lease lost"
+    return (
+        (torqued, None)
+        if getattr(arm.session, "has_lease", True) is True
+        else (torqued, "post-run state check failed: control lease lost")
     )
 
 
@@ -103,10 +114,19 @@ def run_servo_id(
     warn_cb: Callable[[str], None] | None = None,
 ) -> ServoIdReport:
     """Run host-side servo identification using standard public ``rebot.Arm`` APIs (never parks/recovers)."""
-    arm = arm_factory(config) if arm_factory is not None else Arm(
-        host=config.host, port=config.port, enable=False, park_on_exit=False, obs_hz=config.obs_hz,
-        operator_pin=config.operator_pin, operator_token=config.operator_token,
-        allow_insecure_operator_auth=config.allow_insecure_auth,
+    arm = (
+        arm_factory(config)
+        if arm_factory is not None
+        else Arm(
+            host=config.host,
+            port=config.port,
+            enable=False,
+            park_on_exit=False,
+            obs_hz=config.obs_hz,
+            operator_pin=config.operator_pin,
+            operator_token=config.operator_token,
+            allow_insecure_operator_auth=config.allow_insecure_auth,
+        )
     )
     arm.park_on_exit = False
     with arm:
@@ -146,35 +166,76 @@ def run_servo_id(
                 if not rec.episode_id:
                     raise AbortError("ABORT_RECORD_SAVE_FAILED", f"no episode id for {jname}")
                 ep = decode_episode_parquet(arm.client.get_episode_data(rec.episode_id, schema=arm.schema))
-                results.append(fit_joint_episode(
-                    ep, joint_index=j, joint_name=jname, expected_amplitude_rad=plan.amplitude_rad,
-                    expected_repeats=plan.repeats, tick_period_s=plan.tick_period_s,
-                    served_period_s=plan.served_period_s, episode_id=rec.episode_id,
-                    same_tick_feedback=(plan.follower == "mock"),
-                    max_rx_age_s=plan.max_feedback_age_s,
-                ))
+                results.append(
+                    fit_joint_episode(
+                        ep,
+                        joint_index=j,
+                        joint_name=jname,
+                        expected_amplitude_rad=plan.amplitude_rad,
+                        expected_repeats=plan.repeats,
+                        tick_period_s=plan.tick_period_s,
+                        served_period_s=plan.served_period_s,
+                        episode_id=rec.episode_id,
+                        same_tick_feedback=(plan.follower == "mock"),
+                        max_rx_age_s=plan.max_feedback_age_s,
+                    )
+                )
             tev = "strong" if results and all(r.timing_evidence == "strong" for r in results) else "weak"
             final_torqued, post_err = _check_post_state(arm)
-            prop, lerr = (None, post_err) if post_err is not None else build_proposal(
-                joints=results, baseline=plan.baseline_lag, tick_period_s=plan.tick_period_s,
-                arm_dof=plan.arm_dof, arm_joints=plan.arm_joints, complete=True,
-                diagnostic_only=plan.diagnostic_only, baseline_reason=plan.baseline_reason,
+            prop, lerr = (
+                (None, post_err)
+                if post_err is not None
+                else build_proposal(
+                    joints=results,
+                    baseline=plan.baseline_lag,
+                    tick_period_s=plan.tick_period_s,
+                    arm_dof=plan.arm_dof,
+                    arm_joints=plan.arm_joints,
+                    complete=True,
+                    diagnostic_only=plan.diagnostic_only,
+                    baseline_reason=plan.baseline_reason,
+                )
             )
             return ServoIdReport(
-                True, None, None, tev, plan.profile_id, plan.follower, plan.tick_period_s,
-                plan.diagnostic_only, final_torqued, f"holding_at_{plan.start_pose}", plan.start_pose,
-                list(plan.warnings), results, lerr, prop,
+                True,
+                None,
+                None,
+                tev,
+                plan.profile_id,
+                plan.follower,
+                plan.tick_period_s,
+                plan.diagnostic_only,
+                final_torqued,
+                f"holding_at_{plan.start_pose}",
+                plan.start_pose,
+                list(plan.warnings),
+                results,
+                lerr,
+                prop,
             )
         except BaseException as exc:
             if not stopped:
                 _stop_quiet(arm)
             code = (
-                exc.code if isinstance(exc, (AbortError, RebotError)) and getattr(exc, "code", None)
+                exc.code
+                if isinstance(exc, (AbortError, RebotError)) and getattr(exc, "code", None)
                 else ("ABORT_SIGNAL" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "ABORT_ERROR")
             )
             tev = "strong" if results and all(r.timing_evidence == "strong" for r in results) else "weak"
             return ServoIdReport(
-                False, str(code), str(getattr(exc, "message", None) or exc or type(exc).__name__),
-                tev, plan.profile_id, plan.follower, plan.tick_period_s, plan.diagnostic_only,
-                None, "aborted", plan.start_pose, list(plan.warnings), results, None, None,
+                False,
+                str(code),
+                str(getattr(exc, "message", None) or exc or type(exc).__name__),
+                tev,
+                plan.profile_id,
+                plan.follower,
+                plan.tick_period_s,
+                plan.diagnostic_only,
+                None,
+                "aborted",
+                plan.start_pose,
+                list(plan.warnings),
+                results,
+                None,
+                None,
             )

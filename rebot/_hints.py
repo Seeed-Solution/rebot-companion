@@ -139,8 +139,7 @@ _MEASURE_HINTS = {
     "IK_UNREACHABLE": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
     "IK_BRANCH_FLIP": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
     "WORKSPACE_VIOLATION": (
-        "needs a view pose outside the workspace or inside a keep-out box; start elsewhere or use a smaller "
-        "baseline_m"
+        "needs a view pose outside the workspace or inside a keep-out box; start elsewhere or use a smaller baseline_m"
     ),
 }
 
@@ -174,11 +173,7 @@ def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = N
         return fn()
     except ArmCommandRejected as exc:
         server_hint = exc.raw.get("hint") if isinstance(exc.raw, dict) else None
-        hint = (
-            server_hint
-            if isinstance(server_hint, str) and server_hint
-            else _hint(exc.code, exc.message, hints)
-        )
+        hint = server_hint if isinstance(server_hint, str) and server_hint else _hint(exc.code, exc.message, hints)
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raw = dict(exc.raw, message=msg)

@@ -479,9 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--host", default=None, help="policy: armd address to read joint_names from (192.168.42.1, host:port, URL)"
     )
     p_init.add_argument("--joint-names", default=None, help="policy: comma-separated joint names in armd's order")
-    p_init.add_argument(
-        "--robot", default=None, help="policy: robot id (default b601dm for 7 joints, so-arm101 for 6)"
-    )
+    p_init.add_argument("--robot", default=None, help="policy: robot id (default b601dm for 7 joints, so-arm101 for 6)")
     p_init.set_defaults(func=_cmd_init)
 
     p_val = sub.add_parser("validate", help="Validate a custom scene, tool, or ONNX policy directory")

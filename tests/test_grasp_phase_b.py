@@ -162,9 +162,11 @@ def test_rest_grasp_dry_run_adaptive_body_and_result(armd):
 
     # Tuple helper still works on adaptive infeasible replies
     armd.dry_run_reply = dict(_ADAPTIVE_INFEASIBLE_REPLY)
-    assert armd.client.grasp_dry_run(
-        "banana", [0.35, 0.40, 0.65, 0.58], strategy="adaptive"
-    ) == (False, "LIFT_TORQUE", "joint 2 exceeds derated holding torque")
+    assert armd.client.grasp_dry_run("banana", [0.35, 0.40, 0.65, 0.58], strategy="adaptive") == (
+        False,
+        "LIFT_TORQUE",
+        "joint 2 exceeds derated holding torque",
+    )
 
     # Unsupported task on REST dry-run normalizes detail fields
     armd.grasp_tasks_cap = True
@@ -616,9 +618,7 @@ async def test_m1_malformed_pose_preferences_and_budget_rejected_before_dispatch
             for bad_kw in bad_inputs:
                 for call in (
                     lambda mk=mode_kw, bk=bad_kw: armd.client.grasp_dry_run("banana", det.box_norm, **mk, **bk),
-                    lambda mk=mode_kw, bk=bad_kw: armd.client.grasp_dry_run_detail(
-                        "banana", det.box_norm, **mk, **bk
-                    ),
+                    lambda mk=mode_kw, bk=bad_kw: armd.client.grasp_dry_run_detail("banana", det.box_norm, **mk, **bk),
                     lambda mk=mode_kw, bk=bad_kw: arm.session.grasp("banana", det.box_norm, **mk, **bk),
                     lambda mk=mode_kw, bk=bad_kw: arm.session.grasp_dry_run("banana", det.box_norm, **mk, **bk),
                     lambda mk=mode_kw, bk=bad_kw: arm.grasp(det, **mk, **bk),
@@ -681,9 +681,12 @@ def test_m1_pose_preferences_and_budget_require_advertised_capability_and_allow_
     armd.grasp_select_exec_cap = False
     armd.dry_run_reply = dict(_ADAPTIVE_SELECTED_REPLY)
     with open_arm(armd) as arm:
-        assert armd.client.grasp_dry_run_detail("banana", det.box_norm, pose_preferences=valid_prefs, budget_ms=500)[
-            "reachable"
-        ] is True
+        assert (
+            armd.client.grasp_dry_run_detail("banana", det.box_norm, pose_preferences=valid_prefs, budget_ms=500)[
+                "reachable"
+            ]
+            is True
+        )
         assert arm.grasp_dry_run_detail(det, pose_preferences=valid_prefs, budget_ms=500)["reachable"] is True
         n = len(armd.action_bodies)
         for kw in ({"pose_preferences": valid_prefs}, {"budget_ms": 500}):
@@ -732,9 +735,10 @@ def test_m1_pose_preferences_and_budget_require_advertised_capability_and_allow_
     armd.grasp_select_cap = False
     armd.grasp_select_exec_cap = False
     with open_arm(armd) as arm:
-        assert arm.grasp_dry_run_detail(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500)[
-            "reachable"
-        ] is True
+        assert (
+            arm.grasp_dry_run_detail(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500)["reachable"]
+            is True
+        )
         assert arm.grasp(det, task="oblique", pose_preferences=valid_prefs, budget_ms=500).holding is True
 
 

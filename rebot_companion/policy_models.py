@@ -870,9 +870,7 @@ class OnnxPolicy(_ManifestPolicyBase):
                 )
                 feed = {
                     self._state_input_name: np.ascontiguousarray(state.reshape(1, -1)),
-                    self._embedding_input_name: np.ascontiguousarray(
-                        emb_normed.reshape(self._embedding_input_shape)
-                    ),
+                    self._embedding_input_name: np.ascontiguousarray(emb_normed.reshape(self._embedding_input_shape)),
                 }
         else:
             feed = {self._state_input_name: np.ascontiguousarray(state.reshape(1, -1))}

@@ -85,13 +85,9 @@ def check_offscreen_size(width: int, height: int, source_name: str = "offscreen 
     if width <= 0 or height <= 0:
         raise ValueError(f"{source_name}: offscreen size must be positive, got {width}x{height}")
     if width > MAX_OFFSCREEN_DIM or height > MAX_OFFSCREEN_DIM:
-        raise ValueError(
-            f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_DIM} px per dimension"
-        )
+        raise ValueError(f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_DIM} px per dimension")
     if width * height > MAX_OFFSCREEN_PIXELS:
-        raise ValueError(
-            f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_PIXELS} total pixels"
-        )
+        raise ValueError(f"{source_name}: offscreen size {width}x{height} exceeds {MAX_OFFSCREEN_PIXELS} total pixels")
 
 
 def _parse_xml_int_attr(raw: str, *, source_name: str, label: str) -> int:
@@ -303,8 +299,7 @@ def _parse_xml_with_expat_guard(
         parent_tag = stack[-1] if stack else None
         if parent_tag == "asset" and name not in ALLOWED_ASSET_ELEMENTS:
             raise ValueError(
-                f"{source_name}: forbidden <asset> child <{name}>; "
-                f"allowed: {sorted(ALLOWED_ASSET_ELEMENTS)}"
+                f"{source_name}: forbidden <asset> child <{name}>; allowed: {sorted(ALLOWED_ASSET_ELEMENTS)}"
             )
         if name not in ALLOWED_XML_ELEMENTS:
             raise ValueError(f"{source_name}: forbidden XML element <{name}>")
@@ -331,9 +326,7 @@ def _parse_xml_with_expat_guard(
                     f"{source_name}: <compiler strippath={attrs_lower['strippath']!r}> is forbidden (must be 'false')"
                 )
             if forbid_settotalmass and "settotalmass" in attrs_lower:
-                raise ValueError(
-                    f"{source_name}: <compiler settotalmass=...> is forbidden on attached robot_xml"
-                )
+                raise ValueError(f"{source_name}: <compiler settotalmass=...> is forbidden on attached robot_xml")
             eff_asset, eff_mesh, eff_tex = _update_compiler_dirs(
                 attrs_lower,
                 eff_asset=eff_asset,
@@ -597,9 +590,7 @@ def _count_msh_vertices(source_name: str, data: bytes) -> int:
         raise ValueError(f"{source_name}: MSH normal/texcoord counts must be 0 or equal to the vertex count")
     expected_len = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex + 3 * nface)
     if len(data) != expected_len:
-        raise ValueError(
-            f"{source_name}: MSH size {len(data)} bytes does not match its header ({expected_len} bytes)"
-        )
+        raise ValueError(f"{source_name}: MSH size {len(data)} bytes does not match its header ({expected_len} bytes)")
     float_end = 16 + 4 * (3 * nvert + 3 * nnorm + 2 * ntex)
     floats = np.frombuffer(data, dtype="<f4", count=(float_end - 16) // 4, offset=16)
     if not np.all(np.isfinite(floats)):
@@ -621,9 +612,7 @@ def _count_stl_vertices(source_name: str, data: bytes) -> int:
             return 3 * tri_count
     if data.lstrip().startswith(b"solid") and b"\x00" not in data:
         v_count = sum(
-            1
-            for ln in data.decode("utf-8", errors="strict").splitlines()
-            if ln.strip().lower().startswith("vertex ")
+            1 for ln in data.decode("utf-8", errors="strict").splitlines() if ln.strip().lower().startswith("vertex ")
         )
         if v_count == 0:
             raise ValueError(f"{source_name}: ASCII STL contains no vertices")
@@ -761,9 +750,7 @@ def _validate_wasm_pack_dir(pack_dir: Path) -> None:
             assert_xml_elem_no_inline_mesh(root, rel)
 
     if total_vertices > WASM_MAX_TOTAL_VERTICES:
-        raise ValueError(
-            f"scene pack exceeds {WASM_MAX_TOTAL_VERTICES} total vertex limit ({total_vertices})"
-        )
+        raise ValueError(f"scene pack exceeds {WASM_MAX_TOTAL_VERTICES} total vertex limit ({total_vertices})")
 
 
 def _assert_obj_no_mtllib(obj_path: Path, rel_label: str) -> None:
@@ -1075,11 +1062,7 @@ def _emit_object_body(
             geom_name = f"{obj.id}_{part.name}"
             _register_geom_name(seen_geom_names, geom_name)
             plx, ply, plz = part.size_m
-            part_size = (
-                [0.5 * plx, 0.5 * ply, 0.5 * plz]
-                if part.shape == "box"
-                else [0.25 * (plx + ply), 0.5 * plz]
-            )
+            part_size = [0.5 * plx, 0.5 * ply, 0.5 * plz] if part.shape == "box" else [0.25 * (plx + ply), 0.5 * plz]
             part_euler_deg = [math.degrees(a) for a in part.euler_rad]
             part_rgba = part.rgba if part.rgba is not None else obj.rgba
             ET.SubElement(
@@ -1480,9 +1463,7 @@ def compile_mujoco_scene_pack(
             asset_meta: AssetMeta | None = None
             if obj.kind == "asset":
                 if asset_lib is None:
-                    raise ValueError(
-                        f"Object {obj.id!r} requires asset_library_dir to resolve asset {obj.asset_id!r}"
-                    )
+                    raise ValueError(f"Object {obj.id!r} requires asset_library_dir to resolve asset {obj.asset_id!r}")
                 assert obj.asset_id is not None
                 asset_meta = _stage_asset(
                     obj.asset_id,

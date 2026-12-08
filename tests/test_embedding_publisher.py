@@ -98,9 +98,7 @@ class _StrictMockArmdVisionClient:
         self.same_host = bool(same_host)
         self.handshake_rtt_ms = float(handshake_rtt_ms)
         self.max_handshake_rtt_ms = (
-            float(max_handshake_rtt_ms)
-            if max_handshake_rtt_ms is not None
-            else (50.0 if self.same_host else 200.0)
+            float(max_handshake_rtt_ms) if max_handshake_rtt_ms is not None else (50.0 if self.same_host else 200.0)
         )
         self.max_effective_uncertainty_ms = (
             float(max_effective_uncertainty_ms)
@@ -188,9 +186,7 @@ class _StrictMockArmdVisionClient:
             if self.expected_encoder_sha256 and enc_sha != self.expected_encoder_sha256:
                 return self._make_resp(409, {"error": "encoder_artifact_sha256 mismatch", "code": "ARTIFACT_MISMATCH"})
             if self.expected_preprocess_sha256 and prep_sha != self.expected_preprocess_sha256:
-                return self._make_resp(
-                    409, {"error": "preprocess_config_sha256 mismatch", "code": "ARTIFACT_MISMATCH"}
-                )
+                return self._make_resp(409, {"error": "preprocess_config_sha256 mismatch", "code": "ARTIFACT_MISMATCH"})
             if self.expected_embedding_dim is not None and dim != self.expected_embedding_dim:
                 return self._make_resp(400, {"error": "embedding_dim mismatch"})
 
@@ -249,8 +245,7 @@ class _StrictMockArmdVisionClient:
                         422,
                         {
                             "error": (
-                                f"handshake RTT {measured_rtt_ms:.1f} ms exceeds limit "
-                                f"{self.max_handshake_rtt_ms:g} ms"
+                                f"handshake RTT {measured_rtt_ms:.1f} ms exceeds limit {self.max_handshake_rtt_ms:g} ms"
                             ),
                             "code": "HANDSHAKE_RTT_EXCEEDED",
                         },
@@ -318,16 +313,12 @@ class _StrictMockArmdVisionClient:
             if json["producer_epoch"] != self.active_epoch:
                 return self._make_resp(409, {"error": "producer_epoch mismatch", "code": "EPOCH_MISMATCH"})
             if json["handshake_generation"] != self.generation:
-                return self._make_resp(
-                    409, {"error": "handshake_generation mismatch", "code": "HANDSHAKE_MISMATCH"}
-                )
+                return self._make_resp(409, {"error": "handshake_generation mismatch", "code": "HANDSHAKE_MISMATCH"})
             if (
                 json["encoder_artifact_sha256"] != self.active_enc_sha
                 or json["preprocess_config_sha256"] != self.active_prep_sha
             ):
-                return self._make_resp(
-                    409, {"error": "digest mismatch against handshake", "code": "ARTIFACT_MISMATCH"}
-                )
+                return self._make_resp(409, {"error": "digest mismatch against handshake", "code": "ARTIFACT_MISMATCH"})
 
             fid = json["frame_id"]
             cap_ms = json["captured_at_ms"]
@@ -351,8 +342,10 @@ class _StrictMockArmdVisionClient:
             if (server_now_ms - est_server_oldest_ms) + float(self.effective_uncertainty_ms) > self.max_staleness_ms:
                 return self._make_resp(422, {"error": "oldest_captured_at_ms stale (age + uncertainty)"})
 
-            if not isinstance(emb, list) or len(emb) != self.active_dim or not all(
-                isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in emb
+            if (
+                not isinstance(emb, list)
+                or len(emb) != self.active_dim
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in emb)
             ):
                 return self._make_resp(400, {"error": "invalid embedding vector"})
 
@@ -746,9 +739,7 @@ def test_c8_c10_encoder_latency_and_temporal_clip_bounds(tmp_path: Path) -> None
 
     # C10: T=1 temporal clip validation and atomic rejection without clip mutation
     prep_t3 = tmp_path / "preprocess_t3.json"
-    prep_t3.write_bytes(
-        json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8")
-    )
+    prep_t3.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8"))
     seen_shapes: list[tuple[int, ...]] = []
 
     def _vid_enc(clip: np.ndarray) -> np.ndarray:
@@ -891,9 +882,7 @@ def test_embedding_publisher_t1_video_model_and_thread_safety(tmp_path: Path) ->
 
     state_norm = np.zeros((7,), dtype=np.float32)
     emb_norm = {"mean": [1.0] * 8, "std": [2.0] * 8}
-    combined = assemble_embedding_input(
-        state_norm, emb_t1, embedding_dim=8, history_len=1, embedding_norm=emb_norm
-    )
+    combined = assemble_embedding_input(state_norm, emb_t1, embedding_dim=8, history_len=1, embedding_norm=emb_norm)
     assert combined.shape == (7 + 8,)
     np.testing.assert_allclose(combined[:7], 0.0)
     np.testing.assert_allclose(combined[7:], (np.arange(1, 9, dtype=np.float32) - 1.0) / 2.0)
@@ -1057,9 +1046,7 @@ def test_b1_http_push_enforces_oldest_plausible_age_plus_uncertainty(tmp_path: P
 
 def test_b2_temporal_clip_sends_oldest_and_newest_timestamps_and_rejects_stale_oldest(tmp_path: Path) -> None:
     prep_t3 = tmp_path / "preprocess_t3.json"
-    prep_t3.write_bytes(
-        json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8")
-    )
+    prep_t3.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8"))
     frame = np.zeros((2, 2, 3), dtype=np.uint8)
 
     # 1) mode="http" transmits both oldest_captured_at_ms (clip_start_ms) and captured_at_ms (clip_end_ms)
@@ -1364,9 +1351,7 @@ def test_r1_m01_rejects_legacy_one_step_handshake_and_missing_effective_uncertai
 
 def test_r1_b02_push_http_requires_explicit_oldest_captured_at_ms_for_temporal_clips(tmp_path: Path) -> None:
     prep_t3 = tmp_path / "preprocess_t3.json"
-    prep_t3.write_bytes(
-        json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8")
-    )
+    prep_t3.write_bytes(json.dumps({"height": 2, "width": 2, "layout": "NCHW", "temporal_frames": 3}).encode("utf-8"))
     client = _StrictMockArmdVisionClient(ttl_ms=5000.0, max_staleness_ms=300.0)
     pub = EmbeddingPublisher(
         preprocess_path=prep_t3,

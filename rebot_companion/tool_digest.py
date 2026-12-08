@@ -297,9 +297,7 @@ def validate_jaw_opening_points(
         w_closed = _interp_jaw_opening(f32_pts, c_rad)
         w_open = _interp_jaw_opening(f32_pts, o_rad)
         if w_open <= _to_f32(w_closed + _to_f32(1e-6)):
-            raise ValueError(
-                f"{name} at open_rad ({w_open:.4f} m) must be wider than at closed_rad ({w_closed:.4f} m)"
-            )
+            raise ValueError(f"{name} at open_rad ({w_open:.4f} m) must be wider than at closed_rad ({w_closed:.4f} m)")
         if max_grasp_width_m is not None:
             max_w = _finite_float(max_grasp_width_m, "max_grasp_width_m")
             if max_w > 0.0 and float(w_open) + 1e-6 < max_w:
@@ -407,7 +405,8 @@ def validate_armd_overlay(
         edge_to_low = _opt_finite_float(grasp.get("edge_to_low_m"), "armd.grasp.edge_to_low_m")
         if edge_to_low is not None and not (-MAX_EDGE_TO_LOW_ABS_M <= edge_to_low <= MAX_EDGE_TO_LOW_ABS_M):
             raise ValueError(
-                f"armd.grasp.edge_to_low_m={edge_to_low} must be in [-{MAX_EDGE_TO_LOW_ABS_M:.2f}, {MAX_EDGE_TO_LOW_ABS_M:.2f}]"
+                f"armd.grasp.edge_to_low_m={edge_to_low} must be in "
+                f"[-{MAX_EDGE_TO_LOW_ABS_M:.2f}, {MAX_EDGE_TO_LOW_ABS_M:.2f}]"
             )
 
     gp = armd.get("gripper_policy")
@@ -516,9 +515,8 @@ def _merge_gripper_policy(
     norm_resolved = _normalize_jaw_opening_alias(resolved_gripper_policy)
     norm_armd = _normalize_jaw_opening_alias(armd_gp)
     merged: dict[str, Any] = dict(baseline) if baseline is not None else {}
-    has_override_jaw = (
-        (norm_resolved is not None and norm_resolved.get("jaw_opening_nominal") is not None)
-        or (norm_armd is not None and norm_armd.get("jaw_opening_nominal") is not None)
+    has_override_jaw = (norm_resolved is not None and norm_resolved.get("jaw_opening_nominal") is not None) or (
+        norm_armd is not None and norm_armd.get("jaw_opening_nominal") is not None
     )
     if not is_stock and not has_override_jaw:
         merged.pop("jaw_opening_nominal", None)
@@ -544,9 +542,7 @@ def _parse_holding_mode(raw_hm: Any) -> str:
         return "torque_and_gap"
     if isinstance(raw_hm, str) and raw_hm in VALID_HOLDING_MODES:
         return raw_hm
-    raise ValueError(
-        f"Invalid gripper_policy.holding_mode {raw_hm!r}; expected one of {sorted(VALID_HOLDING_MODES)}"
-    )
+    raise ValueError(f"Invalid gripper_policy.holding_mode {raw_hm!r}; expected one of {sorted(VALID_HOLDING_MODES)}")
 
 
 def _parse_settle_ms(raw_settle: Any) -> int:
@@ -569,7 +565,9 @@ def _validate_merged_gripper_policy(
     squeeze_f64 = _opt_finite_float(merged.get("squeeze_rad"), "gripper_policy.squeeze_rad")
 
     if any(v is None for v in (closed_rad_f64, open_rad_f64, holding_gap_f64, holding_torque_f64, squeeze_f64)):
-        raise ValueError("gripper_policy requires finite closed_rad, open_rad, holding_gap_rad, holding_torque_nm, squeeze_rad")
+        raise ValueError(
+            "gripper_policy requires finite closed_rad, open_rad, holding_gap_rad, holding_torque_nm, squeeze_rad"
+        )
     assert closed_rad_f64 is not None and open_rad_f64 is not None
     assert holding_gap_f64 is not None and holding_torque_f64 is not None and squeeze_f64 is not None
 
@@ -645,7 +643,8 @@ def _validate_merged_gripper_policy(
         w_open = _interp_jaw_opening(_B601DM_SIM_DEFAULT_JAW_OPENING, open_rad)
         if float(w_open) + 1e-6 < max_grasp_width_m:
             raise ValueError(
-                f"Invalid gripper policy: reachable open width {w_open:.4f} m is below max_grasp_width_m {max_grasp_width_m:.4f} m"
+                f"Invalid gripper policy: reachable open width {w_open:.4f} m is below "
+                f"max_grasp_width_m {max_grasp_width_m:.4f} m"
             )
 
 
@@ -716,7 +715,15 @@ def validate_reserved_default_tool(raw: Mapping[str, Any], *, tool_xml: str | No
         if any(c != 0.0 for c in coords):
             raise ValueError("Reserved tool id 'default' cannot specify non-zero tcp_offset")
 
-    for list_key in ("replace_bodies", "replace_geoms", "replace_equalities", "replace_actuators", "finger_geoms", "io", "assets"):
+    for list_key in (
+        "replace_bodies",
+        "replace_geoms",
+        "replace_equalities",
+        "replace_actuators",
+        "finger_geoms",
+        "io",
+        "assets",
+    ):
         val = raw.get(list_key)
         if val is not None:
             if not isinstance(val, (list, tuple)) or len(val) > 0:
@@ -830,9 +837,7 @@ def canonical_tool_config_payload(
                 raise ValueError(f"tool '{tool_id}': unknown robot target {r!r}")
             allowed_robots.append(norm_r)
         if robot not in allowed_robots:
-            raise ValueError(
-                f"tool '{tool_id}': robot '{robot}' is not in supported robots {allowed_robots}"
-            )
+            raise ValueError(f"tool '{tool_id}': robot '{robot}' is not in supported robots {allowed_robots}")
 
     is_stock = tool_id == "default"
     is_gripper = kind == "gripper"
@@ -1096,9 +1101,7 @@ def _resolve_canonical_json_and_digest(
             )
             py_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             if py_json != armd_json:
-                raise ValueError(
-                    "resolved_gripper_policy conflicts with authoritative armd --tool-info resolution"
-                )
+                raise ValueError("resolved_gripper_policy conflicts with authoritative armd --tool-info resolution")
         return armd_json, armd_digest
 
     payload = canonical_tool_config_payload(

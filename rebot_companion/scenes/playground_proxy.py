@@ -343,15 +343,16 @@ class PlaygroundProxyServer:
             return True
         if self._public_origin_tuple is not None and req_host == self._public_origin_tuple[1]:
             pub_scheme, _, pub_port = self._public_origin_tuple
-            if effective_port == self.port or req_port == pub_port or (
-                req_port is None and pub_port == _default_port(pub_scheme)
+            if (
+                effective_port == self.port
+                or req_port == pub_port
+                or (req_port is None and pub_port == _default_port(pub_scheme))
             ):
                 return True
         if include_allowed_origins:
             for o_scheme, o_host, o_port in self._allowed_origins:
                 if req_host == o_host and (
-                    req_port == o_port
-                    or (req_port is None and o_port == _default_port(o_scheme))
+                    req_port == o_port or (req_port is None and o_port == _default_port(o_scheme))
                 ):
                     return True
         return False
@@ -394,12 +395,15 @@ class PlaygroundProxyServer:
         if duplicate_headers and "host" in duplicate_headers:
             return False
         if self._is_trusted_proxy_peer(peer_ip):
-            return self._trusted_origin(
-                headers,
-                duplicate_headers=duplicate_headers,
-                peer_ip=peer_ip,
-                local_ip=local_ip,
-            ) is not None
+            return (
+                self._trusted_origin(
+                    headers,
+                    duplicate_headers=duplicate_headers,
+                    peer_ip=peer_ip,
+                    local_ip=local_ip,
+                )
+                is not None
+            )
         raw_host = headers.get("host")
         if raw_host is None:
             return False
@@ -407,9 +411,7 @@ class PlaygroundProxyServer:
         if parsed_host is None:
             return False
         req_host, req_port = parsed_host
-        return self._is_untrusted_host_port_allowed(
-            req_host, req_port, local_ip=local_ip, include_allowed_origins=True
-        )
+        return self._is_untrusted_host_port_allowed(req_host, req_port, local_ip=local_ip, include_allowed_origins=True)
 
     def _trusted_origin(
         self,
@@ -563,9 +565,7 @@ class PlaygroundProxyServer:
             self._is_trusted_proxy_peer(peer_ip)
             and any(h in headers for h in ("x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"))
         ):
-            local_origin = self._local_listener_origin(
-                headers, duplicate_headers=duplicate_headers, local_ip=local_ip
-            )
+            local_origin = self._local_listener_origin(headers, duplicate_headers=duplicate_headers, local_ip=local_ip)
             if local_origin is not None:
                 if parsed_origin == local_origin:
                     return True

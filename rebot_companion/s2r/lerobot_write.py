@@ -185,9 +185,7 @@ def npz_to_lerobot(
         effective_profile_label = "custom"
         effective_robot_type = "custom"
         effective_arm_dof = None
-        effective_gripper_joint = (
-            resolved_joint_names.index("gripper") if "gripper" in resolved_joint_names else None
-        )
+        effective_gripper_joint = resolved_joint_names.index("gripper") if "gripper" in resolved_joint_names else None
     expected_hw: tuple[int, int] | None = None
     total_frames = 0
     for ep_path in ep_files:

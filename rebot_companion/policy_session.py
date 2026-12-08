@@ -64,6 +64,7 @@ def join_sender_or_estop(
         return True, ""
     log.error("servo sender did not stop within %.1f s; sending e-stop", sender_join_s)
     evidence = getattr(session, "_evidence", None) if session is not None else None
+
     def _record_stuck_unconfirmed(detail: str, sent: bool) -> None:
         if evidence is not None:
             evidence.record_unconfirmed_stop(
@@ -222,8 +223,7 @@ def _validate_control_schema(session: ArmSession, runner_schema: ObservationSche
         and math.isclose(float(ex_lead), float(rn_lead), rel_tol=0.0, abs_tol=1e-9)
     ):
         raise RunnerError(
-            f"owned_session schema servo_max_lead_rad ({ex_lead!r}) "
-            f"does not match runner schema ({rn_lead!r})"
+            f"owned_session schema servo_max_lead_rad ({ex_lead!r}) does not match runner schema ({rn_lead!r})"
         )
     ex_limits = getattr(existing, "limits", None)
     rn_limits = runner_schema.limits
@@ -236,8 +236,7 @@ def _validate_control_schema(session: ArmSession, runner_schema: ObservationSche
                 rv = getattr(rl, attr, None)
                 if ev is None or rv is None or not math.isclose(float(ev), float(rv), rel_tol=0.0, abs_tol=1e-9):
                     raise RunnerError(
-                        f"owned_session schema limits[{idx}].{attr} ({ev!r}) "
-                        f"does not match runner schema ({rv!r})"
+                        f"owned_session schema limits[{idx}].{attr} ({ev!r}) does not match runner schema ({rv!r})"
                     )
 
 
@@ -341,9 +340,7 @@ class StandalonePolicySession:
         return streaming or torque_sent
 
     def join_sender(self, sender: threading.Thread | None) -> tuple[bool, str]:
-        return join_sender_or_estop(
-            sender, sender_join_s=self.sender_join_s, client=self.client, session=self.session
-        )
+        return join_sender_or_estop(sender, sender_join_s=self.sender_join_s, client=self.client, session=self.session)
 
     def can_reset_io(self, *, sender_done: bool, stop_reason: str) -> bool:
         s = self.session
@@ -502,9 +499,7 @@ class BorrowedPolicySession:
         return begun or streaming
 
     def join_sender(self, sender: threading.Thread | None) -> tuple[bool, str]:
-        return join_sender_or_estop(
-            sender, sender_join_s=self.sender_join_s, client=self.client, session=self.session
-        )
+        return join_sender_or_estop(sender, sender_join_s=self.sender_join_s, client=self.client, session=self.session)
 
     def can_reset_io(self, *, sender_done: bool, stop_reason: str) -> bool:
         s = self.session

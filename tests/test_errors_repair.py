@@ -20,7 +20,10 @@ def test_repair_appended_once_when_not_in_message():
 
 
 def test_repair_not_duplicated_when_already_in_message():
-    hint = "At the rest pose, run the TIMEOUT write in the cockpit Calibration page (WS /api/v1/calibration/mit_timeout) or restart the service."
+    hint = (
+        "At the rest pose, run the TIMEOUT write in the cockpit Calibration page "
+        "(WS /api/v1/calibration/mit_timeout) or restart the service."
+    )
     msg = f"Motor TIMEOUT readback mismatch; enable refused with zero enable frames. {hint}"
     err = ArmCommandRejected(
         {

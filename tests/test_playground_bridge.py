@@ -62,6 +62,7 @@ def get_free_port() -> int:
 # 1. Built-in Packs & Registry
 # ---------------------------------------------------------------------------
 
+
 def test_builtin_tool_packs_materialized():
     suction_path = resolve_builtin_path("tool", "suction")
     assert suction_path is not None and suction_path.is_dir()
@@ -167,6 +168,7 @@ def test_builtin_scene_pcb_inspection():
 # 2. Closed-Loop Level 5 ONNX Policy
 # ---------------------------------------------------------------------------
 
+
 def test_closed_loop_onnx_policy_contraction_and_camera_control(tmp_path: Path):
     ort = pytest.importorskip("onnxruntime")
     policy_dir = tmp_path / "closed_loop_policy"
@@ -239,6 +241,7 @@ def test_closed_loop_onnx_policy_nhwc(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 3. Static Bundle Exporter
 # ---------------------------------------------------------------------------
+
 
 def test_compose_mjcf_via_live_wasm():
     wasm_path = resolve_armd_wasm()
@@ -356,16 +359,19 @@ def test_pcb_visual_servo_spatial_tracking(tmp_path: Path):
         img[0, 2, r0:r1, c0:c1] = 0.08  # B
 
         state = np.zeros((1, 7), dtype=np.float32)
-        res = session.run(["action"], {
-            "observation.images.policy_cam": img,
-            "observation.state": state,
-        })[0]
+        res = session.run(
+            ["action"],
+            {
+                "observation.images.policy_cam": img,
+                "observation.state": state,
+            },
+        )[0]
         pred_x = float(res[0, 0])
         pred_y = float(res[0, 1])
 
         err = math.hypot(pred_x - target_x_real, pred_y - target_y_real)
         assert err <= 0.003, (
-            f"Prediction ({pred_x}, {pred_y}) error {err*1000:.2f}mm exceeds 3mm "
+            f"Prediction ({pred_x}, {pred_y}) error {err * 1000:.2f}mm exceeds 3mm "
             f"for target ({target_x_real}, {target_y_real})"
         )
 
@@ -373,6 +379,7 @@ def test_pcb_visual_servo_spatial_tracking(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 4. Deploy Profile & Python 3.8 main.py Generator
 # ---------------------------------------------------------------------------
+
 
 def test_deploy_profile_validation_and_rejections():
     valid_raw: dict[str, Any] = {
@@ -639,6 +646,7 @@ def test_cli_export_bundle_and_apply_profile(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 5. Playground Proxy Server (HTTP / WS / Static)
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.asyncio
 async def test_playground_proxy_static_and_spa(tmp_path: Path):

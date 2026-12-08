@@ -228,7 +228,9 @@ class ToolManifest:
             raise ValueError(f"Unknown key(s) in tool manifest: {', '.join(unknown_top)}")
         raw_id = raw.get("id")
         if not isinstance(raw_id, str) or raw_id in (".", "..") or not _VALID_TOOL_ID_RE.fullmatch(raw_id):
-            raise ValueError(f"Invalid tool id {raw_id!r}; expected match for {_VALID_TOOL_ID_RE.pattern} (not '.' or '..')")
+            raise ValueError(
+                f"Invalid tool id {raw_id!r}; expected match for {_VALID_TOOL_ID_RE.pattern} (not '.' or '..')"
+            )
         pack_id = raw_id
         validate_tool_top_fields(raw, pack_id)
 
@@ -242,9 +244,7 @@ class ToolManifest:
 
         raw_tcp = raw.get("tcp_offset")
         tcp_offset: list[float] | None = (
-            _check_vec3(raw_tcp, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M)
-            if raw_tcp is not None
-            else None
+            _check_vec3(raw_tcp, "tcp_offset", max_norm=MAX_TCP_OFFSET_NORM_M) if raw_tcp is not None else None
         )
 
         robots_declared = "robots" in raw
@@ -349,9 +349,7 @@ class ToolManifest:
             data["tcp_site"] = self.tcp_site
         if self.tcp_offset is not None:
             if not isinstance(self.tcp_offset, (list, tuple)):
-                raise ValueError(
-                    f"ToolManifest.tcp_offset must be a list/tuple, got {type(self.tcp_offset).__name__}"
-                )
+                raise ValueError(f"ToolManifest.tcp_offset must be a list/tuple, got {type(self.tcp_offset).__name__}")
             data["tcp_offset"] = list(self.tcp_offset)
         if self.suction_range_m is not None:
             data["suction_range_m"] = self.suction_range_m
@@ -594,9 +592,7 @@ def _stage_temp_bytes(target: Path, data: bytes, mode: int | None = None) -> Pat
         except FileNotFoundError:
             pass
         except OSError as cu_exc:
-            raise RuntimeError(
-                f"Staging {tmp_path} failed ({exc!r}) and temp cleanup failed: {cu_exc}"
-            ) from exc
+            raise RuntimeError(f"Staging {tmp_path} failed ({exc!r}) and temp cleanup failed: {cu_exc}") from exc
         raise
 
 

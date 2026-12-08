@@ -269,17 +269,19 @@ def test_cli_flow_stores_and_reads_back(armd_mock_server, monkeypatch):
     # 2. Store offset? -> 'y'
     # 3. 6 caliper opening points (fraction 1.0 -> 80.0 mm down to 0.0 -> 0.0 mm)
     # 4. Store calibration? -> 'y'
-    inputs = iter([
-        "y",  # Continue
-        "y",  # Store offset
-        "80.0",  # point 1 (1.0)
-        "64.0",  # point 2 (0.8)
-        "48.0",  # point 3 (0.6)
-        "32.0",  # point 4 (0.4)
-        "16.0",  # point 5 (0.2)
-        "0.0",  # point 6 (0.0)
-        "y",  # Store calibration
-    ])
+    inputs = iter(
+        [
+            "y",  # Continue
+            "y",  # Store offset
+            "80.0",  # point 1 (1.0)
+            "64.0",  # point 2 (0.8)
+            "48.0",  # point 3 (0.6)
+            "32.0",  # point 4 (0.4)
+            "16.0",  # point 5 (0.2)
+            "0.0",  # point 6 (0.0)
+            "y",  # Store calibration
+        ]
+    )
 
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
 
@@ -299,13 +301,15 @@ def test_cli_flow_stores_and_reads_back(armd_mock_server, monkeypatch):
 def test_cli_dry_run_does_not_write(armd_mock_server, monkeypatch):
     url = armd_mock_server["url"]
 
-    inputs = iter([
-        "y",  # Continue
-        "y",  # Store offset
-        "75.0",  # point 1 (1.0)
-        "0.0",  # point 2 (0.0)
-        "y",  # Store calibration
-    ])
+    inputs = iter(
+        [
+            "y",  # Continue
+            "y",  # Store offset
+            "75.0",  # point 1 (1.0)
+            "0.0",  # point 2 (0.0)
+            "y",  # Store calibration
+        ]
+    )
 
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
 

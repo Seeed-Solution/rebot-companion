@@ -119,9 +119,7 @@ class RmlpLayer:
         if w.shape == (self.out_dim * self.in_dim,):
             w = w.reshape((self.out_dim, self.in_dim))
         if w.shape != (self.out_dim, self.in_dim):
-            raise RmlpExportError(
-                f"Layer weights shape {w.shape} does not match ({self.out_dim}, {self.in_dim})"
-            )
+            raise RmlpExportError(f"Layer weights shape {w.shape} does not match ({self.out_dim}, {self.in_dim})")
         if not np.all(np.isfinite(w)):
             raise RmlpExportError("Layer weights contain non-finite values")
         w.setflags(write=False)
@@ -202,9 +200,7 @@ def encode_rmlp_bytes(layers: RmlpArtifact | Sequence[RmlpLayer]) -> bytes:
 
         b = np.ascontiguousarray(layer.bias, dtype="<f4")
         if b.shape != (layer.out_dim,):
-            raise RmlpExportError(
-                f"Layer {idx} bias shape {b.shape} does not match ({layer.out_dim},)"
-            )
+            raise RmlpExportError(f"Layer {idx} bias shape {b.shape} does not match ({layer.out_dim},)")
         if not np.all(np.isfinite(b)):
             raise RmlpExportError(f"Layer {idx} bias contains non-finite values")
 
@@ -255,15 +251,11 @@ def preflight_rmlp_budget(data: bytes | bytearray | memoryview) -> RmlpBudget:
         if act_tag not in _TAG_TO_ACTIVATION:
             raise RmlpExportError(f"Unknown RMLP activation tag {act_tag} at layer {idx}")
         if in_dim == 0 or in_dim > MAX_DIM or out_dim == 0 or out_dim > MAX_DIM:
-            raise RmlpExportError(
-                f"RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
-            )
+            raise RmlpExportError(f"RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})")
         if idx == 0:
             first_in_dim = in_dim
         if prev_out_dim is not None and in_dim != prev_out_dim:
-            raise RmlpExportError(
-                f"RMLP layer {idx} in_dim ({in_dim}) != previous out_dim ({prev_out_dim})"
-            )
+            raise RmlpExportError(f"RMLP layer {idx} in_dim ({in_dim}) != previous out_dim ({prev_out_dim})")
         prev_out_dim = out_dim
 
         w_count = in_dim * out_dim
@@ -274,9 +266,7 @@ def preflight_rmlp_budget(data: bytes | bytearray | memoryview) -> RmlpBudget:
                 f"POLICY_TOO_LARGE: RMLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
             )
         if total_macs > MAX_MACS:
-            raise RmlpExportError(
-                f"POLICY_TOO_LARGE: RMLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})"
-            )
+            raise RmlpExportError(f"POLICY_TOO_LARGE: RMLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})")
 
         needed = (w_count + out_dim) * 4
         if pos + needed > len(buf):
@@ -316,8 +306,7 @@ def preflight_rmlp_pair_budget(
         )
     if combined_macs > MAX_MACS:
         raise RmlpExportError(
-            f"POLICY_TOO_LARGE: combined base + residual RMLP MAC count {combined_macs} "
-            f"exceeds MAX_MACS ({MAX_MACS})"
+            f"POLICY_TOO_LARGE: combined base + residual RMLP MAC count {combined_macs} exceeds MAX_MACS ({MAX_MACS})"
         )
     warnings: list[str] = []
     if combined_params > SG2002_LAUNCH_MAX_PARAMS or combined_macs > SG2002_LAUNCH_MAX_MACS:
@@ -355,13 +344,9 @@ def decode_rmlp_bytes(data: bytes | bytearray | memoryview) -> list[RmlpLayer]:
         if act_tag not in _TAG_TO_ACTIVATION:
             raise RmlpExportError(f"Unknown RMLP activation tag {act_tag} at layer {idx}")
         if in_dim == 0 or in_dim > MAX_DIM or out_dim == 0 or out_dim > MAX_DIM:
-            raise RmlpExportError(
-                f"RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
-            )
+            raise RmlpExportError(f"RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})")
         if prev_out_dim is not None and in_dim != prev_out_dim:
-            raise RmlpExportError(
-                f"RMLP layer {idx} in_dim ({in_dim}) != previous out_dim ({prev_out_dim})"
-            )
+            raise RmlpExportError(f"RMLP layer {idx} in_dim ({in_dim}) != previous out_dim ({prev_out_dim})")
         prev_out_dim = out_dim
 
         w_count = in_dim * out_dim
@@ -377,8 +362,10 @@ def decode_rmlp_bytes(data: bytes | bytearray | memoryview) -> list[RmlpLayer]:
         if pos + w_bytes + b_bytes > len(buf):
             raise RmlpExportError(f"Truncated RMLP layer {idx} payload")
 
-        weights = np.frombuffer(buf[pos : pos + w_bytes], dtype="<f4").astype(np.float32, copy=True).reshape(
-            (out_dim, in_dim)
+        weights = (
+            np.frombuffer(buf[pos : pos + w_bytes], dtype="<f4")
+            .astype(np.float32, copy=True)
+            .reshape((out_dim, in_dim))
         )
         pos += w_bytes
         bias = np.frombuffer(buf[pos : pos + b_bytes], dtype="<f4").astype(np.float32, copy=True).reshape((out_dim,))
@@ -749,9 +736,7 @@ def validate_rmlp_against_manifest(
                 f"RMLP output_dim ({actual_out}) does not match policy.json "
                 f"chunk_size * action_dim ({chunk_size} * {action_dim} = {expected_out})"
             )
-        raise ValueError(
-            f"RMLP output_dim ({actual_out}) does not match policy.json action_dim ({action_dim})"
-        )
+        raise ValueError(f"RMLP output_dim ({actual_out}) does not match policy.json action_dim ({action_dim})")
     return layers
 
 

@@ -144,9 +144,7 @@ def _prepare_matched_frames(
         raise ValueError(f"compare_bundle must be a path or CaptureBundle, got {type(compare_bundle).__name__}")
 
     if abs(float(bundle.table_z) - float(table_z)) > 1e-4:
-        raise ValueError(
-            f"compare_bundle.table_z={bundle.table_z} mismatches verify table_z={table_z} (> 1e-4 m)"
-        )
+        raise ValueError(f"compare_bundle.table_z={bundle.table_z} mismatches verify table_z={table_z} (> 1e-4 m)")
 
     for frame in bundle.frames:
         if frame.image_path:
@@ -445,10 +443,7 @@ def verify_scene_pack(
                 raise ValueError(
                     f"Refusing to overwrite unrelated existing {manifest_path}: invalid JSON ({exc})"
                 ) from exc
-            if (
-                not isinstance(existing_manifest, dict)
-                or existing_manifest.get("schema") != VERIFY_MANIFEST_SCHEMA
-            ):
+            if not isinstance(existing_manifest, dict) or existing_manifest.get("schema") != VERIFY_MANIFEST_SCHEMA:
                 raise ValueError(
                     f"Refusing to overwrite unrelated existing {manifest_path}: "
                     f"missing schema {VERIFY_MANIFEST_SCHEMA!r}"
@@ -515,8 +510,7 @@ def verify_scene_pack(
                         }
                     )
                     all_issues.append(
-                        f"Robot collision: {robot_label} penetrates {scene_label} "
-                        f"by {penetration_m * 1000.0:.2f} mm"
+                        f"Robot collision: {robot_label} penetrates {scene_label} by {penetration_m * 1000.0:.2f} mm"
                     )
 
     # Independent MjData for physics gravity-settle verification
@@ -660,9 +654,7 @@ def verify_scene_pack(
                     w_r = spec["w_r"]
                     h_r = spec["h_r"]
                     k_src = spec["k_src"]
-                    dist_arr = (
-                        np.asarray(intr.dist, dtype=np.float64) if intr.dist else np.zeros(5, dtype=np.float64)
-                    )
+                    dist_arr = np.asarray(intr.dist, dtype=np.float64) if intr.dist else np.zeros(5, dtype=np.float64)
                     k_virt = np.array(
                         [[spec["fx_v"], 0.0, spec["cx_v"]], [0.0, spec["fy_v"], spec["cy_v"]], [0.0, 0.0, 1.0]],
                         dtype=np.float64,
@@ -732,8 +724,10 @@ def verify_scene_pack(
                 if close_exc is not None:
                     raise close_exc
 
-            if compare_bundle is not None and not matched_renders and not any(
-                "zero valid" in iss.lower() for iss in all_issues
+            if (
+                compare_bundle is not None
+                and not matched_renders
+                and not any("zero valid" in iss.lower() for iss in all_issues)
             ):
                 all_issues.append("compare_bundle produced zero matched renders")
 

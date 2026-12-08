@@ -197,8 +197,9 @@ def test_export_needs_teach(armd, tmp_path):
 
 def write_local(root, schema, unit_mode="rad", names=None, rows=None, task="wave"):
     """A PC LeRobot dataset with one episode: J1 0 -> 0.3 rad, gripper half open."""
-    rec = LeRobotRecorder(root, "t/local", fps=30, camera_url=None, armd_host=None, unit_mode=unit_mode,
-                          joint_names=names or NAMES)
+    rec = LeRobotRecorder(
+        root, "t/local", fps=30, camera_url=None, armd_host=None, unit_mode=unit_mode, joint_names=names or NAMES
+    )
     rec.use_schema(schema)
     if names:
         rec.joint_names = list(names)
@@ -269,8 +270,10 @@ def test_convert_so101_norm_uses_recorded_bounds():
             "arm_dof": 2,
             "gripper_joint": 2,
             "joint_names": ["a", "b", "g"],
-            "limits": [{"name": n, "min_position": -1.0, "max_position": 1.0, "max_velocity": 1, "max_acceleration": 1}
-                       for n in "abg"],
+            "limits": [
+                {"name": n, "min_position": -1.0, "max_position": 1.0, "max_velocity": 1, "max_acceleration": 1}
+                for n in "abg"
+            ],
             "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.0},
         }
     )
@@ -278,8 +281,9 @@ def test_convert_so101_norm_uses_recorded_bounds():
     out = convert_to_armd(np.array([[50.0, -100.0, 50.0]]), "so101_norm", [0, 1, 2], schema, bounds)
     assert out[0] == pytest.approx([1.0, -1.0, -1.0])
     out = convert_to_armd(np.array([[50.0, -100.0, 50.0]]), "so101_norm", [0, 1, 2], schema)
-    expected = units.to_armd([50.0, -100.0, 50.0], "so101_norm", limits=schema.limits, gripper_joint=2,
-                             closed_rad=0.0, open_rad=1.0)
+    expected = units.to_armd(
+        [50.0, -100.0, 50.0], "so101_norm", limits=schema.limits, gripper_joint=2, closed_rad=0.0, open_rad=1.0
+    )
     assert out[0] == pytest.approx(expected)
 
 

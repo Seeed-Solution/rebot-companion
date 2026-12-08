@@ -55,7 +55,6 @@ def _joint_names(n: int) -> list[str]:
     return [f"joint_{i + 1}" for i in range(n)]
 
 
-
 def test_units_rad_passthrough():
     vals = [0.1, -0.5, 1.2, -2.0, 0.0, 0.7]
     assert units.from_armd(vals, "rad") == vals
@@ -269,9 +268,9 @@ def test_recorder_unit_mode_so101_norm(tmp_path: Path):
     rec.profile_id = "so-arm101"
     rec.closed_rad = 0.0
     rec.open_rad = -1.5
-    rec.limits = [
-        JointLimit(f"j{i}", -3.14, 3.14, 2.0, 5.0) for i in range(5)
-    ] + [JointLimit("gripper", 0.0, -1.5, 2.0, 5.0)]
+    rec.limits = [JointLimit(f"j{i}", -3.14, 3.14, 2.0, 5.0) for i in range(5)] + [
+        JointLimit("gripper", 0.0, -1.5, 2.0, 5.0)
+    ]
 
     rec.start_episode(sample=False)
     # Add frame with zero arm angles and closed gripper (0.0 rad)
@@ -482,16 +481,24 @@ def test_leader_teleop_bridge_lifecycle_and_ramp():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-        "gripper_policy": {"closed_rad": 0.0, "open_rad": -1.5},
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+            "gripper_policy": {"closed_rad": 0.0, "open_rad": -1.5},
+        }
+    )
 
     # Prepare response for bus.read_positions_sync
     # Pack positions for 6 servos: 2048 for all -> 0.0 rad
@@ -539,15 +546,23 @@ def test_leader_bridge_rejects_missing_servos():
     bus.read_positions_sync.return_value = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048}
     mock_session = MagicMock()
     mock_session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(bus, mock_session, schema)
     with pytest.raises(LeaderError, match=r"missing leader readings for servo IDs \[6\]"):
         bridge.read_leader_target()
@@ -578,15 +593,23 @@ def test_leader_bridge_arms_idle_follower_before_ramp():
     mock_session.wait_for_observation.side_effect = [idle_obs, armed_obs]
     mock_session.latest_observation.return_value = armed_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(
         bus,
@@ -663,15 +686,23 @@ def test_leader_bridge_rejects_7dof_before_torque_or_servo():
     mock_obs.is_operational = False
     mock_session.wait_for_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 6,
-        "gripper_joint": 6,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(7)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "gripper_joint": 6,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(7)
+            ],
+        }
+    )
 
     with pytest.raises(LeaderError, match="expected 6 DOF for SO-ARM101"):
         bridge = LeaderTeleopBridge(bus, mock_session, schema)
@@ -689,15 +720,23 @@ def test_leader_teleop_main_rejects_7dof_before_session(monkeypatch, capsys):
     mock_transport = MagicMock()
     monkeypatch.setattr(leader_teleop, "open_serial_transport", lambda *a, **k: mock_transport)
 
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 6,
-        "gripper_joint": 6,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(7)
-        ],
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "gripper_joint": 6,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(7)
+            ],
+        }
+    )
     mock_client = MagicMock()
     mock_client.get_schema.return_value = mock_schema
     monkeypatch.setattr(leader_teleop, "ArmdClient", lambda *a, **k: mock_client)
@@ -733,15 +772,23 @@ def test_recorder_fetch_schema_normalizes_plain_host(tmp_path, monkeypatch):
             recorded_client_hosts.append(host_or_url)
 
         def get_schema(self):
-            return ObservationSchema.from_dict({
-                "dof": 6,
-                "arm_dof": 5,
-                "gripper_joint": 5,
-                "limits": [
-                    {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-                    for i in range(6)
-                ],
-            })
+            return ObservationSchema.from_dict(
+                {
+                    "dof": 6,
+                    "arm_dof": 5,
+                    "gripper_joint": 5,
+                    "limits": [
+                        {
+                            "name": f"j{i}",
+                            "min_position": -3.14,
+                            "max_position": 3.14,
+                            "max_velocity": 2.0,
+                            "max_acceleration": 5.0,
+                        }
+                        for i in range(6)
+                    ],
+                }
+            )
 
     def fake_request(method, url, **kwargs):
         recorded_requests.append((method, url))
@@ -766,14 +813,16 @@ def test_lerobot_recorder_fetch_schema_7dof_fallback(monkeypatch, tmp_path):
         for i in range(6)
     ] + [{"name": "gripper", "min_position": -5.7, "max_position": 0.0, "max_velocity": 2.0, "max_acceleration": 5.0}]
 
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 6,
-        "gripper_joint": 6,
-        "joint_names": [f"j{i}" for i in range(7)],
-        "gripper_policy": None,
-        "limits": limits_b601,
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "gripper_joint": 6,
+            "joint_names": [f"j{i}" for i in range(7)],
+            "gripper_policy": None,
+            "limits": limits_b601,
+        }
+    )
 
     current_schema = mock_schema
 
@@ -792,13 +841,15 @@ def test_lerobot_recorder_fetch_schema_7dof_fallback(monkeypatch, tmp_path):
     assert rec.open_rad == -5.7
 
     # Partial gripper_policy with closed_rad only on B601 resolves open_rad from limits
-    mock_schema_partial = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 6,
-        "gripper_joint": 6,
-        "gripper_policy": {"closed_rad": 0.12},
-        "limits": limits_b601,
-    })
+    mock_schema_partial = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "gripper_joint": 6,
+            "gripper_policy": {"closed_rad": 0.12},
+            "limits": limits_b601,
+        }
+    )
     current_schema = mock_schema_partial
     rec2 = LeRobotRecorder(tmp_path / "rec2", "test/repo2", armd_host="192.168.16.1", fps=10)
     rec2._fetch_schema()
@@ -809,14 +860,18 @@ def test_lerobot_recorder_fetch_schema_7dof_fallback(monkeypatch, tmp_path):
     so_limits = [
         {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
         for i in range(5)
-    ] + [{"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}]
-    mock_schema_so = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "gripper_policy": {"closed_rad": 0.0},
-        "limits": so_limits,
-    })
+    ] + [
+        {"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}
+    ]
+    mock_schema_so = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "gripper_policy": {"closed_rad": 0.0},
+            "limits": so_limits,
+        }
+    )
     current_schema = mock_schema_so
     rec3 = LeRobotRecorder(tmp_path / "rec3", "test/repo3", armd_host="192.168.16.1", fps=10)
     rec3._fetch_schema()
@@ -863,7 +918,9 @@ def test_pretrained_info_resolves_so101_norm_for_lerobot_policy(tmp_path):
     }
     mock_client.request.return_value = mock_res
 
-    runner = PolicyRunner(mock_client, policy, camera=None, action_units="auto", state_units="auto", operator_present=True)
+    runner = PolicyRunner(
+        mock_client, policy, camera=None, action_units="auto", state_units="auto", operator_present=True
+    )
     runner._read_arm()
     assert runner.action_units == "so101_norm"
     assert runner.state_units == "so101_norm"
@@ -876,17 +933,25 @@ def test_pretrained_info_resolves_so101_norm_for_lerobot_policy(tmp_path):
 def test_mcp_server_auto_yaw_on_orient_dof_2():
     mock_client = MagicMock()
     # Arm schema with orient_dof == 2 (5-DOF arm)
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "orientation_dof": 2,
-        "capabilities": {"version": 7, "auto_yaw": True},
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "orientation_dof": 2,
+            "capabilities": {"version": 7, "auto_yaw": True},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_client.get_schema.return_value = mock_schema
     mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
 
@@ -903,8 +968,15 @@ def test_mcp_server_auto_yaw_on_orient_dof_2():
     mock_obs.commanded_positions = None
     mock_session.latest_observation.return_value = mock_obs
     mock_session.move_pose.return_value = MagicMock(
-        code="OK", message="", position=[0.2, 0.0, 0.2], rpy=[0.0, 0.0, 0.0],
-        success=True, duration_s=1.0, positions=[0.0]*6, collision=False, error=None
+        code="OK",
+        message="",
+        position=[0.2, 0.0, 0.2],
+        rpy=[0.0, 0.0, 0.0],
+        success=True,
+        duration_s=1.0,
+        positions=[0.0] * 6,
+        collision=False,
+        error=None,
     )
 
     # Calling move_to with roll/pitch and yaw_deg=None -> should pass auto_yaw=True and yaw=0.0
@@ -943,12 +1015,14 @@ def test_mcp_server_schema_fallback_7dof():
     assert ctrl._schema is None
 
     # When cooldown expires and get_schema recovers, next call returns real schema
-    real_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [],
-    })
+    real_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [],
+        }
+    )
     mock_client.get_schema.side_effect = None
     mock_client.get_schema.return_value = real_schema
     ctrl._last_schema_attempt = 0.0  # simulate cooldown expiry
@@ -977,12 +1051,14 @@ def test_arm_session_does_not_permanently_cache_failed_schema():
     assert mock_client.get_schema.call_count == 1
 
     # When cooldown expires and get_schema later succeeds, it sets real schema and real gripper_joint
-    real_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [],
-    })
+    real_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [],
+        }
+    )
     mock_client.get_schema.side_effect = None
     mock_client.get_schema.return_value = real_schema
     session._last_schema_attempt = 0.0  # simulate cooldown expiry
@@ -1041,15 +1117,17 @@ def test_leader_calibration_validation_and_parsing():
     assert cal.joints[4].sign == 1
 
     # drive_mode with boolean
-    cal_bool = LeaderCalibration.load({
-        "joints": [
-            {"center": 2048, "drive_mode": False},
-            {"center": 2048, "drive_mode": True},
-            {"center": 2048},
-            {"center": 2048},
-            {"center": 2048},
-        ]
-    })
+    cal_bool = LeaderCalibration.load(
+        {
+            "joints": [
+                {"center": 2048, "drive_mode": False},
+                {"center": 2048, "drive_mode": True},
+                {"center": 2048},
+                {"center": 2048},
+                {"center": 2048},
+            ]
+        }
+    )
     assert cal_bool.joints[0].sign == 1
     assert cal_bool.joints[1].sign == -1
 
@@ -1100,15 +1178,23 @@ def test_leader_bridge_preflight_failure_no_unload():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(
         bus, mock_session, schema, fps=50, ramp_seconds=0.2, max_gap_rad=0.5, operator_present=False
@@ -1136,15 +1222,23 @@ def test_leader_bridge_hard_gap_ceiling():
     mock_obs.collision = None
     mock_session.wait_for_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -4.0, "max_position": 4.0, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -4.0,
+                    "max_position": 4.0,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(
         bus,
@@ -1167,15 +1261,23 @@ def test_leader_bridge_follower_fault_and_stale_telemetry():
     bus = MagicMock()
     mock_session = MagicMock()
     mock_session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=10, ramp_seconds=0.2)
 
     # Collision active raises
@@ -1230,7 +1332,9 @@ def test_recorder_and_policy_runner_partial_policy_match(tmp_path: Path, monkeyp
     so_limits = [
         {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
         for i in range(5)
-    ] + [{"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}]
+    ] + [
+        {"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}
+    ]
     raw_schema = {
         "dof": 6,
         "arm_dof": 5,
@@ -1315,17 +1419,21 @@ def test_replay_policy_loads_stats_json_when_missing_in_info(tmp_path: Path):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    ep_tbl = pa.table({
-        "episode_index": [0],
-        "data/chunk_index": [0],
-        "data/file_index": [0],
-    })
+    ep_tbl = pa.table(
+        {
+            "episode_index": [0],
+            "data/chunk_index": [0],
+            "data/file_index": [0],
+        }
+    )
     pq.write_table(ep_tbl, ds / "meta" / "episodes" / "chunk-000" / "file-000.parquet")
 
-    data_tbl = pa.table({
-        "episode_index": [0, 0],
-        "action": [[0.0] * 6, [10.0] * 6],
-    })
+    data_tbl = pa.table(
+        {
+            "episode_index": [0, 0],
+            "action": [[0.0] * 6, [10.0] * 6],
+        }
+    )
     pq.write_table(data_tbl, ds / "data" / "chunk-000" / "file-000.parquet")
 
     from rebot_companion.policy_runner import ReplayPolicy
@@ -1417,7 +1525,9 @@ def test_policy_runner_fails_closed_on_so_arm_when_metadata_missing():
             return {"device": {"follower": "mock"}}
 
     runner = PolicyRunner(FakeClient(), MockReplay())
-    with pytest.raises((ValueError, RunnerError), match="cannot infer unit mode 'auto' without explicit 'unit_mode' in metadata"):
+    with pytest.raises(
+        (ValueError, RunnerError), match="cannot infer unit mode 'auto' without explicit 'unit_mode' in metadata"
+    ):
         runner._read_arm()
 
 
@@ -1431,11 +1541,15 @@ def test_recorder_fetch_schema_retry_and_strict_validation(tmp_path: Path, monke
 
     monkeypatch.setattr("rebot.client.ArmdClient", FailingClient)
 
-    rec_rad = LeRobotRecorder(tmp_path / "rec_rad", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="rad", camera_url=None)
+    rec_rad = LeRobotRecorder(
+        tmp_path / "rec_rad", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="rad", camera_url=None
+    )
     rec_rad._fetch_schema()
     assert rec_rad._schema_fetched is False
 
-    rec_norm = LeRobotRecorder(tmp_path / "rec_norm", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="so101_norm", camera_url=None)
+    rec_norm = LeRobotRecorder(
+        tmp_path / "rec_norm", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="so101_norm", camera_url=None
+    )
     with pytest.raises(RuntimeError, match="failed to fetch schema from armd"):
         rec_norm._fetch_schema()
     assert rec_norm._schema_fetched is False
@@ -1448,7 +1562,9 @@ def test_recorder_fetch_schema_retry_and_strict_validation(tmp_path: Path, monke
             return ObservationSchema.from_dict({"dof": 6, "arm_dof": 5, "gripper_joint": 5, "limits": []})
 
     monkeypatch.setattr("rebot.client.ArmdClient", NoLimitsClient)
-    rec_norm2 = LeRobotRecorder(tmp_path / "rec_norm2", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="so101_norm", camera_url=None)
+    rec_norm2 = LeRobotRecorder(
+        tmp_path / "rec_norm2", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="so101_norm", camera_url=None
+    )
     with pytest.raises(RuntimeError, match="joint limits required for non-radian unit_mode"):
         rec_norm2._fetch_schema()
     assert rec_norm2._schema_fetched is False
@@ -1458,24 +1574,36 @@ def test_recorder_fetch_schema_retry_and_strict_validation(tmp_path: Path, monke
             pass
 
         def get_schema(self):
-            return ObservationSchema.from_dict({
-                "dof": 5,
-                "arm_dof": 5,
-                "gripper_joint": None,
-                "limits": [
-                    {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-                    for i in range(5)
-                ],
-            })
+            return ObservationSchema.from_dict(
+                {
+                    "dof": 5,
+                    "arm_dof": 5,
+                    "gripper_joint": None,
+                    "limits": [
+                        {
+                            "name": f"j{i}",
+                            "min_position": -3.14,
+                            "max_position": 3.14,
+                            "max_velocity": 2.0,
+                            "max_acceleration": 5.0,
+                        }
+                        for i in range(5)
+                    ],
+                }
+            )
 
     monkeypatch.setattr("rebot.client.ArmdClient", NoGripperClient)
-    rec_norm3 = LeRobotRecorder(tmp_path / "rec_norm3", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="so101_norm", camera_url=None)
+    rec_norm3 = LeRobotRecorder(
+        tmp_path / "rec_norm3", "test/repo", armd_host="192.168.1.1", fps=10, unit_mode="so101_norm", camera_url=None
+    )
     with pytest.raises(RuntimeError, match="gripper_joint required for unit_mode 'so101_norm'"):
         rec_norm3._fetch_schema()
 
 
 def test_recorder_add_frame_strict_limit_validation(tmp_path: Path):
-    rec = LeRobotRecorder(tmp_path / "rec_strict", "test/repo", fps=10, unit_mode="deg", armd_host=None, camera_url=None)
+    rec = LeRobotRecorder(
+        tmp_path / "rec_strict", "test/repo", fps=10, unit_mode="deg", armd_host=None, camera_url=None
+    )
     rec.start_episode(sample=False)
     with pytest.raises(RuntimeError, match="requires joint limits matching state dim"):
         rec.add_frame([0.0] * 6, [0.0] * 6)
@@ -1485,15 +1613,23 @@ def test_leader_teleop_exit_codes_and_fault_code_reporting():
     bus = MagicMock()
     session = MagicMock()
     session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(bus, session, schema, fps=10, ramp_seconds=0.2)
 
@@ -1546,6 +1682,7 @@ def test_schema_cooldown_initial_sentinel_allows_early_monotonic(monkeypatch):
 
     # 2. Controller in mcp_server
     from rebot_companion.mcp_server import Controller
+
     mcp_client = MagicMock()
     mcp_client.get_schema.return_value = schema
     controller = Controller(mcp_client, MagicMock(), MagicMock())
@@ -1571,19 +1708,34 @@ def test_operator_present_enforces_max_gap_unless_allow_large_gap():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     # 1. operator_present=True alone MUST NOT bypass max_gap_rad
     bridge1 = LeaderTeleopBridge(
-        bus, mock_session, schema, fps=50, ramp_seconds=0.2, max_gap_rad=0.5, operator_present=True, allow_large_gap=False
+        bus,
+        mock_session,
+        schema,
+        fps=50,
+        ramp_seconds=0.2,
+        max_gap_rad=0.5,
+        operator_present=True,
+        allow_large_gap=False,
     )
     with pytest.raises(LeaderError, match="alignment gap .* exceeds --max-gap-rad"):
         bridge1.align_and_ramp()
@@ -1592,7 +1744,14 @@ def test_operator_present_enforces_max_gap_unless_allow_large_gap():
     # 2. allow_large_gap=True permits gap exceeding max_gap_rad up to pi
     mock_session.servo.side_effect = lambda cmd: setattr(mock_obs, "positions", list(cmd))
     bridge2 = LeaderTeleopBridge(
-        bus, mock_session, schema, fps=50, ramp_seconds=0.2, max_gap_rad=0.5, operator_present=False, allow_large_gap=True
+        bus,
+        mock_session,
+        schema,
+        fps=50,
+        ramp_seconds=0.2,
+        max_gap_rad=0.5,
+        operator_present=False,
+        allow_large_gap=True,
     )
     bridge2.align_and_ramp()
     assert bridge2._activated is True
@@ -1600,7 +1759,14 @@ def test_operator_present_enforces_max_gap_unless_allow_large_gap():
     # 3. allow_large_gap=True STILL enforces HARD_MAX_GAP_RAD (pi)
     mock_obs.positions = [3.5] * 6
     bridge3 = LeaderTeleopBridge(
-        bus, mock_session, schema, fps=50, ramp_seconds=0.2, max_gap_rad=0.5, operator_present=True, allow_large_gap=True
+        bus,
+        mock_session,
+        schema,
+        fps=50,
+        ramp_seconds=0.2,
+        max_gap_rad=0.5,
+        operator_present=True,
+        allow_large_gap=True,
     )
     with pytest.raises(LeaderError, match="exceeds hard limit"):
         bridge3.align_and_ramp()
@@ -1633,15 +1799,23 @@ def test_leader_bridge_post_torque_gap_growth_fails_before_ramp():
     mock_session.wait_for_observation.side_effect = [idle_obs, armed_obs]
     mock_session.latest_observation.return_value = armed_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(
         bus, mock_session, schema, fps=10, ramp_seconds=0.2, max_gap_rad=0.5, allow_large_gap=False
@@ -1684,7 +1858,9 @@ def test_auto_detect_leader_port_and_ping_ids(monkeypatch):
     assert bus.ping_ids([1, 2, 3, 4, 5, 6]) == [1, 2, 3]
 
     # 2. auto_detect_leader_port selecting correct port
-    monkeypatch.setattr(leader_teleop.glob, "glob", lambda pat: ["/dev/ttyACM0", "/dev/ttyUSB0"] if "ACM" in pat else [])
+    monkeypatch.setattr(
+        leader_teleop.glob, "glob", lambda pat: ["/dev/ttyACM0", "/dev/ttyUSB0"] if "ACM" in pat else []
+    )
 
     class FakeProbeTransport(MockLeaderTransport):
         def __init__(self, port, **kwargs):
@@ -1704,12 +1880,23 @@ def test_auto_detect_leader_port_and_ping_ids(monkeypatch):
 
     # 3. main() rejecting non-responding bus before bridge.run() / disable_torque
     mock_client = MagicMock()
-    mock_client.get_schema.return_value = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0} for i in range(6)],
-    })
+    mock_client.get_schema.return_value = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     monkeypatch.setattr(leader_teleop, "ArmdClient", lambda *a, **k: mock_client)
 
@@ -1733,15 +1920,23 @@ def test_leader_teleop_main_restores_signal_handlers(monkeypatch):
     from rebot_companion import leader_teleop
 
     mock_client = MagicMock()
-    mock_client.get_schema.return_value = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    mock_client.get_schema.return_value = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     monkeypatch.setattr(leader_teleop, "ArmdClient", lambda *a, **k: mock_client)
 
@@ -1789,15 +1984,32 @@ def test_mcp_server_gripper_fraction_schema_bounds():
     assert gripper_fraction(0.0, 0.0, 0.0) == 0.0  # near-zero span safe fallback
 
     # Controller.get_state fallback
-    schema_so101 = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(5)
-        ] + [{"name": "gripper", "min_position": 0.0, "max_position": 1.5, "max_velocity": 2.0, "max_acceleration": 5.0}],
-    })
+    schema_so101 = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(5)
+            ]
+            + [
+                {
+                    "name": "gripper",
+                    "min_position": 0.0,
+                    "max_position": 1.5,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+            ],
+        }
+    )
     client = MagicMock()
     client.get_schema.return_value = schema_so101
     obs = MagicMock()
@@ -1820,16 +2032,26 @@ def test_mcp_server_gripper_fraction_schema_bounds():
 
 
 def test_lerobot_recorder_gripperless_6dof_so101_norm(tmp_path):
-    schema_6dof = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 6,
-        "gripper_joint": None,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
-    rec = LeRobotRecorder(tmp_path / "rec", "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None)
+    schema_6dof = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 6,
+            "gripper_joint": None,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
+    rec = LeRobotRecorder(
+        tmp_path / "rec", "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None
+    )
     rec.schema = schema_6dof
     rec.arm_dof = 6
     rec.gripper_joint = None
@@ -1841,16 +2063,26 @@ def test_lerobot_recorder_gripperless_6dof_so101_norm(tmp_path):
     assert len(rec._ep.state) == 1
 
     # Arm with arm_dof=5 and gripper_joint=None must raise
-    rec5 = LeRobotRecorder(tmp_path / "rec5", "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None)
-    rec5.schema = ObservationSchema.from_dict({
-        "dof": 5,
-        "arm_dof": 5,
-        "gripper_joint": None,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(5)
-        ],
-    })
+    rec5 = LeRobotRecorder(
+        tmp_path / "rec5", "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None
+    )
+    rec5.schema = ObservationSchema.from_dict(
+        {
+            "dof": 5,
+            "arm_dof": 5,
+            "gripper_joint": None,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(5)
+            ],
+        }
+    )
     rec5.arm_dof = 5
     rec5.gripper_joint = None
     rec5.limits = schema_6dof.limits[:5]
@@ -1861,9 +2093,9 @@ def test_lerobot_recorder_gripperless_6dof_so101_norm(tmp_path):
 
 
 def test_units_resolve_schema_gripper_bounds_b601_safety_margin():
-    limits_b601 = [
-        {"min_position": -3.14, "max_position": 3.14} for _ in range(6)
-    ] + [{"min_position": -5.75, "max_position": 0.10}]
+    limits_b601 = [{"min_position": -3.14, "max_position": 3.14} for _ in range(6)] + [
+        {"min_position": -5.75, "max_position": 0.10}
+    ]
 
     # 1. B601 schema without open_rad in gripper_policy must preserve -5.7
     closed, opened = units.resolve_schema_gripper_bounds(None, limits_b601, 6)
@@ -1874,24 +2106,32 @@ def test_units_resolve_schema_gripper_bounds_b601_safety_margin():
     assert (closed, opened) == (0.0, -5.6)
 
     # 3. SO-ARM schema (gripper_joint=5) returns dynamic limits
-    limits_so = [
-        {"min_position": -3.14, "max_position": 3.14} for _ in range(5)
-    ] + [{"min_position": -0.1, "max_position": 1.5}]
+    limits_so = [{"min_position": -3.14, "max_position": 3.14} for _ in range(5)] + [
+        {"min_position": -0.1, "max_position": 1.5}
+    ]
     closed, opened = units.resolve_schema_gripper_bounds(None, limits_so, 5)
     assert (closed, opened) == (0.0, 1.5)
 
 
 def test_sine_policy_schema_resolution():
-    schema_so = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "joint_names": ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"],
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema_so = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "joint_names": ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"],
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     # "gripper" resolves to index 5
     p_grip = parse_policy("sine:gripper:0.1:2.0")
@@ -1909,15 +2149,23 @@ def test_sine_policy_schema_resolution():
         p_bad.bind_schema(schema_so)
 
     # Gripper on gripperless arm raises RunnerError
-    schema_no_grip = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 6,
-        "gripper_joint": None,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema_no_grip = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 6,
+            "gripper_joint": None,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     p_grip2 = parse_policy("sine:gripper:0.1:2.0")
     with pytest.raises(RunnerError, match="no gripper joint"):
         p_grip2.bind_schema(schema_no_grip)
@@ -1963,15 +2211,23 @@ def test_leader_bridge_align_and_ramp_stop_preflight():
     idle_obs.is_operational = False
     idle_obs.collision = None
     mock_session.wait_for_observation.return_value = idle_obs
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     # Case 1: bridge already stopped at start
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=10, ramp_seconds=0.2, max_gap_rad=0.5)
     bridge.stop()
@@ -2030,15 +2286,23 @@ def test_leader_bridge_quintic_ramp_step_limit_extended(monkeypatch):
     initial_pos = list(armed_obs.positions)
     mock_session.servo.side_effect = lambda cmd: setattr(armed_obs, "positions", list(cmd))
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(
         bus, mock_session, schema, fps=10, ramp_seconds=0.2, max_gap_rad=0.5, allow_large_gap=True
     )
@@ -2054,6 +2318,7 @@ def test_leader_bridge_quintic_ramp_step_limit_extended(monkeypatch):
 
 def test_arm_session_servo_zero_http_and_schema_cooldown_failure():
     from rebot.client import ArmConnectionError
+
     mock_client = MagicMock()
     mock_client.get_schema.side_effect = ArmConnectionError("schema timeout")
     session = ArmSession(mock_client)
@@ -2078,32 +2343,49 @@ def test_arm_session_servo_zero_http_and_schema_cooldown_failure():
 
 def test_sine_policy_joint6_rejected_and_unit_enforcement():
     from rebot_companion.policy_runner import PolicyRunner, RunnerError, SinePolicy
-    schema_so101 = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "capabilities": {"version": 7, "auto_yaw": True},
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+
+    schema_so101 = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "capabilities": {"version": 7, "auto_yaw": True},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     # 1. SinePolicy targeting joint_6 on SO-ARM101 (gripper_joint=5, dof=6) without joint_names
     p = SinePolicy("joint_6", amp=0.1, period=1.0)
     with pytest.raises(RunnerError, match="unknown joint name 'joint_6' in sine policy"):
         p.bind_schema(schema_so101)
 
     # 2. When joint_names is populated, target not in joint_names must be rejected
-    schema_named = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "joint_names": ["waist", "shoulder", "elbow", "wrist_pitch", "wrist_roll", "gripper"],
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema_named = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "joint_names": ["waist", "shoulder", "elbow", "wrist_pitch", "wrist_roll", "gripper"],
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     with pytest.raises(RunnerError, match="unknown joint name 'joint_6' in sine policy"):
         p.bind_schema(schema_named)
 
@@ -2135,6 +2417,7 @@ def test_sine_policy_joint6_rejected_and_unit_enforcement():
 @needs_mcp
 def test_mcp_format_tcp_and_move_to_quat_and_partial_orientation():
     from rebot_companion.mcp_server import Controller, ToolFail
+
     client = MagicMock()
     client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     ctrl = Controller(client, MagicMock(), MagicMock(), auto_lease=False)
@@ -2146,16 +2429,24 @@ def test_mcp_format_tcp_and_move_to_quat_and_partial_orientation():
     assert res["rpy_deg"] == [0.0, 0.0, 0.0]
 
     # 2. move_to with 2-DOF arm where obs.tcp has quat_wxyz but no rpy_rad
-    schema_so101 = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "capabilities": {"version": 7, "auto_yaw": True},
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema_so101 = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "capabilities": {"version": 7, "auto_yaw": True},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     client.get_schema.return_value = schema_so101
     mock_session = MagicMock()
     mock_session.has_lease = True
@@ -2168,7 +2459,9 @@ def test_mcp_format_tcp_and_move_to_quat_and_partial_orientation():
     obs.commanded_positions = [0.0] * 6
     mock_session.latest_observation.return_value = obs
 
-    ctrl.move_to(0.25, 0.0, 0.15, roll_deg=None, pitch_deg=30.0, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None)
+    ctrl.move_to(
+        0.25, 0.0, 0.15, roll_deg=None, pitch_deg=30.0, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None
+    )
     called_rpy = mock_session.move_pose.call_args[1]["rpy"]
     assert math.isclose(called_rpy[0], 0.0, abs_tol=1e-4)
     assert math.isclose(called_rpy[1], math.radians(30.0), abs_tol=1e-4)
@@ -2181,7 +2474,9 @@ def test_mcp_format_tcp_and_move_to_quat_and_partial_orientation():
     mock_session.latest_observation.return_value = obs_no_orient
 
     with pytest.raises(ToolFail, match="current TCP orientation unavailable to fill omitted orientation angles"):
-        ctrl.move_to(0.25, 0.0, 0.15, roll_deg=None, pitch_deg=30.0, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None)
+        ctrl.move_to(
+            0.25, 0.0, 0.15, roll_deg=None, pitch_deg=30.0, yaw_deg=None, quat=None, speed_mps=None, timeout_s=None
+        )
 
 
 def test_lerobot_recorder_rejects_unit_mode_auto(tmp_path):
@@ -2214,15 +2509,23 @@ def test_client_session_set_schema_and_gripper_dedup():
     from rebot.client import ArmSession, ObservationSchema
 
     mock_client = MagicMock()
-    sch = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    sch = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     session = ArmSession(mock_client)
     assert session._schema is None
@@ -2280,15 +2583,23 @@ def test_leader_teleop_gripper_gap_exclusion_and_ramp_extension():
     bus = MagicMock()
     mock_session = MagicMock()
     mock_session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(
         bus, mock_session, schema, fps=50, ramp_seconds=0.2, max_gap_rad=0.5, allow_large_gap=False
@@ -2321,15 +2632,23 @@ def test_leader_teleop_bounded_sync_fallback_and_stop_checks():
 
     mock_session = MagicMock()
     mock_session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=50)
 
@@ -2370,7 +2689,9 @@ def test_units_load_lerobot_norm_bounds_and_roundtrip(tmp_path: Path):
     limits, closed_rad, open_rad = units.load_lerobot_norm_bounds(calib_json)
     assert len(limits) == 6
     assert limits[0][0] < limits[0][1]  # drive_mode 0: range_min < range_max
-    assert limits[1][0] > limits[1][1]  # tick_neg100 = 3072, tick_pos100 = 1024 -> rad_neg100 > rad_pos100 (not double-inverted)
+    assert (
+        limits[1][0] > limits[1][1]
+    )  # tick_neg100 = 3072, tick_pos100 = 1024 -> rad_neg100 > rad_pos100 (not double-inverted)
 
     # Directional inverted motor test (where lo > hi)
     custom_limits = [(1.5, -1.5), (-1.5, 1.5), (0.0, 2.0), (0.0, 2.0), (0.0, 2.0), (0.0, 1.0)]
@@ -2392,9 +2713,7 @@ def test_policy_runner_lerobot_calib_and_warning(tmp_path: Path, caplog):
     from rebot_companion.policy_runner import PolicyRunner, ReplayPolicy
 
     calib_json = tmp_path / "calib.json"
-    calib_data = {
-        f"joint_{i+1}": {"range_min": 1024, "range_max": 3072, "center": 2048} for i in range(5)
-    }
+    calib_data = {f"joint_{i + 1}": {"range_min": 1024, "range_max": 3072, "center": 2048} for i in range(5)}
     calib_data["gripper"] = {"range_min": 1500, "range_max": 2500, "center": 2048}
     calib_json.write_text(json.dumps(calib_data), encoding="utf-8")
 
@@ -2489,7 +2808,9 @@ def test_mcp_fallback_schema_and_orientation_dof_guard():
     ctrl.session = mock_session
     mock_session.latest_observation.return_value = obs
     with pytest.raises(ToolFail, match="observation schema unavailable; cannot determine arm orientation DOF"):
-        ctrl.move_to(0.2, 0.0, 0.1, roll_deg=0.0, pitch_deg=45.0, yaw_deg=0.0, quat=None, speed_mps=None, timeout_s=None)
+        ctrl.move_to(
+            0.2, 0.0, 0.1, roll_deg=0.0, pitch_deg=45.0, yaw_deg=0.0, quat=None, speed_mps=None, timeout_s=None
+        )
 
 
 def test_load_lerobot_norm_bounds_real_calib_motor_coords(tmp_path: Path):
@@ -2506,13 +2827,24 @@ def test_load_lerobot_norm_bounds_real_calib_motor_coords(tmp_path: Path):
     calib_json.write_text(json.dumps(calib_data), encoding="utf-8")
 
     # Schema with nonzero model_joint_map - MUST be ignored by load_lerobot_norm_bounds
-    schema_with_map = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-        "model_joint_map": [{"sign": -1.0, "offset_rad": 1.5707963} for _ in range(6)],
-    })
+    schema_with_map = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "model_joint_map": [{"sign": -1.0, "offset_rad": 1.5707963} for _ in range(6)],
+        }
+    )
 
     limits, closed_rad, open_rad = units.load_lerobot_norm_bounds(calib_json, schema=schema_with_map)
     assert len(limits) == 6
@@ -2540,16 +2872,42 @@ def test_load_lerobot_norm_bounds_real_calib_motor_coords(tmp_path: Path):
     assert closed_rad > open_rad
 
     # 4. Schema with feetech_joints applies armd motor conventions
-    schema_feetech = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-        "feetech_joints": [
-            {"zero_step": 2048, "homing_applied_in_hw": False, "homing_offset_steps": 100, "drive_mode_invert": True},
-            *([{"zero_step": 2048, "homing_applied_in_hw": True, "homing_offset_steps": 0, "drive_mode_invert": False}] * 5),
-        ],
-    })
+    schema_feetech = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "feetech_joints": [
+                {
+                    "zero_step": 2048,
+                    "homing_applied_in_hw": False,
+                    "homing_offset_steps": 100,
+                    "drive_mode_invert": True,
+                },
+                *(
+                    [
+                        {
+                            "zero_step": 2048,
+                            "homing_applied_in_hw": True,
+                            "homing_offset_steps": 0,
+                            "drive_mode_invert": False,
+                        }
+                    ]
+                    * 5
+                ),
+            ],
+        }
+    )
     limits_ft, _, _ = units.load_lerobot_norm_bounds(calib_json, schema=schema_feetech)
     # effective_zero = 2048 + 100 = 2148, armd_sign = -1.0
     expected_ft_neg = -1.0 * (1024 - 2148) * (2 * math.pi / 4096)
@@ -2609,10 +2967,23 @@ def test_leader_teleop_calibration_hardening(tmp_path: Path):
     bus = MagicMock()
     session = MagicMock()
     session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    sch = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-    })
+    sch = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     with pytest.raises(LeaderError, match="fps must be between 10 and 100"):
         LeaderTeleopBridge(bus, session, sch, fps=5)
     with pytest.raises(LeaderError, match="fps must be between 10 and 100"):
@@ -2646,15 +3017,23 @@ def test_leader_bridge_velocity_bounded_ramp_and_settle():
     mock_session.latest_observation.return_value = mock_obs
 
     # Joint limits with max_velocity = 0.5 rad/s -> max_ramp_vel = min(0.6, 0.8 * 0.5) = 0.4 rad/s
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 0.5, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 0.5,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
 
@@ -2675,11 +3054,14 @@ def test_leader_bridge_velocity_bounded_ramp_and_settle():
         bus, mock_session, schema, fps=50, ramp_seconds=0.2, max_gap_rad=1.0, allow_large_gap=True
     )
     cur_t = 1000.0
+
     def fake_sleep(d):
         nonlocal cur_t
         cur_t += d
+
     def fake_monotonic():
         return cur_t
+
     with patch("time.sleep", side_effect=fake_sleep), patch("time.monotonic", side_effect=fake_monotonic):
         bridge.align_and_ramp()
 
@@ -2705,9 +3087,7 @@ def test_normalized_recording_replay_regression_with_changed_arm_limits(tmp_path
         JointLimit(name=f"j{i}", min_position=-3.0, max_position=3.0, max_velocity=2.0, max_acceleration=5.0)
         for i in range(6)
     ]
-    recorder = LeRobotRecorder(
-        rec_root, "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None
-    )
+    recorder = LeRobotRecorder(rec_root, "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None)
     recorder.limits = initial_limits
     recorder.closed_rad = 0.0
     recorder.open_rad = 1.5
@@ -2723,7 +3103,10 @@ def test_normalized_recording_replay_regression_with_changed_arm_limits(tmp_path
     recorder._episodes = [{"episode_index": 0, "dataset_to_index": 10}]
     recorder._tasks = {}
     recorder._stats = [{"action": {"min": np.zeros(6), "max": np.ones(6), "mean": np.zeros(6), "std": np.ones(6)}}]
-    with patch("pyarrow.parquet.write_table"), patch("rebot_companion.lerobot_recorder.aggregate_stats", return_value={}):
+    with (
+        patch("pyarrow.parquet.write_table"),
+        patch("rebot_companion.lerobot_recorder.aggregate_stats", return_value={}),
+    ):
         recorder._write_meta(summary)
 
     # Check normalization_bounds persisted in info.json
@@ -2795,13 +3178,17 @@ def test_normalized_recording_replay_regression_with_changed_arm_limits(tmp_path
     bad_policy.inputs = ("observation.state",)
     bad_policy.image_key = None
 
-    bad_runner = PolicyRunner(mock_client, bad_policy, camera=None, action_units="so101_norm", state_units="so101_norm", fps=10)
+    bad_runner = PolicyRunner(
+        mock_client, bad_policy, camera=None, action_units="so101_norm", state_units="so101_norm", fps=10
+    )
     with pytest.raises(RunnerError, match="normalization_bounds limits length .* does not match arm DOF"):
         bad_runner._read_arm()
 
 
 def test_leader_teleop_steady_state_lead_clamping_and_empty_commanded(caplog):
-    """When leader moves fast, every servo frame is clamped to ref ± arm_lead (< 0.30) and empty commanded_positions is handled."""
+    """When leader moves fast, every servo frame is clamped to ref ± arm_lead (< 0.30)
+    and empty commanded_positions is handled.
+    """
     import logging
     from unittest.mock import patch
 
@@ -2821,18 +3208,27 @@ def test_leader_teleop_steady_state_lead_clamping_and_empty_commanded(caplog):
     mock_obs.collision = None
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "servo_max_lead_rad": 0.15,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "servo_max_lead_rad": 0.15,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
+
     def mock_servo(target):
         sent_frames.append(list(target))
         # advance positions slightly
@@ -2897,17 +3293,21 @@ def test_leader_teleop_direction_derivation_conflict_and_hardware_defaulted():
     sch_hw = ObservationSchema.from_dict(schema_base)
     calib_defaulted = LeaderCalibration(has_defaulted_joints=True)
 
-    with pytest.raises(LeaderError, match="cannot use defaulted/uncalibrated joint settings on non-mock/sim follower 'so-arm101'"):
+    with pytest.raises(
+        LeaderError, match="cannot use defaulted/uncalibrated joint settings on non-mock/sim follower 'so-arm101'"
+    ):
         LeaderTeleopBridge(bus, mock_session_hw, sch_hw, calib=calib_defaulted)
 
     # 2. feetech_joints drive_mode_invert auto-derivation on unexplicit sign and center from zero_step when not explicit
-    calib_unexplicit = LeaderCalibration.load({
-        "joint_1": {},  # neither sign nor center explicitly given
-        "joint_2": {"center": 2048},
-        "joint_3": {"center": 2048},
-        "joint_4": {"center": 2048},
-        "joint_5": {"center": 2048},
-    })
+    calib_unexplicit = LeaderCalibration.load(
+        {
+            "joint_1": {},  # neither sign nor center explicitly given
+            "joint_2": {"center": 2048},
+            "joint_3": {"center": 2048},
+            "joint_4": {"center": 2048},
+            "joint_5": {"center": 2048},
+        }
+    )
     sch_dict = dict(schema_base)
     sch_dict["feetech_joints"] = [
         {"drive_mode_invert": True, "zero_step": 1850},
@@ -2929,13 +3329,15 @@ def test_leader_teleop_direction_derivation_conflict_and_hardware_defaulted():
     assert calib_unexplicit.joints[0].center == 2048
 
     # 3. Explicit sign conflict rejection
-    calib_explicit = LeaderCalibration.load({
-        "joint_1": {"center": 2048, "sign": 1},  # explicit sign=1
-        "joint_2": {"center": 2048},
-        "joint_3": {"center": 2048},
-        "joint_4": {"center": 2048},
-        "joint_5": {"center": 2048},
-    })
+    calib_explicit = LeaderCalibration.load(
+        {
+            "joint_1": {"center": 2048, "sign": 1},  # explicit sign=1
+            "joint_2": {"center": 2048},
+            "joint_3": {"center": 2048},
+            "joint_4": {"center": 2048},
+            "joint_5": {"center": 2048},
+        }
+    )
     with pytest.raises(LeaderError, match=r"joint_1 direction mismatch: leader calibration specifies explicit sign=1"):
         LeaderTeleopBridge(bus, mock_session_mock, sch_inv, calib=calib_explicit)
 
@@ -2947,6 +3349,7 @@ def test_leader_teleop_moving_leader_ramp_slew_limit():
     bus = MagicMock()
     # Leader jumps rapidly during ramp
     leader_pos = [0.0] * 6
+
     def read_sync(sids):
         # Leader steps outward during ramp
         for i in range(5):
@@ -2969,15 +3372,23 @@ def test_leader_teleop_moving_leader_ramp_slew_limit():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 0.5, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 0.5,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
 
@@ -2996,7 +3407,7 @@ def test_leader_teleop_moving_leader_ramp_slew_limit():
 
     def mock_sleep(secs):
         nonlocal cur_time
-        cur_time += (secs if secs is not None and secs > 0 else period)
+        cur_time += secs if secs is not None and secs > 0 else period
 
     with patch("time.monotonic", side_effect=mock_monotonic):
         with patch("time.sleep", side_effect=mock_sleep):
@@ -3032,15 +3443,23 @@ def test_leader_teleop_settle_phase_stop_before_servo():
     # Leader at 0.5 rad (arm_gap = 0.5 rad > 0.08 rad -> triggers settle phase)
     bus.read_positions_sync.return_value = {sid: int(2048 + 0.5 * 4096 / (2 * math.pi)) for sid in range(1, 7)}
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=50, ramp_seconds=0.2)
     servo_calls = []
@@ -3109,7 +3528,9 @@ def test_sts3215_bit15_sign_magnitude_decode_and_range_validation():
 
 
 def test_real_lerobot_calib_without_center_and_missing_feetech_warning(tmp_path: Path, caplog):
-    """Real LeRobot calibration JSON with homing_offset without center loads center=2048 and logs info; missing feetech_joints warns."""
+    """Real LeRobot calibration JSON with homing_offset without center loads center=2048
+    and logs info; missing feetech_joints warns.
+    """
     import logging
 
     real_lerobot_data = {
@@ -3137,11 +3558,15 @@ def test_real_lerobot_calib_without_center_and_missing_feetech_warning(tmp_path:
         lims, closed, op = units.load_lerobot_norm_bounds(calib_file, schema=None)
     assert len(lims) == 6
     assert closed is not None and op is not None
-    assert any("load_lerobot_norm_bounds called without follower feetech_joints schema" in r.message for r in caplog.records)
+    assert any(
+        "load_lerobot_norm_bounds called without follower feetech_joints schema" in r.message for r in caplog.records
+    )
 
 
 def test_deg_mode_loads_normalization_bounds_with_changed_gripper_bounds(tmp_path: Path):
-    """When action_units or state_units is deg, persisted normalization_bounds are loaded, keeping live schema as safety limit."""
+    """When action_units or state_units is deg, persisted normalization_bounds are loaded,
+    keeping live schema as safety limit.
+    """
     from rebot_companion.policy_runner import PolicyRunner
 
     meta_dir = tmp_path / "meta"
@@ -3215,14 +3640,16 @@ def test_deg_mode_loads_normalization_bounds_with_changed_gripper_bounds(tmp_pat
 def test_lerobot_homing_offset_preserves_center_over_feetech_zero_step():
     """Real LeRobot JSON with homing_offset keeps cal.center == 2048 even when follower zero_step == 1850."""
     bus = MagicMock()
-    calib_lerobot = LeaderCalibration.load({
-        "shoulder_pan": {"id": 1, "drive_mode": 0, "homing_offset": 55, "range_min": 1000, "range_max": 3000},
-        "shoulder_lift": {"id": 2, "drive_mode": 1, "homing_offset": -20, "range_min": 1100, "range_max": 2900},
-        "elbow_flex": {"id": 3, "drive_mode": 0, "homing_offset": 0, "range_min": 1200, "range_max": 2800},
-        "wrist_flex": {"id": 4, "drive_mode": 1, "homing_offset": 10, "range_min": 1300, "range_max": 2700},
-        "wrist_roll": {"id": 5, "drive_mode": 0, "homing_offset": 0, "range_min": 1400, "range_max": 2600},
-        "gripper": {"id": 6, "drive_mode": 0, "homing_offset": 0, "range_min": 1500, "range_max": 2500},
-    })
+    calib_lerobot = LeaderCalibration.load(
+        {
+            "shoulder_pan": {"id": 1, "drive_mode": 0, "homing_offset": 55, "range_min": 1000, "range_max": 3000},
+            "shoulder_lift": {"id": 2, "drive_mode": 1, "homing_offset": -20, "range_min": 1100, "range_max": 2900},
+            "elbow_flex": {"id": 3, "drive_mode": 0, "homing_offset": 0, "range_min": 1200, "range_max": 2800},
+            "wrist_flex": {"id": 4, "drive_mode": 1, "homing_offset": 10, "range_min": 1300, "range_max": 2700},
+            "wrist_roll": {"id": 5, "drive_mode": 0, "homing_offset": 0, "range_min": 1400, "range_max": 2600},
+            "gripper": {"id": 6, "drive_mode": 0, "homing_offset": 0, "range_min": 1500, "range_max": 2500},
+        }
+    )
     assert calib_lerobot.has_defaulted_joints is False
     for j in calib_lerobot.joints:
         assert j.center == 2048
@@ -3259,7 +3686,9 @@ def test_lerobot_homing_offset_preserves_center_over_feetech_zero_step():
 
 
 def test_leader_teleop_run_rapid_swing_frame_step_clamp():
-    """Rapid swing (+0.30 -> -0.30 rad) with static obs.positions does not jump > v_run * dt between consecutive frames."""
+    """Rapid swing (+0.30 -> -0.30 rad) with static obs.positions does not jump > v_run * dt
+    between consecutive frames.
+    """
     from unittest.mock import patch
 
     bus = MagicMock()
@@ -3268,6 +3697,7 @@ def test_leader_teleop_run_rapid_swing_frame_step_clamp():
         [-0.30, 0.0, 0.0, 0.0, 0.0, 0.0],
     ]
     step = 0
+
     def read_sync(sids):
         nonlocal step
         target = targets[min(step, len(targets) - 1)]
@@ -3288,17 +3718,26 @@ def test_leader_teleop_run_rapid_swing_frame_step_clamp():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
+
     def on_servo(cmd):
         nonlocal step
         sent_frames.append(list(cmd))
@@ -3310,12 +3749,13 @@ def test_leader_teleop_run_rapid_swing_frame_step_clamp():
 
     cur_time = 1000.0
     period = 1.0 / 50.0
+
     def mock_monotonic():
         return cur_time
 
     def mock_sleep(secs):
         nonlocal cur_time
-        cur_time += (secs if secs is not None and secs > 0 else period)
+        cur_time += secs if secs is not None and secs > 0 else period
 
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=50)
     with patch.object(bridge, "align_and_ramp"):
@@ -3333,9 +3773,13 @@ def test_leader_teleop_run_rapid_swing_frame_step_clamp():
 
 def test_policy_runner_normalization_bounds_validation():
     from rebot_companion.policy_runner import PolicyRunner, RunnerError
+
     mock_client = MagicMock()
     mock_client.request.return_value.json.return_value = {
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "limits": [
+        "dof": 6,
+        "arm_dof": 5,
+        "gripper_joint": 5,
+        "limits": [
             {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 2.0, "max_acceleration": 5.0}
             for i in range(6)
         ],
@@ -3356,7 +3800,10 @@ def test_policy_runner_normalization_bounds_validation():
         runner._read_arm()
 
     # 2. NaN in limits
-    policy.info = {"unit_mode": "so101_norm", "normalization_bounds": {"limits": [[float("nan"), 1.0]] + [[-2.0, 2.0]] * 5}}
+    policy.info = {
+        "unit_mode": "so101_norm",
+        "normalization_bounds": {"limits": [[float("nan"), 1.0]] + [[-2.0, 2.0]] * 5},
+    }
     runner = PolicyRunner(mock_client, policy, action_units="so101_norm", state_units="so101_norm", fps=10)
     with pytest.raises(RunnerError, match="must be finite floats"):
         runner._read_arm()
@@ -3376,9 +3823,13 @@ def test_policy_runner_normalization_bounds_validation():
 
 def test_policy_runner_recorded_closed_rad_without_limits():
     from rebot_companion.policy_runner import PolicyRunner
+
     mock_client = MagicMock()
     mock_client.request.return_value.json.return_value = {
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "limits": [
+        "dof": 6,
+        "arm_dof": 5,
+        "gripper_joint": 5,
+        "limits": [
             {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 2.0, "max_acceleration": 5.0}
             for i in range(6)
         ],
@@ -3403,8 +3854,14 @@ def test_policy_runner_recorded_closed_rad_without_limits():
     assert runner._recorded_open_rad == 1.4
 
     obs = ArmStatus(
-        timestamp=1.0, positions=[0.0] * 6, velocities=[0.0] * 6, torques=[0.0] * 6,
-        temperatures=[25.0] * 6, is_torqued=True, safety_state="Armed", epoch_id=1,
+        timestamp=1.0,
+        positions=[0.0] * 6,
+        velocities=[0.0] * 6,
+        torques=[0.0] * 6,
+        temperatures=[25.0] * 6,
+        is_torqued=True,
+        safety_state="Armed",
+        epoch_id=1,
     )
     res = runner._observation(obs)
     assert len(res["observation.state"]) == 6
@@ -3412,9 +3869,13 @@ def test_policy_runner_recorded_closed_rad_without_limits():
 
 def test_policy_runner_post_conversion_nan_guard():
     from rebot_companion.policy_runner import PolicyRunner
+
     mock_client = MagicMock()
     mock_client.request.return_value.json.return_value = {
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "limits": [
+        "dof": 6,
+        "arm_dof": 5,
+        "gripper_joint": 5,
+        "limits": [
             {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 2.0, "max_acceleration": 5.0}
             for i in range(6)
         ],
@@ -3449,6 +3910,7 @@ def test_policy_runner_post_conversion_nan_guard():
 
     # Policy returns action that results in NaN after conversion (or units.to_armd returns NaN)
     from unittest.mock import patch
+
     mock_session = MagicMock()
     mock_session.is_open = True
     mock_session.has_lease = True
@@ -3456,8 +3918,14 @@ def test_policy_runner_post_conversion_nan_guard():
     mock_session.close = MagicMock()
     mock_session.set_schema = MagicMock()
     mock_obs = ArmStatus(
-        timestamp=1.0, positions=[0.0] * 6, velocities=[0.0] * 6, torques=[0.0] * 6,
-        temperatures=[25.0] * 6, is_torqued=True, safety_state="Armed", epoch_id=1,
+        timestamp=1.0,
+        positions=[0.0] * 6,
+        velocities=[0.0] * 6,
+        torques=[0.0] * 6,
+        temperatures=[25.0] * 6,
+        is_torqued=True,
+        safety_state="Armed",
+        epoch_id=1,
     )
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation_timed.side_effect = lambda: (time.monotonic(), mock_obs)
@@ -3468,8 +3936,10 @@ def test_policy_runner_post_conversion_nan_guard():
     runner._finish = MagicMock()
     runner._infer = MagicMock(return_value=(True, [0.0] * 6))
 
-    with patch("rebot_companion.policy_runner.ArmSession.open", return_value=mock_session), \
-         patch("rebot_companion.units.to_armd", return_value=[0.0, 0.0, 0.0, float("nan"), 0.0, 0.0]):
+    with (
+        patch("rebot_companion.policy_runner.ArmSession.open", return_value=mock_session),
+        patch("rebot_companion.units.to_armd", return_value=[0.0, 0.0, 0.0, float("nan"), 0.0, 0.0]),
+    ):
         runner.run()
 
     assert runner.result.reason == "bad_action"
@@ -3506,7 +3976,9 @@ def test_clamp_lead_and_step_overlapping_and_disjoint():
 
 
 def test_leader_teleop_low_max_velocity_ramp_limit():
-    """When follower limits specify max_velocity = 0.05 rad/s, max_ramp_vel is not floored at 0.1 rad/s and step deltas are bounded."""
+    """When follower limits specify max_velocity = 0.05 rad/s, max_ramp_vel is not floored
+    at 0.1 rad/s and step deltas are bounded.
+    """
     from unittest.mock import patch
 
     bus = MagicMock()
@@ -3524,17 +3996,26 @@ def test_leader_teleop_low_max_velocity_ramp_limit():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 0.05, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 0.05,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
+
     def mock_servo(cmd):
         sent_frames.append(list(cmd))
         mock_obs.positions = list(cmd)
@@ -3548,9 +4029,11 @@ def test_leader_teleop_low_max_velocity_ramp_limit():
     )
     cur_t = 1000.0
     period = 1.0 / fps
+
     def fake_sleep(d):
         nonlocal cur_t
         cur_t += d
+
     def fake_monotonic():
         return cur_t
 
@@ -3586,16 +4069,33 @@ def test_leader_teleop_gripper_glitch_step_clamp():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(5)
-        ] + [{"name": "gripper", "min_position": 0.0, "max_position": 1.745329, "max_velocity": 2.0, "max_acceleration": 5.0}],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(5)
+            ]
+            + [
+                {
+                    "name": "gripper",
+                    "min_position": 0.0,
+                    "max_position": 1.745329,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+            ],
+        }
+    )
 
     sent_frames = []
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=50)
@@ -3649,15 +4149,23 @@ def test_leader_teleop_run_100hz_step_scaling():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
 
@@ -3678,7 +4186,7 @@ def test_leader_teleop_run_100hz_step_scaling():
 
     def mock_sleep(secs):
         nonlocal cur_time
-        cur_time += (secs if secs is not None and secs > 0 else period)
+        cur_time += secs if secs is not None and secs > 0 else period
 
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=100)
     with patch.object(bridge, "align_and_ramp"):
@@ -3725,15 +4233,23 @@ def test_leader_teleop_run_low_max_velocity_step_clamp():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 0.05, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 0.05,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
 
@@ -3754,7 +4270,7 @@ def test_leader_teleop_run_low_max_velocity_step_clamp():
 
     def mock_sleep(secs):
         nonlocal cur_time
-        cur_time += (secs if secs is not None and secs > 0 else period)
+        cur_time += secs if secs is not None and secs > 0 else period
 
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=50)
     with patch.object(bridge, "align_and_ramp"):
@@ -3791,15 +4307,23 @@ def test_leader_teleop_run_measured_obs_positions_lead_clamping():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 25.0, "max_acceleration": 50.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 25.0,
+                    "max_acceleration": 50.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     sent_frames = []
 
@@ -3842,15 +4366,23 @@ def test_leader_teleop_settle_non_convergence_raises_leader_error():
     mock_session.wait_for_observation.return_value = mock_obs
     mock_session.latest_observation.return_value = mock_obs
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
 
     bridge = LeaderTeleopBridge(bus, mock_session, schema, fps=50, ramp_seconds=0.2, allow_large_gap=True)
     with patch("time.sleep", return_value=None):
@@ -3859,7 +4391,9 @@ def test_leader_teleop_settle_non_convergence_raises_leader_error():
 
 
 def test_load_lerobot_norm_bounds_homing_offset_no_double_subtract(tmp_path: Path):
-    """When calibration JSON specifies homing_offset, ticks are post-homing Present_Position; do not add homing_offset_steps again."""
+    """When calibration JSON specifies homing_offset, ticks are post-homing Present_Position;
+    do not add homing_offset_steps again.
+    """
     calib_json = tmp_path / "calib_homing.json"
     calib_data = {
         "shoulder_pan": {"range_min": 1024, "range_max": 3072, "homing_offset": 200, "zero_step": 2048},
@@ -3871,16 +4405,32 @@ def test_load_lerobot_norm_bounds_homing_offset_no_double_subtract(tmp_path: Pat
     }
     calib_json.write_text(json.dumps(calib_data), encoding="utf-8")
 
-    schema_feetech = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-        "feetech_joints": [
-            {"zero_step": 2048, "homing_applied_in_hw": False, "homing_offset_steps": 200, "drive_mode_invert": False}
-            for _ in range(6)
-        ],
-    })
+    schema_feetech = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "feetech_joints": [
+                {
+                    "zero_step": 2048,
+                    "homing_applied_in_hw": False,
+                    "homing_offset_steps": 200,
+                    "drive_mode_invert": False,
+                }
+                for _ in range(6)
+            ],
+        }
+    )
 
     limits, closed_rad, open_rad = units.load_lerobot_norm_bounds(calib_json, schema=schema_feetech)
     # effective_zero must be 2048 (not 2048 + 200 = 2248)
@@ -3937,7 +4487,9 @@ def test_auto_yaw_validation_and_capability_check():
     mock_session = MagicMock()
     mock_arm = Arm.__new__(Arm)
     mock_arm.session = mock_session
-    mock_arm.schema = ObservationSchema.from_dict({"dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": True}})
+    mock_arm.schema = ObservationSchema.from_dict(
+        {"dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": True}}
+    )
 
     with pytest.raises(ValueError, match="auto_yaw must be bool or None, got str: 'false'"):
         mock_arm.move_to([0.2, 0.0, 0.1], auto_yaw="false")
@@ -3956,25 +4508,35 @@ def test_auto_yaw_validation_and_capability_check():
         session.move_pose([0.2, 0.0, 0.1], auto_yaw=1)
 
     # 3. ArmSession.move_pose unsupported capability check
-    session._schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": False}
-    })
+    session._schema = ObservationSchema.from_dict(
+        {"dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": False}}
+    )
     with pytest.raises(UnsupportedError, match="armd does not advertise auto_yaw capability"):
         session.move_pose([0.2, 0.0, 0.1], auto_yaw=True)
 
 
 def test_lerobot_recorder_toolless_7dof_and_custom_joint_names(tmp_path: Path):
     """Toolless 7-DOF schema is accepted in so101_norm and custom joint_names are preserved."""
-    schema_7dof = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 7,
-        "gripper_joint": None,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(7)
-        ],
-    })
-    rec = LeRobotRecorder(tmp_path / "rec7", "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None)
+    schema_7dof = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 7,
+            "gripper_joint": None,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(7)
+            ],
+        }
+    )
+    rec = LeRobotRecorder(
+        tmp_path / "rec7", "test/repo", unit_mode="so101_norm", fps=10, armd_host=None, camera_url=None
+    )
     rec.schema = schema_7dof
     rec.arm_dof = 7
     rec.gripper_joint = None
@@ -3996,16 +4558,24 @@ def test_lerobot_recorder_toolless_7dof_and_custom_joint_names(tmp_path: Path):
         armd_host=None,
         camera_url=None,
     )
-    schema_with_names = ObservationSchema.from_dict({
-        "dof": 7,
-        "arm_dof": 7,
-        "gripper_joint": None,
-        "joint_names": [f"default_j_{i}" for i in range(7)],
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(7)
-        ],
-    })
+    schema_with_names = ObservationSchema.from_dict(
+        {
+            "dof": 7,
+            "arm_dof": 7,
+            "gripper_joint": None,
+            "joint_names": [f"default_j_{i}" for i in range(7)],
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(7)
+            ],
+        }
+    )
     rec_custom.schema = schema_with_names
     rec_custom._dof = 7
     feats = rec_custom._features()
@@ -4026,21 +4596,40 @@ def test_load_lerobot_norm_bounds_homing_offset_custom_zero_step(tmp_path: Path)
     calib_json.write_text(json.dumps(calib_data), encoding="utf-8")
 
     for homing_applied in (False, True):
-        schema_feetech = ObservationSchema.from_dict({
-            "dof": 6,
-            "arm_dof": 5,
-            "gripper_joint": 5,
-            "limits": [
-                {"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-                for i in range(6)
-            ],
-            "feetech_joints": [
-                {"zero_step": 1850, "homing_applied_in_hw": homing_applied, "homing_offset_steps": 200, "drive_mode_invert": False}
-                for _ in range(5)
-            ] + [
-                {"zero_step": 1900, "homing_applied_in_hw": homing_applied, "homing_offset_steps": 200, "drive_mode_invert": False}
-            ],
-        })
+        schema_feetech = ObservationSchema.from_dict(
+            {
+                "dof": 6,
+                "arm_dof": 5,
+                "gripper_joint": 5,
+                "limits": [
+                    {
+                        "name": f"j{i}",
+                        "min_position": -3.0,
+                        "max_position": 3.0,
+                        "max_velocity": 1.0,
+                        "max_acceleration": 1.0,
+                    }
+                    for i in range(6)
+                ],
+                "feetech_joints": [
+                    {
+                        "zero_step": 1850,
+                        "homing_applied_in_hw": homing_applied,
+                        "homing_offset_steps": 200,
+                        "drive_mode_invert": False,
+                    }
+                    for _ in range(5)
+                ]
+                + [
+                    {
+                        "zero_step": 1900,
+                        "homing_applied_in_hw": homing_applied,
+                        "homing_offset_steps": 200,
+                        "drive_mode_invert": False,
+                    }
+                ],
+            }
+        )
 
         limits, closed_rad, open_rad = units.load_lerobot_norm_bounds(calib_json, schema=schema_feetech)
 
@@ -4106,18 +4695,18 @@ def test_arm_session_move_pose_auto_yaw_false_normalization():
     session._action = MagicMock()
 
     # 1. When _schema lacks auto_yaw capability, auto_yaw=False omits "auto_yaw" from body
-    session._schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": False}
-    })
+    session._schema = ObservationSchema.from_dict(
+        {"dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": False}}
+    )
     session.move_pose([0.2, 0.0, 0.1], auto_yaw=False)
     assert session._action.call_count == 1
     call_body = session._action.call_args[0][1]
     assert "auto_yaw" not in call_body
 
     # 2. When _schema advertises auto_yaw: True, auto_yaw=False normalizes to None (no "auto_yaw" in body)
-    session._schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": True}
-    })
+    session._schema = ObservationSchema.from_dict(
+        {"dof": 6, "arm_dof": 5, "gripper_joint": 5, "capabilities": {"auto_yaw": True}}
+    )
     session.move_pose([0.2, 0.0, 0.1], auto_yaw=False)
     assert session._action.call_count == 2
     call_body2 = session._action.call_args[0][1]
@@ -4208,7 +4797,10 @@ def test_policy_runner_warns_on_unit_mode_metadata_mismatch(caplog):
         "arm_dof": 7,
         "gripper_joint": 6,
         "profile_id": "generic",
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(7)],
+        "limits": [
+            {"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0}
+            for i in range(7)
+        ],
     }
     mock_client.request.return_value = mock_res
     mock_policy = MagicMock()
@@ -4274,12 +4866,33 @@ def test_leader_teleop_gripper_clamp_across_phases():
 
     bus = MagicMock()
     session = MagicMock()
-    schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(5)]
-        + [{"name": "gripper", "min_position": 0.0, "max_position": 1.5, "max_velocity": 1.0, "max_acceleration": 1.0}],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(5)
+            ]
+            + [
+                {
+                    "name": "gripper",
+                    "min_position": 0.0,
+                    "max_position": 1.5,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(bus, session, schema, fps=50, follower="mock")
 
     # _clamp_gripper_step_and_range clamps large jumps to max_gripper_step = max(0.30, 0.25 * 1.5) = 0.375
@@ -4427,7 +5040,9 @@ def test_client_finite_float_validation_and_null_handling():
     with pytest.raises(ValueError):
         GripperStatus.from_dict({"joint": 5, "rad": 0.0, "fraction": None})
 
-    valid_grip = GripperStatus.from_dict({"joint": 5, "rad": 0.5, "fraction": 0.25, "opening_m": None, "stalled": False})
+    valid_grip = GripperStatus.from_dict(
+        {"joint": 5, "rad": 0.5, "fraction": 0.25, "opening_m": None, "stalled": False}
+    )
     assert valid_grip.joint == 5
     assert valid_grip.rad == 0.5
     assert valid_grip.fraction == 0.25
@@ -4494,16 +5109,32 @@ def test_load_lerobot_norm_bounds_homing_offset_mismatch_raises(tmp_path: Path):
     calib_json.write_text(json.dumps(calib_data), encoding="utf-8")
 
     # schema has homing_offset_steps=100 (mismatch against JSON's 200) with homing_applied_in_hw=False
-    schema_feetech = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-        "feetech_joints": [
-            {"zero_step": 2048, "homing_applied_in_hw": False, "homing_offset_steps": 100, "drive_mode_invert": False}
-            for _ in range(6)
-        ],
-    })
+    schema_feetech = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "feetech_joints": [
+                {
+                    "zero_step": 2048,
+                    "homing_applied_in_hw": False,
+                    "homing_offset_steps": 100,
+                    "drive_mode_invert": False,
+                }
+                for _ in range(6)
+            ],
+        }
+    )
 
     with pytest.raises(ValueError, match="homing_offset mismatch"):
         units.load_lerobot_norm_bounds(calib_json, schema=schema_feetech)
@@ -4513,10 +5144,23 @@ def test_leader_teleop_fail_closed_single_park_on_align_error():
     bus = MagicMock()
     session = MagicMock()
     session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(bus, session, schema, fps=50, follower="mock", park_on_exit=True)
 
     def failing_align():
@@ -4539,10 +5183,23 @@ def test_leader_teleop_fail_closed_single_park_on_servo_error():
     bus = MagicMock()
     session = MagicMock()
     session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(bus, session, schema, fps=50, follower="mock", park_on_exit=True)
 
     def mock_align():
@@ -4579,6 +5236,7 @@ def test_leader_teleop_fail_closed_single_park_on_servo_error():
 
 def test_arm_session_servo_numpy_truthiness():
     import threading
+
     mock_client = MagicMock()
     s = ArmSession(mock_client)
     s._state = threading.Condition()
@@ -4598,6 +5256,7 @@ def test_arm_session_servo_6dof_no_schema_jump_protection():
     import threading
 
     from rebot.errors import ServoJumpError
+
     mock_client = MagicMock()
     s = ArmSession(mock_client)
     s._state = threading.Condition()
@@ -4722,16 +5381,14 @@ def test_leader_teleop_disjoint_intervals_fail_closed():
     # Intervals are disjoint -> raises LeaderTeleopError immediately!
     with pytest.raises(LeaderTeleopError, match="disjoint lead, step, or joint-limit intervals"):
         _clamp_lead_and_step(
-            0.0, prev_val=0.0, ref_val=0.28, max_step=0.05, max_lead=0.15,
-            j_min=-2.0, j_max=2.0, joint_index=0
+            0.0, prev_val=0.0, ref_val=0.28, max_step=0.05, max_lead=0.15, j_min=-2.0, j_max=2.0, joint_index=0
         )
 
     # When intervals intersect, output strictly satisfies:
     # |out - prev| <= max_step, |out - ref| <= max_lead, and j_min <= out <= j_max
     for val in (-1.0, 0.0, 0.05, 0.10, 0.20, 1.0):
         out = _clamp_lead_and_step(
-            val, prev_val=0.05, ref_val=0.10, max_step=0.05, max_lead=0.15,
-            j_min=-1.0, j_max=1.0, joint_index=0
+            val, prev_val=0.05, ref_val=0.10, max_step=0.05, max_lead=0.15, j_min=-1.0, j_max=1.0, joint_index=0
         )
         assert abs(out - 0.05) <= 0.05 + 1e-9
         assert abs(out - 0.10) <= 0.15 + 1e-9
@@ -4742,17 +5399,25 @@ def test_leader_teleop_disjoint_intervals_fail_closed():
     mock_bus = MagicMock()
     mock_session = MagicMock()
     mock_session.client = MagicMock()
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-        "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
-        "servo_max_lead_rad": 0.15,
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
+            "servo_max_lead_rad": 0.15,
+        }
+    )
     calib = LeaderCalibration()
     bridge = LeaderTeleopBridge(mock_bus, mock_session, mock_schema, calib=calib, follower="mock", fps=50)
 
@@ -4825,17 +5490,25 @@ def test_align_and_ramp_rejects_nan_before_torque_enabled():
     mock_bus = MagicMock()
     mock_session = MagicMock()
     mock_session.client = MagicMock()
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-        "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
-        "servo_max_lead_rad": 0.15,
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "gripper_policy": {"closed_rad": 0.0, "open_rad": 1.5},
+            "servo_max_lead_rad": 0.15,
+        }
+    )
     calib = LeaderCalibration()
     bridge = LeaderTeleopBridge(mock_bus, mock_session, mock_schema, calib=calib, follower="mock")
 
@@ -4887,13 +5560,21 @@ def test_arm_session_move_to_validations():
         session.move_to([0.0, 0.0, float("nan"), 0.0, 0.0, 0.0])
 
     # Schema DOF mismatch when schema is set
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     session.set_schema(schema)
     with pytest.raises(ValueError, match="target_positions length \\(2\\) does not match schema DOF \\(6\\)"):
         session.move_to([0.0, 0.0])
@@ -4904,9 +5585,7 @@ def test_arm_session_move_to_validations():
     # wait=False returns None immediately without waiting
     res = session_no_schema.move_to([0.1, 0.2], wait=False)
     assert res is None
-    session_no_schema.command.assert_called_once_with(
-        "/api/v1/motion/jog", {"target_positions": [0.1, 0.2]}
-    )
+    session_no_schema.command.assert_called_once_with("/api/v1/motion/jog", {"target_positions": [0.1, 0.2]})
 
 
 def test_units_load_lerobot_norm_bounds_null_fallback(tmp_path):
@@ -5016,6 +5695,7 @@ def test_arm_status_older_armd_omitting_gripper_fields():
 
 def test_vec_rejects_non_iterable_and_bool():
     from rebot.client import _vec
+
     with pytest.raises(ValueError, match="pos must be an iterable"):
         _vec(5, 3, "pos")
     with pytest.raises(ValueError, match="pos\\[0\\] must be numeric, got True"):
@@ -5026,13 +5706,27 @@ def test_vec_rejects_non_iterable_and_bool():
 
 def test_leader_teleop_run_align_torque_fail_triggers_unload_once():
     from rebot_companion.leader_teleop import LeaderTeleopBridge
+
     bus = MagicMock()
     session = MagicMock()
     session.client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
-    schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     bridge = LeaderTeleopBridge(bus, session, schema, fps=50, follower="mock", park_on_exit=True)
 
     obs = MagicMock()
@@ -5065,6 +5759,7 @@ def test_leader_teleop_run_align_torque_fail_triggers_unload_once():
 
 def test_units_homing_offset_warning_when_unverified(tmp_path: Path, caplog):
     import logging
+
     calib_json = tmp_path / "calib_unverified.json"
     calib_data = {
         "shoulder_pan": {"range_min": 1024, "range_max": 3072, "homing_offset": 200},
@@ -5075,10 +5770,23 @@ def test_units_homing_offset_warning_when_unverified(tmp_path: Path, caplog):
         "gripper": {"range_min": 1500, "range_max": 2500, "homing_offset": 200},
     }
     calib_json.write_text(json.dumps(calib_data), encoding="utf-8")
-    schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     with caplog.at_level(logging.WARNING):
         units.load_lerobot_norm_bounds(calib_json, schema=schema)
     assert "homing_offset in calibration JSON cannot be cross-verified" in caplog.text
@@ -5094,15 +5802,23 @@ def test_arm_session_servo_non_finite_ref_telemetry_jump_protection():
     s._state = threading.Condition()
     s._servo_error = None
     s._last_servo = None
-    s._schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-    })
+    s._schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     s._gripper_joint = 5
     s._check_lease = MagicMock(return_value=1)
     s._send = MagicMock()
@@ -5129,16 +5845,24 @@ def test_arm_move_to_schema_fallback_and_move_pose_schema_fetch_cooldown():
     # 1. Arm.move_to capability check fallback via session._schema
     mock_session = MagicMock()
     mock_session.is_open = True
-    mock_session._schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "capabilities": {"auto_yaw": True},
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-    })
+    mock_session._schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "capabilities": {"auto_yaw": True},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_session.move_pose.return_value = MagicMock(ok=True)
     mock_arm = Arm.__new__(Arm)
     mock_arm.session = mock_session
@@ -5150,16 +5874,24 @@ def test_arm_move_to_schema_fallback_and_move_pose_schema_fetch_cooldown():
     assert mock_session.move_pose.call_args[1].get("auto_yaw") is True
 
     # When fallback session._schema lacks auto_yaw, auto_yaw=True raises UnsupportedError
-    mock_session._schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "capabilities": {"auto_yaw": False},
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-    })
+    mock_session._schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "capabilities": {"auto_yaw": False},
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     with pytest.raises(UnsupportedError, match="does not advertise auto_yaw capability"):
         mock_arm.move_to([0.2, 0.0, 0.1], auto_yaw=True)
 
@@ -5170,16 +5902,24 @@ def test_arm_move_to_schema_fallback_and_move_pose_schema_fetch_cooldown():
     session._last_schema_attempt = None
 
     def fake_schema(timeout=1.0):
-        session._schema = ObservationSchema.from_dict({
-            "dof": 6,
-            "arm_dof": 5,
-            "gripper_joint": 5,
-            "capabilities": {"auto_yaw": True},
-            "limits": [
-                {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-                for i in range(6)
-            ],
-        })
+        session._schema = ObservationSchema.from_dict(
+            {
+                "dof": 6,
+                "arm_dof": 5,
+                "gripper_joint": 5,
+                "capabilities": {"auto_yaw": True},
+                "limits": [
+                    {
+                        "name": f"j{i}",
+                        "min_position": -2.0,
+                        "max_position": 2.0,
+                        "max_velocity": 1.0,
+                        "max_acceleration": 1.0,
+                    }
+                    for i in range(6)
+                ],
+            }
+        )
         session._last_schema_attempt = time.monotonic()
         return session._schema
 
@@ -5218,37 +5958,38 @@ def test_units_homing_applied_in_hw_warning_and_gripper_center_branches(tmp_path
     from rebot_companion import units
 
     joint_names = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
-    calib_data = {
-        name: {"range_min": 1024, "range_max": 3072, "homing_offset": 0}
-        for name in joint_names
-    }
+    calib_data = {name: {"range_min": 1024, "range_max": 3072, "homing_offset": 0} for name in joint_names}
     calib_data["gripper"] = {"range_min": 1500, "range_max": 2500, "homing_offset": 0}
     calib_file = tmp_path / "calib_homing.json"
     calib_file.write_text(json.dumps(calib_data), encoding="utf-8")
 
-    mock_schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -2.0, "max_position": 2.0, "max_velocity": 1.0, "max_acceleration": 1.0}
-            for i in range(6)
-        ],
-        "feetech_joints": [
-            {"zero_step": 2048, "homing_applied_in_hw": True, "homing_offset_steps": 100}
-            for _ in range(6)
-        ],
-    })
+    mock_schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -2.0,
+                    "max_position": 2.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "feetech_joints": [
+                {"zero_step": 2048, "homing_applied_in_hw": True, "homing_offset_steps": 100} for _ in range(6)
+            ],
+        }
+    )
 
     with caplog.at_level(logging.WARNING):
         limits, closed, open_ = units.load_lerobot_norm_bounds(calib_file, schema=mock_schema)
     assert "homing_applied_in_hw=True means EEPROM homing_offset cannot be cross-verified" in caplog.text
 
     # Test gripper center and zero_step branches
-    calib_zero_step = {
-        name: {"range_min": 1024, "range_max": 3072, "center": 2048}
-        for name in joint_names
-    }
+    calib_zero_step = {name: {"range_min": 1024, "range_max": 3072, "center": 2048} for name in joint_names}
     calib_zero_step["gripper"] = {"range_min": 1500, "range_max": 2500, "zero_step": 2048}
     calib_file_zs = tmp_path / "calib_zs.json"
     calib_file_zs.write_text(json.dumps(calib_zero_step), encoding="utf-8")
@@ -5265,12 +6006,26 @@ def test_units_homing_applied_in_hw_warning_and_gripper_center_branches(tmp_path
 
 def test_leader_teleop_rejects_nan_limits_before_torque():
     from rebot_companion.leader_teleop import LeaderError, LeaderTeleopBridge
+
     bus = MagicMock()
     session = MagicMock()
-    schema = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": float("nan"), "max_position": 1.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": float("nan"),
+                    "max_position": 1.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     with pytest.raises(LeaderError, match="must be finite"):
         LeaderTeleopBridge(bus, session, schema, follower="mock")
     session.torque.assert_not_called()
@@ -5291,14 +6046,32 @@ def test_units_load_lerobot_norm_bounds_strict_bool_string(tmp_path: Path):
     # When homing_applied_in_hw is string "false", strict_bool parses as False.
     # If armd schema has mismatching homing_offset_steps (e.g. 100 vs calib 200),
     # it must raise ValueError (if it had parsed "false" as True, it would have skipped verification!).
-    schema_feetech = ObservationSchema.from_dict({
-        "dof": 6, "arm_dof": 5, "gripper_joint": 5,
-        "limits": [{"name": f"j{i}", "min_position": -3.0, "max_position": 3.0, "max_velocity": 1.0, "max_acceleration": 1.0} for i in range(6)],
-        "feetech_joints": [
-            {"zero_step": 2048, "homing_applied_in_hw": "false", "homing_offset_steps": 100, "drive_mode_invert": "false"}
-            for _ in range(6)
-        ],
-    })
+    schema_feetech = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.0,
+                    "max_position": 3.0,
+                    "max_velocity": 1.0,
+                    "max_acceleration": 1.0,
+                }
+                for i in range(6)
+            ],
+            "feetech_joints": [
+                {
+                    "zero_step": 2048,
+                    "homing_applied_in_hw": "false",
+                    "homing_offset_steps": 100,
+                    "drive_mode_invert": "false",
+                }
+                for _ in range(6)
+            ],
+        }
+    )
     with pytest.raises(ValueError, match="homing_offset mismatch"):
         units.load_lerobot_norm_bounds(calib_json, schema=schema_feetech)
 
@@ -5308,23 +6081,33 @@ def test_leader_teleop_logs_structured_servo_violation(caplog):
 
     from rebot.errors import ServoRejected
 
-    schema = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
-    obs = ArmStatus.from_dict({
-        "positions": [0.0] * 6,
-        "commanded_positions": [0.0] * 6,
-        "safety_state": "Armed",
-        "is_torqued": True,
-        "feedback_valid": True,
-        "epoch_id": 1,
-    })
+    schema = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
+    obs = ArmStatus.from_dict(
+        {
+            "positions": [0.0] * 6,
+            "commanded_positions": [0.0] * 6,
+            "safety_state": "Armed",
+            "is_torqued": True,
+            "feedback_valid": True,
+            "epoch_id": 1,
+        }
+    )
 
     # 1. ServoRejected during align_and_ramp() logs structured violation details
     bus1 = MagicMock()
@@ -5332,15 +6115,17 @@ def test_leader_teleop_logs_structured_servo_violation(caplog):
     session1.latest_observation.return_value = obs
     bridge1 = LeaderTeleopBridge(bus1, session1, schema, follower="mock", fps=50, park_on_exit=False)
     bridge1.align_and_ramp = MagicMock(
-        side_effect=ServoRejected({
-            "type": "servo_reject",
-            "code": "WORKSPACE_VIOLATION",
-            "message": "ramp violates floor",
-            "constraint_id": "floor_z",
-            "geometry_id": "end_origin",
-            "violation_phase": "braking",
-            "reason": "end_origin z < 0.0",
-        })
+        side_effect=ServoRejected(
+            {
+                "type": "servo_reject",
+                "code": "WORKSPACE_VIOLATION",
+                "message": "ramp violates floor",
+                "constraint_id": "floor_z",
+                "geometry_id": "end_origin",
+                "violation_phase": "braking",
+                "reason": "end_origin z < 0.0",
+            }
+        )
     )
     with caplog.at_level(logging.ERROR):
         bridge1.run()
@@ -5355,15 +6140,17 @@ def test_leader_teleop_logs_structured_servo_violation(caplog):
     bus2 = MagicMock()
     session2 = MagicMock()
     session2.latest_observation.return_value = obs
-    session2.servo.side_effect = ServoRejected({
-        "type": "servo_reject",
-        "code": "WORKSPACE_VIOLATION",
-        "message": "stream violates keepout",
-        "constraint_id": "keepout:wall",
-        "geometry_id": "capsule:elbow",
-        "violation_phase": "servo_step",
-        "reason": "elbow hit wall",
-    })
+    session2.servo.side_effect = ServoRejected(
+        {
+            "type": "servo_reject",
+            "code": "WORKSPACE_VIOLATION",
+            "message": "stream violates keepout",
+            "constraint_id": "keepout:wall",
+            "geometry_id": "capsule:elbow",
+            "violation_phase": "servo_step",
+            "reason": "elbow hit wall",
+        }
+    )
     bridge2 = LeaderTeleopBridge(bus2, session2, schema, follower="mock", fps=50, park_on_exit=False)
     bridge2.align_and_ramp = MagicMock()
     bridge2.read_leader_target = MagicMock(return_value=[0.0] * 6)
@@ -5382,15 +6169,23 @@ def test_leader_teleop_lease_client_id(monkeypatch):
     from rebot_companion import leader_teleop
 
     mock_client = MagicMock()
-    mock_client.get_schema.return_value = ObservationSchema.from_dict({
-        "dof": 6,
-        "arm_dof": 5,
-        "gripper_joint": 5,
-        "limits": [
-            {"name": f"j{i}", "min_position": -3.14, "max_position": 3.14, "max_velocity": 2.0, "max_acceleration": 5.0}
-            for i in range(6)
-        ],
-    })
+    mock_client.get_schema.return_value = ObservationSchema.from_dict(
+        {
+            "dof": 6,
+            "arm_dof": 5,
+            "gripper_joint": 5,
+            "limits": [
+                {
+                    "name": f"j{i}",
+                    "min_position": -3.14,
+                    "max_position": 3.14,
+                    "max_velocity": 2.0,
+                    "max_acceleration": 5.0,
+                }
+                for i in range(6)
+            ],
+        }
+    )
     mock_client.get_safety_describe.return_value = {"device": {"follower": "mock"}}
     monkeypatch.setattr(leader_teleop, "ArmdClient", lambda *a, **k: mock_client)
     monkeypatch.setattr(leader_teleop, "open_serial_transport", lambda *a, **k: MockLeaderTransport())

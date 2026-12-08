@@ -242,9 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 if args.repo_id is not None or args.task is not None or args.vcodec is not None:
-                    raise S2RBridgeError(
-                        "--repo-id, --task, and --vcodec are only supported for npz-to-lerobot"
-                    )
+                    raise S2RBridgeError("--repo-id, --task, and --vcodec are only supported for npz-to-lerobot")
                 summary = lerobot_to_npz(
                     src,
                     dst,
@@ -265,9 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.cmd == "eval-real":
             rubric_fn = (
-                make_rubric_file_provider(load_rubric_file(args.rubric_file))
-                if args.rubric_file is not None
-                else None
+                make_rubric_file_provider(load_rubric_file(args.rubric_file)) if args.rubric_file is not None else None
             )
             report = run_eval_real(
                 placements_path=args.placements,

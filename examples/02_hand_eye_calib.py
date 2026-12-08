@@ -120,7 +120,16 @@ def _validate_capture_schema(
         raise ValueError(f"unsupported observation schema arm_dof={arm_dof!r}")
 
     profile_id = raw_profile.strip().lower().replace("_", "-")
-    b601_dm_profiles = {"b601", "b601-dm", "b601dm", "rebot-b601", "rebot-b601dm", "rebot-b601-dm", "rebot-dm", "rebot-devarm"}
+    b601_dm_profiles = {
+        "b601",
+        "b601-dm",
+        "b601dm",
+        "rebot-b601",
+        "rebot-b601dm",
+        "rebot-b601-dm",
+        "rebot-dm",
+        "rebot-devarm",
+    }
     b601_rs_profiles = {"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"}
     if profile_id in b601_rs_profiles and dof != 6:
         raise ValueError(f"B601-RS profile {raw_profile!r} requires dof=6, got {dof!r}")
@@ -219,11 +228,7 @@ def capture(args, arm: ArmdClient, cam: ReCameraClient, calib: HandEyeCalibratio
         joint_map2, schema_identity2, _, _ = _validate_capture_schema(schema2)
     except ValueError as exc:
         return f"rejected: observation schema became invalid during capture: {exc}"
-    if (
-        joint_map2 != joint_map
-        or joint_map2._all_slots != joint_map._all_slots
-        or schema_identity2 != schema_identity
-    ):
+    if joint_map2 != joint_map or joint_map2._all_slots != joint_map._all_slots or schema_identity2 != schema_identity:
         return "rejected: observation schema or active_tool changed during capture; retry"
 
     G = kinematics.tcp_pose_from_joints(pos, sign, offset, joint_map, tcp_offset=tcp_offset)

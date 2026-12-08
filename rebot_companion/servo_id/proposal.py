@@ -43,6 +43,7 @@ def derive_joint_lag_cap(
 def _caps(tau: list[float], db: list[float], age: float, per: float, lead: float) -> list[float | None]:
     return [derive_joint_lag_cap(t, b, age, per, lead) for t, b in zip(tau, db)]
 
+
 def resolve_baseline_from_kinematics(kin_model: dict[str, Any], *, arm_dof: int) -> EffectiveLagBaseline | None:
     """Extract and validate authoritative jog_lag baseline from GET /api/v1/kinematics/model."""
     if not isinstance(kin_model, dict) or arm_dof <= 0:
@@ -78,16 +79,25 @@ def resolve_baseline_from_kinematics(kin_model: dict[str, Any], *, arm_dof: int)
 
 
 def build_proposal(
-    *, joints: list[JointFitResult], baseline: EffectiveLagBaseline | None, tick_period_s: float,
-    arm_dof: int, complete: bool, diagnostic_only: bool = False, arm_joints: Sequence[int] | None = None,
+    *,
+    joints: list[JointFitResult],
+    baseline: EffectiveLagBaseline | None,
+    tick_period_s: float,
+    arm_dof: int,
+    complete: bool,
+    diagnostic_only: bool = False,
+    arm_joints: Sequence[int] | None = None,
     baseline_reason: str | None = None,
 ) -> tuple[ServoIdProposal | None, str | None]:
     """Build a validated jog_lag proposal from per-joint fits and armd's authoritative baseline."""
     if not complete or diagnostic_only:
         return None, None
     res_j = list(range(arm_dof)) if arm_joints is None else list(arm_joints)
-    bad_j = arm_dof <= 0 or len(res_j) != arm_dof or len(set(res_j)) != arm_dof or any(
-        isinstance(j, bool) or not isinstance(j, int) or j < 0 for j in res_j
+    bad_j = (
+        arm_dof <= 0
+        or len(res_j) != arm_dof
+        or len(set(res_j)) != arm_dof
+        or any(isinstance(j, bool) or not isinstance(j, int) or j < 0 for j in res_j)
     )
     if bad_j:
         return None, "invalid arm_dof/arm_joints mapping"
@@ -146,8 +156,15 @@ def build_proposal(
         derived_caps={"max_velocity": new_caps, "period_s": per, "servo_max_lead_rad": lead},
         existing_jog_lag={"tau_s": ex_t, "dead_band_rad": ex_db, "feedback_age_s": ex_age},
         existing_derived_caps={"max_velocity": ex_caps, "period_s": per, "servo_max_lead_rad": lead},
-        baseline_source=baseline.source, model_rev=baseline.model_rev, timing_evidence=tev,
-        tick_period_s=float(tick_period_s), served_period_s=per, partial_axes=len(ident) < arm_dof,
-        identified_axes=ident, refused_axes=refused, untested_axes=untested,
-        rounding_notes=notes, cmd_time_source=cmd_src,
+        baseline_source=baseline.source,
+        model_rev=baseline.model_rev,
+        timing_evidence=tev,
+        tick_period_s=float(tick_period_s),
+        served_period_s=per,
+        partial_axes=len(ident) < arm_dof,
+        identified_axes=ident,
+        refused_axes=refused,
+        untested_axes=untested,
+        rounding_notes=notes,
+        cmd_time_source=cmd_src,
     ), None

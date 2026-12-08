@@ -111,9 +111,7 @@ def validate_deploy_profile(raw: dict[str, Any], source_path: Path | None = None
     validated_poses: dict[str, list[float]] = {}
     for name, positions in raw_poses.items():
         if not isinstance(name, str) or not POSE_NAME_RE.match(name):
-            raise ValueError(
-                f"Invalid pose name {name!r}; must match ^[A-Za-z0-9_-]{{1,64}}$"
-            )
+            raise ValueError(f"Invalid pose name {name!r}; must match ^[A-Za-z0-9_-]{{1,64}}$")
         if not isinstance(positions, (list, tuple)):
             raise ValueError(f"Pose {name!r} positions must be a list of floats, got {type(positions).__name__}")
         if len(positions) != expected_dof:
@@ -161,9 +159,7 @@ def validate_deploy_profile(raw: dict[str, Any], source_path: Path | None = None
                 raise ValueError(f"keepout_box {box_name!r} max_m[{i}] is not a finite number: {v_max!r}")
             f_min, f_max = float(v_min), float(v_max)
             if f_min >= f_max:
-                raise ValueError(
-                    f"Inverted keepout box {box_name!r} along axis {i}: min ({f_min}) >= max ({f_max})"
-                )
+                raise ValueError(f"Inverted keepout box {box_name!r} along axis {i}: min ({f_min}) >= max ({f_max})")
             min_f.append(f_min)
             max_f.append(f_max)
 
@@ -178,9 +174,7 @@ def validate_deploy_profile(raw: dict[str, Any], source_path: Path | None = None
 
     linear_speed = float(motion.get("linear_speed_mps", 0.04))
     if not MIN_LINEAR_SPEED_MPS <= linear_speed <= MAX_LINEAR_SPEED_MPS or not math.isfinite(linear_speed):
-        raise ValueError(
-            f"linear_speed_mps ({linear_speed}) must be in {MIN_LINEAR_SPEED_MPS}..{MAX_LINEAR_SPEED_MPS}"
-        )
+        raise ValueError(f"linear_speed_mps ({linear_speed}) must be in {MIN_LINEAR_SPEED_MPS}..{MAX_LINEAR_SPEED_MPS}")
     motion["linear_speed_mps"] = linear_speed
 
     # Safety settings
@@ -317,28 +311,21 @@ if __name__ == "__main__":
     auto_yaw_param = ", auto_yaw=True" if is_so101 else ""
 
     is_coffee = any(k in scene_id_lower for k in ("coffee", "level1", "level2", "speed"))
-    is_brew = (
-        scene_id_lower in ("level1_coffee", "template_coffee")
-        or (is_coffee and "speed" not in scene_id_lower)
-    )
+    is_brew = scene_id_lower in ("level1_coffee", "template_coffee") or (is_coffee and "speed" not in scene_id_lower)
     is_pcb = any(k in scene_id_lower for k in ("pcb", "inspection", "level3", "level4", "level5"))
-    is_inspection = (
-        scene_id_lower in ("level4_inspection", "template_pcb")
-        or "inspection" in scene_id_lower
-    )
-    is_policy = (
-        "level5" in scene_id_lower
-        or policy_enabled
-    )
+    is_inspection = scene_id_lower in ("level4_inspection", "template_pcb") or "inspection" in scene_id_lower
+    is_policy = "level5" in scene_id_lower or policy_enabled
     is_screwdriver = "screwdriver" in scene_id_lower or tool_id_lower == "screwdriver"
     is_so101_pick = is_so101 or "so101" in scene_id_lower
 
     if is_coffee:
         brew_block = ""
         if is_brew:
-            brew_block = f'''
+            brew_block = f"""
     # 3. Brew button press
-    run_step(arm, "Move above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm, "Move above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed{auto_yaw_param})
+    )
     run_step(arm, "Close gripper for plunger", lambda: arm.gripper_close())
     run_step(arm, "Depress brew button", lambda: arm.move_to((0.25, 0.17, 0.093), speed=linear_speed{auto_yaw_param}))
     time.sleep(0.25)
@@ -346,10 +333,12 @@ if __name__ == "__main__":
     if sim_io_url or os.environ.get("REBOT_ALLOW_DRY_IO") == "1":
         set_tool_io("brew_button_pressed", True)
         set_tool_io("brew_led", True)
-    run_step(arm, "Retract above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm, "Retract above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed{auto_yaw_param})
+    )
     run_step(arm, "Open gripper", lambda: arm.gripper_open())
-'''
-        cycle_body = f'''    # 1. Grasp cup from pickup table
+"""
+        cycle_body = f"""    # 1. Grasp cup from pickup table
     run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
     run_step(arm, "Open gripper", lambda: arm.gripper_open())
     run_step(arm, "Approach cup above", lambda: arm.move_to((0.27, -0.10, 0.13), speed=linear_speed{auto_yaw_param}))
@@ -364,13 +353,21 @@ if __name__ == "__main__":
     # 2. Transit to drip tray [0.315, 0.085]
     run_step(arm, "Transit intermediate", lambda: arm.move_to((0.25, 0.0, 0.13), speed=linear_speed{auto_yaw_param}))
     run_step(arm, "Approach drip tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed{auto_yaw_param}))
-    run_step(arm, "Lower cup onto drip tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm, "Lower cup onto drip tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed{auto_yaw_param})
+    )
     run_step(arm, "Release cup on tray", lambda: arm.gripper_open())
     run_step(arm, "Retract above tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed{auto_yaw_param}))
 {brew_block}
     # 4. Regrasp cup from drip tray
-    run_step(arm, "Approach drip tray for regrasp", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed{auto_yaw_param}))
-    run_step(arm, "Descend onto cup at tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm,
+        "Approach drip tray for regrasp",
+        lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed{auto_yaw_param}),
+    )
+    run_step(
+        arm, "Descend onto cup at tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed{auto_yaw_param})
+    )
     def _regrasp_cup():
         res = arm.gripper_close()
         if not getattr(res, "holding", False):
@@ -380,26 +377,29 @@ if __name__ == "__main__":
 
     # 5. Place at pickup counter [0.25, -0.16]
     run_step(arm, "Transit to counter", lambda: arm.move_to((0.25, 0.0, 0.13), speed=linear_speed{auto_yaw_param}))
-    run_step(arm, "Approach pickup counter", lambda: arm.move_to((0.25, -0.16, 0.115), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm, "Approach pickup counter", lambda: arm.move_to((0.25, -0.16, 0.115), speed=linear_speed{auto_yaw_param})
+    )
     run_step(arm, "Lower cup to counter", lambda: arm.move_to((0.25, -0.16, 0.048), speed=linear_speed{auto_yaw_param}))
     run_step(arm, "Release cup at counter", lambda: arm.gripper_open())
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))'''
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))"""
 
     elif is_pcb:
         policy_block = ""
         if is_policy:
-            policy_block = '''
+            policy_block = """
     # Policy guidance / detection check
     print("  [POLICY] Closed-loop ONNX vision guidance: run via 'rebot-policy --policy onnx:...'")
     try:
         detections = arm.detect(min_score=0.4)
         if detections:
-            print("  [POLICY] Detected " + str(len(detections)) + " workpiece(s): best=" + str(detections[0].label) + " (" + str(round(detections[0].score, 2)) + ")")
+            best = detections[0]
+            print(f"  [POLICY] Detected {{len(detections)}} workpiece(s): best={{best.label}} ({{best.score:.2f}})")
     except Exception as det_err:
         print("  [POLICY] Vision detection check: " + str(det_err))
-'''
+"""
         if is_inspection:
-            inspection_block = f'''
+            inspection_block = f"""
     # 2. Place on test fixture and dwell
     run_step(arm, "Approach test fixture", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed{auto_yaw_param}))
     run_step(arm, "Place on fixture", lambda: arm.move_to((0.27, 0.01, 0.030), speed=linear_speed{auto_yaw_param}))
@@ -439,30 +439,44 @@ if __name__ == "__main__":
         dest = (0.26, 0.14, 0.030)
         print("  -> Routing PASS board to PASS bin (0.26, 0.14)...")
 
-    run_step(arm, "Transit to destination bin", lambda: arm.move_to((dest[0], dest[1], via_z), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm,
+        "Transit to destination bin",
+        lambda: arm.move_to((dest[0], dest[1], via_z), speed=linear_speed{auto_yaw_param}),
+    )
     run_step(arm, "Lower into bin", lambda: arm.move_to(dest, speed=linear_speed{auto_yaw_param}))
     run_step(arm, "Release into bin", lambda: set_tool_io("vacuum", False))
-    run_step(arm, "Retract above bin", lambda: arm.move_to((dest[0], dest[1], via_z), speed=linear_speed{auto_yaw_param}))
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))'''
+    run_step(
+        arm, "Retract above bin", lambda: arm.move_to((dest[0], dest[1], via_z), speed=linear_speed{auto_yaw_param})
+    )
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))"""
         else:
-            inspection_block = f'''
+            inspection_block = f"""
     # Standard transfer across divider wall
-    run_step(arm, "Transit across divider", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm, "Transit across divider", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed{auto_yaw_param})
+    )
     run_step(arm, "Lower to target", lambda: arm.move_to((0.27, 0.01, 0.030), speed=linear_speed{auto_yaw_param}))
     run_step(arm, "Release vacuum", lambda: set_tool_io("vacuum", False))
     run_step(arm, "Retract above target", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed{auto_yaw_param}))
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))'''
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))"""
 
-        cycle_body = f'''    # 1. Approach infeed with divider clearance via_z
+        cycle_body = f"""    # 1. Approach infeed with divider clearance via_z
     run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
-    run_step(arm, "Approach infeed above divider", lambda: arm.move_to((0.23, -0.14, via_z), speed=linear_speed{auto_yaw_param}))
+    run_step(
+        arm,
+        "Approach infeed above divider",
+        lambda: arm.move_to((0.23, -0.14, via_z), speed=linear_speed{auto_yaw_param}),
+    )
     run_step(arm, "Descend to PCB", lambda: arm.move_to((0.23, -0.14, 0.018), speed=linear_speed{auto_yaw_param}))
     run_step(arm, "Engage suction", lambda: set_tool_io("vacuum", True))
     run_step(arm, "Lift over divider", lambda: arm.move_to((0.23, -0.14, via_z), speed=linear_speed{auto_yaw_param}))
-{policy_block}{inspection_block}'''
+{policy_block}{inspection_block}"""
 
     elif is_screwdriver:
-        cycle_body = f'''    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+        cycle_body = f"""    run_step(
+        arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale)
+    )
 
     # Fasten screw 1 at (0.23, -0.025)
     run_step(arm, "Approach screw 1", lambda: arm.move_to((0.23, -0.025, 0.09), speed=linear_speed{auto_yaw_param}))
@@ -479,10 +493,12 @@ if __name__ == "__main__":
     time.sleep(0.5)
     set_tool_io("spindle_rpm", 0)
     run_step(arm, "Retract from screw 2", lambda: arm.move_to((0.27, 0.025, 0.09), speed=linear_speed{auto_yaw_param}))
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))'''
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))"""
 
     elif is_so101_pick:
-        cycle_body = '''    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+        cycle_body = """    run_step(
+        arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale)
+    )
     run_step(arm, "Open gripper", lambda: arm.gripper_open())
     run_step(arm, "Approach cube above", lambda: arm.move_to((0.22, -0.05, 0.09), speed=linear_speed, auto_yaw=True))
     run_step(arm, "Descend to cube", lambda: arm.move_to((0.22, -0.05, 0.026), speed=linear_speed, auto_yaw=True))
@@ -495,17 +511,17 @@ if __name__ == "__main__":
     run_step(arm, "Transit to place pose", lambda: arm.move_to((0.22, 0.08, 0.09), speed=linear_speed, auto_yaw=True))
     run_step(arm, "Lower cube into place", lambda: arm.move_to((0.22, 0.08, 0.035), speed=linear_speed, auto_yaw=True))
     run_step(arm, "Open gripper to release cube", lambda: arm.gripper_open())
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))'''
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))"""
 
     else:
         if not profile.poses:
             raise RuntimeError("Deploy profile contains no poses for custom cycle")
-        cycle_body = '''    if not poses:
+        cycle_body = """    if not poses:
         raise RuntimeError("No taught poses available for custom cycle")
     for pose_name in poses:
         run_step(arm, "Move to pose " + pose_name, lambda p=pose_name: arm.move_to_pose(p, speed_scale=speed_scale))
         if dwell_s > 0.0:
-            time.sleep(dwell_s)'''
+            time.sleep(dwell_s)"""
 
     code = f'''#!/usr/bin/env python3
 """Auto-generated reBot companion application script (rebot-deploy-profile/v1).
@@ -696,7 +712,9 @@ def render_policy_launch_spec(
     """
     raw_pe = profile.program.get("policy_enabled", False)
     if raw_pe is not True:
-        raise ValueError(f"render_policy_launch_spec requires profile.program['policy_enabled'] is True, got {raw_pe!r}")
+        raise ValueError(
+            f"render_policy_launch_spec requires profile.program['policy_enabled'] is True, got {raw_pe!r}"
+        )
 
     robot, scene_id, tool_id = _validate_profile_identifiers(profile)
 

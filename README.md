@@ -897,18 +897,21 @@ from rebot import Arm
 from rebot.teach import gripper_step, pose_step, wait_step
 
 with Arm() as arm:
-    arm.save_sequence("pick_demo", [
-        pose_step("scan", speed_scale=0.3),   # pose name -> pose_id when saved
-        gripper_step("open"),
-        wait_step(1.0),
-        pose_step("bin_a", speed_scale=0.3),
-    ])
-    arm.create_dataset("pick")                # recording needs an existing dataset (else DATASET_NOT_FOUND)
+    arm.save_sequence(
+        "pick_demo",
+        [
+            pose_step("scan", speed_scale=0.3),  # pose name -> pose_id when saved
+            gripper_step("open"),
+            wait_step(1.0),
+            pose_step("bin_a", speed_scale=0.3),
+        ],
+    )
+    arm.create_dataset("pick")  # recording needs an existing dataset (else DATASET_NOT_FOUND)
     res = arm.run_sequence("pick_demo", repeat=3, record={"dataset": "pick", "task": "pick the cup"})
-    print(res.steps)                          # [{repeat_index, step_index, step_type, phase, t_s}, ...]
-    print(res.episodes)                       # ids of the episodes recorded by the run
+    print(res.steps)  # [{repeat_index, step_index, step_type, phase, t_s}, ...]
+    print(res.episodes)  # ids of the episodes recorded by the run
 
-    with arm.record(dataset="pick", task="wave") as rec:   # saved on exit, discarded on an exception
+    with arm.record(dataset="pick", task="wave") as rec:  # saved on exit, discarded on an exception
         arm.move_to_pose("wave_1", speed_scale=0.3)
     print(rec.episode_id, len(arm.episodes(dataset="pick")))
 ```

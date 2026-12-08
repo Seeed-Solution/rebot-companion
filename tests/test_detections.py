@@ -332,9 +332,17 @@ def test_parse_detections_ignores_nan_and_bad_values():
     assert d_bad.length_m is None
 
     # length_px must be strictly positive (matches armd *l > 0.0)
-    raw_zero = {"detections": [{"format": "xywh_center", "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.4, "score": 0.85, "length_px": 0.0}]}
+    raw_zero = {
+        "detections": [
+            {"format": "xywh_center", "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.4, "score": 0.85, "length_px": 0.0}
+        ]
+    }
     assert parse_detections(raw_zero)[0].length_px is None
-    raw_neg = {"detections": [{"format": "xywh_center", "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.4, "score": 0.85, "length_px": -5.0}]}
+    raw_neg = {
+        "detections": [
+            {"format": "xywh_center", "cx": 0.5, "cy": 0.5, "w": 0.2, "h": 0.4, "score": 0.85, "length_px": -5.0}
+        ]
+    }
     assert parse_detections(raw_neg)[0].length_px is None
 
 

@@ -73,8 +73,15 @@ def decode_episode_parquet(data: bytes) -> DecodedEpisode:
         for k, v in (table.schema.metadata or {}).items()
     }
     return DecodedEpisode(
-        timestamps, state, action, rel, _nested("fb_rx_t", float), _nested("fb_seq", int),
-        tuple(c for c in V2A_COLUMNS if c in cols), meta, cmd_submit,
+        timestamps,
+        state,
+        action,
+        rel,
+        _nested("fb_rx_t", float),
+        _nested("fb_seq", int),
+        tuple(c for c in V2A_COLUMNS if c in cols),
+        meta,
+        cmd_submit,
     )
 
 
@@ -86,16 +93,26 @@ def audit_axis_capture(
     same_tick_feedback: bool = False,
     max_rx_age_s: float = T.DEFAULT_MAX_RX_AGE_S,
 ) -> tuple[
-    AxisCaptureAudit, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
-    np.ndarray, list[int | None], float, np.ndarray, np.ndarray,
+    AxisCaptureAudit,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    list[int | None],
+    float,
+    np.ndarray,
+    np.ndarray,
 ]:
     """Audit per-axis capture integrity and build causal fitting series for one joint."""
     ts = np.asarray(ep.timestamps, dtype=np.float64)
     state, action = np.asarray(ep.state, dtype=np.float64), np.asarray(ep.action, dtype=np.float64)
     n = int(ts.shape[0])
     bad = n == 0 or state.ndim != 2 or action.shape != state.shape or not (0 <= joint < state.shape[1])
-    if bad or not (math.isfinite(tick_period_s) and tick_period_s > 0.0) or not (
-        math.isfinite(max_rx_age_s) and max_rx_age_s > 0.0
+    if (
+        bad
+        or not (math.isfinite(tick_period_s) and tick_period_s > 0.0)
+        or not (math.isfinite(max_rx_age_s) and max_rx_age_s > 0.0)
     ):
         raise ValueError("invalid episode arrays, joint index, tick_period_s, or max_rx_age_s")
 
@@ -229,7 +246,8 @@ def audit_axis_capture(
         hold = max(1, int(round(float(np.median(np.diff(fidx))))))
         src = t_rx if has_rx else t_rel
         pdiffs = [
-            float(src[b] - src[a]) for a, b in zip(fidx[:-1], fidx[1:])
+            float(src[b] - src[a])
+            for a, b in zip(fidx[:-1], fidx[1:])
             if (not has_rx or (rx_vals[int(a)] is not None and rx_vals[int(b)] is not None))
             and (src[b] - src[a]) > 1e-9
         ]

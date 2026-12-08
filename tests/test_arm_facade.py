@@ -700,7 +700,8 @@ def test_grasp_dry_run_preserves_detection_unavailable_when_task_supported_false
             arm.grasp_any("cup", task="oblique")
         assert exc.value.code == "DETECTION_UNAVAILABLE"
 
-        # Pinned 1.6.3 top-down mapping (reachable=True, code=None, task_supported=False) still maps to TASK_UNSUPPORTED.
+        # Pinned 1.6.3 top-down mapping (reachable=True, code=None, task_supported=False)
+        # still maps to TASK_UNSUPPORTED.
         armd.dry_run_reply = {
             "reachable": True,
             "code": None,

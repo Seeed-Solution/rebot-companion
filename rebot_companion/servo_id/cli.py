@@ -78,13 +78,21 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="rebot-servo-id", description="Host-side servo ID and jog_lag proposal CLI.")
     specs: tuple[tuple[tuple[str, ...], dict], ...] = (
         (("--host",), {"default": os.environ.get("REBOT_HOST") or "127.0.0.1"}),
-        (("--port",), {"type": int}), (("--axes",), {}), (("--amplitude",), {"type": float}),
+        (("--port",), {"type": int}),
+        (("--axes",), {}),
+        (("--amplitude",), {"type": float}),
         (("--repeats",), {"type": int, "default": DEFAULT_REPEATS}),
-        (("--speed-scale",), {"type": float}), (("--settle-s",), {"type": float, "default": DEFAULT_SETTLE_S}),
-        (("--pose",), {"choices": ("rest", "inspect")}), (("--profile",), {}), (("--dataset",), {}),
-        (("-o", "--out"), {}), (("--json",), {"action": "store_true"}),
-        (("--i-am-at-the-arm",), {"action": "store_true"}), (("--operator-pin",), {}),
-        (("--operator-token",), {}), (("--allow-insecure-auth",), {"action": "store_true", "default": None}),
+        (("--speed-scale",), {"type": float}),
+        (("--settle-s",), {"type": float, "default": DEFAULT_SETTLE_S}),
+        (("--pose",), {"choices": ("rest", "inspect")}),
+        (("--profile",), {}),
+        (("--dataset",), {}),
+        (("-o", "--out"), {}),
+        (("--json",), {"action": "store_true"}),
+        (("--i-am-at-the-arm",), {"action": "store_true"}),
+        (("--operator-pin",), {}),
+        (("--operator-token",), {}),
+        (("--allow-insecure-auth",), {"action": "store_true", "default": None}),
     )
     for flags, kw in specs:
         ap.add_argument(*flags, **kw)
@@ -94,13 +102,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = ServoIdConfig(
-        host=args.host, port=args.port,
+        host=args.host,
+        port=args.port,
         axes=[p.strip() for p in args.axes.split(",") if p.strip()] if args.axes is not None else None,
-        amplitude_rad=args.amplitude, repeats=args.repeats, speed_scale=args.speed_scale,
-        settle_s=args.settle_s, pose=args.pose, i_am_at_the_arm=bool(args.i_am_at_the_arm),
-        profile_path=args.profile, dataset=args.dataset, output_path=args.out,
+        amplitude_rad=args.amplitude,
+        repeats=args.repeats,
+        speed_scale=args.speed_scale,
+        settle_s=args.settle_s,
+        pose=args.pose,
+        i_am_at_the_arm=bool(args.i_am_at_the_arm),
+        profile_path=args.profile,
+        dataset=args.dataset,
+        output_path=args.out,
         operator_pin=args.operator_pin if args.operator_pin is not None else pin_from_env(),
-        operator_token=args.operator_token, allow_insecure_auth=args.allow_insecure_auth,
+        operator_token=args.operator_token,
+        allow_insecure_auth=args.allow_insecure_auth,
     )
     try:
         report = run_servo_id(

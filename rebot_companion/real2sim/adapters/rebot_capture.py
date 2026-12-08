@@ -742,9 +742,7 @@ def _extract_joints(obs: Any) -> list[float] | None:
     elif isinstance(positions, (list, tuple)):
         pos_list = list(positions)
     else:
-        raise ValueError(
-            f"obs.positions must be a list, tuple, or 1D ndarray, not {type(positions).__name__}"
-        )
+        raise ValueError(f"obs.positions must be a list, tuple, or 1D ndarray, not {type(positions).__name__}")
     if len(pos_list) == 0:
         return None
     out: list[float] = []

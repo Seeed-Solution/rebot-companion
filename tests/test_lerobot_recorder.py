@@ -513,9 +513,9 @@ def test_recorder_7dof_toolless_deg_mode(tmp_path: Path):
 
     schema = ObservationSchema(
         dof=7,
-        joint_names=[f"joint_{i+1}" for i in range(7)],
+        joint_names=[f"joint_{i + 1}" for i in range(7)],
         limits=[
-            JointLimit(name=f"j{i+1}", min_position=-3.14, max_position=3.14, max_velocity=2.0, max_acceleration=5.0)
+            JointLimit(name=f"j{i + 1}", min_position=-3.14, max_position=3.14, max_velocity=2.0, max_acceleration=5.0)
             for i in range(7)
         ],
         fields=[],
@@ -523,7 +523,9 @@ def test_recorder_7dof_toolless_deg_mode(tmp_path: Path):
         arm_dof=7,
         gripper_joint=None,
     )
-    rec = LeRobotRecorder(tmp_path / "rec_toolless", "test/repo", unit_mode="deg", fps=10, armd_host=None, camera_url=None)
+    rec = LeRobotRecorder(
+        tmp_path / "rec_toolless", "test/repo", unit_mode="deg", fps=10, armd_host=None, camera_url=None
+    )
     rec.schema = schema
     rec.arm_dof = 7
     rec.gripper_joint = None
@@ -590,7 +592,9 @@ def test_lerobot_recorder_rejects_np_bool_overflow_and_cross_episode_dof(tmp_pat
 
     from rebot.client import JointLimit
 
-    rec = LeRobotRecorder(tmp_path / "rec_hardened", "test/hardened", fps=10, camera_url=None, armd_host=None, unit_mode="deg")
+    rec = LeRobotRecorder(
+        tmp_path / "rec_hardened", "test/hardened", fps=10, camera_url=None, armd_host=None, unit_mode="deg"
+    )
     rec.limits = [JointLimit(f"j{i}", -3.14, 3.14, 1.0, 1.0) for i in range(6)]
     rec.start_episode()
 
@@ -672,8 +676,7 @@ def test_camera_stream_carries_source_timestamps_across_delayed_decode():
     # Flush remaining buffered B-frames through the underlying decoder to verify all 6 mappings
     flushed = cam_b._decoder.feed_frames(None)
     emitted = [
-        (rx, cf.device_ts_ms, round(float(cf.frame.to_ndarray(format="rgb24").mean())))
-        for rx, cf in cam_b._history
+        (rx, cf.device_ts_ms, round(float(cf.frame.to_ndarray(format="rgb24").mean()))) for rx, cf in cam_b._history
     ]
     for frame, meta in flushed:
         orig_ts, orig_rx = meta

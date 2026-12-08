@@ -552,9 +552,7 @@ def test_resume_checkpoint_required_meta_and_finite_weights(tmp_path: Path) -> N
     meta_no_chunk.pop("chunk_size")
     torch.save({"model_state": model.state_dict(), "meta": meta_no_chunk}, no_chunk)
     with pytest.raises(ValueError, match="chunk_size"):
-        finetune._load_and_validate_resume_checkpoint(
-            no_chunk, chunk_size=8, hidden_dim=32, primary_info=primary_info
-        )
+        finetune._load_and_validate_resume_checkpoint(no_chunk, chunk_size=8, hidden_dim=32, primary_info=primary_info)
 
     # M14: missing hidden_dim rejected.
     no_hidden = tmp_path / "no_hidden.pt"
@@ -562,9 +560,7 @@ def test_resume_checkpoint_required_meta_and_finite_weights(tmp_path: Path) -> N
     meta_no_hidden.pop("hidden_dim")
     torch.save({"model_state": model.state_dict(), "meta": meta_no_hidden}, no_hidden)
     with pytest.raises(ValueError, match="hidden_dim"):
-        finetune._load_and_validate_resume_checkpoint(
-            no_hidden, chunk_size=8, hidden_dim=32, primary_info=primary_info
-        )
+        finetune._load_and_validate_resume_checkpoint(no_hidden, chunk_size=8, hidden_dim=32, primary_info=primary_info)
 
     # M15: NaN weight in model_state rejected.
     nan_state = {k: v.clone() for k, v in model.state_dict().items()}
@@ -573,6 +569,4 @@ def test_resume_checkpoint_required_meta_and_finite_weights(tmp_path: Path) -> N
     nan_ckpt = tmp_path / "nan_weights.pt"
     torch.save({"model_state": nan_state, "meta": valid_meta}, nan_ckpt)
     with pytest.raises(ValueError, match="non-finite"):
-        finetune._load_and_validate_resume_checkpoint(
-            nan_ckpt, chunk_size=8, hidden_dim=32, primary_info=primary_info
-        )
+        finetune._load_and_validate_resume_checkpoint(nan_ckpt, chunk_size=8, hidden_dim=32, primary_info=primary_info)

@@ -130,9 +130,7 @@ class HandEyeResult:
 
 B601_RS_PROFILES = frozenset({"b601-rs", "b601rs", "rebot-b601rs", "rebot-b601-rs", "rebot-rs"})
 B601_DM_PROFILES = frozenset({"b601-dm", "b601dm", "rebot-b601dm", "rebot-b601-dm", "rebot-dm"})
-B601_COMPATIBLE_PROFILES = B601_RS_PROFILES | B601_DM_PROFILES | frozenset(
-    {"b601", "rebot-b601", "rebot-devarm"}
-)
+B601_COMPATIBLE_PROFILES = B601_RS_PROFILES | B601_DM_PROFILES | frozenset({"b601", "rebot-b601", "rebot-devarm"})
 
 
 def check_b601_compatibility(

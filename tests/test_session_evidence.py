@@ -404,4 +404,3 @@ def test_lease_lost_notification_after_command_reject_still_wakes_all_pending_co
         assert ev2.generation == gen2
     finally:
         s2.close()
-

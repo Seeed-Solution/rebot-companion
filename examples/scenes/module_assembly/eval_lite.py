@@ -131,7 +131,9 @@ def main() -> int:
         for seed in range(args.seed_start, args.seed_start + args.num_seeds):
             obs, _ = env.reset(seed=seed)
             cd.randomize_contoured_shells(env, seed)
-            q_scan6 = cd.solve_ik_tcp(env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([0.25, -0.095, 0.21]))
+            q_scan6 = cd.solve_ik_tcp(
+                env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([0.25, -0.095, 0.21])
+            )
             obs = cd.set_arm_to_scan(env, np.concatenate([q_scan6, [cd.GRIP_OPEN]]))
             chunk: np.ndarray | None = None
             chunk_ptr = 0

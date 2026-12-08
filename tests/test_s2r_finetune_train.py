@@ -197,9 +197,7 @@ def test_weighted_batch_sampler_exact_proportions_and_small_wrap() -> None:
     assert next_epoch_batches != batches
 
     # Non-integer quota (batch_size=64, weights=[0.7, 0.3]) averages within 0.01 of 0.7 / 0.3.
-    sampler64 = tae.WeightedBatchSampler(
-        lengths=[200, 15], weights=[0.7, 0.3], batch_size=64, num_batches=200, seed=99
-    )
+    sampler64 = tae.WeightedBatchSampler(lengths=[200, 15], weights=[0.7, 0.3], batch_size=64, num_batches=200, seed=99)
     sim_total = 0
     real_total = 0
     for batch in sampler64:

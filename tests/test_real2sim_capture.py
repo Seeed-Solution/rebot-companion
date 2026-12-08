@@ -710,9 +710,7 @@ def test_calibrated_sweep_with_rotated_rail_world_transform_and_table_checks(arm
     # Verify frames and exact T_cam_to_world independently against target joint vectors
     assert len(bundle.frames) == 2
     he_res = HandEyeCalibration.load_result(he_path)
-    for idx, (frame, pose_name, target_q) in enumerate(
-        zip(bundle.frames, ["view_a", "view_b"], [q_view_a, q_view_b])
-    ):
+    for idx, (frame, pose_name, target_q) in enumerate(zip(bundle.frames, ["view_a", "view_b"], [q_view_a, q_view_b])):
         assert frame.id == f"frame_{idx:03d}"
         assert frame.image_path.endswith(f"frame_{idx:03d}.jpg")
         assert frame.pose_name == pose_name
@@ -1777,11 +1775,7 @@ def test_r4_capture_and_cli_fixes(armd, tmp_path: Path, monkeypatch, capsys):
         cap_mod._extract_joints(SimpleNamespace(positions=[1 + 2j, 0.0]))
 
     # m1: truncated JPEG with valid SOI+SOF header but missing scan data is rejected
-    sof_only_jpeg = (
-        b"\xff\xd8"
-        b"\xff\xc0\x00\x11\x08\x02\xd0\x05\x00\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01"
-        b"\xff\xd9"
-    )
+    sof_only_jpeg = b"\xff\xd8\xff\xc0\x00\x11\x08\x02\xd0\x05\x00\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xd9"
     with pytest.raises(ValueError, match="JPEG|decode"):
         cap_mod._jpeg_dimensions(sof_only_jpeg)
     with pytest.raises(ValueError, match="JPEG|decode"):
@@ -1977,5 +1971,3 @@ def test_r5_hand_eye_raw_se3_complex_vel_mapping_joints_and_obs_freshness(armd, 
                 sweep_poses=["view_a"],
             )
             assert bundle_ts_stale.frames[0].pose_valid is False
-
-

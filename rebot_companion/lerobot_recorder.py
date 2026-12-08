@@ -61,9 +61,9 @@ from . import units
 
 def _is_bool(val: Any) -> bool:
     return isinstance(val, bool) or (
-        type(val).__name__ in ("bool", "bool_")
-        and type(val).__module__.split(".")[0] == "numpy"
+        type(val).__name__ in ("bool", "bool_") and type(val).__module__.split(".")[0] == "numpy"
     )
+
 
 log = logging.getLogger(__name__)
 
@@ -618,7 +618,10 @@ class LeRobotRecorder:
         if self._schema_fetched or self.armd_host is None:
             return
         now = time.monotonic()
-        if self._last_schema_fetch_attempt is not None and now - self._last_schema_fetch_attempt < _SCHEMA_RETRY_COOLDOWN_S:
+        if (
+            self._last_schema_fetch_attempt is not None
+            and now - self._last_schema_fetch_attempt < _SCHEMA_RETRY_COOLDOWN_S
+        ):
             return
         try:
             from rebot.client import ArmdClient
@@ -768,7 +771,9 @@ class LeRobotRecorder:
                 raise ValueError(f"state has {len(state)} values, expected dataset DOF {self._dof}")
             dof = len(state)
             arm_dof = 6 if (self.schema is None and dof == 7 and self.arm_dof is None) else self.arm_dof
-            gripper_joint = 6 if (self.schema is None and dof == 7 and self.gripper_joint is None) else self.gripper_joint
+            gripper_joint = (
+                6 if (self.schema is None and dof == 7 and self.gripper_joint is None) else self.gripper_joint
+            )
         else:
             dof = self._dof
             arm_dof = self.arm_dof
@@ -816,9 +821,7 @@ class LeRobotRecorder:
                 )
             if self.unit_mode == "so101_norm" and gripper_joint is None:
                 if not (self.schema is not None and arm_dof in (6, 7) and arm_dof == dof):
-                    raise RuntimeError(
-                        f"unit_mode {self.unit_mode!r} requires gripper_joint to be set"
-                    )
+                    raise RuntimeError(f"unit_mode {self.unit_mode!r} requires gripper_joint to be set")
             converted_state = units.from_armd(
                 state,
                 self.unit_mode,
@@ -1307,7 +1310,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--unit-mode",
         choices=["rad", "so101_norm", "deg"],
         default="rad",
-        help="unit mode for state/action: rad (default, passthrough), so101_norm ([-100, 100], gripper [0, 100] normalized to armd limits), deg",
+        help=(
+            "unit mode for state/action: rad (default, passthrough), "
+            "so101_norm ([-100, 100], gripper [0, 100] normalized to armd limits), deg"
+        ),
     )
     p.add_argument("--no-prompt", action="store_true", help="start/save episodes without waiting for Enter")
     p.add_argument("--reset-s", type=float, default=0.0, help="pause between episodes with --no-prompt")

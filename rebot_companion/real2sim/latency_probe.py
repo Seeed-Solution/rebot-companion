@@ -137,9 +137,7 @@ def _coerce_sample(item: Any, idx: int) -> LatencySample:
     if isinstance(item, LatencySample):
         onset_s = _finite_float(item.onset_s, f"pair[{idx}].onset_s")
         ready_s = (
-            None
-            if item.frame_ready_s is None
-            else _finite_float(item.frame_ready_s, f"pair[{idx}].frame_ready_s")
+            None if item.frame_ready_s is None else _finite_float(item.frame_ready_s, f"pair[{idx}].frame_ready_s")
         )
         if item.dropped and ready_s is not None:
             raise LatencyProbeError(f"pair[{idx}] cannot set both dropped=True and frame_ready_s={ready_s}")
@@ -285,9 +283,7 @@ def pair_onset_and_ready_edges(
             if not isinstance(dropped_flag, bool):
                 raise LatencyProbeError(f"decoded_events[{i}].dropped must be a bool, got {dropped_flag!r}")
             if dropped_flag:
-                raise LatencyProbeError(
-                    f"decoded_events[{i}] cannot set both dropped=True and frame_ready_s={ready}"
-                )
+                raise LatencyProbeError(f"decoded_events[{i}] cannot set both dropped=True and frame_ready_s={ready}")
             parsed = dict(ev)
             for k in ("decoded_ready_s", "ready_s"):
                 parsed.pop(k, None)
@@ -449,8 +445,7 @@ def analyze_latency_pairs(
         if sample.uncertainty_ms is not None:
             if sample.uncertainty_ms < 0.0 or sample.uncertainty_ms > max_unc:
                 raise LatencyProbeError(
-                    f"unbounded timing error: pair[{i}].uncertainty_ms={sample.uncertainty_ms} "
-                    f"outside [0, {max_unc}]"
+                    f"unbounded timing error: pair[{i}].uncertainty_ms={sample.uncertainty_ms} outside [0, {max_unc}]"
                 )
             unc_s = sample.uncertainty_ms / 1000.0
             uncertainty_vals_ms.append(sample.uncertainty_ms)
@@ -458,8 +453,7 @@ def analyze_latency_pairs(
         if sample.preprocess_ms is not None:
             if sample.preprocess_ms < 0.0 or sample.preprocess_ms > max_lat_ms:
                 raise LatencyProbeError(
-                    f"unbounded timing error: pair[{i}].preprocess_ms={sample.preprocess_ms} "
-                    f"outside [0, {max_lat_ms}]"
+                    f"unbounded timing error: pair[{i}].preprocess_ms={sample.preprocess_ms} outside [0, {max_lat_ms}]"
                 )
             preprocess_vals_ms.append(sample.preprocess_ms)
 

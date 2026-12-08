@@ -41,7 +41,6 @@ def _joint_names(n: int) -> list[str]:
     return [f"joint_{i + 1}" for i in range(n)]
 
 
-
 def test_builtin_coffee_kiosk_and_wide_cup_gripper_manifests():
     packs = list_builtin_packs()
     scene_ids = {s["id"] for s in packs["scenes"]}
@@ -472,9 +471,12 @@ def test_armd_sandbox_client_and_cli_subcommands(tmp_path: Path, capsys: pytest.
     try:
         scene_dir = scaffold_pack(tmp_path / "sc1", kind="scene", pack_id="sc1")
         pol_dir = tmp_path / "pol1"
-        assert scene_cli_main(
-            ["init", str(pol_dir), "--kind", "policy", "--id", "pol1", "--joint-names", ",".join(_joint_names(7))]
-        ) == 0
+        assert (
+            scene_cli_main(
+                ["init", str(pol_dir), "--kind", "policy", "--id", "pol1", "--joint-names", ",".join(_joint_names(7))]
+            )
+            == 0
+        )
         assert scene_cli_main(["validate", str(pol_dir)]) == 0
         assert scene_cli_main(["upload", str(scene_dir), "--id", "sc1", "--armd-url", armd_url]) == 0
         assert scene_cli_main(["upload", str(pol_dir), "--armd-url", armd_url]) == 0
@@ -664,9 +666,7 @@ def test_coffee_kiosk_evaluation_continues_on_not_holding(monkeypatch: pytest.Mo
     assert len(episode_calls) == 3
 
 
-def test_collect_pack_raw_bytes_stops_at_entry_513_in_single_wide_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_collect_pack_raw_bytes_stops_at_entry_513_in_single_wide_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import os as _os
 
     from rebot_companion.scenes.client import _SANDBOX_MAX_VISITED_ENTRIES, _collect_pack_raw_bytes

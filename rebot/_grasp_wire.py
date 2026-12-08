@@ -127,9 +127,7 @@ def require_grasp_select_controls(schema: Any, *, require_exec: bool) -> None:
                 and _adaptive_backend_available(caps)
             ):
                 return
-        elif caps.get("grasp_select") is True or (
-            "grasp_select" not in caps and _adaptive_backend_available(caps)
-        ):
+        elif caps.get("grasp_select") is True or ("grasp_select" not in caps and _adaptive_backend_available(caps)):
             return
     if require_exec:
         raise UnsupportedError(
@@ -186,9 +184,7 @@ def unpack_grasp_call(
         label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
     else:
         if box is None:
-            raise ValueError(
-                f"{method_name}(label) needs box=(x0, y0, x1, y1); or pass a detection from arm.detect()"
-            )
+            raise ValueError(f"{method_name}(label) needs box=(x0, y0, x1, y1); or pass a detection from arm.detect()")
         label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
     caps = getattr(schema, "capabilities", None)
     if check_grasp_capability and caps and caps.get("grasp") is False:

@@ -49,14 +49,10 @@ def _joint_names(n: int) -> list[str]:
     return [f"joint_{i + 1}" for i in range(n)]
 
 
-
 def _encode_float_attr(name: str, val: float) -> bytes:
     # AttributeProto: name=1, f=2 (wire 5), type=20 (FLOAT=1)
     return (
-        _encode_string(1, name)
-        + struct.pack("<B", (2 << 3) | 5)
-        + struct.pack("<f", float(val))
-        + _encode_int(20, 1)
+        _encode_string(1, name) + struct.pack("<B", (2 << 3) | 5) + struct.pack("<f", float(val)) + _encode_int(20, 1)
     )
 
 
@@ -376,11 +372,7 @@ def test_rejects_unsupported_ops_dynamic_shapes_external_data_and_limits() -> No
 
     # 3. External tensor data (data_location=1)
     ext_tensor = (
-        _encode_int(1, 2)
-        + _encode_int(1, 2)
-        + _encode_int(2, 1)
-        + _encode_string(8, "W_ext")
-        + _encode_int(14, 1)
+        _encode_int(1, 2) + _encode_int(1, 2) + _encode_int(2, 1) + _encode_string(8, "W_ext") + _encode_int(14, 1)
     )
     ext_onnx = _wrap_onnx_model(
         nodes=[_make_node("MatMul", ["x", "W_ext"], ["y"], "n_mm")],
@@ -968,9 +960,7 @@ def test_export_rmlp_removes_fresh_rmlp_on_policy_json_replace_failure(
     assert not any(p.name.startswith(".") for p in pol_dir.iterdir())
 
 
-def test_export_rmlp_retains_backup_when_restore_also_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_export_rmlp_retains_backup_when_restore_also_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os as _os
 
     pol_dir, enc_path, prep_path = _make_video_embedding_policy_dir(tmp_path / "restore_fail")

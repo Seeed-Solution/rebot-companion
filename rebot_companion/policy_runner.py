@@ -267,8 +267,6 @@ def _bounded_float(name: str, value: Any, lo: float, hi: float, *, lo_inclusive:
 # --------------------------------------------------------------------------- policies
 
 
-
-
 _PREFIX = re.compile(r"[A-Za-z][\w.+-]*:")
 
 
@@ -436,9 +434,7 @@ def _probe_camera_clock_mapping(
         dev_fn = getattr(camera, attr, None)
         if callable(dev_fn):
             try:
-                return measure_camera_clock_mapping(
-                    lambda fn=dev_fn: float(fn()), ttl_ms=ttl_ms, clock_fn=clock_fn
-                )
+                return measure_camera_clock_mapping(lambda fn=dev_fn: float(fn()), ttl_ms=ttl_ms, clock_fn=clock_fn)
             except Exception:
                 pass
     return None
@@ -1361,9 +1357,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
                             break
                         ring_deadline_ms = self._compute_window_deadline_ms(ring_meta)
                         step0_deadline_ms = (
-                            ring_deadline_ms
-                            if step0_deadline_ms is None
-                            else min(step0_deadline_ms, ring_deadline_ms)
+                            ring_deadline_ms if step0_deadline_ms is None else min(step0_deadline_ms, ring_deadline_ms)
                         )
                     payload = frame.tolist()
                     if not self._deadline_ok_at_send(step0_deadline_ms, "before servo send"):
@@ -1910,9 +1904,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
                     break
                 self._lat["inference"].append(inf)
                 gate_params = self._make_commit_gate_params()
-                decision, gate_now = self.policy.commit_gate_now(
-                    t_origin, period, last_committed_period, gate_params
-                )
+                decision, gate_now = self.policy.commit_gate_now(t_origin, period, last_committed_period, gate_params)
                 if not decision.submit or decision.target is None:
                     tick_k += 1
                     continue
@@ -2036,9 +2028,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
             self._worker = _InferenceWorker(self.policy, self._wake, cancel_poll=self._poll_cancel)
         return self._worker.call(args, timeout)
 
-    def _infer_call(
-        self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float
-    ) -> tuple[bool, Any]:
+    def _infer_call(self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float) -> tuple[bool, Any]:
         if self._worker is None:
             self._worker = _InferenceWorker(self.policy, self._wake, cancel_poll=self._poll_cancel)
         return self._worker.call_fn(fn, args, kwargs, timeout)
@@ -2422,9 +2412,7 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
                 if self._verify_live_control_state() is None:
                     break
                 gate_params = self._make_commit_gate_params()
-                decision, gate_now = self.policy.commit_gate_now(
-                    t_origin, period, last_committed_period, gate_params
-                )
+                decision, gate_now = self.policy.commit_gate_now(t_origin, period, last_committed_period, gate_params)
                 if not decision.submit or decision.target is None:
                     tick_k += 1
                     continue
@@ -2732,18 +2720,14 @@ def _main(args: argparse.Namespace, handle: Any) -> int:
         camera_clock_mapping: CameraClockMapping | None = None
         if args.camera_clock_offset_ms is not None:
             if args.camera_clock_uncertainty_ms is None:
-                raise RunnerError(
-                    "--camera-clock-uncertainty-ms is required when --camera-clock-offset-ms is provided"
-                )
+                raise RunnerError("--camera-clock-uncertainty-ms is required when --camera-clock-offset-ms is provided")
             camera_clock_mapping = CameraClockMapping(
                 offset_ms=args.camera_clock_offset_ms,
                 uncertainty_ms=args.camera_clock_uncertainty_ms,
                 source="cli",
             )
         elif args.camera_clock_uncertainty_ms is not None:
-            raise RunnerError(
-                "--camera-clock-offset-ms is required when --camera-clock-uncertainty-ms is provided"
-            )
+            raise RunnerError("--camera-clock-offset-ms is required when --camera-clock-uncertainty-ms is provided")
         elif args.dry_run and _is_video_embedding_policy(policy):
             camera_clock_mapping = _probe_camera_clock_mapping(client, camera=camera)
         runner = PolicyRunner(

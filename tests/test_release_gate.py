@@ -38,7 +38,6 @@ def _joint_names(n: int) -> list[str]:
     return [f"joint_{i + 1}" for i in range(n)]
 
 
-
 def _make_strict_policy_dir(
     tmp_path: Path,
     *,
@@ -95,12 +94,7 @@ def _make_external_data_onnx_bytes(*, use_data_location: bool = True, use_extern
         + _encode_message(12, vi_out)
     )
     opset = _encode_string(1, "") + _encode_int(2, 13)
-    return (
-        _encode_int(1, 8)
-        + _encode_string(2, "test")
-        + _encode_message(7, graph)
-        + _encode_message(8, opset)
-    )
+    return _encode_int(1, 8) + _encode_string(2, "test") + _encode_message(7, graph) + _encode_message(8, opset)
 
 
 def _make_gate_dict(

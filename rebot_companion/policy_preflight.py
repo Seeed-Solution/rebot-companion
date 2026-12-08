@@ -205,9 +205,7 @@ class _PolicyRunnerPreflightMixin:
                 except (TypeError, ValueError) as exc:
                     raise RunnerError(f"armd schema joint {idx + 1} max_velocity is malformed: {exc}") from exc
                 if not math.isfinite(vf) or vf <= 0:
-                    raise RunnerError(
-                        f"armd schema joint {idx + 1} max_velocity must be finite > 0, got {raw_v!r}"
-                    )
+                    raise RunnerError(f"armd schema joint {idx + 1} max_velocity must be finite > 0, got {raw_v!r}")
                 max_velocities.append(vf)
         self.max_velocities = max_velocities
 
@@ -510,18 +508,14 @@ class _PolicyRunnerPreflightMixin:
                         f"Runtime scene_id {scene_id!r} conflicts with armd active_scene {sb_scene_str!r}"
                     )
                 if tool_id is not None and sb_tool_str is not None and sb_tool_str != tool_id:
-                    raise RunnerError(
-                        f"Runtime tool_id {tool_id!r} conflicts with armd active_tool {sb_tool_str!r}"
-                    )
+                    raise RunnerError(f"Runtime tool_id {tool_id!r} conflicts with armd active_tool {sb_tool_str!r}")
             else:
                 if scene_id is not None and sb_scene_str not in (None, "default") and sb_scene_str != scene_id:
                     raise RunnerError(
                         f"Runtime scene_id {scene_id!r} conflicts with armd active_scene {sb_scene_str!r}"
                     )
                 if tool_id is not None and sb_tool_str not in (None, "default") and sb_tool_str != tool_id:
-                    raise RunnerError(
-                        f"Runtime tool_id {tool_id!r} conflicts with armd active_tool {sb_tool_str!r}"
-                    )
+                    raise RunnerError(f"Runtime tool_id {tool_id!r} conflicts with armd active_tool {sb_tool_str!r}")
             if scene_id is None and sb_scene_str is not None:
                 scene_id = sb_scene_str
             if tool_id is None and sb_tool_str is not None:

@@ -340,8 +340,16 @@ def test_episode_rest_calls(teach_armd):
 
 def test_action_status_parses_sequence_fields():
     a = ActionStatus.from_dict(
-        {"id": 3, "kind": "sequence", "state": "running", "step_index": 2, "step_type": "wait", "repeat_index": 1,
-         "repeats": 4, "phase": "wait"}
+        {
+            "id": 3,
+            "kind": "sequence",
+            "state": "running",
+            "step_index": 2,
+            "step_type": "wait",
+            "repeat_index": 1,
+            "repeats": 4,
+            "phase": "wait",
+        }
     )
     assert (a.step_index, a.step_type, a.repeat_index, a.repeats, a.phase) == (2, "wait", 1, 4, "wait")
     b = ActionStatus.from_dict({"id": 1, "kind": "move_to", "state": "done"})

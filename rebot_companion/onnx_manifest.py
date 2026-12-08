@@ -260,13 +260,11 @@ def validate_vision_spec(vision_spec: Any, *, state_dim: int | None = None) -> d
 
     if source != VIDEO_EMBEDDING_SOURCE:
         raise ValueError(
-            f"vision.source must be {VIDEO_EMBEDDING_SOURCE!r} when layout is {EMBEDDING_V1_LAYOUT!r}, "
-            f"got {source!r}"
+            f"vision.source must be {VIDEO_EMBEDDING_SOURCE!r} when layout is {EMBEDDING_V1_LAYOUT!r}, got {source!r}"
         )
     if layout != EMBEDDING_V1_LAYOUT:
         raise ValueError(
-            f"vision.layout must be {EMBEDDING_V1_LAYOUT!r} when source is {VIDEO_EMBEDDING_SOURCE!r}, "
-            f"got {layout!r}"
+            f"vision.layout must be {EMBEDDING_V1_LAYOUT!r} when source is {VIDEO_EMBEDDING_SOURCE!r}, got {layout!r}"
         )
 
     embedding_dim = _require_pos_int(vision_spec.get("embedding_dim"), "vision.embedding_dim")
@@ -286,12 +284,8 @@ def validate_vision_spec(vision_spec: Any, *, state_dim: int | None = None) -> d
     if vision_spec.get("fps_staleness_budget_ms") is not None:
         fps_budget_ms = _require_pos_int(vision_spec["fps_staleness_budget_ms"], "vision.fps_staleness_budget_ms")
 
-    encoder_sha = _require_sha256_hex(
-        vision_spec.get("encoder_artifact_sha256"), "vision.encoder_artifact_sha256"
-    )
-    preprocess_sha = _require_sha256_hex(
-        vision_spec.get("preprocess_config_sha256"), "vision.preprocess_config_sha256"
-    )
+    encoder_sha = _require_sha256_hex(vision_spec.get("encoder_artifact_sha256"), "vision.encoder_artifact_sha256")
+    preprocess_sha = _require_sha256_hex(vision_spec.get("preprocess_config_sha256"), "vision.preprocess_config_sha256")
 
     if state_dim is not None:
         total_width = int(state_dim) + embedding_dim * history_len
@@ -364,9 +358,7 @@ def validate_chunking_spec(chunking_spec: Any, *, action_dim: int | None = None)
             or not isinstance(raw_chunk_size, int)
             or not (1 <= raw_chunk_size <= MAX_CHUNK_SIZE)
         ):
-            raise ValueError(
-                f"chunking.chunk_size must be an integer in 1..={MAX_CHUNK_SIZE}, got {raw_chunk_size!r}"
-            )
+            raise ValueError(f"chunking.chunk_size must be an integer in 1..={MAX_CHUNK_SIZE}, got {raw_chunk_size!r}")
         chunk_size = int(raw_chunk_size)
 
     if action_dim is not None:
@@ -386,9 +378,7 @@ def validate_chunking_spec(chunking_spec: Any, *, action_dim: int | None = None)
             or not isinstance(raw_replan_every, int)
             or not (1 <= raw_replan_every <= chunk_size)
         ):
-            raise ValueError(
-                f"chunking.replan_every must be an integer in 1..={chunk_size}, got {raw_replan_every!r}"
-            )
+            raise ValueError(f"chunking.replan_every must be an integer in 1..={chunk_size}, got {raw_replan_every!r}")
         replan_every = int(raw_replan_every)
 
     raw_k = chunking_spec.get("temporal_ensemble_k")
@@ -478,8 +468,7 @@ def validate_action_output_shape(shape: Any, *, action_dim: int, chunk_size: int
             f"expected [{expected_flat}] or [1, {expected_flat}]"
         )
     raise ValueError(
-        f"outputs.action.shape {dims!r} is not supported; "
-        f"export flattened [1, {expected_flat}] (or [{expected_flat}])"
+        f"outputs.action.shape {dims!r} is not supported; export flattened [1, {expected_flat}] (or [{expected_flat}])"
     )
 
 
@@ -808,9 +797,7 @@ class OnnxPolicyManifest:
             if "name" not in emb_in or not isinstance(emb_in["name"], str) or not emb_in["name"].strip():
                 raise ValueError("inputs.embedding must have a non-empty 'name' string")
             if emb_in["name"].strip() == state_in["name"].strip():
-                raise ValueError(
-                    f"inputs.embedding name {emb_in['name']!r} must differ from inputs.state name"
-                )
+                raise ValueError(f"inputs.embedding name {emb_in['name']!r} must differ from inputs.state name")
             emb_shape = emb_in.get("shape")
             if not isinstance(emb_shape, (list, tuple)) or len(emb_shape) < 2:
                 raise ValueError("inputs.embedding must have a 'shape' list [1, ...]")
@@ -968,8 +955,7 @@ def validate_execution_contract(
             )
         if manifest.joint_names is None:
             raise ValueError(
-                f"ONNX policy {manifest.name!r} must declare 'joint_names' "
-                f"for follower {follower or 'unknown'!r}"
+                f"ONNX policy {manifest.name!r} must declare 'joint_names' for follower {follower or 'unknown'!r}"
             )
         if canon_profile is None:
             raise ValueError(

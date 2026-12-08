@@ -158,7 +158,13 @@ def test_rest_grasp_dry_run_capability_gate_and_forwarding():
                 caps["grasp_multiview_evidence"] = True
             return Response(
                 200,
-                json={"dof": 7, "joint_names": [f"j{i}" for i in range(7)], "limits": [], "fields": [], "capabilities": caps},
+                json={
+                    "dof": 7,
+                    "joint_names": [f"j{i}" for i in range(7)],
+                    "limits": [],
+                    "fields": [],
+                    "capabilities": caps,
+                },
             )
         if req.url.path == "/api/v1/action/grasp":
             seen.append(json.loads(req.content.decode("utf-8")))
@@ -185,4 +191,3 @@ def test_grasp_validation_order_matches_legacy_no_ref(armd):
             arm.grasp("cup")
         with pytest.raises(UnsupportedError, match="no grasp action"):
             arm.grasp("cup", box=(0.2, 0.2, 0.4, 0.4))
-

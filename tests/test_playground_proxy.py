@@ -464,14 +464,17 @@ async def test_trusted_forwarded_proto_mode_constructor_and_env(tmp_path: Path, 
                     ],
                 )
                 _assert_forbidden_origin(bad_port_status, bad_port_body)
-            assert http_proxy.is_origin_valid(
-                {
-                    "host": "robot.example.com",
-                    "x-forwarded-proto": "https",
-                    "x-forwarded-port": "٣٠٠٠",
-                    "origin": "https://robot.example.com",
-                }
-            ) is False
+            assert (
+                http_proxy.is_origin_valid(
+                    {
+                        "host": "robot.example.com",
+                        "x-forwarded-proto": "https",
+                        "x-forwarded-port": "٣٠٠٠",
+                        "origin": "https://robot.example.com",
+                    }
+                )
+                is False
+            )
             assert len(upstream.http_requests) == 2
 
         # 2. Env opt-in: REBOT_PROXY_TRUST_FORWARDED_PROTO=1
