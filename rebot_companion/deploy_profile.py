@@ -388,7 +388,7 @@ if __name__ == "__main__":
     elif is_pcb:
         policy_block = ""
         if is_policy:
-            policy_block = f'''
+            policy_block = '''
     # Policy guidance / detection check
     print("  [POLICY] Closed-loop ONNX vision guidance: run via 'rebot-policy --policy onnx:...'")
     try:
@@ -482,7 +482,7 @@ if __name__ == "__main__":
     run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))'''
 
     elif is_so101_pick:
-        cycle_body = f'''    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+        cycle_body = '''    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
     run_step(arm, "Open gripper", lambda: arm.gripper_open())
     run_step(arm, "Approach cube above", lambda: arm.move_to((0.22, -0.05, 0.09), speed=linear_speed, auto_yaw=True))
     run_step(arm, "Descend to cube", lambda: arm.move_to((0.22, -0.05, 0.026), speed=linear_speed, auto_yaw=True))
@@ -500,7 +500,7 @@ if __name__ == "__main__":
     else:
         if not profile.poses:
             raise RuntimeError("Deploy profile contains no poses for custom cycle")
-        cycle_body = f'''    if not poses:
+        cycle_body = '''    if not poses:
         raise RuntimeError("No taught poses available for custom cycle")
     for pose_name in poses:
         run_step(arm, "Move to pose " + pose_name, lambda p=pose_name: arm.move_to_pose(p, speed_scale=speed_scale))

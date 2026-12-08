@@ -63,21 +63,19 @@ High-level actions follow the contract in rebot-armd
 
 from __future__ import annotations
 
-from _fake_armd_grasp import apply_grasp_caps, init_grasp_state, maybe_grasp_rest_reply
-
 import base64
 import binascii
 import hashlib
 import io
 import itertools
 import json
-import math
 import os
 import pathlib
 import threading
 import time
 
 import pytest
+from _fake_armd_grasp import apply_grasp_caps, init_grasp_state, maybe_grasp_rest_reply
 from http_mock import MockTransport, Request, Response
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve

@@ -776,10 +776,8 @@ def test_gripper_zero_check_raises_unsupported_on_so_arm101():
 
 
 def test_armsession_open_heartbeat_starts_immediately_after_acquire_lease():
-    import threading
-    import time
     from unittest.mock import patch
-    import rebot._ws
+
 
     client = MagicMock(spec=ArmdClient)
     client.base_url = "http://127.0.0.1:8765"

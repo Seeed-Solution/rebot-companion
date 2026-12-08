@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from rebot._http import host_url
-from rebot.client import ArmdClient, ArmSession, ObservationSchema, SERVO_MIN_RATE_HZ
+from rebot.client import SERVO_MIN_RATE_HZ, ArmdClient, ArmSession, ObservationSchema
 from rebot.errors import (
     ArmConnectionError,
     LeaseError,

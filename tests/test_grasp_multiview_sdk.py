@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+
 import pytest
 from fake_armd import open_arm
 from http_mock import MockTransport, Request, Response

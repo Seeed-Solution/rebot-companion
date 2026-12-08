@@ -8,9 +8,9 @@ import pytest
 from fake_armd import HOME, open_arm
 
 from rebot import (
+    ActionFailed,
     Arm,
     ArmCommandRejected,
-    ActionFailed,
     ArmConnectionError,
     ArmFaultError,
     ArmStatus,

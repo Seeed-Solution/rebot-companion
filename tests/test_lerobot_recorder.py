@@ -508,6 +508,7 @@ def test_host_urls_bracket_ipv6_literals():
 def test_recorder_7dof_toolless_deg_mode(tmp_path: Path):
     """7-DOF toolless arm in deg mode records J7 as degrees (57.2957795), NOT 50.0 gripper openness."""
     import math
+
     from rebot.client import JointLimit, ObservationSchema
 
     schema = ObservationSchema(

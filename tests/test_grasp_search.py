@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
-from http_mock import MockTransport, Request, Response
+from http_mock import Response
 
 import rebot.grasp_search as gs
 from rebot import (

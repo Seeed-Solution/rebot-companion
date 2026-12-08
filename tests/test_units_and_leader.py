@@ -13,11 +13,17 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from rebot.client import ArmdClient, ArmSession, ArmStatus, JointLimit, ObservationSchema, SERVO_MIN_RATE_HZ, _GRIPPER_UNSET
+from rebot.client import (
+    _GRIPPER_UNSET,
+    ArmdClient,
+    ArmSession,
+    ArmStatus,
+    JointLimit,
+    ObservationSchema,
+)
 from rebot_companion import units
 from rebot_companion.leader_teleop import (
     DEFAULT_WRIST_ROLL_LIMITS,
-    HARD_MAX_GAP_RAD,
     INST_SYNC_READ,
     INST_SYNC_WRITE,
     FeetechSerialBus,
@@ -597,8 +603,6 @@ def test_leader_bridge_arms_idle_follower_before_ramp():
 
 def test_posix_serial_custom_baud_darwin(monkeypatch):
     import struct
-    import termios
-    import tty
 
     mock_fd = 42
     monkeypatch.setattr("os.open", lambda *a, **k: mock_fd)
@@ -1725,6 +1729,7 @@ def test_auto_detect_leader_port_and_ping_ids(monkeypatch):
 
 def test_leader_teleop_main_restores_signal_handlers(monkeypatch):
     import signal
+
     from rebot_companion import leader_teleop
 
     mock_client = MagicMock()
@@ -2072,7 +2077,7 @@ def test_arm_session_servo_zero_http_and_schema_cooldown_failure():
 
 
 def test_sine_policy_joint6_rejected_and_unit_enforcement():
-    from rebot_companion.policy_runner import SinePolicy, PolicyRunner, RunnerError
+    from rebot_companion.policy_runner import PolicyRunner, RunnerError, SinePolicy
     schema_so101 = ObservationSchema.from_dict({
         "dof": 6,
         "arm_dof": 5,
@@ -2797,8 +2802,8 @@ def test_normalized_recording_replay_regression_with_changed_arm_limits(tmp_path
 
 def test_leader_teleop_steady_state_lead_clamping_and_empty_commanded(caplog):
     """When leader moves fast, every servo frame is clamped to ref ± arm_lead (< 0.30) and empty commanded_positions is handled."""
-    from unittest.mock import patch
     import logging
+    from unittest.mock import patch
 
     bus = MagicMock()
     # Leader is far at 1.5 rad on all joints
@@ -3137,7 +3142,6 @@ def test_real_lerobot_calib_without_center_and_missing_feetech_warning(tmp_path:
 
 def test_deg_mode_loads_normalization_bounds_with_changed_gripper_bounds(tmp_path: Path):
     """When action_units or state_units is deg, persisted normalization_bounds are loaded, keeping live schema as safety limit."""
-    from unittest.mock import patch
     from rebot_companion.policy_runner import PolicyRunner
 
     meta_dir = tmp_path / "meta"
@@ -3407,7 +3411,6 @@ def test_policy_runner_recorded_closed_rad_without_limits():
 
 
 def test_policy_runner_post_conversion_nan_guard():
-    import numpy as np
     from rebot_companion.policy_runner import PolicyRunner
     mock_client = MagicMock()
     mock_client.request.return_value.json.return_value = {
@@ -3473,7 +3476,7 @@ def test_policy_runner_post_conversion_nan_guard():
 
 
 def test_clamp_lead_and_step_overlapping_and_disjoint():
-    from rebot_companion.leader_teleop import _clamp_lead_and_step, LeaderTeleopError
+    from rebot_companion.leader_teleop import LeaderTeleopError, _clamp_lead_and_step
 
     # 1. Normal overlapping intervals
     # prev=0.0, ref=0.0, step=0.2, lead=0.3 -> [-0.2, 0.2]
@@ -4122,7 +4125,7 @@ def test_arm_session_move_pose_auto_yaw_false_normalization():
 
 
 def test_clamp_lead_and_step_disjoint_diagnostic_message():
-    from rebot_companion.leader_teleop import _clamp_lead_and_step, LeaderTeleopError
+    from rebot_companion.leader_teleop import LeaderTeleopError, _clamp_lead_and_step
 
     with pytest.raises(LeaderTeleopError) as exc_info:
         _clamp_lead_and_step(0.0, prev_val=0.0, ref_val=1.0, max_step=0.1, max_lead=0.1, joint_index=0)
@@ -4194,6 +4197,7 @@ def test_policy_runner_rejects_lerobot_calib_with_deg(tmp_path: Path):
 
 def test_policy_runner_warns_on_unit_mode_metadata_mismatch(caplog):
     import logging
+
     from rebot_companion.policy_runner import PolicyRunner
 
     mock_client = MagicMock()
@@ -4229,7 +4233,7 @@ def test_policy_runner_warns_on_unit_mode_metadata_mismatch(caplog):
 
 
 def test_leader_teleop_ref_validation_short_and_nan():
-    from rebot_companion.leader_teleop import _validate_telemetry_ref, LeaderError
+    from rebot_companion.leader_teleop import LeaderError, _validate_telemetry_ref
 
     # Length < 6 raises LeaderError
     with pytest.raises(LeaderError, match="must have length 6"):
@@ -4253,7 +4257,7 @@ def test_leader_teleop_ref_validation_short_and_nan():
 
 
 def test_clamp_lead_and_step_non_finite_rejection():
-    from rebot_companion.leader_teleop import _clamp_lead_and_step, LeaderTeleopError
+    from rebot_companion.leader_teleop import LeaderTeleopError, _clamp_lead_and_step
 
     with pytest.raises(LeaderTeleopError, match="must be finite"):
         _clamp_lead_and_step(float("nan"), 0.0, 0.0, 0.1, 0.1)
@@ -4266,7 +4270,7 @@ def test_clamp_lead_and_step_non_finite_rejection():
 
 
 def test_leader_teleop_gripper_clamp_across_phases():
-    from rebot_companion.leader_teleop import LeaderTeleopBridge, LeaderError
+    from rebot_companion.leader_teleop import LeaderError, LeaderTeleopBridge
 
     bus = MagicMock()
     session = MagicMock()
@@ -4347,7 +4351,16 @@ def test_leader_teleop_gripper_clamp_across_phases():
 
 
 def test_client_finite_float_validation_and_null_handling():
-    from rebot.client import _vec, _put_speed, _req_int, _req_float, TcpPose, GripperStatus, ArmSession, UnsupportedError
+    from rebot.client import (
+        ArmSession,
+        GripperStatus,
+        TcpPose,
+        UnsupportedError,
+        _put_speed,
+        _req_float,
+        _req_int,
+        _vec,
+    )
 
     # 1. _req_int rejects bool, non-integer floats like 5.7, and non-finite floats
     assert _req_int(5) == 5
@@ -4583,6 +4596,7 @@ def test_arm_session_servo_numpy_truthiness():
 
 def test_arm_session_servo_6dof_no_schema_jump_protection():
     import threading
+
     from rebot.errors import ServoJumpError
     mock_client = MagicMock()
     s = ArmSession(mock_client)
@@ -4632,7 +4646,7 @@ def test_arm_session_move_pose_auto_yaw_none_no_schema_fetch():
 
 
 def test_clamp_lead_and_step_rejects_bool_and_accepts_converts():
-    from rebot_companion.leader_teleop import _clamp_lead_and_step, LeaderTeleopError
+    from rebot_companion.leader_teleop import LeaderTeleopError, _clamp_lead_and_step
 
     # Reject bool for all parameters
     with pytest.raises(LeaderTeleopError, match="val must be numeric"):
@@ -4658,6 +4672,7 @@ def test_clamp_lead_and_step_rejects_bool_and_accepts_converts():
 
 def test_measured_ref_numpy_arrays_and_commanded():
     import numpy as np
+
     from rebot_companion.leader_teleop import _measured_ref
 
     obs = MagicMock()
@@ -4680,7 +4695,8 @@ def test_measured_ref_numpy_arrays_and_commanded():
 
 def test_measured_ref_none_commanded_positions_and_telemetry_validation():
     from types import SimpleNamespace
-    from rebot_companion.leader_teleop import _measured_ref, _validate_telemetry_ref, LeaderError
+
+    from rebot_companion.leader_teleop import LeaderError, _measured_ref, _validate_telemetry_ref
 
     obs_none = SimpleNamespace(positions=None, commanded_positions=None)
     assert _measured_ref(obs_none) == []
@@ -4694,9 +4710,9 @@ def test_measured_ref_none_commanded_positions_and_telemetry_validation():
 
 def test_leader_teleop_disjoint_intervals_fail_closed():
     from rebot_companion.leader_teleop import (
+        LeaderCalibration,
         LeaderTeleopBridge,
         LeaderTeleopError,
-        LeaderCalibration,
         _clamp_lead_and_step,
     )
 
@@ -4783,7 +4799,8 @@ def test_leader_teleop_disjoint_intervals_fail_closed():
 
 def test_validate_telemetry_ref_rejects_bool_and_warns_on_commanded_fallback(caplog):
     import logging
-    from rebot_companion.leader_teleop import _validate_telemetry_ref, _measured_ref, LeaderError
+
+    from rebot_companion.leader_teleop import LeaderError, _measured_ref, _validate_telemetry_ref
 
     # Reject bool in telemetry ref
     with pytest.raises(LeaderError, match="follower reference position\\[0\\] must be numeric, got True"):
@@ -4803,7 +4820,7 @@ def test_validate_telemetry_ref_rejects_bool_and_warns_on_commanded_fallback(cap
 
 
 def test_align_and_ramp_rejects_nan_before_torque_enabled():
-    from rebot_companion.leader_teleop import LeaderTeleopBridge, LeaderError, LeaderCalibration
+    from rebot_companion.leader_teleop import LeaderCalibration, LeaderError, LeaderTeleopBridge
 
     mock_bus = MagicMock()
     mock_session = MagicMock()
@@ -5069,6 +5086,7 @@ def test_units_homing_offset_warning_when_unverified(tmp_path: Path, caplog):
 
 def test_arm_session_servo_non_finite_ref_telemetry_jump_protection():
     import threading
+
     from rebot.errors import ServoJumpError
 
     mock_client = MagicMock()
@@ -5106,7 +5124,7 @@ def test_arm_session_servo_non_finite_ref_telemetry_jump_protection():
 
 def test_arm_move_to_schema_fallback_and_move_pose_schema_fetch_cooldown():
     from rebot.arm import Arm
-    from rebot.client import ActionResult, ArmSession, UnsupportedError
+    from rebot.client import ArmSession, UnsupportedError
 
     # 1. Arm.move_to capability check fallback via session._schema
     mock_session = MagicMock()
@@ -5196,6 +5214,7 @@ def test_arm_status_from_dict_malformed_debug_log(caplog, monkeypatch):
 def test_units_homing_applied_in_hw_warning_and_gripper_center_branches(tmp_path: Path, caplog):
     import json
     import logging
+
     from rebot_companion import units
 
     joint_names = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
@@ -5245,7 +5264,7 @@ def test_units_homing_applied_in_hw_warning_and_gripper_center_branches(tmp_path
 
 
 def test_leader_teleop_rejects_nan_limits_before_torque():
-    from rebot_companion.leader_teleop import LeaderTeleopBridge, LeaderError
+    from rebot_companion.leader_teleop import LeaderError, LeaderTeleopBridge
     bus = MagicMock()
     session = MagicMock()
     schema = ObservationSchema.from_dict({

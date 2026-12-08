@@ -685,6 +685,7 @@ def test_require_succeeds_immediately_after_open_prefetch_failure(armd):
 
 def test_put_speed_and_durations_reject_bool_and_overflow():
     from unittest.mock import MagicMock
+
     from rebot.client import ArmSession, _put_speed
 
     # 1. _put_speed rejects bool, 10**400, non-positive
