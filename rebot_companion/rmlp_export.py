@@ -42,8 +42,11 @@ from .rmlp_package import (
     MAX_MACS,
     MAX_PARAMS,
     RMLP_MAGIC,
+    SG2002_LAUNCH_MAX_MACS,
+    SG2002_LAUNCH_MAX_PARAMS,
     RmlpActivation,
     RmlpArtifact,
+    RmlpBudget,
     RmlpExportError,
     RmlpLayer,
     _compute_file_sha256,
@@ -55,7 +58,10 @@ from .rmlp_package import (
     _write_paired_bytes_atomic,
     decode_rmlp_bytes,
     encode_rmlp_bytes,
+    preflight_rmlp_budget,
+    preflight_rmlp_pair_budget,
     validate_rmlp_against_manifest,
+    validate_rmlp_pair_against_manifest,
 )
 from .rmlp_package import (
     _TAG_TO_ACTIVATION as _TAG_TO_ACTIVATION,
@@ -817,25 +823,26 @@ def eval_rmlp_numpy(layers: RmlpArtifact | Sequence[RmlpLayer], x: np.ndarray) -
 
     h = arr
     inv_sqrt2 = math.sqrt(0.5)
-    for layer in validated:
-        # Match armd::MlpBackend::infer float32 accumulation order:
-        # start from bias[o] and add w[o, i] * x[i] for i in 0..in_dim-1.
-        acc = np.broadcast_to(layer.bias, (h.shape[0], layer.out_dim)).astype(np.float32, copy=True)
-        for i in range(layer.in_dim):
-            prod = np.multiply(h[:, i : i + 1], layer.weights[:, i], dtype=np.float32)
-            np.add(acc, prod, out=acc, dtype=np.float32)
-        z = acc
-        if layer.activation is RmlpActivation.NONE:
-            h = z
-        elif layer.activation is RmlpActivation.RELU:
-            h = np.maximum(z, np.float32(0.0))
-        elif layer.activation is RmlpActivation.TANH:
-            h = np.tanh(z).astype(np.float32, copy=False)
-        elif layer.activation is RmlpActivation.GELU:
-            zd = z.astype(np.float64)
-            h = (0.5 * zd * (1.0 + _erf_f64_abramowitz_stegun(zd * inv_sqrt2))).astype(np.float32)
-        if not np.all(np.isfinite(h)):
-            raise RmlpExportError("eval_rmlp_numpy produced non-finite activations")
+    with np.errstate(over="ignore", invalid="ignore"):
+        for layer in validated:
+            # Match armd::MlpBackend::infer float32 accumulation order:
+            # start from bias[o] and add w[o, i] * x[i] for i in 0..in_dim-1.
+            acc = np.broadcast_to(layer.bias, (h.shape[0], layer.out_dim)).astype(np.float32, copy=True)
+            for i in range(layer.in_dim):
+                prod = np.multiply(h[:, i : i + 1], layer.weights[:, i], dtype=np.float32)
+                np.add(acc, prod, out=acc, dtype=np.float32)
+            z = acc
+            if layer.activation is RmlpActivation.NONE:
+                h = z
+            elif layer.activation is RmlpActivation.RELU:
+                h = np.maximum(z, np.float32(0.0))
+            elif layer.activation is RmlpActivation.TANH:
+                h = np.tanh(z).astype(np.float32, copy=False)
+            elif layer.activation is RmlpActivation.GELU:
+                zd = z.astype(np.float64)
+                h = (0.5 * zd * (1.0 + _erf_f64_abramowitz_stegun(zd * inv_sqrt2))).astype(np.float32)
+            if not np.all(np.isfinite(h)):
+                raise RmlpExportError("eval_rmlp_numpy produced non-finite activations")
 
     return h[0] if squeeze_1d else h
 
@@ -1116,8 +1123,11 @@ __all__ = [
     "MAX_MACS",
     "MAX_PARAMS",
     "RMLP_MAGIC",
+    "SG2002_LAUNCH_MAX_MACS",
+    "SG2002_LAUNCH_MAX_PARAMS",
     "RmlpActivation",
     "RmlpArtifact",
+    "RmlpBudget",
     "RmlpExportError",
     "RmlpLayer",
     "boundary_probe_inputs",
@@ -1126,7 +1136,10 @@ __all__ = [
     "eval_rmlp_numpy",
     "export_rmlp_for_policy_dir",
     "extract_mlp_from_onnx_bytes",
+    "preflight_rmlp_budget",
+    "preflight_rmlp_pair_budget",
     "require_ort_for_verification",
     "validate_rmlp_against_manifest",
+    "validate_rmlp_pair_against_manifest",
     "verify_onnx_rmlp_equivalence",
 ]

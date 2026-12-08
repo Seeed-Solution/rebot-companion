@@ -13,6 +13,7 @@ import numpy as np
 
 from rebot.client import ObservationSchema
 
+from . import units
 from ._policy_chunking import (
     ChunkFreshnessLimits,
     ChunkRunContext,
@@ -27,6 +28,7 @@ from .onnx_policy import (
     TOP1_BOX_NORM_V1_LAYOUT,
     VIDEO_EMBEDDING_SOURCE,
     OnnxPolicyManifest,
+    ResidualPolicySpec,
     allowed_concrete_action_shapes,
     format_expected_action_shapes,
     is_compatible_onnx_action_shape,
@@ -37,12 +39,17 @@ from .onnx_policy import (
 from .release_gate import (
     ReleaseGateError,
     RunnerError,
-    _resolve_policy_dir_files,
-    compute_policy_bundle_digest_bytes,
+    _resolve_policy_dir_bundle,
     load_immutable_onnx_snapshot,
     reject_external_onnx_data,
 )
-from .rmlp_export import eval_rmlp_numpy, validate_rmlp_against_manifest
+from .rmlp_export import (
+    RmlpExportError,
+    RmlpLayer,
+    eval_rmlp_numpy,
+    validate_rmlp_against_manifest,
+    validate_rmlp_pair_against_manifest,
+)
 
 log = logging.getLogger("rebot_companion.policy_runner")
 
@@ -51,6 +58,101 @@ EMBEDDING_KEY = "observation.embedding"
 VISION_KEY = "observation.vision"
 EXTRA_KEYS = dict(EXTRAS.values())  # dataset key -> ArmStatus attribute, as rebot-record writes them
 ROBOT_TYPE = "rebot_b601_dm"
+
+
+class NonFiniteActionError(ValueError):
+    """Raised when policy inference or residual combination produces a non-finite value."""
+
+    code = "NON_FINITE"
+
+
+def stop_reason_for_exception(exc: Exception) -> tuple[str, str]:
+    """Map a policy step exception to ``PolicyRunner.request_stop(reason, detail)`` arguments."""
+    if isinstance(exc, NonFiniteActionError):
+        return "NON_FINITE", str(exc)
+    return "error", str(exc) if isinstance(exc, RunnerError) else f"{type(exc).__name__}: {exc}"
+
+
+def eval_residual_step_f32(
+    base_layers: list[RmlpLayer],
+    residual_layers: list[RmlpLayer],
+    obs_in: np.ndarray,
+    *,
+    spec: ResidualPolicySpec,
+    base_action_mean: np.ndarray | None = None,
+    base_action_std: np.ndarray | None = None,
+) -> np.ndarray:
+    """Execute the exact ``armd`` f32 residual pipeline:
+    base -> finite -> residual -> finite -> independent denorm -> finite ->
+    scale -> finite (BEFORE clamp) -> clamp(±max_residual) -> add -> finite.
+
+    Always executes and validates residual inference even when ``scale == 0.0``.
+    """
+    obs_f32 = np.ascontiguousarray(obs_in, dtype=np.float32).reshape(-1)
+    if not np.all(np.isfinite(obs_f32)):
+        raise NonFiniteActionError(f"NON_FINITE: policy input contains non-finite values: {obs_f32.tolist()}")
+
+    # 1. Infer base and check raw output finiteness.
+    try:
+        base_raw = np.asarray(eval_rmlp_numpy(base_layers, obs_f32), dtype=np.float32).reshape(-1)
+    except RmlpExportError as exc:
+        if "non-finite" in str(exc).lower():
+            raise NonFiniteActionError(f"NON_FINITE: base model inference produced non-finite output: {exc}") from exc
+        raise
+    if not np.all(np.isfinite(base_raw)):
+        raise NonFiniteActionError(f"NON_FINITE: base model output is non-finite: {base_raw.tolist()}")
+
+    # 2. Assemble residual input: obs_in or [obs_in, base_raw].
+    if spec.input_includes_base_action:
+        res_in = np.ascontiguousarray(np.concatenate([obs_f32, base_raw], axis=0), dtype=np.float32)
+    else:
+        res_in = obs_f32
+
+    # 3. Always run and validate residual inference, even when scale == 0.0.
+    try:
+        res_raw = np.asarray(eval_rmlp_numpy(residual_layers, res_in), dtype=np.float32).reshape(-1)
+    except RmlpExportError as exc:
+        if "non-finite" in str(exc).lower():
+            raise NonFiniteActionError(
+                f"NON_FINITE: residual model inference produced non-finite output: {exc}"
+            ) from exc
+        raise
+    if not np.all(np.isfinite(res_raw)):
+        raise NonFiniteActionError(f"NON_FINITE: residual model output is non-finite: {res_raw.tolist()}")
+
+    # 4. Independently denormalize base and residual in f32 into base policy's declared units.
+    with np.errstate(over="ignore", invalid="ignore"):
+        if base_action_mean is not None and base_action_std is not None:
+            base_u = np.add(
+                np.multiply(base_raw, base_action_std.astype(np.float32, copy=False), dtype=np.float32),
+                base_action_mean.astype(np.float32, copy=False),
+                dtype=np.float32,
+            )
+        else:
+            base_u = base_raw.copy()
+        if not np.all(np.isfinite(base_u)):
+            raise NonFiniteActionError(f"NON_FINITE: denormalized base output is non-finite: {base_u.tolist()}")
+
+        if spec.normalization is not None:
+            r_mean = np.asarray(spec.normalization.action_mean, dtype=np.float32)
+            r_std = np.asarray(spec.normalization.action_std, dtype=np.float32)
+            res_u = np.add(np.multiply(res_raw, r_std, dtype=np.float32), r_mean, dtype=np.float32)
+        else:
+            res_u = res_raw.copy()
+        if not np.all(np.isfinite(res_u)):
+            raise NonFiniteActionError(f"NON_FINITE: denormalized residual output is non-finite: {res_u.tolist()}")
+
+        # 5. Scale (check finiteness BEFORE clamp), signed per-axis clamp, and add in f32.
+        scale_arr = np.asarray(spec.scale, dtype=np.float32)
+        max_arr = np.asarray(spec.max_residual, dtype=np.float32)
+        scaled = np.multiply(scale_arr, res_u, dtype=np.float32)
+        if not np.all(np.isfinite(scaled)):
+            raise NonFiniteActionError(f"NON_FINITE: scaled residual is non-finite: {scaled.tolist()}")
+        clamped = np.clip(scaled, -max_arr, max_arr).astype(np.float32, copy=False)
+        combined = np.add(base_u, clamped, dtype=np.float32)
+        if not np.all(np.isfinite(combined)):
+            raise NonFiniteActionError(f"NON_FINITE: combined residual action is non-finite: {combined.tolist()}")
+    return combined
 
 
 class Policy:
@@ -853,7 +955,7 @@ class OnnxPolicy(_ManifestPolicyBase):
 
 
 class RmlpPolicy(_ManifestPolicyBase):
-    """Pure-NumPy ``RMLP\\x01`` policy for PC ``mock`` / ``sim`` / ``shadow`` evaluation."""
+    """Pure-NumPy ``RMLP\\x01`` policy (single-model or residual pair) for PC ``mock`` / ``sim`` / ``shadow``."""
 
     def __init__(self, path: str | Path) -> None:
         p = Path(path).expanduser()
@@ -863,12 +965,14 @@ class RmlpPolicy(_ManifestPolicyBase):
             raise RunnerError(f"RMLP policy directory {path} does not exist")
 
         try:
-            dir_path, _, policy_json_bytes, model_rel_posix, _, rmlp_bytes = _resolve_policy_dir_files(p)
-            policy_sha256 = compute_policy_bundle_digest_bytes(
-                policy_json_bytes, rmlp_bytes, model_rel_posix, reject_external_onnx=False
-            )
+            snap = _resolve_policy_dir_bundle(p, reject_external_onnx=False)
         except ReleaseGateError as exc:
             raise RunnerError(str(exc)) from exc
+
+        dir_path = snap.dir_path
+        policy_json_bytes = snap.policy_json_bytes
+        rmlp_bytes = snap.model_bytes
+        policy_sha256 = snap.digest
 
         try:
             raw_manifest = json.loads(policy_json_bytes.decode("utf-8"))
@@ -886,46 +990,156 @@ class RmlpPolicy(_ManifestPolicyBase):
                 f"RMLP policy {manifest.name!r} declares model_file={manifest.model_file!r}; expected a .rmlp file"
             )
 
-        layers = validate_rmlp_against_manifest(rmlp_bytes, raw_manifest)
-        self.layers = layers
+        self.is_residual = manifest.is_residual
+        self.residual_spec = manifest.residual_spec
+        self.residual_layers: list[RmlpLayer] | None = None
+        self.budget_warnings: list[str] = []
+
+        if self.is_residual:
+            if snap.residual_bytes is None or self.residual_spec is None:
+                raise RunnerError(f"Residual policy {manifest.name!r} is missing residual model bytes")
+            try:
+                base_layers, res_layers, warnings = validate_rmlp_pair_against_manifest(
+                    rmlp_bytes, snap.residual_bytes, raw_manifest
+                )
+            except RmlpExportError as exc:
+                raise RunnerError(str(exc)) from exc
+            self.layers = base_layers
+            self.residual_layers = res_layers
+            self.budget_warnings = warnings
+        else:
+            self.layers = validate_rmlp_against_manifest(rmlp_bytes, raw_manifest)
+
         self._init_manifest_attrs(manifest, dir_path, policy_sha256, "rmlp")
         self.image_key = None
         self.image_size = None
         self.embedding_key = EMBEDDING_KEY
         self.inputs = (STATE_KEY, EMBEDDING_KEY) if self.is_video_embedding else (STATE_KEY,)
 
-    def _eval_model(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+    def _assemble_model_in(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
         if self.is_video_embedding:
             raw_emb = _extract_embedding_from_obs(obs, self.embedding_key, self.embedding_dim, self.history_len)
-            model_in = assemble_embedding_input(
+            return assemble_embedding_input(
                 state,
                 raw_emb,
                 embedding_dim=self.embedding_dim,
                 history_len=self.history_len,
                 embedding_norm=self._embedding_norm,
             )
-        elif self._is_top1_box:
+        if self._is_top1_box:
             if VISION_KEY not in obs:
                 raise ValueError(f"Missing vision observation key {VISION_KEY!r} for top1_box_norm_v1")
             vis = np.asarray(obs[VISION_KEY], dtype=np.float32).reshape(-1)
             if vis.shape != (6,) or not np.all(np.isfinite(vis)):
-                raise ValueError(f"top1_box_norm_v1 requires 6 finite floats, got {vis.shape}")
-            model_in = np.ascontiguousarray(np.concatenate([state, vis], axis=0), dtype=np.float32)
-        else:
-            model_in = np.ascontiguousarray(state, dtype=np.float32)
+                raise NonFiniteActionError(
+                    f"NON_FINITE: top1_box_norm_v1 requires 6 finite floats, got shape={vis.shape}"
+                )
+            return np.ascontiguousarray(np.concatenate([state, vis], axis=0), dtype=np.float32)
+        return np.ascontiguousarray(state, dtype=np.float32)
 
-        return np.asarray(eval_rmlp_numpy(self.layers, model_in.reshape(1, -1)), dtype=np.float32)
+    def _eval_model(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        model_in = self._assemble_model_in(obs, state)
+        try:
+            return np.asarray(eval_rmlp_numpy(self.layers, model_in.reshape(1, -1)), dtype=np.float32)
+        except RmlpExportError as exc:
+            if "non-finite" in str(exc).lower():
+                raise NonFiniteActionError(f"NON_FINITE: {exc}") from exc
+            raise
+
+    def _eval_residual_policy_units(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        assert self.residual_layers is not None and self.residual_spec is not None
+        model_in = self._assemble_model_in(obs, state)
+        return eval_residual_step_f32(
+            self.layers,
+            self.residual_layers,
+            model_in,
+            spec=self.residual_spec,
+            base_action_mean=self._action_mean,
+            base_action_std=self._action_std,
+        )
 
     def _infer_chunk_for_obs(self, obs: dict[str, np.ndarray], state: np.ndarray) -> np.ndarray:
+        if self.is_residual:
+            combined = self._eval_residual_policy_units(obs, state)
+            return self._validate_chunk_output(combined.reshape(1, -1))
         return self._validate_chunk_output(self._eval_model(obs, state))
+
+    def _denormalize_action_step(self, step_action: np.ndarray) -> np.ndarray:
+        if self.is_residual:
+            action = np.asarray(step_action, dtype=np.float64).reshape(-1)
+            if not np.all(np.isfinite(action)):
+                raise NonFiniteActionError(f"NON_FINITE: combined residual action is non-finite: {action.tolist()}")
+            return action
+        return super()._denormalize_action_step(step_action)
 
     def select(self, obs: dict[str, np.ndarray], step: int, t: float) -> np.ndarray | None:
         state = self._normalize_state(obs)
+        if self.is_residual:
+            return self._eval_residual_policy_units(obs, state).astype(np.float64)
         if self.chunk_size <= 1:
             return self._denormalize_action(self._eval_model(obs, state))
 
         step_norm = self._chunker.step(t, lambda: self._infer_chunk_for_obs(obs, state))
         return self._denormalize_action_step(step_norm)
+
+    def step_arm_rad(
+        self,
+        measured_arm_rad: list[float] | tuple[float, ...] | np.ndarray,
+        arm_limits: list[dict[str, Any]],
+        *,
+        gripper_index: int | None = None,
+        gripper_bounds: tuple[float, float] | list[float] | None = None,
+        vision_features: list[float] | tuple[float, ...] | np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Run one full armd-equivalent step: permute arm->policy -> units -> infer -> units -> permute policy->arm."""
+        arm_rad = np.asarray(measured_arm_rad, dtype=np.float32).reshape(-1)
+        arm_names = [str(lim["name"]) for lim in arm_limits]
+        policy_names = list(self.manifest.joint_names) if self.manifest.joint_names is not None else arm_names
+        arm_to_pol = [arm_names.index(name) for name in policy_names]
+
+        pol_rad = [float(arm_rad[i]) for i in arm_to_pol]
+        pol_limits = [arm_limits[i] for i in arm_to_pol]
+        pol_gripper_idx = (
+            arm_to_pol.index(gripper_index) if (gripper_index is not None and gripper_index in arm_to_pol) else None
+        )
+        closed_rad = float(gripper_bounds[0]) if gripper_bounds is not None else None
+        open_rad = float(gripper_bounds[1]) if gripper_bounds is not None else None
+
+        unit_mode = self.manifest.unit_mode
+        if unit_mode != "rad":
+            state_units = units.from_armd(
+                pol_rad,
+                unit_mode,
+                limits=pol_limits,
+                gripper_joint=pol_gripper_idx,
+                closed_rad=closed_rad,
+                open_rad=open_rad,
+            )
+        else:
+            state_units = pol_rad
+
+        obs: dict[str, np.ndarray] = {STATE_KEY: np.asarray(state_units, dtype=np.float32)}
+        if vision_features is not None:
+            obs[VISION_KEY] = np.asarray(vision_features, dtype=np.float32)
+
+        action_units = self.select(obs, 0, 0.0)
+        assert action_units is not None
+        if unit_mode != "rad":
+            pol_target_rad = units.to_armd(
+                action_units.tolist(),
+                unit_mode,
+                limits=pol_limits,
+                gripper_joint=pol_gripper_idx,
+                closed_rad=closed_rad,
+                open_rad=open_rad,
+            )
+        else:
+            pol_target_rad = action_units.tolist()
+
+        out_arm_rad = np.empty(len(arm_names), dtype=np.float32)
+        for pol_i, arm_i in enumerate(arm_to_pol):
+            out_arm_rad[arm_i] = np.float32(pol_target_rad[pol_i])
+        return out_arm_rad
 
 
 def _fps_field(container: Any, where: str) -> int | None:

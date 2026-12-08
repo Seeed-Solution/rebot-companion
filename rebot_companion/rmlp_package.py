@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import stat
 import struct
@@ -27,12 +28,17 @@ from .onnx_policy import (
     validate_chunking_spec,
     validate_vision_spec,
 )
+from .onnx_residual import is_rmlp_path, parse_residual_spec
+
+log = logging.getLogger("rebot_companion.rmlp_package")
 
 RMLP_MAGIC = b"RMLP\x01"
 MAX_LAYERS = 16
 MAX_DIM = 1024
 MAX_PARAMS = 2_000_000
 MAX_MACS = 4_000_000
+SG2002_LAUNCH_MAX_PARAMS = 100_000
+SG2002_LAUNCH_MAX_MACS = 100_000
 CONVERTER_VERSION = "rmlp-export/v1"
 
 
@@ -206,6 +212,122 @@ def encode_rmlp_bytes(layers: RmlpArtifact | Sequence[RmlpLayer]) -> bytes:
         chunks.append(w.tobytes(order="C"))
         chunks.append(b.tobytes(order="C"))
     return b"".join(chunks)
+
+
+@dataclass(frozen=True)
+class RmlpBudget:
+    """Zero-weight-allocation preflight summary of an ``RMLP\\x01`` artifact's layer table."""
+
+    num_layers: int
+    input_dim: int
+    output_dim: int
+    params: int
+    macs: int
+
+
+def preflight_rmlp_budget(data: bytes | bytearray | memoryview) -> RmlpBudget:
+    """Preflight an ``RMLP\\x01`` binary artifact without allocating weight arrays.
+
+    Matches ``armd::policy_runtime::mlp::preflight_rmlp_budget``: validates header magic,
+    layer count, layer dims, activation tags, parameter/MAC hard ceilings (``MAX_PARAMS`` /
+    ``MAX_MACS``), and exact payload byte length.
+    """
+    buf = memoryview(data)
+    if len(buf) < 9 or bytes(buf[:5]) != RMLP_MAGIC:
+        raise RmlpExportError("Invalid RMLP header (expected magic RMLP\\x01)")
+
+    num_layers = struct.unpack_from("<I", buf, 5)[0]
+    if num_layers == 0 or num_layers > MAX_LAYERS:
+        raise RmlpExportError(f"RMLP num_layers {num_layers} must be in 1..=MAX_LAYERS ({MAX_LAYERS})")
+
+    pos = 9
+    total_params = 0
+    total_macs = 0
+    first_in_dim = 0
+    prev_out_dim: int | None = None
+
+    for idx in range(num_layers):
+        if pos + 9 > len(buf):
+            raise RmlpExportError(f"Truncated RMLP layer {idx} header")
+        in_dim, out_dim, act_tag = struct.unpack_from("<IIB", buf, pos)
+        pos += 9
+
+        if act_tag not in _TAG_TO_ACTIVATION:
+            raise RmlpExportError(f"Unknown RMLP activation tag {act_tag} at layer {idx}")
+        if in_dim == 0 or in_dim > MAX_DIM or out_dim == 0 or out_dim > MAX_DIM:
+            raise RmlpExportError(
+                f"RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
+            )
+        if idx == 0:
+            first_in_dim = in_dim
+        if prev_out_dim is not None and in_dim != prev_out_dim:
+            raise RmlpExportError(
+                f"RMLP layer {idx} in_dim ({in_dim}) != previous out_dim ({prev_out_dim})"
+            )
+        prev_out_dim = out_dim
+
+        w_count = in_dim * out_dim
+        total_macs += w_count
+        total_params += w_count + out_dim
+        if total_params > MAX_PARAMS:
+            raise RmlpExportError(
+                f"POLICY_TOO_LARGE: RMLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
+            )
+        if total_macs > MAX_MACS:
+            raise RmlpExportError(
+                f"POLICY_TOO_LARGE: RMLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})"
+            )
+
+        needed = (w_count + out_dim) * 4
+        if pos + needed > len(buf):
+            raise RmlpExportError(f"Truncated RMLP layer {idx} payload")
+        pos += needed
+
+    if pos != len(buf):
+        raise RmlpExportError(f"RMLP payload has {len(buf) - pos} trailing bytes")
+
+    return RmlpBudget(
+        num_layers=num_layers,
+        input_dim=first_in_dim,
+        output_dim=prev_out_dim or 0,
+        params=total_params,
+        macs=total_macs,
+    )
+
+
+def preflight_rmlp_pair_budget(
+    base_bytes: bytes | bytearray | memoryview,
+    residual_bytes: bytes | bytearray | memoryview,
+) -> tuple[RmlpBudget, RmlpBudget, list[str]]:
+    """Preflight a base + residual ``RMLP\\x01`` pair before allocating weights.
+
+    Enforces ``MAX_PARAMS`` (2M) and ``MAX_MACS`` (4M) hard ceilings across the combined pair
+    (raising ``RmlpExportError("POLICY_TOO_LARGE: ...")``) and returns warnings when combined
+    parameters or MACs exceed the SG2002 launch ceiling (100k / 100k).
+    """
+    base = preflight_rmlp_budget(base_bytes)
+    residual = preflight_rmlp_budget(residual_bytes)
+    combined_params = base.params + residual.params
+    combined_macs = base.macs + residual.macs
+    if combined_params > MAX_PARAMS:
+        raise RmlpExportError(
+            f"POLICY_TOO_LARGE: combined base + residual RMLP parameter count {combined_params} "
+            f"exceeds MAX_PARAMS ({MAX_PARAMS})"
+        )
+    if combined_macs > MAX_MACS:
+        raise RmlpExportError(
+            f"POLICY_TOO_LARGE: combined base + residual RMLP MAC count {combined_macs} "
+            f"exceeds MAX_MACS ({MAX_MACS})"
+        )
+    warnings: list[str] = []
+    if combined_params > SG2002_LAUNCH_MAX_PARAMS or combined_macs > SG2002_LAUNCH_MAX_MACS:
+        msg = (
+            f"Combined base + residual RMLP budget ({combined_params} params, {combined_macs} MACs) "
+            f"exceeds SG2002 launch ceiling ({SG2002_LAUNCH_MAX_PARAMS} params, {SG2002_LAUNCH_MAX_MACS} MACs)"
+        )
+        log.warning("%s", msg)
+        warnings.append(msg)
+    return base, residual, warnings
 
 
 def decode_rmlp_bytes(data: bytes | bytearray | memoryview) -> list[RmlpLayer]:
@@ -558,3 +680,78 @@ def validate_rmlp_against_manifest(
             f"RMLP output_dim ({actual_out}) does not match policy.json action_dim ({action_dim})"
         )
     return layers
+
+
+def validate_rmlp_pair_against_manifest(
+    base_rmlp_bytes: bytes | bytearray | memoryview,
+    residual_rmlp_bytes: bytes | bytearray | memoryview,
+    manifest_dict: dict[str, Any],
+) -> tuple[list[RmlpLayer], list[RmlpLayer], list[str]]:
+    """Preflight and decode a base + residual ``RMLP\\x01`` pair against ``policy.json``.
+
+    Enforces combined 2M param / 4M MAC hard ceilings (warning above 100k / 100k SG2002
+    launch ceiling) and verifies both models' input/output dimensions against the manifest.
+    """
+    if not isinstance(manifest_dict, dict):
+        raise ValueError(f"policy.json manifest must be a dict, got {type(manifest_dict).__name__}")
+    raw_action_dim = manifest_dict.get("action_dim")
+    if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
+        raise ValueError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
+    action_dim = int(raw_action_dim)
+    state_dim = _resolve_manifest_state_dim(manifest_dict, action_dim)
+
+    vision_cfg = manifest_dict.get("vision")
+    vision_dim = 0
+    if vision_cfg is not None:
+        validated_vision = validate_vision_spec(vision_cfg, state_dim=state_dim)
+        if validated_vision.get("source") == VIDEO_EMBEDDING_SOURCE:
+            vision_dim = int(validated_vision["embedding_dim"]) * int(validated_vision["history_len"])
+        elif validated_vision.get("layout") == TOP1_BOX_NORM_V1_LAYOUT:
+            vision_dim = 6
+
+    chunking_cfg = manifest_dict.get("chunking")
+    chunk_size = 1
+    if chunking_cfg is not None:
+        validated_chunking = validate_chunking_spec(chunking_cfg, action_dim=action_dim)
+        chunk_size = int(validated_chunking["chunk_size"])
+
+    base_model_file = str(manifest_dict.get("model_file", "model.onnx"))
+    action_space = str(manifest_dict.get("action_space", "joint_positions")).strip()
+    expected_base_in = state_dim + vision_dim
+    res_spec = parse_residual_spec(
+        manifest_dict.get("residual"),
+        base_model_file=base_model_file,
+        action_dim=action_dim,
+        action_space=action_space,
+        chunk_size=chunk_size,
+        base_expected_input_dim=expected_base_in,
+    )
+    if res_spec is None:
+        raise ValueError("INVALID_POLICY: manifest is missing required 'residual' section")
+    if not is_rmlp_path(base_model_file) or not is_rmlp_path(res_spec.model_file):
+        raise ValueError("UNSUPPORTED_BACKEND: residual policies require .rmlp base and residual models")
+
+    base_budget, res_budget, warnings = preflight_rmlp_pair_budget(base_rmlp_bytes, residual_rmlp_bytes)
+    if base_budget.input_dim != expected_base_in:
+        raise ValueError(
+            f"INVALID_POLICY: base RMLP input_dim ({base_budget.input_dim}) does not match expected "
+            f"({expected_base_in} = state_dim {state_dim} + vision_dim {vision_dim})"
+        )
+    if base_budget.output_dim != action_dim:
+        raise ValueError(
+            f"INVALID_POLICY: base RMLP output_dim ({base_budget.output_dim}) does not match action_dim ({action_dim})"
+        )
+
+    expected_res_in = res_spec.expected_input_dim(expected_base_in, action_dim)
+    if res_budget.input_dim != expected_res_in:
+        raise ValueError(
+            f"INVALID_POLICY: residual RMLP input_dim ({res_budget.input_dim}) does not match expected "
+            f"({expected_res_in})"
+        )
+    if res_budget.output_dim != action_dim:
+        raise ValueError(
+            f"INVALID_POLICY: residual RMLP output_dim ({res_budget.output_dim}) does not match "
+            f"action_dim ({action_dim})"
+        )
+
+    return decode_rmlp_bytes(base_rmlp_bytes), decode_rmlp_bytes(residual_rmlp_bytes), warnings
