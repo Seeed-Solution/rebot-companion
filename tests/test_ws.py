@@ -380,3 +380,29 @@ def test_iana_close_codes_1012_1013_1014_surface_as_websocket_closed(code, reaso
     assert info.value.reason == reason
     assert str(code) in str(info.value)
     assert reason in str(info.value)
+
+
+def test_wait_readable_accepts_file_descriptors_above_fd_setsize():
+    import os
+    import resource
+    import select
+    import socket
+
+    from rebot._ws import _wait_readable
+
+    if not hasattr(select, "poll"):
+        pytest.skip("poll() unavailable")
+    soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 1100:
+        pytest.skip("RLIMIT_NOFILE too low")
+    a, b = socket.socketpair()
+    high = os.dup2(a.fileno(), 1100)
+    hs = socket.socket(fileno=high)
+    try:
+        assert _wait_readable(hs, 0.0) is False
+        b.send(b"x")
+        assert _wait_readable(hs, 1.0) is True
+    finally:
+        hs.close()
+        a.close()
+        b.close()

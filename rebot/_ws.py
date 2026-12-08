@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import binascii
 import hashlib
+import math
 import os
 import select
 import socket
@@ -27,6 +28,20 @@ from urllib.parse import urlsplit
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _CLOSE_SEND_TIMEOUT = 0.5  # seconds close() spends on the close frame before shutting down
 OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
+
+
+def _wait_readable(sock, timeout: Optional[float]) -> bool:
+    """True when ``sock`` is readable (or closed) before ``timeout`` seconds; None waits forever.
+
+    poll() where available: select() refuses file descriptors >= FD_SETSIZE (1024).
+    """
+    if sock.fileno() < 0:
+        raise OSError("socket closed")
+    if not hasattr(select, "poll"):
+        return bool(select.select([sock], [], [], timeout)[0])
+    poller = select.poll()
+    poller.register(sock, select.POLLIN | select.POLLPRI)
+    return bool(poller.poll(None if timeout is None else int(math.ceil(timeout * 1000))))
 
 
 class WebSocketError(OSError):
@@ -112,7 +127,7 @@ class WebSocket:
         pending = getattr(self.sock, "pending", None)
         if not (callable(pending) and pending() > 0):
             try:
-                ready, _, _ = select.select([self.sock], [], [], remaining)
+                ready = _wait_readable(self.sock, remaining)
             except (OSError, ValueError) as exc:  # socket closed by another thread
                 raise WebSocketClosed(None, "socket closed") from exc
             if not ready:
