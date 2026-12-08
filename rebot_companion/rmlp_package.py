@@ -547,7 +547,7 @@ def _write_staged_files_atomic(entries: Sequence[tuple[Path, bytes]]) -> None:
         _write_paired_bytes_atomic(entries[0][0], entries[0][1], entries[1][0], entries[1][1])
         return
 
-    staged: list[tuple[Path, Path, Path | None, bool]] = []
+    staged: list[tuple[Path, Path | None, Path | None, bool]] = []
     committed: list[tuple[Path, Path | None, bool]] = []
     try:
         for target, payload in entries:
@@ -576,6 +576,7 @@ def _write_staged_files_atomic(entries: Sequence[tuple[Path, bytes]]) -> None:
             staged.append((target, tmp_path, backup, had_existing))
 
         for idx, (target, tmp_path, backup, had_existing) in enumerate(staged):
+            assert tmp_path is not None
             try:
                 os.replace(tmp_path, target)
             except BaseException:
@@ -588,7 +589,7 @@ def _write_staged_files_atomic(entries: Sequence[tuple[Path, bytes]]) -> None:
                     except OSError:
                         pass
                 raise
-            staged[idx] = (target, Path(""), backup, had_existing)
+            staged[idx] = (target, None, backup, had_existing)
             committed.append((target, backup, had_existing))
 
         seen_dirs: set[Path] = set()
@@ -598,7 +599,7 @@ def _write_staged_files_atomic(entries: Sequence[tuple[Path, bytes]]) -> None:
                 seen_dirs.add(target.parent)
     finally:
         for _target, tmp_path, backup, _had in staged:
-            if str(tmp_path):
+            if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
             if backup is not None:
                 backup.unlink(missing_ok=True)
