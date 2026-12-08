@@ -927,6 +927,23 @@ schema 没有给出有限且 min < max 的关节限位，或策略动作维度�
 `Hold`/`Stop` 时清空整个块环。与机载 `armd` 的差异：PC 端相机流无检测器 `model_generation`，停止与租约事件来自
 SDK 会话，且 PC 加载不强制 `armd` 机载的 `4 MiB` / `8 MiB + 4 KiB` 包体积上限。不含 `"chunking"` 时单步行为不变。
 
+**残差强化学习策略包（`policy.json` 中的 `"residual"`）。** 关节空间残差策略包由两个 `.rmlp` 模型（基策略 + 残差）组成，要求
+`action_space: "joint_positions"` 与 `chunk_size == 1`。`"residual"` 必填字段：`model_file`（包内安全相对 `.rmlp` 路径，不得与基模型或
+`policy.json` 互为别名）、`scale`（有限 `f32 >= 0`，标量或长度为 `action_dim` 的数组）、`max_residual`（有限 `f32 > 0`，标量或长度为
+`action_dim` 的数组）、`input_includes_base_action`（布尔值；为 `true` 时残差输入宽度为 `base_in + action_dim`，否则为 `base_in`），
+以及可选的仅输出端 `normalization`（`action_mean`、`action_std`）。打包命令：
+
+```bash
+rebot-scene export-rmlp <policy_dir> --residual <residual.onnx|residual.rmlp> \
+  --scale 0.5 --max-residual 0.1 [--input-includes-base-action]
+```
+
+基策略 + 残差合并预算硬上限为 2M 参数 / 4M MACs（超限返回 `POLICY_TOO_LARGE`），超过 SG2002 上线参考阈值（100k 参数 / 100k MACs）时发出警告。
+发布门禁摘要按 `policy.json` -> 基模型 -> 残差模型三项顺序计算（非残差包的双项摘要不变）。运行时 `RmlpPolicy` / `rebot-policy` 与 `armd` 一致：
+基模型推理 -> 残差模型推理（`scale == 0` 仍执行校验）-> 独立反归一化 -> 在 `f32` 中计算
+`base + clamp(scale * residual, -max_residual, +max_residual)`，在限幅前校验有限性，异常即以 `NON_FINITE` 停止。
+`ActionStatus.policy_stats["residual_enabled"]` 报告本次运行是否启用残差分支（默认 `False`）。
+
 时序：策略步按 `--fps` 运行；推理在工作线程中执行，主循环最多等到截止时间或 `--stall-s`，之后停止、停靠并
 释放租约（不返回的调用被放弃；预热调用最长 120 s）。发送线程按 `--servo-hz` 发送 servo 帧：每个新目标在一个策略周期内
 从上一个实际发送的帧（裁剪后；首帧前为实测位置）线性插值到达，之后保持。策略结束时（回放结束、`--max-steps`）继续发送，直到最后一段到达目标后再保持一个策略周期，然后停止。保持期间仍检查相机帧新鲜度（`camera_stale`）；保持期间到达 `--max-seconds` 时以 `max_seconds` 结束。

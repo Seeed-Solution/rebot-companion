@@ -417,9 +417,20 @@ do not add them to `pyproject.toml`.
   (`export_onnx_policy_package(..., chunking=...)`).
 - On-board policy telemetry (newer armd): the start ACK gives `PolicyHandle.warmup_infer_us` `{p50, max, n}` (µs) and,
   in shadow mode, `too_slow`; the policy action gives `policy_stats` `{steps, overruns, skipped, infer_us: {p50, p99,
-  max}, period_us}` (`ActionStatus.policy_stats`, MCP `policy_runtime_status` / `run_onboard_policy`). `overruns` counts
-  ticks whose inference took longer than `period_us`; when they grow, lower the fps or use a smaller model. All are None
-  on an older armd.
+  max}, period_us, residual_enabled}` (`ActionStatus.policy_stats`, MCP `policy_runtime_status` / `run_onboard_policy`;
+  `residual_enabled` defaults to `False`). `overruns` counts ticks whose inference took longer than `period_us`; when
+  they grow, lower the fps or use a smaller model. All are None on an older armd.
+- Residual RL packages (`residual` block in `policy.json`): joint-space only (`action_space: "joint_positions"`,
+  `chunk_size == 1`) with two `.rmlp` files (base + residual). Required keys: `model_file` (safe relative path,
+  non-alias of base or `policy.json`), `scale` (finite `f32 >= 0`, scalar or `action_dim` list), `max_residual`
+  (finite `f32 > 0`, scalar or `action_dim` list), `input_includes_base_action` (bool), and optional output-only
+  `normalization` (`action_mean`, `action_std`). Combined RMLP budget: hard cap 2M params / 4M MACs (`POLICY_TOO_LARGE`),
+  warning above the 100k params / 100k MACs SG2002 launch ceiling. Package via
+  `rebot-scene export-rmlp <dir> --residual <onnx|rmlp> --scale <v> --max-residual <v> [--input-includes-base-action]`
+  (`export_residual_rmlp_for_policy_dir`). Release-gate digest hashes 3 entries in order `policy.json` -> base ->
+  residual (2-entry digest unchanged for non-residual packages). Runtime evaluates
+  `base + clamp(scale * residual, -max_residual, +max_residual)` in `f32` (always runs residual even when `scale == 0`,
+  checks finiteness before clamp, stops with `NON_FINITE`).
 
 ## Teach workflow: poses -> sequences -> run / record -> export
 
