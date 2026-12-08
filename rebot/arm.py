@@ -552,7 +552,13 @@ class Arm:
         def go() -> ArmStatus:
             self._ready()
             return _call_with_hints(
-                lambda: self.session.move_to(positions, duration=duration, timeout=timeout), "joint move"
+                lambda: self.session.move_to(
+                    positions,
+                    duration=duration,
+                    timeout=timeout,
+                    on_ack=lambda _ack, wait_s: self._extend_busy(wait_s),
+                ),
+                "joint move",
             )
 
         return self._run(go, ArmSession._timeout_for(duration, timeout))
