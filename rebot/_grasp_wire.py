@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from numbers import Real
 from typing import Any, Callable, Sequence
 
 from . import _http
@@ -12,18 +13,78 @@ from .measure import GRASP_MULTIVIEW_CAPABILITY, resolve_measure_ref
 
 TASK_UNSUPPORTED = "TASK_UNSUPPORTED"  # armd: arm planner or vision model/depth cannot serve task
 MAX_BUDGET_MS = 10000
-_GRASP_STRATEGIES = ("legacy", "adaptive")
+_GRASP_STRATEGIES = ("legacy", "adaptive", "ibvs_mask", "ibvs")
 _APPROACH_SIDES = ("any", "outward", "inward", "lateral")
 _PREF_KEYS = frozenset({"vertical_weight", "approach_side", "preferred_max_tilt_deg", "hard"})
 
 
-def validate_grasp_strategy(strategy: Any) -> str | None:
-    """Validate optional grasp ``strategy`` (``None``, ``'legacy'``, or ``'adaptive'``)."""
+def _grasp_backends(schema: Any) -> list:
+    caps = getattr(schema, "capabilities", None)
+    backends = caps.get("grasp_backends") if isinstance(caps, dict) else None
+    return backends if isinstance(backends, list) else []
+
+
+def _find_grasp_backend(backends: list, strategy: str) -> dict | None:
+    name = {"legacy": "top_down", "ibvs": "ibvs_mask"}.get(strategy, strategy)
+    return next((entry for entry in backends if isinstance(entry, dict) and entry.get("name") == name), None)
+
+
+def validate_grasp_strategy(strategy: Any, schema: Any = None) -> str | None:
+    """Accept built-in strategies and exact backend names advertised by armd."""
     if strategy is None:
         return None
-    if not isinstance(strategy, str) or strategy not in _GRASP_STRATEGIES:
-        raise ValueError(f"strategy must be one of {_GRASP_STRATEGIES}, got {strategy!r}")
-    return strategy
+    if isinstance(strategy, str) and strategy and (
+        strategy in _GRASP_STRATEGIES or _find_grasp_backend(_grasp_backends(schema), strategy) is not None
+    ):
+        return strategy
+    raise ValueError(
+        f"strategy must be one of {_GRASP_STRATEGIES} or an advertised grasp_backends plugin, got {strategy!r}"
+    )
+
+
+def require_grasp_backend(schema: Any, strategy: str) -> None:
+    """Check plugin availability when armd publishes its backend list."""
+    if strategy in ("legacy", "adaptive"):
+        return  # These strategies retain their existing capability checks.
+    backends = _grasp_backends(schema)
+    if not backends:
+        return
+    entry = _find_grasp_backend(backends, strategy)
+    if entry is None:
+        raise UnsupportedError(f"grasp strategy '{strategy}' is not advertised in armd capabilities.grasp_backends")
+    if entry.get("available") is False:
+        raise UnsupportedError(entry.get("reason") or f"grasp strategy '{strategy}' is unavailable")
+
+
+def validate_point_norm(point_norm: Any) -> list[float] | None:
+    """Return a normalized image point as two JSON numbers."""
+    if point_norm is None:
+        return None
+    if (
+        not isinstance(point_norm, Sequence)
+        or isinstance(point_norm, (str, bytes, bytearray))
+        or len(point_norm) != 2
+        or not all(isinstance(v, Real) and not isinstance(v, bool) and 0 <= v <= 1 for v in point_norm)
+    ):
+        raise ValueError("point_norm must contain two finite numbers in [0, 1]")
+    return [float(v) for v in point_norm]
+
+
+def _grasp_target(
+    label: Any, box: Sequence[float] | None, point: list[float] | None, method_name: str = "grasp",
+) -> tuple[str, Sequence[float]]:
+    if box is None:
+        if point is None:
+            raise ValueError(
+                f"{method_name}(label) needs box=(x0, y0, x1, y1), point_norm=(u, v), or a detection from arm.detect()"
+            )
+        u, v = point
+        box = (max(0.0, u - 0.03), max(0.0, v - 0.03), min(1.0, u + 0.03), min(1.0, v + 0.03))
+    if label is None:
+        if point is None:
+            raise ValueError(f"{method_name} needs a label when only a box is supplied")
+        label = "object"
+    return str(label), box
 
 
 def validate_budget_ms(budget_ms: Any) -> int | None:
@@ -177,19 +238,20 @@ def unpack_grasp_call(
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
     require_exec: bool = False,
+    point_norm: Sequence[float] | None = None,
 ) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
     """Unpack ``Arm.grasp*`` arguments, validate adaptive args, check capabilities, and merge evidence."""
-    strat = validate_grasp_strategy(strategy)
+    strat = validate_grasp_strategy(strategy, schema=schema)
+    if strat is not None:
+        require_grasp_backend(schema, strat)
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
+    point = validate_point_norm(point_norm)
     if isinstance(target, Detection):
         label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
     else:
-        if box is None:
-            raise ValueError(
-                f"{method_name}(label) needs box=(x0, y0, x1, y1); or pass a detection from arm.detect()"
-            )
-        label, box_norm, frame_id, ts_ms = str(target), tuple(box), None, None
+        label, box = _grasp_target(target, box, point, method_name)
+        box_norm, frame_id, ts_ms = tuple(box), None, None
     caps = getattr(schema, "capabilities", None)
     if check_grasp_capability and caps and caps.get("grasp") is False:
         raise UnsupportedError(
@@ -202,6 +264,8 @@ def unpack_grasp_call(
     elif prefs is not None or budget is not None:
         require_grasp_select_controls(schema, require_exec=require_exec)
     extra: dict[str, Any] = {}
+    if point is not None:
+        extra["point_norm"] = point
     if measure is not None:
         require_grasp_multiview_evidence(schema)
         extra["measurement_ref"] = resolve_measure_ref(measure)
@@ -224,8 +288,8 @@ def unpack_grasp_call(
 
 
 def build_grasp_body(
-    label: str,
-    box_norm: Sequence[float],
+    label: str | None = None,
+    box_norm: Sequence[float] | None = None,
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
@@ -240,15 +304,23 @@ def build_grasp_body(
     dry_run: bool = False,
     include_empty_overrides: bool = False,
     vec_fn: Callable[[Sequence[float], int, str], list[float]] | None = None,
+    point_norm: Sequence[float] | None = None,
+    schema: Any = None,
 ) -> dict:
     """Build the ``/api/v1/action/grasp`` JSON payload for REST and WS calls."""
-    strat = validate_grasp_strategy(strategy)
+    strat = validate_grasp_strategy(strategy, schema=schema)
+    if strat is not None:
+        require_grasp_backend(schema, strat)
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
+    point = validate_point_norm(point_norm)
+    label, box_norm = _grasp_target(label, box_norm, point)
     body: dict = {
-        "label": str(label),
+        "label": label,
         "box_norm": vec_fn(box_norm, 4, "box_norm") if vec_fn is not None else [float(v) for v in box_norm],
     }
+    if point is not None:
+        body["point_norm"] = point
     if dry_run:
         body["dry_run"] = True
     if frame_id is not None:
@@ -278,8 +350,8 @@ def build_grasp_body(
 
 def rest_grasp_dry_run_detail(
     client: Any,
-    label: str,
-    box_norm: Sequence[float],
+    label: str | None,
+    box_norm: Sequence[float] | None,
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
@@ -292,24 +364,12 @@ def rest_grasp_dry_run_detail(
     measurement_ref: str | None = None,
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
+    point_norm: Sequence[float] | None = None,
     json_dict_fn: Callable[[Any], dict],
 ) -> dict:
     """Execute REST grasp dry-run and return the full reply dict."""
-    strat = validate_grasp_strategy(strategy)
-    prefs = validate_pose_preferences(pose_preferences)
-    budget = validate_budget_ms(budget_ms)
-    has_select_controls = prefs is not None or budget is not None
-    if task is not None or measurement_ref is not None or strat == "adaptive" or has_select_controls:
-        schema = client.get_schema()
-        if task is not None:
-            schema.require_grasp_tasks()
-        if strat == "adaptive":
-            require_grasp_select(schema)
-        elif has_select_controls:
-            require_grasp_select_controls(schema, require_exec=False)
-        if measurement_ref is not None:
-            require_grasp_multiview_evidence(schema)
-    body = build_grasp_body(
+    body = _prepare_grasp_body(
+        client.get_schema,
         label,
         box_norm,
         frame_id=frame_id,
@@ -317,11 +377,12 @@ def rest_grasp_dry_run_detail(
         overrides=overrides,
         tag=tag,
         task=task,
-        strategy=strat,
+        strategy=strategy,
         evidence=evidence,
         measurement_ref=measurement_ref,
-        pose_preferences=prefs,
-        budget_ms=budget,
+        pose_preferences=pose_preferences,
+        budget_ms=budget_ms,
+        point_norm=point_norm,
         dry_run=True,
         include_empty_overrides=True,
     )
@@ -344,13 +405,12 @@ def rest_grasp_dry_run_detail(
     return dict(data)
 
 
-def _prepare_ws_grasp_body(
-    session: Any,
-    label: str,
-    box_norm: Sequence[float],
+def _prepare_grasp_body(
+    get_schema: Callable[[], Any],
+    label: str | None,
+    box_norm: Sequence[float] | None,
     *,
     dry_run: bool,
-    require_exec: bool,
     frame_id: int | None = None,
     ts_ms: float | None = None,
     overrides: dict | None = None,
@@ -361,20 +421,27 @@ def _prepare_ws_grasp_body(
     measurement_ref: str | None = None,
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
-    vec_fn: Callable[[Sequence[float], int, str], list[float]],
+    point_norm: Sequence[float] | None = None,
+    include_empty_overrides: bool = False,
+    vec_fn: Callable[[Sequence[float], int, str], list[float]] | None = None,
 ) -> dict:
-    strat = validate_grasp_strategy(strategy)
+    # Only an unfamiliar name needs discovery before local argument validation.
+    schema = None
+    if isinstance(strategy, str) and strategy and strategy not in _GRASP_STRATEGIES:
+        schema = get_schema()
+    strat = validate_grasp_strategy(strategy, schema=schema)
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     has_select_controls = prefs is not None or budget is not None
-    if task is not None or strat == "adaptive" or measurement_ref is not None or has_select_controls:
-        schema = session.schema()
+    if task is not None or strat not in (None, "legacy") or measurement_ref is not None or has_select_controls:
+        if schema is None:
+            schema = get_schema()
         if task is not None:
             schema.require_grasp_tasks()
         if strat == "adaptive":
-            (require_grasp_select_exec if require_exec else require_grasp_select)(schema)
+            (require_grasp_select if dry_run else require_grasp_select_exec)(schema)
         elif has_select_controls:
-            require_grasp_select_controls(schema, require_exec=require_exec)
+            require_grasp_select_controls(schema, require_exec=not dry_run)
         if measurement_ref is not None:
             require_grasp_multiview_evidence(schema)
     return build_grasp_body(
@@ -390,15 +457,18 @@ def _prepare_ws_grasp_body(
         measurement_ref=measurement_ref,
         pose_preferences=prefs,
         budget_ms=budget,
+        point_norm=point_norm,
+        schema=schema,
         dry_run=dry_run,
+        include_empty_overrides=include_empty_overrides,
         vec_fn=vec_fn,
     )
 
 
 def ws_grasp(
     session: Any,
-    label: str,
-    box_norm: Sequence[float],
+    label: str | None,
+    box_norm: Sequence[float] | None,
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
@@ -411,15 +481,15 @@ def ws_grasp(
     measurement_ref: str | None = None,
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
+    point_norm: Sequence[float] | None = None,
     vec_fn: Callable[[Sequence[float], int, str], list[float]],
 ) -> Any:
     """Execute ``/api/v1/action/grasp`` over WebSocket."""
-    body = _prepare_ws_grasp_body(
-        session,
+    body = _prepare_grasp_body(
+        session.schema,
         label,
         box_norm,
         dry_run=False,
-        require_exec=True,
         frame_id=frame_id,
         ts_ms=ts_ms,
         overrides=overrides,
@@ -430,6 +500,7 @@ def ws_grasp(
         measurement_ref=measurement_ref,
         pose_preferences=pose_preferences,
         budget_ms=budget_ms,
+        point_norm=point_norm,
         vec_fn=vec_fn,
     )
     return session._action("/api/v1/action/grasp", body, 120.0 if timeout is None else timeout, legacy_wait=None)
@@ -437,8 +508,8 @@ def ws_grasp(
 
 def ws_grasp_dry_run_detail(
     session: Any,
-    label: str,
-    box_norm: Sequence[float],
+    label: str | None,
+    box_norm: Sequence[float] | None,
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
@@ -451,15 +522,15 @@ def ws_grasp_dry_run_detail(
     measurement_ref: str | None = None,
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
+    point_norm: Sequence[float] | None = None,
     vec_fn: Callable[[Sequence[float], int, str], list[float]],
 ) -> dict:
     """Check grasp reachability over WebSocket and return the full ack dict."""
-    body = _prepare_ws_grasp_body(
-        session,
+    body = _prepare_grasp_body(
+        session.schema,
         label,
         box_norm,
         dry_run=True,
-        require_exec=False,
         frame_id=frame_id,
         ts_ms=ts_ms,
         overrides=overrides,
@@ -470,6 +541,7 @@ def ws_grasp_dry_run_detail(
         measurement_ref=measurement_ref,
         pose_preferences=pose_preferences,
         budget_ms=budget_ms,
+        point_norm=point_norm,
         vec_fn=vec_fn,
     )
     try:

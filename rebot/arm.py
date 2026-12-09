@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from ._auth import pin_from_env
 from ._grasp_wire import (
     adaptive_grasp_kw,
+    require_grasp_backend,
     require_grasp_select,
     require_grasp_select_controls,
     require_grasp_select_exec,
@@ -627,7 +628,7 @@ class Arm:
 
     def grasp(
         self,
-        target: Union[Detection, str],
+        target: Union[Detection, str, None] = None,
         box: Optional[Sequence[float]] = None,
         timeout: Optional[float] = None,
         task: Optional[str] = None,
@@ -637,9 +638,12 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
+        point_norm: Optional[Sequence[float]] = None,
     ) -> ActionResult:
-        """Pick up a detected object: ``arm.grasp(detection)`` or ``arm.grasp("cup", box=(x0, y0, x1, y1))``.
+        """Pick up an object using a detection, a label and box, or a normalized image point.
 
+        For a class-agnostic pick, use ``arm.grasp(point_norm=(u, v), strategy="ibvs_mask")``.
+        Other plugin strategies use the names armd advertises in ``grasp_backends``.
         ``task`` selects a stored grasp task (capability ``grasp_tasks``). ``measure`` forwards a
         :class:`MultiViewResult` (or ``measurement_ref`` string) as grasp evidence (capability
         ``grasp_multiview_evidence``). ``strategy="adaptive"`` selects and executes an adaptive 6-DOF
@@ -654,6 +658,7 @@ class Arm:
             task,
             measure,
             check_grasp_capability=True,
+            point_norm=point_norm,
             strategy=strategy,
             evidence=evidence,
             pose_preferences=pose_preferences,
@@ -670,7 +675,7 @@ class Arm:
 
     def grasp_dry_run_detail(
         self,
-        target: Union[Detection, str],
+        target: Union[Detection, str, None] = None,
         box: Optional[Sequence[float]] = None,
         timeout: Optional[float] = None,
         task: Optional[str] = None,
@@ -679,6 +684,7 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
+        point_norm: Optional[Sequence[float]] = None,
     ) -> dict:
         """Check reachability without moving and return the full server reply dict."""
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
@@ -688,6 +694,7 @@ class Arm:
             self.schema,
             task,
             measure,
+            point_norm=point_norm,
             strategy=strategy,
             evidence=evidence,
             pose_preferences=pose_preferences,
@@ -701,7 +708,7 @@ class Arm:
 
     def grasp_dry_run(
         self,
-        target: Union[Detection, str],
+        target: Union[Detection, str, None] = None,
         box: Optional[Sequence[float]] = None,
         timeout: Optional[float] = None,
         task: Optional[str] = None,
@@ -710,6 +717,7 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
+        point_norm: Optional[Sequence[float]] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """Check reachability of a detection without moving the arm; returns ``(reachable, code, message)``.
 
@@ -723,6 +731,7 @@ class Arm:
             self.schema,
             task,
             measure,
+            point_norm=point_norm,
             strategy=strategy,
             evidence=evidence,
             pose_preferences=pose_preferences,
@@ -758,7 +767,9 @@ class Arm:
         further candidates. Without the ``grasp_tasks`` capability :class:`UnsupportedError` is raised
         before anything is sent. ``strategy="adaptive"`` requires ``grasp_select`` and ``grasp_select_exec``.
         """
-        strat = validate_grasp_strategy(strategy)
+        strat = validate_grasp_strategy(strategy, schema=self.schema)
+        if strat is not None:
+            require_grasp_backend(self.schema, strat)
         prefs = validate_pose_preferences(pose_preferences)
         budget = validate_budget_ms(budget_ms)
         if task is not None:

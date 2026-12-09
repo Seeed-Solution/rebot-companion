@@ -56,10 +56,11 @@ from typing import Annotated, Any, Literal
 import anyio
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import CallToolResult, TextContent
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictFloat, StrictInt
 from scipy.spatial.transform import Rotation
 
 from rebot._auth import PIN_ENV, pin_from_env
+from rebot._grasp_wire import adaptive_grasp_kw
 from rebot.client import (
     SANDBOX_MAX_FILES,
     SANDBOX_MAX_TOTAL_BYTES,
@@ -1641,8 +1642,8 @@ class Controller:
 
     def grasp_dry_run(
         self,
-        label: str,
-        box_norm: list[float],
+        label: str | None = None,
+        box_norm: list[float] | None = None,
         frame_id: int | None = None,
         ts_ms: float | None = None,
         task: str | None = None,
@@ -1651,11 +1652,16 @@ class Controller:
         evidence: dict[str, Any] | None = None,
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: int | None = None,
+        point_norm: list[float] | None = None,
     ) -> dict[str, Any]:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
+        if label is None and point_norm is not None:
+            label = "object"
         if not isinstance(label, str) or not label.strip():
             raise ToolFail("INVALID_ARGUMENT", "label must be a non-empty string")
-        if (
+        if box_norm is None and point_norm is None:
+            raise ToolFail("INVALID_ARGUMENT", "a grasp needs box_norm or point_norm")
+        if box_norm is not None and (
             not isinstance(box_norm, list)
             or len(box_norm) != 4
             or not all(
@@ -1664,25 +1670,17 @@ class Controller:
             )
         ):
             raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
-        if strategy is not None and strategy not in ("legacy", "adaptive"):
-            raise ToolFail("INVALID_ARGUMENT", "strategy must be 'legacy' or 'adaptive'")
+        # ArmdClient validates the strategy against the schema used for this REST request.
+        kw = adaptive_grasp_kw(strategy, evidence, pose_preferences, budget_ms)
+        if point_norm is not None:
+            kw["point_norm"] = point_norm
         if strategy != "adaptive":
-            kw: dict[str, Any] = {}
-            if strategy is not None:
-                kw["strategy"] = strategy
-            if evidence is not None:
-                kw["evidence"] = evidence
-            if pose_preferences is not None:
-                kw["pose_preferences"] = pose_preferences
-            if budget_ms is not None:
-                kw["budget_ms"] = budget_ms
             reachable, code, message = self.client.grasp_dry_run(
-                label, [float(v) for v in box_norm], frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
+                label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
             )
             return {"reachable": bool(reachable), "code": code, "message": message}
         data = self.client.grasp_dry_run_detail(
-            label, [float(v) for v in box_norm], frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task,
-            strategy="adaptive", evidence=evidence, pose_preferences=pose_preferences, budget_ms=budget_ms,
+            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
         )
         return format_adaptive_dry_run(data)
 
@@ -3028,20 +3026,21 @@ def build_server(
 
     @tool(GRASP_DRY_RUN_TOOL_DESC)
     async def grasp_dry_run(
-        label: str,
-        box_norm: Annotated[list[float], Field(min_length=4, max_length=4)],
+        label: str | None = None,
+        box_norm: Annotated[list[float], Field(min_length=4, max_length=4)] | None = None,
         frame_id: int | None = None,
         ts_ms: float | None = None,
         task: str | None = None,
         timeout_s: Annotated[float | None, Field(gt=0, le=60)] = None,
-        strategy: Literal["legacy", "adaptive"] | None = None,
+        strategy: str | None = None,
         evidence: dict[str, Any] | None = None,
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
+        point_norm: Annotated[list[StrictFloat], Field(min_length=2, max_length=2)] | None = None,
     ) -> dict:
         return await run(
             ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s,
-            strategy, evidence, pose_preferences, budget_ms,
+            strategy, evidence, pose_preferences, budget_ms, point_norm,
         )
 
     @tool(

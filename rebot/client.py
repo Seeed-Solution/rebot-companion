@@ -1222,29 +1222,33 @@ class ArmdClient:
         return dict(self._get("/api/v1/gripper/calibration") or {})
 
     def grasp_dry_run_detail(
-        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        self, label: str | None = None, box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
         evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> dict:
         """Check grasp reachability over REST (no lease required) and return the full reply dict."""
         return rest_grasp_dry_run_detail(
             self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
             task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, json_dict_fn=_json_dict,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm, json_dict_fn=_json_dict,
         )
 
     def grasp_dry_run(
-        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        self, label: str | None = None, box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
         evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required)."""
         return _dry_run_tuple(self.grasp_dry_run_detail(
             label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
             task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm,
         ))
 
     def measure(
@@ -2891,42 +2895,48 @@ class ArmSession:
             self._unload_pending = False
 
     def grasp(
-        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        self, label: str | None = None, box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
         evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> ActionResult:
         """``/api/v1/action/grasp`` over WebSocket under the active control lease."""
         return ws_grasp(
             self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
             task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, vec_fn=_vec,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm, vec_fn=_vec,
         )
 
     def grasp_dry_run_detail(
-        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        self, label: str | None = None, box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
         evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> dict:
         """Check grasp reachability over WebSocket and return the full ack dict."""
         return ws_grasp_dry_run_detail(
             self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
             task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, vec_fn=_vec,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm, vec_fn=_vec,
         )
 
     def grasp_dry_run(
-        self, label: str, box_norm: Sequence[float], frame_id: int | None = None, ts_ms: float | None = None,
+        self, label: str | None = None, box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None, ts_ms: float | None = None,
         overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
         evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
         pose_preferences: dict | None = None, budget_ms: int | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message))."""
         return _dry_run_tuple(self.grasp_dry_run_detail(
             label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
             task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms,
+            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm,
         ))
 
     def measure(
