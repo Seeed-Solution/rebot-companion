@@ -23,8 +23,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-      - name: Install ffmpeg (snapshot decoder test)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install ffmpeg (snapshot decoder test) and OSMesa (headless MuJoCo rendering)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libosmesa6
       - name: Install
         # all extras: [agent] (mcp, av, pillow) and [calib] (opencv) are imported by the tests
         run: uv sync --locked --all-extras
@@ -33,6 +33,10 @@ jobs:
           uv run --locked --all-extras ruff check
           uv run --locked --all-extras ruff format --check
       - name: Test
+        # the runner has no display or GPU: without MUJOCO_GL, mujoco.Renderer aborts the interpreter
+        env:
+          MUJOCO_GL: osmesa
+          PYOPENGL_PLATFORM: osmesa
         run: uv run --locked --all-extras pytest -q -rs
 
   stdlib-core:
