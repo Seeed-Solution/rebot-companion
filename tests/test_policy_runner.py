@@ -209,7 +209,7 @@ def test_the_deadline_during_the_final_hold_reports_max_seconds(arm, kw):
         def select(self, obs, step, t):
             return np.array(HOME) + np.array([0.02, 0, 0, 0, 0, 0, 0]) if step == 0 or kw else None
 
-    res = runner(arm, TwoHz(), max_seconds=0.8, stall_s=5, park=False, **kw).run()
+    res = runner(arm, TwoHz(), max_seconds=0.8, stall_s=5, park=False, max_obs_age_s=5.0, **kw).run()
     assert res.reason == "max_seconds", res
 
 
@@ -345,7 +345,7 @@ def test_stop_on_policy_stall(arm):
             return hold(obs)
 
     try:
-        res = runner(arm, Slow(), max_seconds=5, stall_s=0.3).run()
+        res = runner(arm, Slow(), max_seconds=5, stall_s=0.3, max_obs_age_s=5.0).run()
     finally:
         release.set()
     assert res.reason == "policy_stall"
@@ -1093,7 +1093,10 @@ def test_inference_that_never_returns_still_stops_parks_and_releases(arm, kw, re
             return hold(obs)
 
     out = {}
-    t = threading.Thread(target=lambda: out.setdefault("res", runner(arm, Forever(), **kw).run()), daemon=True)
+    t = threading.Thread(
+        target=lambda: out.setdefault("res", runner(arm, Forever(), max_obs_age_s=5.0, **kw).run()),
+        daemon=True,
+    )
     t.start()
     t.join(5.0)
     never.set()
@@ -1126,7 +1129,7 @@ def test_a_policy_with_an_abandoned_inference_is_not_reused(arm):
 
     policy = Forever()
     try:
-        assert runner(arm, policy, max_seconds=10, stall_s=0.3).run().reason == "policy_stall"
+        assert runner(arm, policy, max_seconds=10, stall_s=0.3, max_obs_age_s=5.0).run().reason == "policy_stall"
         t = policy._inference_thread
         assert t.is_alive()  # still inside select
         with pytest.raises(RunnerError, match="abandoned"):
@@ -1135,7 +1138,7 @@ def test_a_policy_with_an_abandoned_inference_is_not_reused(arm):
         never.set()
     t.join(5)
     assert not t.is_alive()  # the queued sentinel ends it once select returns
-    assert runner(arm, policy, max_seconds=0.2, park=False).run().reason == "max_seconds"
+    assert runner(arm, policy, max_seconds=0.2, park=False, max_obs_age_s=5.0).run().reason == "max_seconds"
 
 
 @pytest.mark.parametrize("join", [0.5, 1.0, 1.49, float("nan")])
