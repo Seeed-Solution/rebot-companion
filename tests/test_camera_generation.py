@@ -100,3 +100,14 @@ def test_generation_errors_have_clear_hints():
 
     with pytest.raises(ArmCommandRejected, match="call arm.detect\\(\\) again"):
         _call_with_hints(boom, "grasp of 'cup'")
+
+
+def test_positional_order_of_client_grasp_methods_is_unchanged(armd):
+    """``generation`` is last: callers passing overrides / tag positionally after ts_ms still bind correctly."""
+    box = [0.3, 0.3, 0.6, 0.7]
+    armd.client.grasp_dry_run("cup", box, 7, 1000.0, {"max_tilt": 1}, "t1")
+    sent = armd.rest_grasp_bodies[-1]
+    assert sent["overrides"] == {"max_tilt": 1} and sent["tag"] == "t1" and "generation" not in sent
+    armd.client.grasp_dry_run_detail("cup", box, 7, 1000.0, {"max_tilt": 2}, "t2")
+    sent = armd.rest_grasp_bodies[-1]
+    assert sent["overrides"] == {"max_tilt": 2} and sent["tag"] == "t2"
