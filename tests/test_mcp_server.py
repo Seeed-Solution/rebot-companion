@@ -72,6 +72,7 @@ ELEVATED_TOOLS = TOOLS | {"clear_fault", "set_keepout", "set_collision_guard"}
 
 
 TRIGGER_BODIES: list = []
+TRIGGER_GENERATION: dict = {}  # instance_id / frame_seq added to trigger replies (camera generation)
 
 
 def detector_transport() -> MockTransport:
@@ -88,6 +89,7 @@ def detector_transport() -> MockTransport:
                     "ts_ms": 1_762_000_000_050,
                     "count": 1,
                     "detections": [[0.5, 0.5, 0.2, 0.2, 0.9, "cup"], [0.1, 0.1, 0.1, 0.1, 0.1, "noise"]],
+                    **TRIGGER_GENERATION,
                 },
             )
         if req.url.path == "/api/v1/detection/latest":
@@ -405,6 +407,17 @@ async def test_detect(make_ctrl):
     (det,) = d["detections"]
     assert det["label"] == "cup" and det["box_norm"] == [0.4, 0.4, 0.6, 0.6] and det["center_norm"] == [0.5, 0.5]
     assert TRIGGER_BODIES[-1] == {"pipelines": ["yolo", "aruco"]}  # default: both
+
+
+@pytest.mark.asyncio
+async def test_detect_reports_camera_generation(make_ctrl, monkeypatch):
+    monkeypatch.setitem(TRIGGER_GENERATION, "instance_id", "vis-42")
+    monkeypatch.setitem(TRIGGER_GENERATION, "frame_seq", 1234)
+    async with Client(build_server(make_ctrl(start=False))) as c:
+        d = body(await c.call_tool("detect", {"wait_ms": 1000, "min_score": 0.3}))
+    assert (d["instance_id"], d["frame_seq"]) == ("vis-42", 1234)
+    (det,) = d["detections"]
+    assert (det["instance_id"], det["frame_seq"]) == ("vis-42", 1234)
 
 
 @pytest.mark.asyncio
@@ -2171,6 +2184,17 @@ async def test_grasp_dry_run_tool_is_lease_free_rest(armd, camera_url, monkeypat
         )
         assert not res.is_error, res.content
         assert body(res) == {"reachable": True, "code": None, "message": None}
+        assert "generation" not in grasp_posts[-1], "no instance_id/frame_seq: older armd, nothing sent"
+
+        res_gen = await c.call_tool(
+            "grasp_dry_run",
+            {"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "instance_id": "vis-42", "frame_seq": 1234},
+        )
+        assert not res_gen.is_error, res_gen.content
+        assert grasp_posts[-1]["generation"] == {"instance_id": "vis-42", "frame_seq": 1234}
+        await c.call_tool("grasp_dry_run", {"label": "cup", "box_norm": [0.4, 0.4, 0.6, 0.6], "instance_id": "vis-42"})
+        assert "generation" not in grasp_posts[-1], "only one of the two fields: omitted"
+        del grasp_posts[1:]  # keep the first post for the exact-body check below
 
         res_task = await c.call_tool(
             "grasp_dry_run",
@@ -2499,6 +2523,11 @@ async def test_measure_objects_multiview_tool(armd, make_ctrl):
         assert bad.is_error
         await c.call_tool("measure_objects_multiview", {"label": "banana", "pose_refine": "aruco"})
         assert armd.action_bodies[-1][1]["pose_refine"] == "aruco"
+        await c.call_tool(
+            "measure_objects_multiview",
+            {"box_norm": [0.3, 0.4, 0.55, 0.6], "frame_id": 7, "instance_id": "vis-42", "frame_seq": 1234},
+        )
+        assert armd.action_bodies[-1][1]["target"]["generation"] == {"instance_id": "vis-42", "frame_seq": 1234}
         assert (await c.call_tool("measure_objects_multiview", {"pose_refine": "markers"})).is_error
         assert "settle_min_s" not in armd.action_bodies[-1][1], "omitted unless given"
         await c.call_tool("measure_objects_multiview", {"label": "banana", "settle_min_s": 1.5})

@@ -291,6 +291,7 @@ class FakeArmd:
         self.collision_bodies: list[dict] = []
         self.collision_next_actions = 0  # trip halfway through each of the next N actions (resume after 0.2 s)
         self.trigger_bodies: list = []
+        self.camera_generation: dict | None = None  # {"instance_id", "frame_seq"} added to trigger replies
         self.ack_delays: dict[str, float] = {}  # command path -> seconds the ack is held (persisted commands)
         # sandbox (/api/v1/sandbox/*)
         self.sandbox_supported = True
@@ -1855,6 +1856,7 @@ class FakeArmd:
                         "frame_id": 7,
                         "ts_ms": 1000,
                         "detections": self.detections,
+                        **(self.camera_generation or {}),
                     },
                 )
             grasp_reply = maybe_grasp_rest_reply(self, method, path, request.content)
