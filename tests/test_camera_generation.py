@@ -142,7 +142,12 @@ def test_grasp_generation_keyword_for_hand_made_box(armd):
 )
 @pytest.mark.parametrize("feature", ["off", "on"])
 def test_bodies_pass_the_real_armd_parser(tmp_path, feature):
-    """Bodies reach armd's real request parser (``armd --follower mock`` with a grasp-capable profile)."""
+    """Bodies reach armd's real request parser (``armd --follower mock`` with a grasp-capable profile).
+
+    Skipped unless set: ``REBOT_ARMD_BIN`` (a built armd with the camera orientation feature, e.g.
+    ``<rebot-armd>/target/debug/armd``) and ``REBOT_ARMD_PROFILE`` (``kits/recamera-b601dm/profile/rebot-b601dm.json``
+    of that checkout; the plain mock profile has no grasp or measure_multiview). CI without armd skips it.
+    """
     from rebot import Arm
     from rebot.errors import RebotError
 
@@ -168,25 +173,59 @@ def test_bodies_pass_the_real_armd_parser(tmp_path, feature):
                 break
             except OSError:
                 time.sleep(0.2)
+        # Exact outcomes of armd (--follower mock, no camera). Feature off: the body parses and fails downstream
+        # (no box/table geometry; no vision provider). Feature on: armd checks that vision is up before it
+        # checks the generation, so every call ends VISION_UNAVAILABLE (CAMERA_GENERATION_REQUIRED is not
+        # reachable without vision). The old placement (generation inside target) is a parse error in both modes.
         with Arm("127.0.0.1", port, park_on_exit=False) as arm:
             arm.home()
             det = _det(instance_id="vis-42", frame_seq=1234)
 
             def code(fn):
                 try:
-                    fn()
+                    res = fn()
                 except RebotError as exc:
                     return getattr(exc, "code", None), str(exc)
-                return None, ""
+                return res, ""
 
-            c, msg = code(lambda: arm.measure_multiview("cup", target=det))
-            assert "unknown" not in msg.lower(), msg  # the parser accepts generation at the body root
+            want_grasp = "VISION_UNAVAILABLE" if feature == "on" else "INVALID_COMMAND"
+            want_mv = "VISION_UNAVAILABLE" if feature == "on" else "DETECTION_UNAVAILABLE"
+            reachable, dry_code, _msg = arm.grasp_dry_run("cup", box=BOX, generation=GEN)
+            assert (reachable, dry_code) == (False, want_grasp)
+            assert code(lambda: arm.grasp("cup", box=BOX, generation=GEN))[0] == want_grasp
+            assert code(lambda: arm.measure_multiview("cup", target=det))[0] == want_mv
             old = multiview_body("cup", target=_det())
             old["target"]["generation"] = GEN
             c, msg = code(lambda: arm.session._action("/api/v1/action/measure_multiview", old, 20.0, legacy_wait=None))
             assert c == "INVALID_COMMAND" and "unknown target field generation" in msg, (c, msg)
-            c, msg = code(lambda: arm.grasp_dry_run("cup", box=BOX, generation=GEN))
-            assert "unknown" not in msg.lower(), msg
     finally:
         proc.terminate()
         proc.wait(10)
+
+
+def test_detection_positional_construction_is_unchanged():
+    """The camera generation fields come last: positional construction keeps its meaning."""
+    import dataclasses
+
+    names = [f.name for f in dataclasses.fields(Detection)]
+    assert names[-2:] == ["instance_id", "frame_seq"]
+    pos = Detection("cup", 0.9, BOX, "t1", (0.45, 0.5), None, 7, 1000.0, 12.0)
+    assert (pos.track_id, pos.frame_id, pos.ts_ms, pos.length_px) == ("t1", 7, 1000.0, 12.0)
+    assert pos.instance_id is None and pos.frame_seq is None
+
+
+def test_real2sim_extra_targets_carry_generation():
+    from rebot_companion.real2sim.adapters.rebot_capture import _normalize_extra_targets
+
+    base = {"box_norm": list(BOX), "frame_id": 7}
+    (a, b, c, d) = _normalize_extra_targets(
+        [
+            {**base, "generation": GEN},
+            {**base, "instance_id": "vis-42", "frame_seq": 1234},
+            dict(base),
+            {**base, "instance_id": "vis-42"},
+        ]
+    )
+    assert a["target"]["generation"] == GEN and b["target"]["generation"] == GEN
+    assert "generation" not in c["target"] and "generation" not in d["target"]
+    assert multiview_body(target=a["target"])["generation"] == GEN
