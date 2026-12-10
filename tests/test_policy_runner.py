@@ -82,6 +82,23 @@ def arm(armd):
     return armd
 
 
+@pytest.fixture
+def fresh_obs(monkeypatch):
+    """Observations are always fresh: ``latest_observation_timed`` stamps the newest one with the
+    runner's clock (``time.monotonic``) at read time, so the age check sees 0 s.
+
+    For tests of deadline and stall stops: on a loaded host the fake armd's telemetry thread can be
+    descheduled past ``max_obs_age_s``, and the runner then stops with ``stale_observation`` instead of
+    the reason under test. The stale-observation stop has its own tests."""
+    real = ArmSession.latest_observation_timed
+
+    def stamped(self):
+        timed = real(self)
+        return None if timed is None else (time.monotonic(), timed[1])
+
+    monkeypatch.setattr(ArmSession, "latest_observation_timed", stamped)
+
+
 def runner(armd, policy, **kw) -> PolicyRunner:
     kw.setdefault("max_seconds", 0.6)
     return PolicyRunner(armd.client, policy, **kw)
@@ -200,7 +217,7 @@ def test_a_stale_camera_during_the_final_hold_stops(arm):
 
 
 @pytest.mark.parametrize("kw", [{}, {"max_steps": 2}])
-def test_the_deadline_during_the_final_hold_reports_max_seconds(arm, kw):
+def test_the_deadline_during_the_final_hold_reports_max_seconds(arm, kw, fresh_obs):
     """Policy ends at 0.5 s; its hold would last to 1.0 s, past the 0.8 s deadline: max_seconds, every time."""
 
     class TwoHz(Policy):
@@ -335,7 +352,7 @@ def test_stop_on_structured_servo_violation_includes_details(arm, monkeypatch):
     assert res.parked
 
 
-def test_stop_on_policy_stall(arm):
+def test_stop_on_policy_stall(arm, fresh_obs):
     release = threading.Event()
 
     class Slow(Policy):
@@ -1083,7 +1100,7 @@ def test_stop_reaches_the_e_stop_within_its_bound_while_a_send_is_stuck():
     "kw,reason",
     [({"max_seconds": 0.3, "stall_s": 10}, "max_seconds"), ({"max_seconds": 10, "stall_s": 0.3}, "policy_stall")],
 )
-def test_inference_that_never_returns_still_stops_parks_and_releases(arm, kw, reason):
+def test_inference_that_never_returns_still_stops_parks_and_releases(arm, kw, reason, fresh_obs):
     never = threading.Event()
 
     class Forever(Policy):
@@ -1115,7 +1132,7 @@ def test_the_inference_thread_ends_with_the_run_and_a_runner_runs_once(arm):
     assert runner(arm, policy, max_steps=3, park=False).run().reason == "max_steps"  # a new runner may reuse it
 
 
-def test_a_policy_with_an_abandoned_inference_is_not_reused(arm):
+def test_a_policy_with_an_abandoned_inference_is_not_reused(arm, fresh_obs):
     never = threading.Event()
 
     class Forever(Policy):
