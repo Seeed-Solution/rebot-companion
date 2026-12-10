@@ -6,7 +6,7 @@ import math
 from typing import Any, Callable, Sequence
 
 from . import _http
-from .detection import Detection, detection_evidence
+from .detection import Detection, detection_evidence, detection_generation
 from .errors import ArmCommandRejected, UnsupportedError
 from .measure import GRASP_MULTIVIEW_CAPABILITY, resolve_measure_ref
 
@@ -201,6 +201,10 @@ def unpack_grasp_call(
     if measure is not None:
         require_grasp_multiview_evidence(schema)
         extra["measurement_ref"] = resolve_measure_ref(measure)
+    if isinstance(target, Detection):
+        gen = detection_generation(target)
+        if gen is not None:
+            extra["generation"] = gen
     merged: dict[str, Any] = {}
     if isinstance(target, Detection) and ((caps and caps.get("grasp_backends")) or strat == "adaptive"):
         ev = detection_evidence(target)
@@ -225,6 +229,7 @@ def build_grasp_body(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     task: str | None = None,
@@ -251,6 +256,8 @@ def build_grasp_body(
         body["frame_id"] = int(frame_id)
     if ts_ms is not None:
         body["ts_ms"] = float(ts_ms)
+    if generation is not None:
+        body["generation"] = dict(generation)
     if overrides is not None if include_empty_overrides else bool(overrides):
         body["overrides"] = dict(overrides)  # type: ignore[arg-type]
     if tag is not None:
@@ -279,6 +286,7 @@ def rest_grasp_dry_run_detail(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     timeout: float | None = None,
@@ -310,6 +318,7 @@ def rest_grasp_dry_run_detail(
         box_norm,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,
@@ -349,6 +358,7 @@ def _prepare_ws_grasp_body(
     require_exec: bool,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     task: str | None = None,
@@ -378,6 +388,7 @@ def _prepare_ws_grasp_body(
         box_norm,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,
@@ -398,6 +409,7 @@ def ws_grasp(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     timeout: float | None = None,
@@ -418,6 +430,7 @@ def ws_grasp(
         require_exec=True,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,
@@ -438,6 +451,7 @@ def ws_grasp_dry_run_detail(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     timeout: float | None = None,
@@ -458,6 +472,7 @@ def ws_grasp_dry_run_detail(
         require_exec=False,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,

@@ -42,6 +42,17 @@ _HINTS = {
     "VISION_SYNC_SKEW": "stopped because camera and joint state timestamps are out of sync",
     "VISION_UNAVAILABLE": "cannot run because the required vision stream is unavailable",
     "TARGET_LOST": "stopped because the tracked target was lost",
+    "CAMERA_GENERATION_REQUIRED": (
+        "was refused because armd needs the camera generation (instance_id and frame_seq) of the detection that "
+        "supplied the box; use a Detection from arm.detect() (update rebot if it does not carry them)"
+    ),
+    "CAMERA_GENERATION_CHANGED": (
+        "was refused because the camera restarted or turned since the detection; call arm.detect() again"
+    ),
+    "CALIBRATION_ORIENTATION_MISMATCH": (
+        "was refused because the stored calibration was made with a different camera image orientation "
+        "(0 or 180 degrees) than the camera now delivers; set the camera orientation back or recalibrate in the cockpit"
+    ),
     "JUMP_LIMIT": "stopped because the policy output exceeded the joint jump safety limit",
     "STEP_LIMIT": "stopped because the policy output exceeded the per-step joint delta limit",
     "UNSUPPORTED_BACKEND": "requires a policy backend that this armd build does not support",

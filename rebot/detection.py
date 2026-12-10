@@ -20,6 +20,26 @@ PIPELINES = ("yolo", "aruco", "depth")
 DEFAULT_TRIGGER_PIPELINES = ("yolo", "aruco")
 
 
+def make_generation(instance_id: Any, frame_seq: Any) -> dict | None:
+    """``{"instance_id", "frame_seq"}`` for armd's ``generation`` request field; None unless both are present."""
+    if isinstance(instance_id, str) and instance_id and isinstance(frame_seq, int) and not isinstance(frame_seq, bool):
+        return {"instance_id": instance_id, "frame_seq": frame_seq}
+    return None
+
+
+def detection_generation(det: Any) -> dict | None:
+    """The camera generation of a detection (``instance_id`` + ``frame_seq``), or None (older armd)."""
+    return make_generation(getattr(det, "instance_id", None), getattr(det, "frame_seq", None))
+
+
+def frame_generation(body: Any) -> tuple[str | None, int | None]:
+    """``(instance_id, frame_seq)`` of a detection frame / trigger reply (None for a missing or invalid field)."""
+    if not isinstance(body, dict):
+        return None, None
+    g = make_generation(body.get("instance_id"), body.get("frame_seq"))
+    return (g["instance_id"], g["frame_seq"]) if g else (None, None)
+
+
 @dataclass
 class Detection:
     label: str
@@ -30,6 +50,8 @@ class Detection:
     corners_norm: list[tuple[float, float]] | None = None  # marker corners (not clamped)
     frame_id: int | None = None  # detector frame the box comes from (set by Arm.detect)
     ts_ms: float | None = None
+    instance_id: str | None = None  # camera generation: rebot-vision process instance of the frame (older armd: None)
+    frame_seq: int | None = None  # camera generation: monotonic frame number of the frame (older armd: None)
     length_px: float | None = None  # major-axis length in pixels (> 0)
     disp_fg: float | None = None  # foreground disparity
     disp_bg: float | None = None  # background disparity
@@ -54,6 +76,10 @@ class Detection:
             "center_norm": [round(v, 4) for v in self.center_norm],
             "track_id": self.track_id,
         }
+        if self.instance_id is not None:
+            d["instance_id"] = self.instance_id
+        if self.frame_seq is not None:
+            d["frame_seq"] = self.frame_seq
         if self.corners_norm is not None:
             d["corners_norm"] = [[round(u, 4), round(v, 4)] for u, v in self.corners_norm]
         if self.obb_corners_norm is not None:
@@ -633,7 +659,8 @@ class DetectionClient:
         return self.pipelines_supported
 
     def detect_once(self, wait_ms: int = 2500, pipelines: Sequence[str] | None = None) -> dict:
-        """One fresh inference result, normalised to ``{frame_id, ts_ms, raw, timeout, pipelines}``.
+        """One fresh inference result, normalised to
+        ``{frame_id, ts_ms, instance_id, frame_seq, raw, timeout, pipelines}``.
 
         Uses ``POST /api/v1/detection/trigger``. ``pipelines`` (``"yolo"`` / ``"aruco"`` / ``"depth"``) is sent
         when the provider supports per-request pipelines (perception API 2); ``None`` defaults to
@@ -662,6 +689,8 @@ class DetectionClient:
                 return {
                     "frame_id": body.get("frame_id"),
                     "ts_ms": body.get("ts_ms"),
+                    "instance_id": frame_generation(body)[0],
+                    "frame_seq": frame_generation(body)[1],
                     "timeout": bool(body.get("timeout")) or body.get("success") is False,
                     "pipelines": _ran(body),
                     "raw": body,
@@ -683,6 +712,8 @@ class DetectionClient:
         return {
             "frame_id": body.get("frame_id"),
             "ts_ms": body.get("ts_ms"),
+            "instance_id": frame_generation(body)[0],
+            "frame_seq": frame_generation(body)[1],
             "timeout": bool(body.get("timeout")),
             "pipelines": _ran(body),
             "raw": body,
