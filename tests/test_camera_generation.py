@@ -3,6 +3,11 @@ box forward it as ``generation`` only when both fields are present."""
 
 from __future__ import annotations
 
+import os
+import socket
+import subprocess
+import time
+
 import pytest
 from fake_armd import open_arm
 
@@ -41,15 +46,14 @@ def test_build_grasp_body_generation():
 
 
 def test_multiview_body_target_generation():
-    assert "generation" not in multiview_body(target=_det())["target"]
-    assert multiview_body(target=_det(instance_id="vis-42", frame_seq=1234))["target"]["generation"] == GEN
-    assert multiview_body(target=_det(instance_id="vis-42"))["target"].get("generation") is None
-    assert (
-        multiview_body(target={"box_norm": list(BOX), "frame_id": 7, "generation": GEN})["target"]["generation"] == GEN
-    )
+    assert "generation" not in multiview_body(target=_det())
+    b = multiview_body(target=_det(instance_id="vis-42", frame_seq=1234))
+    assert b["generation"] == GEN and "generation" not in b["target"], "root only: armd refuses it inside target"
+    assert "generation" not in multiview_body(target=_det(instance_id="vis-42"))
+    assert multiview_body(target={"box_norm": list(BOX), "frame_id": 7, "generation": GEN})["generation"] == GEN
     flat = {"box_norm": list(BOX), "instance_id": "vis-42", "frame_seq": 1234}
-    assert multiview_body(target=flat)["target"]["generation"] == GEN
-    assert "generation" not in multiview_body(target=BOX)["target"]
+    assert multiview_body(target=flat)["generation"] == GEN
+    assert "generation" not in multiview_body(target=BOX)
 
 
 def test_arm_detect_and_grasp_forward_generation(armd):
@@ -84,7 +88,8 @@ def test_arm_measure_multiview_forwards_generation(armd):
     with open_arm(armd) as arm:
         arm.home()
         arm.measure_multiview("cup", target=_det(instance_id="vis-42", frame_seq=1234))
-        assert armd.action_bodies[-1][1]["target"]["generation"] == GEN
+        body = armd.action_bodies[-1][1]
+        assert body["generation"] == GEN and "generation" not in body["target"]
 
 
 def test_generation_errors_have_clear_hints():
@@ -111,3 +116,77 @@ def test_positional_order_of_client_grasp_methods_is_unchanged(armd):
     armd.client.grasp_dry_run_detail("cup", box, 7, 1000.0, {"max_tilt": 2}, "t2")
     sent = armd.rest_grasp_bodies[-1]
     assert sent["overrides"] == {"max_tilt": 2} and sent["tag"] == "t2"
+
+
+def test_grasp_generation_keyword_for_hand_made_box(armd):
+    with open_arm(armd) as arm:
+        arm.home()
+        assert arm.grasp_dry_run("cup", box=BOX, generation=GEN) == (True, None, None)
+        assert armd.action_bodies[-1][1]["generation"] == GEN
+        arm.grasp("cup", box=BOX, generation=GEN)
+        assert armd.action_bodies[-1][1]["generation"] == GEN
+        assert arm.grasp_dry_run_detail("cup", box=BOX, generation=GEN)
+        assert armd.action_bodies[-1][1]["generation"] == GEN
+        # explicit generation wins over the detection's own
+        other = {"instance_id": "vis-43", "frame_seq": 9}
+        arm.grasp_dry_run(_det(instance_id="vis-42", frame_seq=1234), generation=other)
+        assert armd.action_bodies[-1][1]["generation"] == other
+        arm.grasp_dry_run("cup", box=BOX)
+        assert "generation" not in armd.action_bodies[-1][1]
+        with pytest.raises(ValueError, match="generation"):
+            arm.grasp_dry_run("cup", box=BOX, generation={"instance_id": "x"})
+
+
+@pytest.mark.skipif(
+    not os.environ.get("REBOT_ARMD_BIN"), reason="set REBOT_ARMD_BIN to a built armd (camera orientation)"
+)
+@pytest.mark.parametrize("feature", ["off", "on"])
+def test_bodies_pass_the_real_armd_parser(tmp_path, feature):
+    """Bodies reach armd's real request parser (``armd --follower mock`` with a grasp-capable profile)."""
+    from rebot import Arm
+    from rebot.errors import RebotError
+
+    profile = os.environ.get("REBOT_ARMD_PROFILE")
+    if not profile:
+        pytest.skip("set REBOT_ARMD_PROFILE to a profile with grasp and measure_multiview (rebot-b601dm.json)")
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if k != "ARMD_CAMERA_ORIENTATION"}
+    if feature == "on":
+        env["ARMD_CAMERA_ORIENTATION"] = "on"
+    proc = subprocess.Popen(
+        [os.environ["REBOT_ARMD_BIN"], "--follower", "mock", "--config", profile, "--port", str(port),
+         "--log-dir", "off", "--blackbox-dir", "off", "--episodes-dir", "off"],
+        cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.3).close()
+                break
+            except OSError:
+                time.sleep(0.2)
+        with Arm("127.0.0.1", port, park_on_exit=False) as arm:
+            arm.home()
+            det = _det(instance_id="vis-42", frame_seq=1234)
+
+            def code(fn):
+                try:
+                    fn()
+                except RebotError as exc:
+                    return getattr(exc, "code", None), str(exc)
+                return None, ""
+
+            c, msg = code(lambda: arm.measure_multiview("cup", target=det))
+            assert "unknown" not in msg.lower(), msg  # the parser accepts generation at the body root
+            old = multiview_body("cup", target=_det())
+            old["target"]["generation"] = GEN
+            c, msg = code(lambda: arm.session._action("/api/v1/action/measure_multiview", old, 20.0, legacy_wait=None))
+            assert c == "INVALID_COMMAND" and "unknown target field generation" in msg, (c, msg)
+            c, msg = code(lambda: arm.grasp_dry_run("cup", box=BOX, generation=GEN))
+            assert "unknown" not in msg.lower(), msg
+    finally:
+        proc.terminate()
+        proc.wait(10)

@@ -2527,7 +2527,8 @@ async def test_measure_objects_multiview_tool(armd, make_ctrl):
             "measure_objects_multiview",
             {"box_norm": [0.3, 0.4, 0.55, 0.6], "frame_id": 7, "instance_id": "vis-42", "frame_seq": 1234},
         )
-        assert armd.action_bodies[-1][1]["target"]["generation"] == {"instance_id": "vis-42", "frame_seq": 1234}
+        sent = armd.action_bodies[-1][1]
+        assert sent["generation"] == {"instance_id": "vis-42", "frame_seq": 1234} and "generation" not in sent["target"]
         assert (await c.call_tool("measure_objects_multiview", {"pose_refine": "markers"})).is_error
         assert "settle_min_s" not in armd.action_bodies[-1][1], "omitted unless given"
         await c.call_tool("measure_objects_multiview", {"label": "banana", "settle_min_s": 1.5})

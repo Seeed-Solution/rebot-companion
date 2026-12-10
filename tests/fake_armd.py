@@ -793,7 +793,7 @@ class FakeArmd:
         """Contract §2 body: known keys and ranges."""
         known = {"label", "min_score", "target", "motion", "axes", "views"}
         known |= {"baseline_m", "speed_scale", "return_to_start", "debug", "max_height_m"}
-        known |= {"pose_refine", "settle_min_s"}
+        known |= {"pose_refine", "settle_min_s", "generation"}
         if body.get("pose_refine", "auto") not in ("auto", "aruco", "off"):
             return False
         if set(body) - known:
@@ -802,6 +802,11 @@ class FakeArmd:
             return False
         tgt = body.get("target")
         if tgt is not None and (not isinstance(tgt, dict) or len(tgt.get("box_norm") or []) != 4):
+            return False
+        if tgt is not None and set(tgt) - {"box_norm", "frame_id"}:
+            return False  # real armd: "unknown target field" (generation belongs at the body root)
+        gen = body.get("generation")
+        if gen is not None and not (isinstance(gen, dict) and set(gen) == {"instance_id", "frame_seq"}):
             return False
         ranges = {
             "min_score": (0.0, 1.0),
