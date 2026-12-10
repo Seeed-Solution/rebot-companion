@@ -486,8 +486,11 @@ class _InferenceWorker:
         policy: Policy,
         wake: threading.Event,
         cancel_poll: Callable[[], bool] | None = None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> None:
         self.policy, self.wake, self._cancel_poll = policy, wake, cancel_poll
+        # ``wake`` is shared by stops and finished calls; only this says whether a wake-up was a stop
+        self._stop_requested = stop_requested or (lambda: False)
         self._req: queue.Queue = queue.Queue()
         self._done = threading.Event()
         self._out: tuple[Any, BaseException | None] = (None, None)
@@ -519,7 +522,7 @@ class _InferenceWorker:
             self.wake.set()
 
     def call(self, args: tuple, timeout: float) -> tuple[bool, Any]:
-        """``(True, action)`` or ``(False, None)`` on timeout / wake-up by a stop; re-raises the policy's error."""
+        """``(True, action)`` or ``(False, None)`` on timeout or a stop; re-raises the policy's error."""
         return self.call_fn(self.policy.select, args, {}, timeout)
 
     def call_fn(self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float) -> tuple[bool, Any]:
@@ -533,14 +536,16 @@ class _InferenceWorker:
         while not self._done.is_set():
             if self._cancel_poll is not None and self._cancel_poll():
                 return False, None
+            if self._stop_requested():
+                return False, None  # a stop before or during the call
             left = end - time.monotonic()
             if left <= 0:
                 return False, None
             step = min(left, 0.02) if self._cancel_poll is not None else left
             if self.wake.wait(step):
+                # a stop, this call's result, or a late wake-up from an earlier call that the caller had
+                # already collected: the loop condition and the stop check above tell them apart
                 self.wake.clear()
-                if not self._done.is_set():
-                    return False, None  # woken by request_stop
         self.busy = False
         value, exc = self._out
         if exc is not None:
@@ -2025,12 +2030,16 @@ class PolicyRunner(_PolicyRunnerPreflightMixin):
 
     def _infer(self, args: tuple, timeout: float) -> tuple[bool, Any]:
         if self._worker is None:
-            self._worker = _InferenceWorker(self.policy, self._wake, cancel_poll=self._poll_cancel)
+            self._worker = _InferenceWorker(
+                self.policy, self._wake, cancel_poll=self._poll_cancel, stop_requested=self._stop.is_set
+            )
         return self._worker.call(args, timeout)
 
     def _infer_call(self, fn: Any, args: tuple, kwargs: dict[str, Any], timeout: float) -> tuple[bool, Any]:
         if self._worker is None:
-            self._worker = _InferenceWorker(self.policy, self._wake, cancel_poll=self._poll_cancel)
+            self._worker = _InferenceWorker(
+                self.policy, self._wake, cancel_poll=self._poll_cancel, stop_requested=self._stop.is_set
+            )
         return self._worker.call_fn(fn, args, kwargs, timeout)
 
     def _stop_sender(self) -> bool:
