@@ -37,6 +37,7 @@ from rebot_companion.policy_runner import (  # noqa: E402
     ReplayPolicy,
     RunnerError,
     SinePolicy,
+    _InferenceWorker,
     _Segment,
     main,
     parse_policy,
@@ -2634,3 +2635,77 @@ def test_lease_client_id(arm):
     assert arm.acquires[-1][0] == f"rebot-policy-{os.getpid()}"
     runner(arm, SinePolicy(0, 0.05, 1.0), max_seconds=0.2, client_id="my-policy").run()
     assert arm.acquires[-1][0] == "my-policy"
+
+
+# --------------------------------------------------------------------------- inference worker wake-up
+
+
+class _GatedWake(threading.Event):
+    """The worker's wake event; its first ``set()`` blocks until ``gate`` is set. This forces the order
+    "result ready (``_done``), caller returned, then the worker sets wake" deterministically."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+        self.held = threading.Event()  # the worker is inside the gated set()
+        self._first = True
+
+    def set(self):
+        if self._first:
+            self._first = False
+            self.held.set()
+            assert self.gate.wait(10), "test did not open the gate"
+        super().set()
+
+
+def test_a_wake_left_by_a_finished_call_does_not_end_the_next_call():
+    wake = _GatedWake()
+    go, polls = threading.Event(), []
+
+    def poll():  # called once per wait cycle of call_fn; releases the second call on its 2nd cycle
+        polls.append(1)
+        if len(polls) == 2:
+            go.set()
+        return False
+
+    worker = _InferenceWorker(sine(), wake, cancel_poll=poll)
+    try:
+        # 1st call: the caller sees the result (polling) while the worker is held before wake.set()
+        assert worker.call_fn(lambda: "first", (), {}, 5.0) == (True, "first")
+        assert wake.held.wait(5)
+        wake.gate.set()
+        assert wake.wait(5)  # the late wake-up from the finished call is now pending
+        polls.clear()
+        # 2nd call blocks until poll() releases it; the pending wake-up is not a stop
+        assert worker.call_fn(lambda: go.wait(5) and "second", (), {}, 5.0) == (True, "second")
+    finally:
+        go.set()
+        worker.close(5)
+
+
+def test_a_stop_before_the_call_ends_it():
+    stop, wake, never = threading.Event(), threading.Event(), threading.Event()
+    stop.set()
+    wake.set()  # request_stop sets the stop, then wakes
+    worker = _InferenceWorker(sine(), wake, cancel_poll=lambda: False, stop_requested=stop.is_set)
+    try:
+        assert worker.call_fn(never.wait, (5,), {}, 5.0) == (False, None)
+    finally:
+        never.set()
+        worker.close(5)
+
+
+def test_a_stop_during_the_call_ends_it():
+    stop, wake, never = threading.Event(), threading.Event(), threading.Event()
+
+    def blocked():
+        stop.set()  # request_stop while the call runs
+        wake.set()
+        return never.wait(5)
+
+    worker = _InferenceWorker(sine(), wake, stop_requested=stop.is_set)  # no cancel_poll: waits on wake only
+    try:
+        assert worker.call_fn(blocked, (), {}, 5.0) == (False, None)
+    finally:
+        never.set()
+        worker.close(5)
