@@ -5,6 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 HINTS = {
+    "CAMERA_GENERATION_REQUIRED": "pass instance_id and frame_seq from the same detect result as box_norm; "
+    "if detect shows none, update rebot-mcp",
+    "CAMERA_GENERATION_CHANGED": "the camera restarted or turned since that detection; call detect again",
+    "CALIBRATION_ORIENTATION_MISMATCH": "the calibration was made with another camera image orientation (0/180); "
+    "set the orientation back or recalibrate in the cockpit",
     "LEASE_BUSY": "the web cockpit or another client holds control; ask the user to release it, "
     "or call take_control(force=true) after the user confirms",
     "LEASE_LOST": "control was taken by another client",

@@ -83,6 +83,7 @@ from rebot.detection import (
     DEFAULT_TRIGGER_PIPELINES,
     DetectionClient,
     DetectorUnavailable,
+    make_generation,
     parse_detections,
 )
 from rebot.errors import OperatorRequired, RebotError, UnsupportedError
@@ -1581,9 +1582,13 @@ class Controller:
             wanted = [pipelines]
         res = self.detector.detect_once(wait_ms=wait_ms, pipelines=wanted)
         dets = [d for d in parse_detections(res["raw"]) if d.score >= min_score]
+        for d in dets:
+            d.instance_id, d.frame_seq = res.get("instance_id"), res.get("frame_seq")
         out = {
             "frame_id": res["frame_id"],
             "ts_ms": res["ts_ms"],
+            "instance_id": res.get("instance_id"),
+            "frame_seq": res.get("frame_seq"),
             "pipelines": res.get("pipelines"),
             "count": len(dets),
             "detections": [
@@ -1617,11 +1622,16 @@ class Controller:
         axes: str | None = None,
         pose_refine: str | None = None,
         settle_min_s: float | None = None,
+        instance_id: str | None = None,
+        frame_seq: int | None = None,
     ) -> dict:
         self._require_control_allowed("measure_objects_multiview")
         if box_norm is None and frame_id is not None:
             raise ToolFail("INVALID_ARGUMENT", "frame_id needs box_norm")
         target = None if box_norm is None else {"box_norm": box_norm, "frame_id": frame_id}
+        gen = make_generation(instance_id, frame_seq)
+        if target is not None and gen is not None:
+            target["generation"] = gen
         if (self.schema().capabilities or {}).get(MULTIVIEW_CAPABILITY) is not True:
             raise ToolFail(
                 "UNSUPPORTED",
@@ -1658,6 +1668,8 @@ class Controller:
         evidence: dict[str, Any] | None = None,
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: int | None = None,
+        instance_id: str | None = None,
+        frame_seq: int | None = None,
     ) -> dict[str, Any]:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
         if not isinstance(label, str) or not label.strip():
@@ -1670,8 +1682,11 @@ class Controller:
             raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
         if strategy is not None and strategy not in ("legacy", "adaptive"):
             raise ToolFail("INVALID_ARGUMENT", "strategy must be 'legacy' or 'adaptive'")
+        gen = make_generation(instance_id, frame_seq)
         if strategy != "adaptive":
             kw: dict[str, Any] = {}
+            if gen is not None:
+                kw["generation"] = gen
             if strategy is not None:
                 kw["strategy"] = strategy
             if evidence is not None:
@@ -1695,6 +1710,7 @@ class Controller:
             evidence=evidence,
             pose_preferences=pose_preferences,
             budget_ms=budget_ms,
+            generation=gen,
         )
         return format_adaptive_dry_run(data)
 
@@ -3039,6 +3055,8 @@ def build_server(
         evidence: dict[str, Any] | None = None,
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
+        instance_id: str | None = None,
+        frame_seq: int | None = None,
     ) -> dict:
         return await run(
             ctrl.grasp_dry_run,
@@ -3052,6 +3070,8 @@ def build_server(
             evidence,
             pose_preferences,
             budget_ms,
+            instance_id,
+            frame_seq,
         )
 
     @tool(
@@ -3347,7 +3367,8 @@ def build_server(
             "settle_min_s (0.5..3.0, armd default 1.0): wait at each view pose before the stillness check; shorter "
             "saves time and can end in more retries or MOVED. Uses "
             "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
-            "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "
+            "box_norm [x0, y0, x1, y1] (+ frame_id, instance_id, frame_seq) from detect, else the best "
+            "detection matching label. Returns "
             "the action plus measurement{method, objects[{label, score, centroid_m, top_z_m, height_m, width_m, "
             "length_m, yaw_deg, n_points, reproj_rms_px, views_used}], table_check{n_points, median_abs_mm, "
             "p90_abs_mm}, views, why, timing, settle_min_s, camera_hold, frame_source, pose_refine} (base frame, "
@@ -3370,6 +3391,8 @@ def build_server(
             axes: Literal["x", "xy"] | None = None,
             pose_refine: Literal["auto", "aruco", "off"] | None = None,
             settle_min_s: Annotated[float | None, Field(ge=0.5, le=3.0, allow_inf_nan=False)] = None,
+            instance_id: str | None = None,
+            frame_seq: int | None = None,
         ) -> dict:
             return await run_motion(
                 ctrl.measure_objects_multiview,
@@ -3386,6 +3409,8 @@ def build_server(
                 axes,
                 pose_refine,
                 settle_min_s,
+                instance_id,
+                frame_seq,
             )
 
         @tool(
