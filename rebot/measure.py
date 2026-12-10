@@ -406,9 +406,9 @@ def multiview_body(
         tgt: dict = {"box_norm": list(b)}
         if frame_id is not None:
             tgt["frame_id"] = int(frame_id)
-        if gen is not None:
-            tgt["generation"] = gen
         body["target"] = tgt
+        if gen is not None:
+            body["generation"] = gen  # body root: armd refuses unknown fields inside target
     if label is not None:
         if not isinstance(label, str) or not label or len(label) > 128:
             raise ValueError("label must be a non-empty string (at most 128 characters)")

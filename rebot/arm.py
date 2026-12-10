@@ -634,6 +634,7 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
+        generation: Optional[dict] = None,
     ) -> ActionResult:
         """Pick up a detected object: ``arm.grasp(detection)`` or ``arm.grasp("cup", box=(x0, y0, x1, y1))``.
 
@@ -641,7 +642,8 @@ class Arm:
         :class:`MultiViewResult` (or ``measurement_ref`` string) as grasp evidence (capability
         ``grasp_multiview_evidence``). ``strategy="adaptive"`` selects and executes an adaptive 6-DOF
         grasp (capability ``grasp_select_exec``). Detection evidence fields are forwarded when
-        ``grasp_backends`` is set or ``strategy="adaptive"``.
+        ``grasp_backends`` is set or ``strategy="adaptive"``. ``generation={"instance_id": ..., "frame_seq": ...}``
+        is the camera generation of a hand-made ``box`` (a detection from :meth:`detect` carries its own).
         """
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
             "grasp",
@@ -655,6 +657,7 @@ class Arm:
             evidence=evidence,
             pose_preferences=pose_preferences,
             budget_ms=budget_ms,
+            generation=generation,
             require_exec=True,
         )
         return self._motion(
@@ -676,6 +679,7 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
+        generation: Optional[dict] = None,
     ) -> dict:
         """Check reachability without moving and return the full server reply dict."""
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
@@ -689,6 +693,7 @@ class Arm:
             evidence=evidence,
             pose_preferences=pose_preferences,
             budget_ms=budget_ms,
+            generation=generation,
         )
         return self._run(
             lambda: self.session.grasp_dry_run_detail(
@@ -707,6 +712,7 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
+        generation: Optional[dict] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """Check reachability of a detection without moving the arm; returns ``(reachable, code, message)``.
 
@@ -724,6 +730,7 @@ class Arm:
             evidence=evidence,
             pose_preferences=pose_preferences,
             budget_ms=budget_ms,
+            generation=generation,
         )
         return self._run(
             lambda: self.session.grasp_dry_run(

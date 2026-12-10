@@ -6,7 +6,7 @@ import math
 from typing import Any, Callable, Sequence
 
 from . import _http
-from .detection import Detection, detection_evidence, detection_generation
+from .detection import Detection, detection_evidence, detection_generation, make_generation
 from .errors import ArmCommandRejected, UnsupportedError
 from .measure import GRASP_MULTIVIEW_CAPABILITY, resolve_measure_ref
 
@@ -175,6 +175,7 @@ def unpack_grasp_call(
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
     require_exec: bool = False,
+    generation: dict | None = None,
 ) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
     """Unpack ``Arm.grasp*`` arguments, validate adaptive args, check capabilities, and merge evidence."""
     strat = validate_grasp_strategy(strategy)
@@ -201,7 +202,16 @@ def unpack_grasp_call(
     if measure is not None:
         require_grasp_multiview_evidence(schema)
         extra["measurement_ref"] = resolve_measure_ref(measure)
-    if isinstance(target, Detection):
+    if generation is not None:
+        gen = (
+            make_generation(generation.get("instance_id"), generation.get("frame_seq"))
+            if isinstance(generation, dict)
+            else None
+        )
+        if gen is None:
+            raise ValueError('generation must be {"instance_id": str, "frame_seq": int} (from arm.detect())')
+        extra["generation"] = gen
+    elif isinstance(target, Detection):
         gen = detection_generation(target)
         if gen is not None:
             extra["generation"] = gen
