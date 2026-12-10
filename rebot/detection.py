@@ -50,8 +50,6 @@ class Detection:
     corners_norm: list[tuple[float, float]] | None = None  # marker corners (not clamped)
     frame_id: int | None = None  # detector frame the box comes from (set by Arm.detect)
     ts_ms: float | None = None
-    instance_id: str | None = None  # camera generation: rebot-vision process instance of the frame (older armd: None)
-    frame_seq: int | None = None  # camera generation: monotonic frame number of the frame (older armd: None)
     length_px: float | None = None  # major-axis length in pixels (> 0)
     disp_fg: float | None = None  # foreground disparity
     disp_bg: float | None = None  # background disparity
@@ -67,6 +65,8 @@ class Detection:
     mask_focus: bool | None = None  # segmentation mask focus flag
     obb_corners_norm: list[tuple[float, float]] | None = None  # 4 oriented box corners (not clamped)
     contour_norm: list[tuple[float, float]] | None = None  # segmentation exterior contour (normalised)
+    instance_id: str | None = None  # camera generation: rebot-vision process instance of the frame (older armd: None)
+    frame_seq: int | None = None  # camera generation: monotonic frame number of the frame (older armd: None)
 
     def to_dict(self) -> dict:
         d = {
