@@ -32,6 +32,7 @@ from rebot.detection import (  # noqa: F401  (re-exported)
     Detection,
     DetectionClient,
     DetectorUnavailable,
+    frame_generation,
     parse_detections,
 )
 
@@ -503,6 +504,9 @@ def annotated_snapshot(
     snap = grabber.snapshot(timeout=timeout, jpeg_quality=jpeg_quality, max_width=max_width)
     det = detector.latest(wait_ms=0)
     dets = [d for d in parse_detections(det, (snap.width, snap.height)) if d.score >= min_score]
+    inst, seq = frame_generation(det)
+    for d in dets:  # camera generation of the detector frame: forward it with a box taken from this reply
+        d.instance_id, d.frame_seq = inst, seq
     quality = grabber.jpeg_quality if jpeg_quality is None else jpeg_quality
     out = annotate(snap, dets, min_score, quality=quality)
     meta: dict = {
@@ -512,6 +516,8 @@ def annotated_snapshot(
         "detections": [d.to_dict() for d in dets],
         "det_frame_id": det.get("frame_id"),
         "det_ts_ms": det.get("ts_ms"),
+        "det_instance_id": inst,
+        "det_frame_seq": seq,
         "det_age_vs_frame_ms": (
             (snap.device_ts_ms - det["ts_ms"])
             if isinstance(snap.device_ts_ms, int) and isinstance(det.get("ts_ms"), int)
