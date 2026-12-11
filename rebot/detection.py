@@ -518,6 +518,13 @@ def parse_detections(
     if not raw:
         return []
     own = frame_generation(raw)
+    if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+        data = raw["data"]
+        if not isinstance(raw.get("boxes"), list) and not isinstance(raw.get("detections"), list):
+            if isinstance(data.get("boxes"), list) or isinstance(data.get("detections"), list):
+                own = (
+                    frame_generation(data) if frame_generation(data) != (None, None) else own
+                )  # data supplies the boxes
     gen_inst, gen_seq = own if own != (None, None) else _generation
     if isinstance(raw, dict):
         inner = raw.get("result") or (raw.get("results") if isinstance(raw.get("results"), dict) else None)
