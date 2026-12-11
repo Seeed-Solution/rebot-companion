@@ -40,6 +40,12 @@ def frame_generation(body: Any) -> tuple[str | None, int | None]:
     return (g["instance_id"], g["frame_seq"]) if g else (None, None)
 
 
+def _generation_keys(body: Any) -> dict:
+    """``{"instance_id", "frame_seq"}`` of a frame when both are present, else ``{}`` (no null keys)."""
+    inst, seq = frame_generation(body)
+    return {} if inst is None else {"instance_id": inst, "frame_seq": seq}
+
+
 @dataclass
 class Detection:
     label: str
@@ -496,7 +502,9 @@ def _raw_box(item: Any, corners: list[tuple[float, float]] | None, raw_fmt: str 
     return cx, cy, w, h, score, str(label), track
 
 
-def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[Detection]:
+def parse_detections(
+    raw: Any, ref_res: tuple[int, int] | None = None, _generation: tuple[str | None, int | None] = (None, None)
+) -> list[Detection]:
     """Detector payload -> normalised boxes (port of the cockpit's ``parseDetections``).
 
     Accepts the envelopes ``result`` / ``results`` / ``boxes`` / ``detections`` / ``data.*`` plus
@@ -504,15 +512,18 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
     or dicts with ``format`` ``xywh_center`` / ``xyxy`` / ``xywh_top_left`` / ``corners`` / ``obb`` / ``rbox``.
     Values with ``cx|cy|w|h > 1.05`` are pixels and are divided by the payload ``width/height/resolution``,
     else by ``ref_res`` (usually the snapshot size); pixel items without a resolution are dropped.
-    Scores are clamped to [0, 1]; boxes are clamped to the frame.
+    Scores are clamped to [0, 1]; boxes are clamped to the frame. A payload (or its outer envelope) carrying
+    ``instance_id`` and ``frame_seq`` (the camera generation of the frame) tags every detection with them.
     """
     if not raw:
         return []
+    own = frame_generation(raw)
+    gen_inst, gen_seq = own if own != (None, None) else _generation
     if isinstance(raw, dict):
         inner = raw.get("result") or (raw.get("results") if isinstance(raw.get("results"), dict) else None)
         if isinstance(inner, dict) and not raw.get("boxes") and not raw.get("detections"):
             ref = ref_res or ((raw["width"], raw["height"]) if raw.get("width") and raw.get("height") else None)
-            return parse_detections(inner, ref)
+            return parse_detections(inner, ref, (gen_inst, gen_seq))
     items, ref_w, ref_h = _items(raw)
     if ref_res and len(ref_res) >= 2:
         ref_w = ref_w or _num(ref_res[0])
@@ -569,6 +580,8 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
                 corners_norm=[(u / sx, v / sy) for u, v in corners] if corners else None,
                 obb_corners_norm=[(u / sx, v / sy) for u, v in obb_corners] if obb_corners else None,
                 contour_norm=contour_norm,
+                instance_id=gen_inst,
+                frame_seq=gen_seq,
                 angle_deg=angle_deg,
                 angle_conf=_find_field(item, "angle_conf", _opt_unit_float) if isinstance(item, dict) else None,
                 grasp_width_px=_find_field(item, "grasp_width_px", _opt_pos_float) if isinstance(item, dict) else None,
@@ -689,8 +702,7 @@ class DetectionClient:
                 return {
                     "frame_id": body.get("frame_id"),
                     "ts_ms": body.get("ts_ms"),
-                    "instance_id": frame_generation(body)[0],
-                    "frame_seq": frame_generation(body)[1],
+                    **_generation_keys(body),
                     "timeout": bool(body.get("timeout")) or body.get("success") is False,
                     "pipelines": _ran(body),
                     "raw": body,
@@ -712,8 +724,7 @@ class DetectionClient:
         return {
             "frame_id": body.get("frame_id"),
             "ts_ms": body.get("ts_ms"),
-            "instance_id": frame_generation(body)[0],
-            "frame_seq": frame_generation(body)[1],
+            **_generation_keys(body),
             "timeout": bool(body.get("timeout")),
             "pipelines": _ran(body),
             "raw": body,

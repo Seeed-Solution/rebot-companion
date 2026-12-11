@@ -1127,7 +1127,6 @@ class Arm:
                 if d.score < min_score or (label is not None and d.label.lower() != label.lower()):
                     continue
                 d.frame_id, d.ts_ms = res.get("frame_id"), res.get("ts_ms")
-                d.instance_id, d.frame_seq = res.get("instance_id"), res.get("frame_seq")
                 out.append(d)
             return sorted(out, key=lambda d: -d.score)
 
