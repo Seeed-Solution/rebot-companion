@@ -1582,13 +1582,10 @@ class Controller:
             wanted = [pipelines]
         res = self.detector.detect_once(wait_ms=wait_ms, pipelines=wanted)
         dets = [d for d in parse_detections(res["raw"]) if d.score >= min_score]
-        for d in dets:
-            d.instance_id, d.frame_seq = res.get("instance_id"), res.get("frame_seq")
         out = {
             "frame_id": res["frame_id"],
             "ts_ms": res["ts_ms"],
-            "instance_id": res.get("instance_id"),
-            "frame_seq": res.get("frame_seq"),
+            **{k: res[k] for k in ("instance_id", "frame_seq") if k in res},  # camera generation, when armd sends it
             "pipelines": res.get("pipelines"),
             "count": len(dets),
             "detections": [
