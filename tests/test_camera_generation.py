@@ -127,10 +127,6 @@ def test_grasp_generation_keyword_for_hand_made_box(armd):
         assert armd.action_bodies[-1][1]["generation"] == GEN
         assert arm.grasp_dry_run_detail("cup", box=BOX, generation=GEN)
         assert armd.action_bodies[-1][1]["generation"] == GEN
-        # explicit generation wins over the detection's own
-        other = {"instance_id": "vis-43", "frame_seq": 9}
-        arm.grasp_dry_run(_det(instance_id="vis-42", frame_seq=1234), generation=other)
-        assert armd.action_bodies[-1][1]["generation"] == other
         arm.grasp_dry_run("cup", box=BOX)
         assert "generation" not in armd.action_bodies[-1][1]
         with pytest.raises(ValueError, match="generation"):
@@ -229,3 +225,53 @@ def test_real2sim_extra_targets_carry_generation():
     assert a["target"]["generation"] == GEN and b["target"]["generation"] == GEN
     assert "generation" not in c["target"] and "generation" not in d["target"]
     assert multiview_body(target=a["target"])["generation"] == GEN
+
+
+def test_explicit_generation_conflicting_with_tagged_detection_is_refused(armd):
+    tagged = _det(instance_id="vis-42", frame_seq=1234)
+    other = {"instance_id": "vis-43", "frame_seq": 9}
+    with open_arm(armd) as arm:
+        arm.home()
+        for call in (arm.grasp_dry_run, arm.grasp_dry_run_detail, arm.grasp):
+            n = len(armd.action_bodies)
+            with pytest.raises(ValueError, match="conflicts"):
+                call(tagged, generation=other)
+            assert len(armd.action_bodies) == n, "nothing is sent"
+            call(tagged, generation=dict(GEN))  # equal values are fine
+            assert armd.action_bodies[-1][1]["generation"] == GEN
+        arm.grasp_dry_run(_det(), generation=other)  # an untagged detection takes the explicit value
+        assert armd.action_bodies[-1][1]["generation"] == other
+
+
+def test_annotated_snapshot_keeps_generation_per_box(monkeypatch):
+    from rebot_companion import snapshot as snapmod
+
+    snap = snapmod.Snapshot(jpeg=b"", width=160, height=120, device_ts_ms=1000, host_rx_ms=0)
+
+    class Grabber:
+        jpeg_quality = 70
+
+        def snapshot(self, **_kw):
+            return snap
+
+    class Detector:
+        def __init__(self, extra):
+            self.extra = extra
+
+        def latest(self, wait_ms=0):
+            return {
+                "frame_id": 5,
+                "ts_ms": 990,
+                "detections": [
+                    {"format": "xyxy", "x0": 0.3, "y0": 0.3, "x1": 0.6, "y1": 0.7, "score": 0.9, "label": "cup"}
+                ],
+                **self.extra,
+            }
+
+    monkeypatch.setattr(snapmod, "annotate", lambda s, dets, min_score, quality=None: s)
+    _, meta = snapmod.annotated_snapshot(Grabber(), Detector(GEN))
+    (d,) = meta["detections"]
+    assert (d["instance_id"], d["frame_seq"]) == ("vis-42", 1234)
+    assert (meta["det_instance_id"], meta["det_frame_seq"]) == ("vis-42", 1234)
+    _, old = snapmod.annotated_snapshot(Grabber(), Detector({}))
+    assert "instance_id" not in old["detections"][0] and old["det_instance_id"] is None
