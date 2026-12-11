@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .client import ActionResult, _checked_finite_float, _strict_int
-from .detection import Detection, frame_generation, parse_detections
+from .detection import Detection, parse_detections
 from .errors import ArmFaultError, MotionTimeout, UnsupportedError
 
 CURRENT_VIEW = "<current>"
@@ -375,7 +375,6 @@ def _detect_fresh(
                 continue
             det.frame_id = frame_id
             det.ts_ms = res.get("ts_ms")
-            det.instance_id, det.frame_seq = frame_generation(raw)
             out.append(det)
         out.sort(key=lambda d: -d.score)
         return out
