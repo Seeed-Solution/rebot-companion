@@ -210,6 +210,12 @@ def unpack_grasp_call(
         )
         if gen is None:
             raise ValueError('generation must be {"instance_id": str, "frame_seq": int} (from arm.detect())')
+        own = detection_generation(target) if isinstance(target, Detection) else None
+        if own is not None and own != gen:
+            raise ValueError(
+                f"generation={gen!r} conflicts with the detection's own camera generation {own!r}; "
+                "pass one of them (equal values are fine)"
+            )
         extra["generation"] = gen
     elif isinstance(target, Detection):
         gen = detection_generation(target)

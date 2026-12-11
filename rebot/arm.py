@@ -643,7 +643,8 @@ class Arm:
         ``grasp_multiview_evidence``). ``strategy="adaptive"`` selects and executes an adaptive 6-DOF
         grasp (capability ``grasp_select_exec``). Detection evidence fields are forwarded when
         ``grasp_backends`` is set or ``strategy="adaptive"``. ``generation={"instance_id": ..., "frame_seq": ...}``
-        is the camera generation of a hand-made ``box`` (a detection from :meth:`detect` carries its own).
+        is the camera generation of a hand-made ``box`` (a detection from :meth:`detect` carries its own; a
+        different explicit value raises ``ValueError``).
         """
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
             "grasp",
