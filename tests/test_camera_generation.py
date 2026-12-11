@@ -274,4 +274,54 @@ def test_annotated_snapshot_keeps_generation_per_box(monkeypatch):
     assert (d["instance_id"], d["frame_seq"]) == ("vis-42", 1234)
     assert (meta["det_instance_id"], meta["det_frame_seq"]) == ("vis-42", 1234)
     _, old = snapmod.annotated_snapshot(Grabber(), Detector({}))
-    assert "instance_id" not in old["detections"][0] and old["det_instance_id"] is None
+    assert "instance_id" not in old["detections"][0] and "det_instance_id" not in old and "det_frame_seq" not in old
+
+
+_RAW_DET = {"format": "xyxy", "x0": 0.3, "y0": 0.3, "x1": 0.6, "y1": 0.7, "score": 0.9, "label": "cup"}
+
+
+def test_parse_detections_keeps_generation_through_envelopes():
+    from rebot.detection import parse_detections
+
+    for payload in (
+        {**GEN, "detections": [_RAW_DET]},
+        {**GEN, "result": {"detections": [_RAW_DET]}},
+        {**GEN, "results": {"boxes": [_RAW_DET]}},
+        {"result": {**GEN, "detections": [_RAW_DET]}},
+    ):
+        (d,) = parse_detections(payload)
+        assert (d.instance_id, d.frame_seq) == ("vis-42", 1234), payload
+    (d,) = parse_detections({"detections": [_RAW_DET]})
+    assert (d.instance_id, d.frame_seq) == (None, None)
+    (d,) = parse_detections({"instance_id": "vis-42", "detections": [_RAW_DET]})
+    assert (d.instance_id, d.frame_seq) == (None, None), "needs both fields"
+
+
+def test_frame_provenance_keys_only_when_both_present(armd):
+    from rebot.detection import DetectionClient
+
+    armd.detections = [_RAW_DET]
+    dc = DetectionClient(armd.url, transport=armd.transport)
+    assert "instance_id" not in dc.detect_once() and "frame_seq" not in dc.detect_once()
+    armd.camera_generation = {"instance_id": "vis-42"}
+    assert "instance_id" not in dc.detect_once()
+    armd.camera_generation = dict(GEN)
+    res = dc.detect_once()
+    assert (res["instance_id"], res["frame_seq"]) == ("vis-42", 1234)
+
+
+def test_parsed_detection_generation_reaches_grasp_and_multiview_root(armd):
+    from rebot.detection import parse_detections
+
+    (d,) = parse_detections({**GEN, "result": {"detections": [_RAW_DET]}})
+    d.frame_id = 7
+    armd.measure_multiview_cap = True
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.grasp_dry_run(d)
+        assert armd.action_bodies[-1][1]["generation"] == GEN
+        arm.grasp(d)
+        assert armd.action_bodies[-1][1]["generation"] == GEN
+        arm.measure_multiview("cup", target=d)
+        body = armd.action_bodies[-1][1]
+        assert body["generation"] == GEN and "generation" not in body["target"]

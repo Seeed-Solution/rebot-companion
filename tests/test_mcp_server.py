@@ -404,7 +404,9 @@ async def test_detect(make_ctrl):
     async with Client(build_server(make_ctrl(start=False))) as c:
         d = body(await c.call_tool("detect", {"wait_ms": 1000, "min_score": 0.3}))
     assert d["frame_id"] == 5 and d["count"] == 1
+    assert "instance_id" not in d and "frame_seq" not in d, "no null provenance keys without a camera generation"
     (det,) = d["detections"]
+    assert "instance_id" not in det and "frame_seq" not in det
     assert det["label"] == "cup" and det["box_norm"] == [0.4, 0.4, 0.6, 0.6] and det["center_norm"] == [0.5, 0.5]
     assert TRIGGER_BODIES[-1] == {"pipelines": ["yolo", "aruco"]}  # default: both
 
