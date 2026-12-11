@@ -288,6 +288,10 @@ def test_parse_detections_keeps_generation_through_envelopes():
         {**GEN, "result": {"detections": [_RAW_DET]}},
         {**GEN, "results": {"boxes": [_RAW_DET]}},
         {"result": {**GEN, "detections": [_RAW_DET]}},
+        {"data": {**GEN, "boxes": [_RAW_DET]}},
+        {"data": {**GEN, "detections": [_RAW_DET]}},
+        {"result": {"data": {**GEN, "boxes": [_RAW_DET]}}},
+        {"instance_id": "outer", "frame_seq": 1, "data": {**GEN, "boxes": [_RAW_DET]}},  # the box supplier wins
     ):
         (d,) = parse_detections(payload)
         assert (d.instance_id, d.frame_seq) == ("vis-42", 1234), payload
@@ -325,3 +329,14 @@ def test_parsed_detection_generation_reaches_grasp_and_multiview_root(armd):
         arm.measure_multiview("cup", target=d)
         body = armd.action_bodies[-1][1]
         assert body["generation"] == GEN and "generation" not in body["target"]
+
+
+def test_data_envelope_generation_reaches_the_grasp_request_root(armd):
+    from rebot.detection import parse_detections
+
+    (d,) = parse_detections({"data": {**GEN, "boxes": [_RAW_DET]}})
+    d.frame_id = 7
+    with open_arm(armd) as arm:
+        arm.home()
+        arm.grasp_dry_run(d)
+        assert armd.action_bodies[-1][1]["generation"] == GEN
