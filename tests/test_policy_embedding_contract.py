@@ -333,9 +333,7 @@ def test_width_budget_1024_enforced_in_onnx_policy_and_rmlp_export(tmp_path: Pat
 
     over_dir = tmp_path / "over_rmlp_dir"
     over_dir.mkdir()
-    (over_dir / "policy.json").write_text(
-        json.dumps(_base_manifest(action_dim=7, vision=over_vis)), encoding="utf-8"
-    )
+    (over_dir / "policy.json").write_text(json.dumps(_base_manifest(action_dim=7, vision=over_vis)), encoding="utf-8")
     (over_dir / "model.onnx").write_bytes(_build_mlp_onnx_bytes(7, 7))
     with pytest.raises(RmlpExportError, match="width budget exceeded"):
         export_rmlp_for_policy_dir(over_dir, verify_ort=False)
@@ -560,9 +558,7 @@ def test_pc_permission_matrix_and_mock_sim_shadow_runs(armd, tmp_path: Path, mon
     pj_emb_rmlp = json.loads((emb_onnx_dir / "policy.json").read_text(encoding="utf-8"))
     pj_emb_rmlp["model_file"] = "model.rmlp"
     (emb_rmlp_dir / "policy.json").write_text(json.dumps(pj_emb_rmlp), encoding="utf-8")
-    (emb_rmlp_dir / "model.rmlp").write_bytes(
-        encode_rmlp_bytes([RmlpLayer(39, 7, RmlpActivation.NONE, w_emb.T, b7)])
-    )
+    (emb_rmlp_dir / "model.rmlp").write_bytes(encode_rmlp_bytes([RmlpLayer(39, 7, RmlpActivation.NONE, w_emb.T, b7)]))
     emb_rmlp_gate = _make_gate_for_dir(emb_rmlp_dir)
 
     plain_rmlp_dir = tmp_path / "plain_rmlp"
@@ -1174,9 +1170,7 @@ def test_m8_device_ts_requires_measured_clock_mapping_and_enforces_uncertainty(
     assert res_reset.capture_age_source == "unknown"
 
 
-def test_m5_startup_ramp_enforces_embedding_freshness(
-    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_m5_startup_ramp_enforces_embedding_freshness(armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("onnxruntime")
     monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "sim"}})
 
@@ -1304,9 +1298,7 @@ def test_m5_startup_ramp_enforces_embedding_freshness(
     assert armd.servo_log == []
 
 
-def test_r1_m12_combines_capture_and_mapping_uncertainty(
-    armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r1_m12_combines_capture_and_mapping_uncertainty(armd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("onnxruntime")
     monkeypatch.setattr(armd.client, "get_safety_describe", lambda: {"device": {"follower": "mock"}})
 
@@ -2359,9 +2351,7 @@ def _make_step0_boundary_runner(tmp_path: Path, *, max_staleness_ms: float = 100
     return runner, pub, sent_io
 
 
-def test_r2_step0_io_expiry_inside_assembly_emits_zero_io(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_r2_step0_io_expiry_inside_assembly_emits_zero_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("onnxruntime")
     import rebot_companion.policy_runner as pr_mod
 

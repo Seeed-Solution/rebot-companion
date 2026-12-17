@@ -25,6 +25,7 @@ from rebot import (
     OperatorRequired,
     UnsupportedError,
 )
+from rebot.detection import make_generation
 from rebot_companion.calibration import HandEyeCalibration, HandEyeResult
 from rebot_companion.real2sim.adapters.armd_calibration import ArmdCameraCalibration
 from rebot_companion.real2sim.adapters.armd_calibration import fetch as fetch_armd_calibration
@@ -144,6 +145,10 @@ def _normalize_extra_targets(extra_targets: Sequence[dict[str, Any]] | None) -> 
             if isinstance(frame_id, bool) or not isinstance(frame_id, int):
                 raise ValueError(f"extra_targets[{idx}].frame_id must be an integer, got {frame_id!r}")
             mv_target["frame_id"] = frame_id
+        src = item["generation"] if isinstance(item.get("generation"), dict) else item
+        gen = make_generation(src.get("instance_id"), src.get("frame_seq"))
+        if gen is not None:  # armd with camera orientation refuses a box without its camera generation
+            mv_target["generation"] = gen
         out.append(
             {
                 "label": lbl,
@@ -742,9 +747,7 @@ def _extract_joints(obs: Any) -> list[float] | None:
     elif isinstance(positions, (list, tuple)):
         pos_list = list(positions)
     else:
-        raise ValueError(
-            f"obs.positions must be a list, tuple, or 1D ndarray, not {type(positions).__name__}"
-        )
+        raise ValueError(f"obs.positions must be a list, tuple, or 1D ndarray, not {type(positions).__name__}")
     if len(pos_list) == 0:
         return None
     out: list[float] = []

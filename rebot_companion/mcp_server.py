@@ -84,6 +84,7 @@ from rebot.detection import (
     DEFAULT_TRIGGER_PIPELINES,
     DetectionClient,
     DetectorUnavailable,
+    make_generation,
     parse_detections,
 )
 from rebot.errors import OperatorRequired, RebotError, UnsupportedError
@@ -380,9 +381,7 @@ def _tcp_rpy_rad(obs_tcp: Any) -> list[float] | None:
     rpy_rad = obs_tcp.get("rpy_rad") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "rpy_rad", None)
     if rpy_rad is not None and len(rpy_rad) >= 3 and all(math.isfinite(x) for x in rpy_rad[:3]):
         return [float(x) for x in rpy_rad[:3]]
-    quat = (
-        obs_tcp.get("quat_wxyz") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "quat_wxyz", None)
-    ) or (
+    quat = (obs_tcp.get("quat_wxyz") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "quat_wxyz", None)) or (
         obs_tcp.get("quat") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "quat", None)
     )
     if quat is not None and len(quat) == 4 and all(math.isfinite(x) for x in quat):
@@ -830,9 +829,7 @@ class Controller:
             raw_xyz = obs_tcp.get("xyz_m") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "xyz_m", [])
             xyz = [_r(v) for v in raw_xyz or []]
             rpy_rad = _tcp_rpy_rad(obs_tcp)
-            quat = (
-                obs_tcp.get("quat_wxyz") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "quat_wxyz", None)
-            ) or (
+            quat = (obs_tcp.get("quat_wxyz") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "quat_wxyz", None)) or (
                 obs_tcp.get("quat") if hasattr(obs_tcp, "get") else getattr(obs_tcp, "quat", None)
             )
             rpy_deg = [_r(math.degrees(v), 2) for v in rpy_rad] if rpy_rad is not None else None
@@ -1393,8 +1390,19 @@ class Controller:
 
     def list_episodes(self, dataset: str | None, limit: int) -> dict:
         eps = self.client.get_episodes(dataset=dataset, limit=limit)
-        keys = ("id", "dataset", "task", "source", "outcome", "recorded_at", "duration_s", "frames", "stale",
-                "sequence_id", "repeat_index")
+        keys = (
+            "id",
+            "dataset",
+            "task",
+            "source",
+            "outcome",
+            "recorded_at",
+            "duration_s",
+            "frames",
+            "stale",
+            "sequence_id",
+            "repeat_index",
+        )
         return {"count": len(eps), "episodes": [{k: e.get(k) for k in keys if k in e} for e in eps]}
 
     def get_keepout(self) -> dict:
@@ -1578,6 +1586,7 @@ class Controller:
         out = {
             "frame_id": res["frame_id"],
             "ts_ms": res["ts_ms"],
+            **{k: res[k] for k in ("instance_id", "frame_seq") if k in res},  # camera generation, when armd sends it
             "pipelines": res.get("pipelines"),
             "count": len(dets),
             "detections": [
@@ -1611,11 +1620,16 @@ class Controller:
         axes: str | None = None,
         pose_refine: str | None = None,
         settle_min_s: float | None = None,
+        instance_id: str | None = None,
+        frame_seq: int | None = None,
     ) -> dict:
         self._require_control_allowed("measure_objects_multiview")
         if box_norm is None and frame_id is not None:
             raise ToolFail("INVALID_ARGUMENT", "frame_id needs box_norm")
         target = None if box_norm is None else {"box_norm": box_norm, "frame_id": frame_id}
+        gen = make_generation(instance_id, frame_seq)
+        if target is not None and gen is not None:
+            target["generation"] = gen
         if (self.schema().capabilities or {}).get(MULTIVIEW_CAPABILITY) is not True:
             raise ToolFail(
                 "UNSUPPORTED",
@@ -1653,6 +1667,8 @@ class Controller:
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: int | None = None,
         point_norm: list[float] | None = None,
+        instance_id: str | None = None,
+        frame_seq: int | None = None,
     ) -> dict[str, Any]:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
         if label is None and point_norm is not None:
@@ -1664,23 +1680,29 @@ class Controller:
         if box_norm is not None and (
             not isinstance(box_norm, list)
             or len(box_norm) != 4
-            or not all(
-                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                for v in box_norm
-            )
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in box_norm)
         ):
             raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
         # ArmdClient validates the strategy against the schema used for this REST request.
+        gen = make_generation(instance_id, frame_seq)
         kw = adaptive_grasp_kw(strategy, evidence, pose_preferences, budget_ms)
         if point_norm is not None:
             kw["point_norm"] = point_norm
+        if gen is not None:
+            kw["generation"] = gen
         if strategy != "adaptive":
             reachable, code, message = self.client.grasp_dry_run(
                 label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
             )
             return {"reachable": bool(reachable), "code": code, "message": message}
         data = self.client.grasp_dry_run_detail(
-            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, timeout=timeout_s, task=task, **kw
+            label,
+            [float(v) for v in box_norm] if box_norm is not None else None,
+            frame_id=frame_id,
+            ts_ms=ts_ms,
+            timeout=timeout_s,
+            task=task,
+            **kw,
         )
         return format_adaptive_dry_run(data)
 
@@ -1774,11 +1796,7 @@ class Controller:
                 hint="real-arm live execution ('live' / 'live_gated') is disabled in rebot-mcp; "
                 "use rebot-policy CLI instead",
             )
-        if (
-            isinstance(max_seconds, bool)
-            or not isinstance(max_seconds, (int, float))
-            or not math.isfinite(max_seconds)
-        ):
+        if isinstance(max_seconds, bool) or not isinstance(max_seconds, (int, float)) or not math.isfinite(max_seconds):
             raise ToolFail("INVALID_ARGUMENT", f"max_seconds must be a finite number, got {max_seconds!r}")
         max_s = float(max_seconds)
         if not (0.0 < max_s <= MAX_ONBOARD_POLICY_SECONDS):
@@ -2510,9 +2528,7 @@ class Controller:
             else None
         )
         robot_xml_path = (
-            self._resolve_real2sim_path(robot_xml, must_exist=True, allow_file=True)
-            if robot_xml is not None
-            else None
+            self._resolve_real2sim_path(robot_xml, must_exist=True, allow_file=True) if robot_xml is not None else None
         )
         try:
             from .real2sim.spec import CaptureBundle
@@ -2677,9 +2693,7 @@ def _read_pack_dir_bounded(
             except OSError as exc:
                 traversed = "/".join(rel_parts[: idx + 1])
                 if exc.errno == errno.ELOOP:
-                    raise ToolFail(
-                        "INVALID_ARGUMENT", f"pack_dir traverses disallowed symlink {traversed!r}"
-                    ) from None
+                    raise ToolFail("INVALID_ARGUMENT", f"pack_dir traverses disallowed symlink {traversed!r}") from None
                 raise ToolFail("INVALID_ARGUMENT", f"cannot open pack_dir {traversed!r}: {exc}") from None
             os.close(cur_fd)
             cur_fd = next_fd
@@ -2836,9 +2850,7 @@ def _validate_and_encode_pack(
         try:
             gate_data = json.loads(decoded["release_gate.json"].decode("utf-8"))
             gate = ReleaseGate.from_dict(gate_data)
-            actual_digest = compute_policy_bundle_digest_bytes(
-                decoded["policy.json"], model_bytes, model_rel
-            )
+            actual_digest = compute_policy_bundle_digest_bytes(decoded["policy.json"], model_bytes, model_rel)
         except (UnicodeDecodeError, json.JSONDecodeError, ReleaseGateError) as exc:
             raise ToolFail("INVALID_ARGUMENT", f"invalid release_gate.json: {exc}") from None
         if gate.policy_sha256 != actual_digest:
@@ -2904,9 +2916,8 @@ def build_server(
     effective_clear_fault = bool(allow_clear_fault) and not is_read_only
     effective_preempt = bool(allow_preempt) and not is_read_only
     safety_config = (
-        (ctrl.allow_safety_config if allow_safety_config is None else bool(allow_safety_config))
-        and not is_read_only
-    )
+        ctrl.allow_safety_config if allow_safety_config is None else bool(allow_safety_config)
+    ) and not is_read_only
     server = MCPServer(
         "rebot",
         instructions=build_instructions(
@@ -3037,10 +3048,24 @@ def build_server(
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
         point_norm: Annotated[list[StrictFloat], Field(min_length=2, max_length=2)] | None = None,
+        instance_id: str | None = None,
+        frame_seq: int | None = None,
     ) -> dict:
         return await run(
-            ctrl.grasp_dry_run, label, box_norm, frame_id, ts_ms, task, timeout_s,
-            strategy, evidence, pose_preferences, budget_ms, point_norm,
+            ctrl.grasp_dry_run,
+            label,
+            box_norm,
+            frame_id,
+            ts_ms,
+            task,
+            timeout_s,
+            strategy,
+            evidence,
+            pose_preferences,
+            budget_ms,
+            point_norm,
+            instance_id,
+            frame_seq,
         )
 
     @tool(
@@ -3276,10 +3301,7 @@ def build_server(
 
         else:
 
-            @tool(
-                "Acquire the control lease when no other client holds it. "
-                "Cannot take control from the web cockpit."
-            )
+            @tool("Acquire the control lease when no other client holds it. Cannot take control from the web cockpit.")
             async def take_control() -> dict:
                 return await run(ctrl.acquire, False)
 
@@ -3339,7 +3361,8 @@ def build_server(
             "settle_min_s (0.5..3.0, armd default 1.0): wait at each view pose before the stillness check; shorter "
             "saves time and can end in more retries or MOVED. Uses "
             "only the camera, hand-eye and arm calibration: no depth model, no depth calibration. Object: "
-            "box_norm [x0, y0, x1, y1] (+ frame_id) from detect, else the best detection matching label. Returns "
+            "box_norm [x0, y0, x1, y1] (+ frame_id, instance_id, frame_seq) from detect, else the best "
+            "detection matching label. Returns "
             "the action plus measurement{method, objects[{label, score, centroid_m, top_z_m, height_m, width_m, "
             "length_m, yaw_deg, n_points, reproj_rms_px, views_used}], table_check{n_points, median_abs_mm, "
             "p90_abs_mm}, views, why, timing, settle_min_s, camera_hold, frame_source, pose_refine} (base frame, "
@@ -3362,6 +3385,8 @@ def build_server(
             axes: Literal["x", "xy"] | None = None,
             pose_refine: Literal["auto", "aruco", "off"] | None = None,
             settle_min_s: Annotated[float | None, Field(ge=0.5, le=3.0, allow_inf_nan=False)] = None,
+            instance_id: str | None = None,
+            frame_seq: int | None = None,
         ) -> dict:
             return await run_motion(
                 ctrl.measure_objects_multiview,
@@ -3378,6 +3403,8 @@ def build_server(
                 axes,
                 pose_refine,
                 settle_min_s,
+                instance_id,
+                frame_seq,
             )
 
         @tool(
@@ -3486,9 +3513,7 @@ def build_server(
             pack_id: str | None = None,
             files: dict[str, str] | None = None,
         ) -> dict:
-            return await _run_bounded_upload(
-                lambda: ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files)
-            )
+            return await _run_bounded_upload(lambda: ctrl.upload_sandbox_pack(kind, pack_dir, pack_id, files))
 
         @tool(
             "Validate and upload a custom 3D simulation scene pack (MJCF + STL/OBJ) to armd's sandbox store. "

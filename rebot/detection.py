@@ -20,6 +20,32 @@ PIPELINES = ("yolo", "aruco", "depth")
 DEFAULT_TRIGGER_PIPELINES = ("yolo", "aruco")
 
 
+def make_generation(instance_id: Any, frame_seq: Any) -> dict | None:
+    """``{"instance_id", "frame_seq"}`` for armd's ``generation`` request field; None unless both are present."""
+    if isinstance(instance_id, str) and instance_id and isinstance(frame_seq, int) and not isinstance(frame_seq, bool):
+        return {"instance_id": instance_id, "frame_seq": frame_seq}
+    return None
+
+
+def detection_generation(det: Any) -> dict | None:
+    """The camera generation of a detection (``instance_id`` + ``frame_seq``), or None (older armd)."""
+    return make_generation(getattr(det, "instance_id", None), getattr(det, "frame_seq", None))
+
+
+def frame_generation(body: Any) -> tuple[str | None, int | None]:
+    """``(instance_id, frame_seq)`` of a detection frame / trigger reply (None for a missing or invalid field)."""
+    if not isinstance(body, dict):
+        return None, None
+    g = make_generation(body.get("instance_id"), body.get("frame_seq"))
+    return (g["instance_id"], g["frame_seq"]) if g else (None, None)
+
+
+def _generation_keys(body: Any) -> dict:
+    """``{"instance_id", "frame_seq"}`` of a frame when both are present, else ``{}`` (no null keys)."""
+    inst, seq = frame_generation(body)
+    return {} if inst is None else {"instance_id": inst, "frame_seq": seq}
+
+
 @dataclass
 class Detection:
     label: str
@@ -45,6 +71,8 @@ class Detection:
     mask_focus: bool | None = None  # segmentation mask focus flag
     obb_corners_norm: list[tuple[float, float]] | None = None  # 4 oriented box corners (not clamped)
     contour_norm: list[tuple[float, float]] | None = None  # segmentation exterior contour (normalised)
+    instance_id: str | None = None  # camera generation: rebot-vision process instance of the frame (older armd: None)
+    frame_seq: int | None = None  # camera generation: monotonic frame number of the frame (older armd: None)
 
     def to_dict(self) -> dict:
         d = {
@@ -54,6 +82,10 @@ class Detection:
             "center_norm": [round(v, 4) for v in self.center_norm],
             "track_id": self.track_id,
         }
+        if self.instance_id is not None:
+            d["instance_id"] = self.instance_id
+        if self.frame_seq is not None:
+            d["frame_seq"] = self.frame_seq
         if self.corners_norm is not None:
             d["corners_norm"] = [[round(u, 4), round(v, 4)] for u, v in self.corners_norm]
         if self.obb_corners_norm is not None:
@@ -282,7 +314,13 @@ def _obb_geometry(item: Any, raw_fmt: str | None = None) -> tuple[list[tuple[flo
         fmt = item.get("format") or raw_fmt
         if fmt not in ("obb", "rbox"):
             return None
-        bbox = item.get("rbox") if isinstance(item.get("rbox"), list) else item.get("bbox") if isinstance(item.get("bbox"), list) else item.get("box")
+        bbox = (
+            item.get("rbox")
+            if isinstance(item.get("rbox"), list)
+            else item.get("bbox")
+            if isinstance(item.get("bbox"), list)
+            else item.get("box")
+        )
         bbox = bbox if isinstance(bbox, list) and len(bbox) >= 5 else None
         if bbox:
             vals = [_opt_float(v) for v in bbox[:5]]
@@ -464,7 +502,9 @@ def _raw_box(item: Any, corners: list[tuple[float, float]] | None, raw_fmt: str 
     return cx, cy, w, h, score, str(label), track
 
 
-def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[Detection]:
+def parse_detections(
+    raw: Any, ref_res: tuple[int, int] | None = None, _generation: tuple[str | None, int | None] = (None, None)
+) -> list[Detection]:
     """Detector payload -> normalised boxes (port of the cockpit's ``parseDetections``).
 
     Accepts the envelopes ``result`` / ``results`` / ``boxes`` / ``detections`` / ``data.*`` plus
@@ -472,15 +512,25 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
     or dicts with ``format`` ``xywh_center`` / ``xyxy`` / ``xywh_top_left`` / ``corners`` / ``obb`` / ``rbox``.
     Values with ``cx|cy|w|h > 1.05`` are pixels and are divided by the payload ``width/height/resolution``,
     else by ``ref_res`` (usually the snapshot size); pixel items without a resolution are dropped.
-    Scores are clamped to [0, 1]; boxes are clamped to the frame.
+    Scores are clamped to [0, 1]; boxes are clamped to the frame. A payload (or its outer envelope) carrying
+    ``instance_id`` and ``frame_seq`` (the camera generation of the frame) tags every detection with them.
     """
     if not raw:
         return []
+    own = frame_generation(raw)
+    if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+        data = raw["data"]
+        if not isinstance(raw.get("boxes"), list) and not isinstance(raw.get("detections"), list):
+            if isinstance(data.get("boxes"), list) or isinstance(data.get("detections"), list):
+                own = (
+                    frame_generation(data) if frame_generation(data) != (None, None) else own
+                )  # data supplies the boxes
+    gen_inst, gen_seq = own if own != (None, None) else _generation
     if isinstance(raw, dict):
         inner = raw.get("result") or (raw.get("results") if isinstance(raw.get("results"), dict) else None)
         if isinstance(inner, dict) and not raw.get("boxes") and not raw.get("detections"):
             ref = ref_res or ((raw["width"], raw["height"]) if raw.get("width") and raw.get("height") else None)
-            return parse_detections(inner, ref)
+            return parse_detections(inner, ref, (gen_inst, gen_seq))
     items, ref_w, ref_h = _items(raw)
     if ref_res and len(ref_res) >= 2:
         ref_w = ref_w or _num(ref_res[0])
@@ -537,6 +587,8 @@ def parse_detections(raw: Any, ref_res: tuple[int, int] | None = None) -> list[D
                 corners_norm=[(u / sx, v / sy) for u, v in corners] if corners else None,
                 obb_corners_norm=[(u / sx, v / sy) for u, v in obb_corners] if obb_corners else None,
                 contour_norm=contour_norm,
+                instance_id=gen_inst,
+                frame_seq=gen_seq,
                 angle_deg=angle_deg,
                 angle_conf=_find_field(item, "angle_conf", _opt_unit_float) if isinstance(item, dict) else None,
                 grasp_width_px=_find_field(item, "grasp_width_px", _opt_pos_float) if isinstance(item, dict) else None,
@@ -627,7 +679,8 @@ class DetectionClient:
         return self.pipelines_supported
 
     def detect_once(self, wait_ms: int = 2500, pipelines: Sequence[str] | None = None) -> dict:
-        """One fresh inference result, normalised to ``{frame_id, ts_ms, raw, timeout, pipelines}``.
+        """One fresh inference result, normalised to
+        ``{frame_id, ts_ms, instance_id, frame_seq, raw, timeout, pipelines}``.
 
         Uses ``POST /api/v1/detection/trigger``. ``pipelines`` (``"yolo"`` / ``"aruco"`` / ``"depth"``) is sent
         when the provider supports per-request pipelines (perception API 2); ``None`` defaults to
@@ -656,6 +709,7 @@ class DetectionClient:
                 return {
                     "frame_id": body.get("frame_id"),
                     "ts_ms": body.get("ts_ms"),
+                    **_generation_keys(body),
                     "timeout": bool(body.get("timeout")) or body.get("success") is False,
                     "pipelines": _ran(body),
                     "raw": body,
@@ -677,6 +731,7 @@ class DetectionClient:
         return {
             "frame_id": body.get("frame_id"),
             "ts_ms": body.get("ts_ms"),
+            **_generation_keys(body),
             "timeout": bool(body.get("timeout")),
             "pipelines": _ran(body),
             "raw": body,

@@ -311,15 +311,17 @@ def test_stop_on_structured_servo_violation_includes_details(arm, monkeypatch):
         nonlocal calls
         calls += 1
         if calls >= 3:
-            raise ServoRejected({
-                "type": "servo_reject",
-                "code": "WORKSPACE_VIOLATION",
-                "message": "servo step violates keepout",
-                "constraint_id": "keepout:wall",
-                "geometry_id": "capsule:elbow",
-                "violation_phase": "servo_step",
-                "reason": "elbow capsule penetrated wall",
-            })
+            raise ServoRejected(
+                {
+                    "type": "servo_reject",
+                    "code": "WORKSPACE_VIOLATION",
+                    "message": "servo step violates keepout",
+                    "constraint_id": "keepout:wall",
+                    "geometry_id": "capsule:elbow",
+                    "violation_phase": "servo_step",
+                    "reason": "elbow capsule penetrated wall",
+                }
+            )
         return real_servo(self, positions)
 
     monkeypatch.setattr(ArmSession, "servo", reject_servo)

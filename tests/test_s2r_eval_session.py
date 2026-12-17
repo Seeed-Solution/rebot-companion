@@ -291,6 +291,7 @@ def test_latch_lease_loss_at_each_phase_zero_further_motion_or_lease(phase: str,
     hooks["on_open"] = _track_open
 
     if phase == "scan":
+
         def _lose_scan(s: _FakeSdkSession, *_a: Any) -> None:
             mark["idx"] = len(client.call_log)
             s.lease_lost = {"reason": "preempted"}
@@ -299,6 +300,7 @@ def test_latch_lease_loss_at_each_phase_zero_further_motion_or_lease(phase: str,
 
         hooks["on_move_to_pose"] = _lose_scan
     elif phase == "policy":
+
         def _lose_policy(r: _FakeRunner) -> RunResult:
             s = r.kw.get("owned_session")
             assert isinstance(s, _FakeSdkSession)
@@ -310,6 +312,7 @@ def test_latch_lease_loss_at_each_phase_zero_further_motion_or_lease(phase: str,
 
         hooks["on_runner_run"] = _lose_policy
     elif phase == "late_park_detail":
+
         def _late_lease(r: _FakeRunner) -> RunResult:
             s = r.kw.get("owned_session")
             assert isinstance(s, _FakeSdkSession)
@@ -394,6 +397,7 @@ def test_latch_fault_at_each_phase_zero_motion_and_zero_clear(phase: str, tmp_pa
     elif phase == "scan":
         hooks["on_move_to_pose"] = lambda _s, *_a: _trip_fault()
     elif phase == "policy":
+
         def _fault_run(r: _FakeRunner) -> RunResult:
             _trip_fault()
             s = r.kw.get("owned_session")
@@ -403,6 +407,7 @@ def test_latch_fault_at_each_phase_zero_motion_and_zero_clear(phase: str, tmp_pa
 
         hooks["on_runner_run"] = _fault_run
     elif phase == "late_park_detail":
+
         def _late_fault(r: _FakeRunner) -> RunResult:
             _trip_fault()
             s = r.kw.get("owned_session")
@@ -417,6 +422,7 @@ def test_latch_fault_at_each_phase_zero_motion_and_zero_clear(phase: str, tmp_pa
 
         hooks["on_runner_run"] = _late_fault
     elif phase == "park":
+
         def _fault_park(_s: _FakeSdkSession) -> None:
             _trip_fault()
             raise RebotError("FAULT_ACTIVE")
@@ -496,9 +502,7 @@ def test_double_signal_during_park_writes_report_and_restores_handlers(tmp_path:
     assert signal.getsignal(signal.SIGTERM) is orig_sigterm
 
 
-def test_signal_handlers_restored_after_camera_startup_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_signal_handlers_restored_after_camera_startup_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = _FakeSdkClient()
     orig_sigint = signal.getsignal(signal.SIGINT)
     orig_sigterm = signal.getsignal(signal.SIGTERM)
@@ -646,6 +650,7 @@ def test_rubric_timeout_returns_park_outcome_and_first_terminal_cause(
     client = _FakeSdkClient()
     hooks: dict[str, Any] = {}
     if park_failure == "lease_lost":
+
         def _lose_on_unload(s: _FakeSdkSession) -> None:
             s.lease_lost = {"reason": "preempted"}
             s.has_lease = False
@@ -653,6 +658,7 @@ def test_rubric_timeout_returns_park_outcome_and_first_terminal_cause(
 
         hooks["on_unload"] = _lose_on_unload
     elif park_failure == "fault":
+
         def _fault_on_unload(_s: _FakeSdkSession) -> None:
             client.obs_raw["safety_state"] = "Fault"
             client.obs_raw["fault"] = {"code": "OVERCURRENT", "message": "trip", "recoverable": False}

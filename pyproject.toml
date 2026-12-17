@@ -66,7 +66,8 @@ policy = [
     "pyarrow>=14",
 ]
 onnx = [
-    "onnxruntime>=1.18",
+    "onnxruntime>=1.18,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.18; python_version >= '3.11'",
 ]
 real2sim = [
     "trimesh>=4.0",

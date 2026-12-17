@@ -31,7 +31,6 @@ def _joint_names(n: int) -> list[str]:
     return [f"joint_{i + 1}" for i in range(n)]
 
 
-
 def test_validate_normalization_stats_paired():
     # Only state_mean provided -> raises ValueError
     with pytest.raises(ValueError, match="Both state_mean and state_std must be provided together"):
@@ -710,16 +709,12 @@ def test_onnx_policy_select_validates_full_outputs_before_io_mutation(tmp_path: 
     assert pol.last_io_updates == prev_io
 
     # 4. Non-finite IO tensor (NaN/Inf) rejects instead of evaluating (NaN > 0.5 -> False)
-    pol.session = FakeSession(
-        [np.zeros((1, 7), dtype=np.float32), np.array([[float("nan"), 0.5]], dtype=np.float32)]
-    )
+    pol.session = FakeSession([np.zeros((1, 7), dtype=np.float32), np.array([[float("nan"), 0.5]], dtype=np.float32)])
     with pytest.raises(ValueError, match="IO output contains non-finite"):
         pol.select(obs, step=3, t=0.09)
     assert pol.last_io_updates == prev_io
 
-    pol.session = FakeSession(
-        [np.zeros((1, 7), dtype=np.float32), np.array([[float("inf"), 0.5]], dtype=np.float32)]
-    )
+    pol.session = FakeSession([np.zeros((1, 7), dtype=np.float32), np.array([[float("inf"), 0.5]], dtype=np.float32)])
     with pytest.raises(ValueError, match="IO output contains non-finite"):
         pol.select(obs, step=4, t=0.12)
     assert pol.last_io_updates == prev_io

@@ -711,7 +711,12 @@ def test_lease_loss_during_close_aborts_trial_unscored_and_stops_run(
     assert report["aborted"] is True
     assert report["abort_reason"] == "lease_lost"
     assert report["denominators"] == {
-        "planned": 2, "attempted": 1, "evaluated": 0, "early_stop": 0, "invalid": 0, "aborted": 1,
+        "planned": 2,
+        "attempted": 1,
+        "evaluated": 0,
+        "early_stop": 0,
+        "invalid": 0,
+        "aborted": 1,
     }
     assert len(report["trials"]) == 1
     assert report["trials"][0]["status"] == "aborted"

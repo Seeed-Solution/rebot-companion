@@ -326,6 +326,7 @@ def test_borrowed_mode_stuck_sender_escalates_to_rest_estop(armd, monkeypatch):
     release_send = threading.Event()
     entered_send = threading.Event()
     try:
+
         def stuck_servo(_positions):
             entered_send.set()
             release_send.wait(5.0)
@@ -721,6 +722,7 @@ def test_borrowed_mode_stuck_sender_fails_result_ok_even_after_max_seconds(armd,
     release_send = threading.Event()
     entered_send = threading.Event()
     try:
+
         def stuck_servo(_positions):
             entered_send.set()
             release_send.wait(5.0)
@@ -950,5 +952,3 @@ def test_borrowed_handoff_rejects_when_final_snapshot_has_collision_or_epoch_cha
     finally:
         monkeypatch.undo()
         s2.close()
-
-

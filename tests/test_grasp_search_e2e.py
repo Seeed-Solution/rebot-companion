@@ -25,9 +25,7 @@ from rebot.grasp_search import CURRENT_VIEW
 ARMD_BIN = os.environ.get("ARMD_BIN")
 pytestmark = pytest.mark.skipif(not ARMD_BIN, reason="set ARMD_BIN to an armd binary to run")
 
-DEFAULT_PROFILE = Path(
-    "/home/harvest/project/_worktrees/armd-jog-a1/kits/recamera-b601dm/profile/rebot-b601dm.json"
-)
+DEFAULT_PROFILE = Path("/home/harvest/project/_worktrees/armd-jog-a1/kits/recamera-b601dm/profile/rebot-b601dm.json")
 FORBIDDEN_PORTS = {18765, 18001, 18990}
 
 
@@ -65,9 +63,7 @@ def _empty_detector() -> Iterator[tuple[int, dict[str, int]]]:
             if self.path.startswith("/api/mode"):
                 self._send_json(200, {"api_version": 2, "mode": "off", "per_request_pipelines": True})
             elif self.path.startswith("/api/results/latest"):
-                self._send_json(
-                    200, {"api_version": 2, "frame_id": state["frame_id"], "age_ms": 5, "detections": []}
-                )
+                self._send_json(200, {"api_version": 2, "frame_id": state["frame_id"], "age_ms": 5, "detections": []})
             else:
                 self._send_json(404, {"error": "not found"})
 

@@ -54,9 +54,7 @@ def _obs_payload(obs: Any) -> Dict[str, Any]:
         "is_torqued": getattr(obs, "is_torqued", None),
         "fault_reason": getattr(obs, "fault_reason", None),
         "fault_code": getattr(obs, "fault_code", None),
-        "fault": _copy_dict(getattr(obs, "fault", None))
-        if isinstance(getattr(obs, "fault", None), dict)
-        else None,
+        "fault": _copy_dict(getattr(obs, "fault", None)) if isinstance(getattr(obs, "fault", None), dict) else None,
         "collision": _copy_dict(getattr(obs, "collision", None))
         if isinstance(getattr(obs, "collision", None), dict)
         else None,
@@ -134,10 +132,7 @@ class SessionControlSnapshot:
 
     @property
     def has_fault(self) -> bool:
-        return (
-            self.has_event(EVIDENCE_ESTOP, EVIDENCE_FAULT, EVIDENCE_COLLISION)
-            or self.epoch_changed
-        )
+        return self.has_event(EVIDENCE_ESTOP, EVIDENCE_FAULT, EVIDENCE_COLLISION) or self.epoch_changed
 
     @property
     def has_servo_reject(self) -> bool:
@@ -149,12 +144,7 @@ class SessionControlSnapshot:
 
     @property
     def has_failure_evidence(self) -> bool:
-        return (
-            self.has_loss
-            or self.has_fault
-            or self.has_servo_reject
-            or self.has_unconfirmed_stop
-        )
+        return self.has_loss or self.has_fault or self.has_servo_reject or self.has_unconfirmed_stop
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -243,11 +233,7 @@ class SessionEvidenceStore:
             payload = _obs_payload(obs)
             code = getattr(obs, "fault_code", None) or "ESTOP"
             fault = getattr(obs, "fault", None)
-            detail = (
-                str(fault.get("message"))
-                if isinstance(fault, dict) and fault.get("message")
-                else "EStop"
-            )
+            detail = str(fault.get("message")) if isinstance(fault, dict) and fault.get("message") else "EStop"
             self._record_first(
                 EVIDENCE_ESTOP,
                 source,
@@ -260,11 +246,7 @@ class SessionEvidenceStore:
             )
         elif getattr(obs, "faulted", False):
             payload = _obs_payload(obs)
-            code = (
-                getattr(obs, "fault_code", None)
-                or getattr(obs, "fault_reason", None)
-                or "FAULT"
-            )
+            code = getattr(obs, "fault_code", None) or getattr(obs, "fault_reason", None) or "FAULT"
             fault = getattr(obs, "fault", None)
             detail = (
                 str(fault.get("message"))
@@ -479,11 +461,7 @@ class SessionEvidenceStore:
                 cur_epoch = self._latest_epoch
             base = _opt_int(baseline_epoch)
             ref_epoch = base if base is not None else self._initial_epoch
-            epoch_changed = (
-                ref_epoch is not None
-                and cur_epoch is not None
-                and cur_epoch != ref_epoch
-            )
+            epoch_changed = ref_epoch is not None and cur_epoch is not None and cur_epoch != ref_epoch
             copied_events = tuple(
                 EvidenceEvent(
                     kind=ev.kind,
@@ -500,11 +478,7 @@ class SessionEvidenceStore:
             intentional = self._intentional_close
             initial_epoch = self._initial_epoch
 
-        has_lease = (
-            generation is not None
-            and lease_lost is None
-            and closed_reason is None
-        )
+        has_lease = generation is not None and lease_lost is None and closed_reason is None
         return SessionControlSnapshot(
             has_lease=has_lease,
             generation=_opt_int(generation),
@@ -536,9 +510,7 @@ def dispatch_session_message(session: Any, msg: Dict[str, Any], status_cls: Any)
                 session._obs = status_cls.from_dict(msg)
                 session._obs_rx = time.monotonic()
                 session._advance_epoch(session._obs.epoch_id)
-                session._evidence.observe_status(
-                    session._obs, generation=session._generation, now=session._obs_rx
-                )
+                session._evidence.observe_status(session._obs, generation=session._generation, now=session._obs_rx)
                 session._frames += 1
                 session._state.notify_all()
             return
@@ -572,9 +544,7 @@ def dispatch_session_message(session: Any, msg: Dict[str, Any], status_cls: Any)
         elif kind == "lease_lost":
             gen = msg.get("generation")
             if session._generation is not None and (gen is None or gen == session._generation):
-                session._evidence.record_lease_lost(
-                    msg, generation=session._generation, epoch_id=session._epoch
-                )
+                session._evidence.record_lease_lost(msg, generation=session._generation, epoch_id=session._epoch)
                 session._lease_lost = msg
                 session._generation = None
                 for key in [k for k in session._pending if k[0] == "command"]:
@@ -583,9 +553,7 @@ def dispatch_session_message(session: Any, msg: Dict[str, Any], status_cls: Any)
                     p.event.set()
         elif kind == "servo_reject":
             session._servo_error = msg
-            session._evidence.record_servo_reject(
-                msg, generation=session._generation, epoch_id=session._epoch
-            )
+            session._evidence.record_servo_reject(msg, generation=session._generation, epoch_id=session._epoch)
         session._state.notify_all()
     if pending is not None:
         pending.reply = msg

@@ -131,10 +131,7 @@ def _build_synthetic_scene_and_bundle(
     )
     bundle_path = bundle.save_json(bundle_dir / "capture_bundle.json")
 
-    public_landmarks = [
-        {k: v for k, v in lm.items() if not k.startswith("_")}
-        for lm in landmarks
-    ]
+    public_landmarks = [{k: v for k, v in lm.items() if not k.startswith("_")} for lm in landmarks]
     lm_path = tmp_path / "landmarks.json"
     lm_path.write_text(json.dumps({"landmarks": public_landmarks}, indent=2), encoding="utf-8")
     return pack_dir, bundle_path, lm_path, landmarks
@@ -518,9 +515,7 @@ def test_camera_parity_staging_safety_and_resource_limits(
             bundle_path,
             tmp_path / "out_conf2",
             landmarks={
-                "frames": {
-                    "f0": [{"name": "a", "frame_id": "f1", "world_xyz": [0.2, 0.0, 0.0], "real_uv": [10, 10]}]
-                }
+                "frames": {"f0": [{"name": "a", "frame_id": "f1", "world_xyz": [0.2, 0.0, 0.0], "real_uv": [10, 10]}]}
             },
             allowed_roots=[tmp_path],
         )

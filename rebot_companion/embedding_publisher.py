@@ -204,9 +204,7 @@ def parse_preprocess_config(data: dict[str, Any]) -> PreprocessConfig:
 
     interp_raw = str(data.get("resize_method", data.get("interpolation", "bilinear"))).lower()
     if interp_raw not in ("bilinear", "nearest"):
-        raise EmbeddingConfigError(
-            f"preprocess.json resize_method must be 'bilinear' or 'nearest', got {interp_raw!r}"
-        )
+        raise EmbeddingConfigError(f"preprocess.json resize_method must be 'bilinear' or 'nearest', got {interp_raw!r}")
 
     temporal_frames = _require_pos_int(data.get("temporal_frames", data.get("clip_len", 1)), "temporal_frames")
 
@@ -422,9 +420,7 @@ class EmbeddingRingBuffer:
         if vec.ndim == 2 and vec.shape[0] == 1:
             vec = vec.reshape(-1)
         if vec.ndim != 1 or vec.shape[0] != self.embedding_dim:
-            raise EmbeddingConfigError(
-                f"Expected 1D embedding of length {self.embedding_dim}, got shape {vec.shape}"
-            )
+            raise EmbeddingConfigError(f"Expected 1D embedding of length {self.embedding_dim}, got shape {vec.shape}")
         if not np.all(np.isfinite(vec)):
             raise EmbeddingConfigError("Embedding contains non-finite values")
         vec.setflags(write=False)
@@ -438,9 +434,7 @@ class EmbeddingRingBuffer:
         else:
             fid = _require_pos_int(frame_id, "frame_id")
             if fid <= self._last_frame_id:
-                raise EmbeddingStaleError(
-                    f"Non-monotonic frame_id {fid} <= last frame_id {self._last_frame_id}"
-                )
+                raise EmbeddingStaleError(f"Non-monotonic frame_id {fid} <= last frame_id {self._last_frame_id}")
         if cap_ms < self._last_captured_at_ms:
             raise EmbeddingStaleError(
                 f"Non-monotonic captured_at_ms {cap_ms:.2f} < previous {self._last_captured_at_ms:.2f}"
@@ -566,9 +560,7 @@ class EmbeddingRingBuffer:
         if state_captured_at_ms is not None:
             state_ms = float(state_captured_at_ms)
             if not math.isfinite(state_ms) or state_ms < 0.0:
-                raise EmbeddingConfigError(
-                    f"state_captured_at_ms must be finite >= 0, got {state_captured_at_ms!r}"
-                )
+                raise EmbeddingConfigError(f"state_captured_at_ms must be finite >= 0, got {state_captured_at_ms!r}")
             skew_ms = abs(state_ms - newest_ms)
             if skew_ms > eff_staleness:
                 raise EmbeddingStaleError(
@@ -777,9 +769,7 @@ class EmbeddingPublisher:
 
         self.handshake_ttl_margin_ms = float(handshake_ttl_margin_ms)
         if not math.isfinite(self.handshake_ttl_margin_ms) or self.handshake_ttl_margin_ms < 0.0:
-            raise EmbeddingConfigError(
-                f"handshake_ttl_margin_ms must be finite >= 0, got {handshake_ttl_margin_ms!r}"
-            )
+            raise EmbeddingConfigError(f"handshake_ttl_margin_ms must be finite >= 0, got {handshake_ttl_margin_ms!r}")
 
         self._has_custom_clock = clock_fn is not None
         if clock_fn is not None:
@@ -817,11 +807,7 @@ class EmbeddingPublisher:
 
     def _require_http_allowed(self) -> None:
         if self._encoder_fn is not None:
-            if (
-                not self._allow_test_encoder_http
-                or self._has_live_armd_url
-                or self._is_live_armd_client(self.client)
-            ):
+            if not self._allow_test_encoder_http or self._has_live_armd_url or self._is_live_armd_client(self.client):
                 raise EmbeddingConfigError(
                     "ENCODER_FN_HTTP_FORBIDDEN: callable encoder_fn cannot push embeddings to a real armd URL/client"
                 )
@@ -866,8 +852,7 @@ class EmbeddingPublisher:
         with self._lock:
             if cap_ms < self._last_clip_captured_at_ms:
                 raise EmbeddingStaleError(
-                    f"Non-monotonic clip captured_at_ms {cap_ms:.2f} "
-                    f"< previous {self._last_clip_captured_at_ms:.2f}"
+                    f"Non-monotonic clip captured_at_ms {cap_ms:.2f} < previous {self._last_clip_captured_at_ms:.2f}"
                 )
             # Evict stale clip frames older than now_ms - max_window_span_ms so recovery after outages works.
             cutoff_ms = pre_now - self.ring_buffer.max_window_span_ms
@@ -1019,11 +1004,7 @@ class EmbeddingPublisher:
             wall_t1 = self._clock_ms()
 
             challenge_id = reply.get("challenge_id")
-            if (
-                reply.get("phase") != "challenge"
-                or not isinstance(challenge_id, str)
-                or not challenge_id.strip()
-            ):
+            if reply.get("phase") != "challenge" or not isinstance(challenge_id, str) or not challenge_id.strip():
                 raise EmbeddingError(f"Clock handshake server did not issue a timed challenge: {reply!r}")
 
             if now_ms is None:
@@ -1058,9 +1039,7 @@ class EmbeddingPublisher:
 
             raw_eff_unc = reply.get("effective_uncertainty_ms")
             if isinstance(raw_eff_unc, bool) or not isinstance(raw_eff_unc, (int, float)):
-                raise EmbeddingError(
-                    f"Invalid or missing effective_uncertainty_ms in clock-handshake reply: {reply!r}"
-                )
+                raise EmbeddingError(f"Invalid or missing effective_uncertainty_ms in clock-handshake reply: {reply!r}")
             eff_unc = float(raw_eff_unc)
             if not math.isfinite(eff_unc) or eff_unc < 1.0:
                 raise EmbeddingError(f"Invalid effective_uncertainty_ms in clock-handshake reply: {reply!r}")
@@ -1130,14 +1109,10 @@ class EmbeddingPublisher:
         else:
             raw_oldest = float(oldest_captured_at_ms)
         if not math.isfinite(raw_oldest) or raw_oldest < 0.0:
-            raise EmbeddingConfigError(
-                f"oldest_captured_at_ms must be finite >= 0, got {oldest_captured_at_ms!r}"
-            )
+            raise EmbeddingConfigError(f"oldest_captured_at_ms must be finite >= 0, got {oldest_captured_at_ms!r}")
         oldest_cap_ms = int(round(raw_oldest))
         if oldest_cap_ms > cap_ms:
-            raise EmbeddingConfigError(
-                f"oldest_captured_at_ms ({oldest_cap_ms}) must be <= captured_at_ms ({cap_ms})"
-            )
+            raise EmbeddingConfigError(f"oldest_captured_at_ms ({oldest_cap_ms}) must be <= captured_at_ms ({cap_ms})")
 
         self._check_http_freshness(cap_ms, oldest_cap_ms, now)
         if cap_ms < self._last_http_captured_at_ms:

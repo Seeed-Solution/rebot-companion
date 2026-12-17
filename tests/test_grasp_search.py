@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
-from http_mock import MockTransport, Request, Response
+from http_mock import Response
 
 import rebot.grasp_search as gs
 from rebot import (
@@ -589,3 +589,24 @@ def test_arm_facade_grasp_search_with_fake_armd(armd):
         res = arm.grasp_search("cup", speed_scale=0.3)
         assert res.holding is True and res.winner == "inspect" and res.code is None
         assert [v["pose"] for v in res.visited] == [CURRENT_VIEW, "inspect"]
+
+
+def test_grasp_search_keeps_the_parsers_per_box_generation(armd):
+    """A nested ``result`` whose camera generation sits on the inner frame reaches the grasp body at the root."""
+    armd.devplat = True
+    inner = {"instance_id": "vis-42", "frame_seq": 1234, "detections": [_box("cup", 0.85, (0.3, 0.3, 0.5, 0.5))]}
+    frames = [{"frame_id": 1, "detections": []}, {"frame_id": 2, "result": inner}]
+    base = armd.transport
+
+    def transport(method, url, body_bytes, headers, timeout):
+        if method == "POST" and "/api/v1/detection/trigger" in url:
+            f = frames.pop(0) if frames else {"frame_id": 99, "detections": []}
+            return Response(200, json={"api_version": 2, "success": True, "ts_ms": 1000, **f})
+        return base(method, url, body_bytes, headers, timeout)
+
+    with Arm(armd.url, transport=transport) as arm:
+        arm.save_pose("inspect", positions=[0.1, 0, 0, 0, 0, 1.5707963, 0])
+        res = arm.grasp_search("cup", speed_scale=0.3)
+        assert res.holding is True and res.winner == "inspect"
+        grasp_body = [b for p, b in armd.action_bodies if p == "/api/v1/action/grasp" and not b.get("dry_run")][-1]
+        assert grasp_body["generation"] == {"instance_id": "vis-42", "frame_seq": 1234}

@@ -560,8 +560,7 @@ async def test_mcp_server_operator_token_and_expected_revision(auth_armd, monkey
                 ko_data = json.loads(res_ko.content[-1].text)
                 assert ko_data["revision"] == 2
                 assert any(
-                    p == "/api/v1/workspace/keepout" and b.get("expected_revision") == 1
-                    for p, b in sent_paths_bodies
+                    p == "/api/v1/workspace/keepout" and b.get("expected_revision") == 1 for p, b in sent_paths_bodies
                 )
 
                 res_col = await c.call_tool("set_collision_guard", {"enabled": True, "sensitivity": "high"})
@@ -569,8 +568,7 @@ async def test_mcp_server_operator_token_and_expected_revision(auth_armd, monkey
                 col_data = json.loads(res_col.content[-1].text)
                 assert col_data["revision"] == 2
                 assert any(
-                    p == "/api/v1/safety/collision" and b.get("expected_revision") == 1
-                    for p, b in sent_paths_bodies
+                    p == "/api/v1/safety/collision" and b.get("expected_revision") == 1 for p, b in sent_paths_bodies
                 )
         finally:
             ctrl_op.shutdown()
@@ -832,6 +830,7 @@ def test_deploy_profile_rollback_skips_overwrite_when_ack_omits_revision(auth_ar
         return ack
 
     monkeypatch.setattr(ArmSession, "set_collision_guard", set_col_without_rev_then_other_writer)
+
     # Also test unknown-outcome before ACK on collision guard
     def disconnect_col(self, enabled=None, sensitivity=None, expected_revision=None):
         with auth_armd.lock:
@@ -1050,7 +1049,9 @@ def test_deploy_profile_poses_increment_expected_revision_and_rollback(auth_armd
     assert "pose_new_2" not in auth_armd.poses
 
 
-def test_deploy_profile_pose_rollback_does_not_overwrite_concurrent_edit(auth_armd, tmp_path: Path, monkeypatch, caplog):
+def test_deploy_profile_pose_rollback_does_not_overwrite_concurrent_edit(
+    auth_armd, tmp_path: Path, monkeypatch, caplog
+):
     from rebot.client import ArmSession
 
     # Case A: Concurrent operator edits an existing pose before rollback restores it -> POLICY_REVISION_MISMATCH

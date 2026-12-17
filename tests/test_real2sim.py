@@ -971,7 +971,7 @@ def test_compose_mjcf_fallback_preserves_scene_assets_and_default_hull_budget(tm
 
     base_xml = (
         '<mujoco model="test_robot">'
-        "<asset><material name=\"table_mat\" rgba=\"0.3 0.3 0.3 1\"/></asset>"
+        '<asset><material name="table_mat" rgba="0.3 0.3 0.3 1"/></asset>'
         "<worldbody>"
         '<body name="cube" pos="0.3 0 0.02"><geom name="cube" type="box" size="0.02 0.02 0.02"/></body>'
         "</worldbody>"
@@ -1796,9 +1796,7 @@ def test_b1_r1_default_isolation_radian_euler_ownership_and_fixed_collision(tmp_
         encoding="utf-8",
     )
 
-    xml_str = build_standalone_verify_xml(
-        pack_dir, table_z=0.0, robot_xml=rad_robot_xml, allowed_roots=[tmp_path]
-    )
+    xml_str = build_standalone_verify_xml(pack_dir, table_z=0.0, robot_xml=rad_robot_xml, allowed_roots=[tmp_path])
     model = mujoco.MjModel.from_xml_string(xml_str)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
@@ -1891,9 +1889,7 @@ def test_b1_r1_overwrite_guards_and_atomic_render_manifest(tmp_path: Path, monke
         frames=[CaptureFrame(id="f0", image_path="top.png", t_cam_to_world=t_c2w, pose_valid=True)],
     )
     collide_bpath = collide_bundle.save_json(bundle_dir / "collide_bundle.json")
-    rep_preserve_top = verify_scene_pack(
-        pack_ok, duration_s=0.1, render_dir=bundle_dir, compare_bundle=collide_bpath
-    )
+    rep_preserve_top = verify_scene_pack(pack_ok, duration_s=0.1, render_dir=bundle_dir, compare_bundle=collide_bpath)
     assert rep_preserve_top.ok is True
     assert top_in.read_bytes() == top_in_bytes
 
@@ -1961,9 +1957,7 @@ def test_b1_r1_overwrite_guards_and_atomic_render_manifest(tmp_path: Path, monke
     spec_bad = SceneSpec(
         id="atomic_bad",
         table_z=0.0,
-        objects=[
-            SceneObjectSpec(id="sunk", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.25, 0, -0.2, 0, 0, 0])
-        ],
+        objects=[SceneObjectSpec(id="sunk", kind="box", size_m=[0.04, 0.04, 0.04], pose=[0.25, 0, -0.2, 0, 0, 0])],
     )
     pack_bad = compile_mujoco_scene_pack(spec_bad, tmp_path / "pack_bad")
     rep2 = verify_scene_pack(pack_bad, duration_s=0.2, table_z=0.0, render_dir=rdir)
@@ -2297,9 +2291,7 @@ def test_b1_r1_matched_render_with_nonzero_dist_and_downsampled_width(tmp_path: 
 # ---- Phase B1 R2 Review Fixes Verification Tests ------------------------------------
 
 
-def test_b1_r2_expat_guards_defaults_compiler_and_renderer_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_b1_r2_expat_guards_defaults_compiler_and_renderer_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import mujoco
     import numpy as np
 
@@ -2409,16 +2401,12 @@ def test_b1_r2_expat_guards_defaults_compiler_and_renderer_lifecycle(
         "</mujoco>",
         encoding="utf-8",
     )
-    merged_xml = build_standalone_verify_xml(
-        scene_pack, table_z=0.0, robot_xml=robot_vis_hit, allowed_roots=[tmp_path]
-    )
+    merged_xml = build_standalone_verify_xml(scene_pack, table_z=0.0, robot_xml=robot_vis_hit, allowed_roots=[tmp_path])
     merged_model = mujoco.MjModel.from_xml_string(merged_xml)
     assert int(merged_model.geom_contype[merged_model.geom("__robot_arm_col").id]) == 1
     assert int(merged_model.geom_conaffinity[merged_model.geom("__robot_arm_col").id]) == 1
     assert np.allclose(merged_model.geom_rgba[merged_model.geom("obstacle_vis").id], [0.1, 0.8, 0.2, 1.0], atol=1e-4)
-    assert np.allclose(
-        merged_model.geom_rgba[merged_model.geom("__robot_arm_vis").id], [0.9, 0.1, 0.1, 1.0], atol=1e-4
-    )
+    assert np.allclose(merged_model.geom_rgba[merged_model.geom("__robot_arm_vis").id], [0.9, 0.1, 0.1, 1.0], atol=1e-4)
 
     rep_col = verify_scene_pack(scene_pack, duration_s=0.1, table_z=0.0, robot_xml=robot_vis_hit)
     assert rep_col.ok is False
@@ -2703,15 +2691,13 @@ def test_b1_r4_xml_strippath_strict_tags_settotalmass_ortho_override_and_plane_e
     # AND a non-colliding arm link passes cleanly
     plane_plus_arm_robot = tmp_path / "plane_plus_arm_robot.xml"
     plane_plus_arm_robot.write_text(
-        '<mujoco><worldbody>'
+        "<mujoco><worldbody>"
         '<geom name="robot_floor" type="plane" size="2 2 0.1" pos="0 0 0.02"/>'
         '<body name="arm_link" pos="-0.20 0.0 0.10"><geom name="arm_geom" type="box" size="0.02 0.02 0.02"/></body>'
         "</worldbody></mujoco>",
         encoding="utf-8",
     )
-    rep_plane_arm = verify_scene_pack(
-        ortho_pack, duration_s=0.05, table_z=table_z, robot_xml=plane_plus_arm_robot
-    )
+    rep_plane_arm = verify_scene_pack(ortho_pack, duration_s=0.05, table_z=table_z, robot_xml=plane_plus_arm_robot)
     assert rep_plane_arm.ok is True, f"Unexpected issues: {rep_plane_arm.issues}"
     assert rep_plane_arm.robot_collisions == []
 
@@ -2839,7 +2825,7 @@ def test_b1_r5_xml_namespace_cam_default_vertical_plane_far_bev_exif_and_missing
     sphere_pack = tmp_path / "sphere_pack"
     sphere_pack.mkdir()
     (sphere_pack / "world.xml").write_text(
-        '<mujoco><worldbody>'
+        "<mujoco><worldbody>"
         '<body name="obj_sphere" pos="0.115 0.0 0.10">'
         '<geom name="scene_sphere" type="sphere" size="0.02"/>'
         "</body>"
@@ -2849,7 +2835,7 @@ def test_b1_r5_xml_namespace_cam_default_vertical_plane_far_bev_exif_and_missing
     (sphere_pack / "scene.json").write_text(json.dumps({"id": "sphere_pack"}), encoding="utf-8")
     vplane_robot = tmp_path / "vplane_robot.xml"
     vplane_robot.write_text(
-        '<mujoco><worldbody>'
+        "<mujoco><worldbody>"
         '<geom name="vert_wall" type="plane" size="1 1 0.1" pos="0.10 0.0 0.10" euler="0 90 0"/>'
         "</worldbody></mujoco>",
         encoding="utf-8",
@@ -3356,11 +3342,7 @@ def test_c2_wasm_compat_scan_authoritative_validation_and_atomic_staging(tmp_pat
 
     # Snapshot every file in target_pack to assert byte-for-byte preservation on failure
     def _snapshot_bytes(root_dir: Path) -> dict[str, bytes]:
-        return {
-            p.relative_to(root_dir).as_posix(): p.read_bytes()
-            for p in sorted(root_dir.rglob("*"))
-            if p.is_file()
-        }
+        return {p.relative_to(root_dir).as_posix(): p.read_bytes() for p in sorted(root_dir.rglob("*")) if p.is_file()}
 
     before_snapshot = _snapshot_bytes(ok_pack)
 
@@ -3562,9 +3544,7 @@ def test_c_r1_builtin_wasm_checks_bounded_reader_and_inline_mesh_ban(tmp_path: P
             SceneObjectSpec(id="a1", kind="asset", asset_id="eight_1", pose=[0.2, 0.1, 0, 0, 0, 0]),
         ],
     )
-    ok_pack = compile_mujoco_scene_pack(
-        ok_spec, tmp_path / "ok_16", asset_library_dir=assets_root, wasm_compat=True
-    )
+    ok_pack = compile_mujoco_scene_pack(ok_spec, tmp_path / "ok_16", asset_library_dir=assets_root, wasm_compat=True)
     assert (ok_pack / "scene.json").is_file()
 
     # Without pre_publish_validator: 18-mesh pack is rejected
@@ -3577,9 +3557,7 @@ def test_c_r1_builtin_wasm_checks_bounded_reader_and_inline_mesh_ban(tmp_path: P
         ],
     )
     with pytest.raises(ValueError, match="16 mesh"):
-        compile_mujoco_scene_pack(
-            over_18_spec, tmp_path / "fail_18", asset_library_dir=assets_root, wasm_compat=True
-        )
+        compile_mujoco_scene_pack(over_18_spec, tmp_path / "fail_18", asset_library_dir=assets_root, wasm_compat=True)
     assert not (tmp_path / "fail_18").exists()
 
     # Without pre_publish_validator: oversized world.xml (> 512 KiB) is rejected
@@ -3856,9 +3834,7 @@ def test_c_r2_unmanaged_meshes_notes_and_nested_texture_publish(tmp_path: Path):
     )
     spec_plain = SceneSpec(
         id="plain_v2",
-        objects=[
-            SceneObjectSpec(id="obj_plain", kind="asset", asset_id="plain_asset", pose=[0.2, 0.0, 0.0, 0, 0, 0])
-        ],
+        objects=[SceneObjectSpec(id="obj_plain", kind="asset", asset_id="plain_asset", pose=[0.2, 0.0, 0.0, 0, 0, 0])],
     )
 
     # M1: first build sets standard directory permissions (0o755 & ~umask) and publishes nested texture
@@ -3914,9 +3890,7 @@ def test_c_r2_wasm_strict_obj_prestage_limits_and_max_files(tmp_path: Path, monk
         objects=[SceneObjectSpec(id="o", kind="asset", asset_id="bad_v_asset", pose=[0.2, 0.0, 0.0, 0, 0, 0])],
     )
     with pytest.raises(ValueError, match="malformed OBJ vertex line"):
-        compile_mujoco_scene_pack(
-            bad_v_spec, tmp_path / "bad_v_wasm", asset_library_dir=assets_root, wasm_compat=True
-        )
+        compile_mujoco_scene_pack(bad_v_spec, tmp_path / "bad_v_wasm", asset_library_dir=assets_root, wasm_compat=True)
     assert not (tmp_path / "bad_v_wasm").exists()
 
     raw_bad_pack = compile_mujoco_scene_pack(
@@ -3978,9 +3952,7 @@ def test_c_r2_wasm_strict_obj_prestage_limits_and_max_files(tmp_path: Path, monk
             visual_mesh="visual.obj",
             collision_meshes=["collision/hull_00.obj"],
         ).save_json(adir / "asset.json")
-        cum_objs.append(
-            SceneObjectSpec(id=f"m{i}", kind="asset", asset_id=aid, pose=[0.2 + 0.05 * i, 0, 0, 0, 0, 0])
-        )
+        cum_objs.append(SceneObjectSpec(id=f"m{i}", kind="asset", asset_id=aid, pose=[0.2 + 0.05 * i, 0, 0, 0, 0, 0]))
     with pytest.raises(ValueError, match="10 MiB"):
         compile_mujoco_scene_pack(
             SceneSpec(id="big_cum", objects=cum_objs),
@@ -4073,8 +4045,3 @@ def test_c_r2_scan2sim_never_deletes_source_ply_and_volume_underflow_guard(tmp_p
             SceneSpec(id="underflow_scene", objects=[underflow_obj]),
             tmp_path / "underflow_pack",
         )
-
-
-
-
-

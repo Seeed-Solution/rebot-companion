@@ -5,6 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 HINTS = {
+    "CAMERA_GENERATION_REQUIRED": "pass instance_id and frame_seq from the same detect result as box_norm; "
+    "if detect shows none, update rebot-mcp",
+    "CAMERA_GENERATION_CHANGED": "the camera restarted or turned since that detection; call detect again",
+    "CALIBRATION_ORIENTATION_MISMATCH": "the calibration was made with another camera image orientation (0/180); "
+    "set the orientation back or recalibrate in the cockpit",
     "LEASE_BUSY": "the web cockpit or another client holds control; ask the user to release it, "
     "or call take_control(force=true) after the user confirms",
     "LEASE_LOST": "control was taken by another client",
@@ -38,6 +43,12 @@ HINTS = {
     "PERSIST_FAILED": "armd failed to persist configuration to disk; check device storage",
     "POLICY_TOO_SLOW": "inference is slower than the requested fps; use a smaller model or a lower fps "
     "(the message gives the highest fps the model holds); a shadow run reports too_slow and policy_stats",
+    "POLICY_TOO_LARGE": (
+        "the policy (or combined base + residual pair) exceeds the device parameter/MAC budget; use a smaller model"
+    ),
+    "NON_FINITE": (
+        "policy inference produced a non-finite (NaN/Inf) value; check normalization stats, residual scale, and weights"
+    ),
     "SAFETY_PROFILE_INCOMPLETE": (
         "safety profile on armd is incomplete; check robot safety configuration before retrying"
     ),
@@ -102,8 +113,7 @@ def fault_hint(reason: Any, recoverable: bool) -> str:
     if recoverable:
         return f"recoverable armd fault{detail}; call recover"
     return (
-        f"armd fault{detail}; not recoverable: stop and ask the user to inspect the arm and clear it "
-        "in the web cockpit"
+        f"armd fault{detail}; not recoverable: stop and ask the user to inspect the arm and clear it in the web cockpit"
     )
 
 
@@ -112,8 +122,7 @@ def fault_active_hint(obs: Any) -> str:
     code = getattr(obs, "fault_code", None)
     if code == "COLLISION":
         return (
-            "repeated collisions latched a fault; "
-            "ask the user to check the workspace and clear it in the web cockpit"
+            "repeated collisions latched a fault; ask the user to check the workspace and clear it in the web cockpit"
         )
     if isinstance(code, str) and code in HINTS:
         return HINTS[code]

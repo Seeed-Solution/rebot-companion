@@ -595,6 +595,7 @@ def test_policy_telemetry_on_handle_and_action(policy_server):
         "skipped": 1,
         "infer_us": {"p50": 900.0, "p99": 2100.5, "max": 3400.0},
         "period_us": 33333.0,
+        "residual_enabled": False,
     }
     assert res.action.to_dict()["policy_stats"]["overruns"] == 4
 
@@ -613,7 +614,22 @@ def test_shadow_too_slow_and_malformed_stats():
     st = ActionStatus.from_dict(
         {"id": 3, "kind": "policy", "state": "running", "policy_stats": {"steps": "x", "infer_us": [1], "skipped": 2}}
     )
-    assert st.policy_stats == {"steps": None, "overruns": None, "skipped": 2, "infer_us": None, "period_us": None}
+    assert st.policy_stats == {
+        "steps": None,
+        "overruns": None,
+        "skipped": 2,
+        "infer_us": None,
+        "period_us": None,
+        "residual_enabled": False,
+    }
+    st_res = ActionStatus.from_dict(
+        {"id": 4, "kind": "policy", "state": "done", "policy_stats": {**STATS, "residual_enabled": True}}
+    )
+    assert st_res.policy_stats is not None and st_res.policy_stats["residual_enabled"] is True
+    st_bad_flag = ActionStatus.from_dict(
+        {"id": 5, "kind": "policy", "state": "done", "policy_stats": {**STATS, "residual_enabled": "yes"}}
+    )
+    assert st_bad_flag.policy_stats is not None and st_bad_flag.policy_stats["residual_enabled"] is False
     assert ActionStatus.from_dict({"id": 3, "kind": "policy", "state": "done", "policy_stats": 5}).policy_stats is None
     assert parse_warmup_infer_us({"p50": float("nan"), "max": True, "n": 3}) == {"p50": None, "max": None, "n": 3}
 

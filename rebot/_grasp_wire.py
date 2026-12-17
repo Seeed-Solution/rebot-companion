@@ -7,7 +7,7 @@ from numbers import Real
 from typing import Any, Callable, Sequence
 
 from . import _http
-from .detection import Detection, detection_evidence
+from .detection import Detection, detection_evidence, detection_generation, make_generation
 from .errors import ArmCommandRejected, UnsupportedError
 from .measure import GRASP_MULTIVIEW_CAPABILITY, resolve_measure_ref
 
@@ -33,8 +33,10 @@ def validate_grasp_strategy(strategy: Any, schema: Any = None) -> str | None:
     """Accept built-in strategies and exact backend names advertised by armd."""
     if strategy is None:
         return None
-    if isinstance(strategy, str) and strategy and (
-        strategy in _GRASP_STRATEGIES or _find_grasp_backend(_grasp_backends(schema), strategy) is not None
+    if (
+        isinstance(strategy, str)
+        and strategy
+        and (strategy in _GRASP_STRATEGIES or _find_grasp_backend(_grasp_backends(schema), strategy) is not None)
     ):
         return strategy
     raise ValueError(
@@ -71,7 +73,10 @@ def validate_point_norm(point_norm: Any) -> list[float] | None:
 
 
 def _grasp_target(
-    label: Any, box: Sequence[float] | None, point: list[float] | None, method_name: str = "grasp",
+    label: Any,
+    box: Sequence[float] | None,
+    point: list[float] | None,
+    method_name: str = "grasp",
 ) -> tuple[str, Sequence[float]]:
     if box is None:
         if point is None:
@@ -188,9 +193,7 @@ def require_grasp_select_controls(schema: Any, *, require_exec: bool) -> None:
                 and _adaptive_backend_available(caps)
             ):
                 return
-        elif caps.get("grasp_select") is True or (
-            "grasp_select" not in caps and _adaptive_backend_available(caps)
-        ):
+        elif caps.get("grasp_select") is True or ("grasp_select" not in caps and _adaptive_backend_available(caps)):
             return
     if require_exec:
         raise UnsupportedError(
@@ -239,6 +242,7 @@ def unpack_grasp_call(
     budget_ms: int | None = None,
     require_exec: bool = False,
     point_norm: Sequence[float] | None = None,
+    generation: dict | None = None,
 ) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
     """Unpack ``Arm.grasp*`` arguments, validate adaptive args, check capabilities, and merge evidence."""
     strat = validate_grasp_strategy(strategy, schema=schema)
@@ -269,6 +273,25 @@ def unpack_grasp_call(
     if measure is not None:
         require_grasp_multiview_evidence(schema)
         extra["measurement_ref"] = resolve_measure_ref(measure)
+    if generation is not None:
+        gen = (
+            make_generation(generation.get("instance_id"), generation.get("frame_seq"))
+            if isinstance(generation, dict)
+            else None
+        )
+        if gen is None:
+            raise ValueError('generation must be {"instance_id": str, "frame_seq": int} (from arm.detect())')
+        own = detection_generation(target) if isinstance(target, Detection) else None
+        if own is not None and own != gen:
+            raise ValueError(
+                f"generation={gen!r} conflicts with the detection's own camera generation {own!r}; "
+                "pass one of them (equal values are fine)"
+            )
+        extra["generation"] = gen
+    elif isinstance(target, Detection):
+        gen = detection_generation(target)
+        if gen is not None:
+            extra["generation"] = gen
     merged: dict[str, Any] = {}
     if isinstance(target, Detection) and ((caps and caps.get("grasp_backends")) or strat == "adaptive"):
         ev = detection_evidence(target)
@@ -293,6 +316,7 @@ def build_grasp_body(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     task: str | None = None,
@@ -327,6 +351,8 @@ def build_grasp_body(
         body["frame_id"] = int(frame_id)
     if ts_ms is not None:
         body["ts_ms"] = float(ts_ms)
+    if generation is not None:
+        body["generation"] = dict(generation)
     if overrides is not None if include_empty_overrides else bool(overrides):
         body["overrides"] = dict(overrides)  # type: ignore[arg-type]
     if tag is not None:
@@ -355,6 +381,7 @@ def rest_grasp_dry_run_detail(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     timeout: float | None = None,
@@ -374,6 +401,7 @@ def rest_grasp_dry_run_detail(
         box_norm,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,
@@ -413,6 +441,7 @@ def _prepare_grasp_body(
     dry_run: bool,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     task: str | None = None,
@@ -449,6 +478,7 @@ def _prepare_grasp_body(
         box_norm,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,
@@ -472,6 +502,7 @@ def ws_grasp(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     timeout: float | None = None,
@@ -492,6 +523,7 @@ def ws_grasp(
         dry_run=False,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,
@@ -513,6 +545,7 @@ def ws_grasp_dry_run_detail(
     *,
     frame_id: int | None = None,
     ts_ms: float | None = None,
+    generation: dict | None = None,
     overrides: dict | None = None,
     tag: str | None = None,
     timeout: float | None = None,
@@ -533,6 +566,7 @@ def ws_grasp_dry_run_detail(
         dry_run=True,
         frame_id=frame_id,
         ts_ms=ts_ms,
+        generation=generation,
         overrides=overrides,
         tag=tag,
         task=task,

@@ -149,13 +149,31 @@ def run_expert_episode(env: SimEnv, seed: int) -> tuple[dict[str, np.ndarray], d
     r_pick = r_down_yaw(target_yaw)
 
     q_above6 = solve_ik_tcp(
-        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, 0.088]), target_mat=r_pick, q_init=q_scan6
+        env.model,
+        env.data.qpos,
+        arm_qpos_idx,
+        arm_dof_idx,
+        np.array([ox, oy, 0.088]),
+        target_mat=r_pick,
+        q_init=q_scan6,
     )
     q_pick6 = solve_ik_tcp(
-        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, oz - 0.007]), target_mat=r_pick, q_init=q_above6
+        env.model,
+        env.data.qpos,
+        arm_qpos_idx,
+        arm_dof_idx,
+        np.array([ox, oy, oz - 0.007]),
+        target_mat=r_pick,
+        q_init=q_above6,
     )
     q_lift6 = solve_ik_tcp(
-        env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([ox, oy, 0.115]), target_mat=r_pick, q_init=q_pick6
+        env.model,
+        env.data.qpos,
+        arm_qpos_idx,
+        arm_dof_idx,
+        np.array([ox, oy, 0.115]),
+        target_mat=r_pick,
+        q_init=q_pick6,
     )
     q_mate_above6 = solve_ik_tcp(
         env.model, env.data.qpos, arm_qpos_idx, arm_dof_idx, np.array([0.26, 0.07, 0.115]), q_init=q_lift6

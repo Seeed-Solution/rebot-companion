@@ -56,11 +56,7 @@ PROFILES: dict[str, ProfileSpec] = {
         robot_type="so_arm101",
         joint_names=_SO101_NAMES,
         sim_joint_names=_SO101_NAMES,
-        aliases={
-            k: name
-            for i, name in enumerate(_SO101_NAMES, 1)
-            for k in (f"joint_{i}", f"joint{i}")
-        },
+        aliases={k: name for i, name in enumerate(_SO101_NAMES, 1) for k in (f"joint_{i}", f"joint{i}")},
     ),
 }
 
@@ -123,9 +119,7 @@ def load_profile_json(path: str | Path) -> ProfileSpec:
     closed_rad = (
         _require_finite_float(data["closed_rad"], "profile.closed_rad") if data.get("closed_rad") is not None else None
     )
-    open_rad = (
-        _require_finite_float(data["open_rad"], "profile.open_rad") if data.get("open_rad") is not None else None
-    )
+    open_rad = _require_finite_float(data["open_rad"], "profile.open_rad") if data.get("open_rad") is not None else None
     if closed_rad is not None and open_rad is not None and abs(open_rad - closed_rad) <= 1e-9:
         raise S2RBridgeError(f"profile.closed_rad ({closed_rad}) and open_rad ({open_rad}) cannot be equal")
 
@@ -207,8 +201,7 @@ def _align_limits_to_names(
         src_i = idx_by_canon[canon]
         if src_i in seen:
             raise S2RBridgeError(
-                f"cannot align {label} bounds to joint_names {list(target_names)!r}: "
-                f"duplicate mapping to {canon!r}"
+                f"cannot align {label} bounds to joint_names {list(target_names)!r}: duplicate mapping to {canon!r}"
             )
         seen.add(src_i)
         perm_idx.append(src_i)

@@ -42,6 +42,17 @@ _HINTS = {
     "VISION_SYNC_SKEW": "stopped because camera and joint state timestamps are out of sync",
     "VISION_UNAVAILABLE": "cannot run because the required vision stream is unavailable",
     "TARGET_LOST": "stopped because the tracked target was lost",
+    "CAMERA_GENERATION_REQUIRED": (
+        "was refused because armd needs the camera generation (instance_id and frame_seq) of the detection that "
+        "supplied the box; use a Detection from arm.detect() (update rebot if it does not carry them)"
+    ),
+    "CAMERA_GENERATION_CHANGED": (
+        "was refused because the camera restarted or turned since the detection; call arm.detect() again"
+    ),
+    "CALIBRATION_ORIENTATION_MISMATCH": (
+        "was refused because the stored calibration was made with a different camera image orientation "
+        "(0 or 180 degrees) than the camera now delivers; set the camera orientation back or recalibrate in the cockpit"
+    ),
     "JUMP_LIMIT": "stopped because the policy output exceeded the joint jump safety limit",
     "STEP_LIMIT": "stopped because the policy output exceeded the per-step joint delta limit",
     "UNSUPPORTED_BACKEND": "requires a policy backend that this armd build does not support",
@@ -54,6 +65,14 @@ _HINTS = {
     "POLICY_TOO_SLOW": (
         "was refused because inference is slower than the requested fps; "
         "use a smaller model or a lower fps (the message gives the highest fps the model holds)"
+    ),
+    "POLICY_TOO_LARGE": (
+        "was refused because the policy (or combined base + residual pair) exceeds the device parameter/MAC budget; "
+        "use a smaller model"
+    ),
+    "NON_FINITE": (
+        "stopped because policy inference produced a non-finite (NaN/Inf) value; "
+        "check normalization stats, residual scale, and model weights"
     ),
     "OBSERVATION_UNAVAILABLE": "observation not ready yet; wait and retry once",
     "TORQUE_OFF_WOULD_DROP": (
@@ -131,8 +150,7 @@ _MEASURE_HINTS = {
     "IK_UNREACHABLE": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
     "IK_BRANCH_FLIP": "needs a view pose out of reach; start closer to the object or use a smaller baseline_m",
     "WORKSPACE_VIOLATION": (
-        "needs a view pose outside the workspace or inside a keep-out box; start elsewhere or use a smaller "
-        "baseline_m"
+        "needs a view pose outside the workspace or inside a keep-out box; start elsewhere or use a smaller baseline_m"
     ),
 }
 
@@ -166,11 +184,7 @@ def _call_with_hints(fn: Callable[[], Any], what: str, hints: Optional[dict] = N
         return fn()
     except ArmCommandRejected as exc:
         server_hint = exc.raw.get("hint") if isinstance(exc.raw, dict) else None
-        hint = (
-            server_hint
-            if isinstance(server_hint, str) and server_hint
-            else _hint(exc.code, exc.message, hints)
-        )
+        hint = server_hint if isinstance(server_hint, str) and server_hint else _hint(exc.code, exc.message, hints)
         if hint:
             msg = f"{what} {hint} ({exc.message})" if exc.message else f"{what} {hint}"
             raw = dict(exc.raw, message=msg)

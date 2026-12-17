@@ -346,6 +346,15 @@ def resolve_measure_ref(measure: Any) -> Optional[str]:
     raise TypeError(f"measure must be a MultiViewResult, str, or None, got {type(measure).__name__}")
 
 
+def _generation_of(gen: Any, instance_id: Any, frame_seq: Any) -> Optional[dict]:
+    """Camera generation ``{instance_id, frame_seq}`` from a dict (``generation`` or flat keys), else None."""
+    if isinstance(gen, dict):
+        instance_id, frame_seq = gen.get("instance_id"), gen.get("frame_seq")
+    if isinstance(instance_id, str) and instance_id and isinstance(frame_seq, int) and not isinstance(frame_seq, bool):
+        return {"instance_id": instance_id, "frame_seq": frame_seq}
+    return None
+
+
 def multiview_body(
     label: Optional[str] = None,
     target: Any = None,
@@ -363,7 +372,8 @@ def multiview_body(
 ) -> dict:
     """Validated request body of ``/api/v1/action/measure_multiview``.
 
-    ``target``: a :class:`rebot.Detection` (its ``box_norm`` and ``frame_id``), a dict
+    ``target``: a :class:`rebot.Detection` (its ``box_norm``, ``frame_id`` and, when it has
+    both ``instance_id`` and ``frame_seq``, the camera ``generation``), a dict
     ``{"box_norm": [...], "frame_id": n}`` or a 4-sequence ``(x0, y0, x1, y1)``; None measures the best
     detection (matching ``label``) at the start pose. A Detection also supplies ``label`` when none is given.
     ``motion``: ``"orbit"`` (turn about the object) or ``"translate"`` (keep the orientation, shift the camera);
@@ -379,10 +389,13 @@ def multiview_body(
     """
     body: dict = {}
     if target is not None:
+        gen: Optional[dict] = None
         if isinstance(target, dict):
             box, frame_id = target.get("box_norm"), target.get("frame_id")
+            gen = _generation_of(target.get("generation"), target.get("instance_id"), target.get("frame_seq"))
         elif hasattr(target, "box_norm"):
             box, frame_id = target.box_norm, getattr(target, "frame_id", None)
+            gen = _generation_of(None, getattr(target, "instance_id", None), getattr(target, "frame_seq", None))
             if label is None and getattr(target, "label", None):
                 label = str(target.label)
         else:
@@ -394,6 +407,8 @@ def multiview_body(
         if frame_id is not None:
             tgt["frame_id"] = int(frame_id)
         body["target"] = tgt
+        if gen is not None:
+            body["generation"] = gen  # body root: armd refuses unknown fields inside target
     if label is not None:
         if not isinstance(label, str) or not label or len(label) > 128:
             raise ValueError("label must be a non-empty string (at most 128 characters)")

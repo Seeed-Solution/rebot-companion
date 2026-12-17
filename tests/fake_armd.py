@@ -63,21 +63,19 @@ High-level actions follow the contract in rebot-armd
 
 from __future__ import annotations
 
-from _fake_armd_grasp import apply_grasp_caps, init_grasp_state, maybe_grasp_rest_reply
-
 import base64
 import binascii
 import hashlib
 import io
 import itertools
 import json
-import math
 import os
 import pathlib
 import threading
 import time
 
 import pytest
+from _fake_armd_grasp import apply_grasp_caps, init_grasp_state, maybe_grasp_rest_reply
 from http_mock import MockTransport, Request, Response
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
@@ -293,6 +291,7 @@ class FakeArmd:
         self.collision_bodies: list[dict] = []
         self.collision_next_actions = 0  # trip halfway through each of the next N actions (resume after 0.2 s)
         self.trigger_bodies: list = []
+        self.camera_generation: dict | None = None  # {"instance_id", "frame_seq"} added to trigger replies
         self.ack_delays: dict[str, float] = {}  # command path -> seconds the ack is held (persisted commands)
         # sandbox (/api/v1/sandbox/*)
         self.sandbox_supported = True
@@ -387,10 +386,14 @@ class FakeArmd:
             return None
         if exp != self.revs[store]:
             cur = self.revs[store]
-            return 409, "POLICY_REVISION_MISMATCH", {
-                "message": f"Policy revision mismatch: expected {exp}, current {cur}",
-                "current_revision": cur,
-            }
+            return (
+                409,
+                "POLICY_REVISION_MISMATCH",
+                {
+                    "message": f"Policy revision mismatch: expected {exp}, current {cur}",
+                    "current_revision": cur,
+                },
+            )
         return None
 
     # ---- operator auth -----------------------------------------------------
@@ -790,7 +793,7 @@ class FakeArmd:
         """Contract §2 body: known keys and ranges."""
         known = {"label", "min_score", "target", "motion", "axes", "views"}
         known |= {"baseline_m", "speed_scale", "return_to_start", "debug", "max_height_m"}
-        known |= {"pose_refine", "settle_min_s"}
+        known |= {"pose_refine", "settle_min_s", "generation"}
         if body.get("pose_refine", "auto") not in ("auto", "aruco", "off"):
             return False
         if set(body) - known:
@@ -799,6 +802,11 @@ class FakeArmd:
             return False
         tgt = body.get("target")
         if tgt is not None and (not isinstance(tgt, dict) or len(tgt.get("box_norm") or []) != 4):
+            return False
+        if tgt is not None and set(tgt) - {"box_norm", "frame_id"}:
+            return False  # real armd: "unknown target field" (generation belongs at the body root)
+        gen = body.get("generation")
+        if gen is not None and not (isinstance(gen, dict) and set(gen) == {"instance_id", "frame_seq"}):
             return False
         ranges = {
             "min_score": (0.0, 1.0),
@@ -917,7 +925,12 @@ class FakeArmd:
                         # armd may revoke a lease right after granting it (preempt, expiry): the
                         # loss for the same generation then follows the grant on the wire.
                         self.lose_after_grant = False
-                        self.send(conn, json.dumps({"type": "lease_lost", "generation": reply["generation"], "reason": "preempted"}))
+                        self.send(
+                            conn,
+                            json.dumps(
+                                {"type": "lease_lost", "generation": reply["generation"], "reason": "preempted"}
+                            ),
+                        )
         except ConnectionClosed:
             pass
         finally:
@@ -1085,8 +1098,13 @@ class FakeArmd:
             path = msg.get("path", "")
             if path in OP_WS and not self.is_operator(self.conn_tokens.get(conn)):
                 return (
-                    {"type": "command_reject", "request_id": rid, "status": 403, **self.op_required(path),
-                     "epoch_id": self.epoch},
+                    {
+                        "type": "command_reject",
+                        "request_id": rid,
+                        "status": 403,
+                        **self.op_required(path),
+                        "epoch_id": self.epoch,
+                    },
                     local_gen,
                     label,
                     last_seq,
@@ -1098,8 +1116,15 @@ class FakeArmd:
             rev_err = self.check_revision(path, msg.get("body") or {}) if path in REV_WRITES else None
             if rev_err is not None:
                 return (
-                    {"type": "command_reject", "request_id": rid, "status": rev_err[0], "code": rev_err[1],
-                     "error": rev_err[1], "epoch_id": self.epoch, **rev_err[2]},
+                    {
+                        "type": "command_reject",
+                        "request_id": rid,
+                        "status": rev_err[0],
+                        "code": rev_err[1],
+                        "error": rev_err[1],
+                        "epoch_id": self.epoch,
+                        **rev_err[2],
+                    },
                     local_gen,
                     label,
                     last_seq,
@@ -1317,7 +1342,9 @@ class FakeArmd:
             if self.revisions_enabled or self.operator_pin is not None or "expected_revision" in body:
                 self.ack_extra["revision"] = self.poses_revision
             return None
-        if self.teach and path.startswith(("/api/v1/sequences/", "/api/v1/record/", "/api/v1/episodes/", "/api/v1/datasets/")):
+        if self.teach and path.startswith(
+            ("/api/v1/sequences/", "/api/v1/record/", "/api/v1/episodes/", "/api/v1/datasets/")
+        ):
             return self.execute_teach(path, body)
         if path == "/api/v1/workspace/keepout":
             if not self._conn_is_operator(conn):
@@ -1350,8 +1377,9 @@ class FakeArmd:
     def users_of(self, field: str, ref: str | None) -> list[str]:
         return [sid for sid, sq in self.sequences.items() if any(st.get(field) == ref for st in sq["steps"])]
 
-    def add_episode(self, frames: int = 50, dataset: str = "default", task: str = "", source: str = "sdk",
-                    dt: float = 0.02, **extra) -> dict:
+    def add_episode(
+        self, frames: int = 50, dataset: str = "default", task: str = "", source: str = "sdk", dt: float = 0.02, **extra
+    ) -> dict:
         """Store an episode: ``frames`` samples ``dt`` apart, J1 ramping 0 -> 0.2 rad."""
         eid = self.new_id()
         ts = [100.0 + i * dt for i in range(frames)]
@@ -1542,8 +1570,15 @@ class FakeArmd:
         }
         self.action_gen = self.lease["generation"] if self.lease else None
         self.traj_action_id = None
-        self.seq_run = {"aid": aid, "plan": plan, "k": -1, "until": 0.0, "record": record, "pinned": pinned,
-                        "sequence_id": seq["id"]}
+        self.seq_run = {
+            "aid": aid,
+            "plan": plan,
+            "k": -1,
+            "until": 0.0,
+            "record": record,
+            "pinned": pinned,
+            "sequence_id": seq["id"],
+        }
         self.state = "Moving"
         self.last_heartbeat = time.monotonic()
         expected = sum(self.step_duration(st) for _, _, st in plan) + 0.5
@@ -1566,8 +1601,13 @@ class FakeArmd:
         if run["record"] and prev_rep is not None and prev_rep != rep_now and self.recorder:
             self.recorder = None  # repeat finished: save its episode
             rec = run["record"]
-            side = self.add_episode(dataset=rec.get("dataset", "default"), task=rec.get("task") or "", source="sequence",
-                                    sequence_id=run["sequence_id"], repeat_index=prev_rep)
+            side = self.add_episode(
+                dataset=rec.get("dataset", "default"),
+                task=rec.get("task") or "",
+                source="sequence",
+                sequence_id=run["sequence_id"],
+                repeat_index=prev_rep,
+            )
             self.action["episodes"] = self.action.get("episodes", []) + [side["id"]]
         if done:
             self.seq_run = None
@@ -1578,8 +1618,9 @@ class FakeArmd:
         r, i, st = run["plan"][k]
         if run["record"] and self.recorder is None:
             self.recorder = {"recording_id": self.new_id(), "owner": "sequence"}
-        self.action.update(step_index=i, step_type=st["type"], repeat_index=r, phase="run",
-                           progress=round(k / len(run["plan"]), 3))
+        self.action.update(
+            step_index=i, step_type=st["type"], repeat_index=r, phase="run", progress=round(k / len(run["plan"]), 3)
+        )
         if self.sequence_fail is not None and self.sequence_fail[0] == i:
             self.seq_run = None
             if run["record"] and self.recorder and self.recorder["owner"] == "sequence":
@@ -1632,8 +1673,14 @@ class FakeArmd:
             out = []
             for n in sorted(names):
                 eps = [e for e in self.episodes.values() if e["dataset"] == n]
-                out.append({"name": n, "episodes": len(eps), "duration_s": sum(e["duration_s"] for e in eps),
-                            "bytes": sum(len(self.episode_data.get(e["id"], b"")) for e in eps)})
+                out.append(
+                    {
+                        "name": n,
+                        "episodes": len(eps),
+                        "duration_s": sum(e["duration_s"] for e in eps),
+                        "bytes": sum(len(self.episode_data.get(e["id"], b"")) for e in eps),
+                    }
+                )
             return Response(200, json={"datasets": out})
         if method == "POST" and path == "/api/v1/episodes/import":
             files = parse_multipart(request.headers.get("content-type", ""), request.content)
@@ -1705,9 +1752,7 @@ class FakeArmd:
                     status = self.observation_error[0]
                     code = self.observation_error[1]
                     msg = (
-                        self.observation_error[2]
-                        if len(self.observation_error) > 2
-                        else f"observation error ({code})"
+                        self.observation_error[2] if len(self.observation_error) > 2 else f"observation error ({code})"
                     )
                     return Response(status, json={"error": code, "code": code, "message": msg})
                 return Response(200, json=self.observation())
@@ -1725,8 +1770,7 @@ class FakeArmd:
                             {
                                 "profile_id": "b601dm",
                                 "model_joint_map": [
-                                    {"sign": 1.0, "offset_rad": o}
-                                    for o in (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                                    {"sign": 1.0, "offset_rad": o} for o in (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                                 ],
                                 "active_tool": {
                                     "schema_version": 1,
@@ -1734,7 +1778,9 @@ class FakeArmd:
                                     "is_stock": True,
                                     "kind": "gripper",
                                     "tcp_offset_m": [0.0, 0.0, 0.0],
-                                    "config_digest": "v1:4d9ba4f81085d7ee9cbf2b17ce608f0b6b420d6014789ae22cd109163dac993d",
+                                    "config_digest": (
+                                        "v1:4d9ba4f81085d7ee9cbf2b17ce608f0b6b420d6014789ae22cd109163dac993d"
+                                    ),
                                     "pack_digest": None,
                                     "commissioning_required": False,
                                 },
@@ -1792,9 +1838,7 @@ class FakeArmd:
                 )
             if method == "GET" and path == "/api/v1/workspace/keepout" and self.devplat:
                 if self.profile_keepout:
-                    boxes = [
-                        {**b, "source": "profile"} for b in self.profile_keepout
-                    ] + [
+                    boxes = [{**b, "source": "profile"} for b in self.profile_keepout] + [
                         {**b, "source": "runtime"} for b in self.keepout
                     ]
                     source = "mixed" if self.keepout else "profile"
@@ -1817,6 +1861,7 @@ class FakeArmd:
                         "frame_id": 7,
                         "ts_ms": 1000,
                         "detections": self.detections,
+                        **(self.camera_generation or {}),
                     },
                 )
             grasp_reply = maybe_grasp_rest_reply(self, method, path, request.content)
@@ -1870,11 +1915,7 @@ class FakeArmd:
                 },
             )
         if method == "GET" and path == "/api/v1/sandbox/bundle":
-            pol_meta = (
-                self.sandbox_policies.get(self.sandbox_active_policy)
-                if self.sandbox_active_policy
-                else None
-            )
+            pol_meta = self.sandbox_policies.get(self.sandbox_active_policy) if self.sandbox_active_policy else None
             pol_url = (
                 f"/api/v1/sandbox/policies/{pol_meta['id']}/files/{pol_meta.get('model_file', 'model.onnx')}"
                 if pol_meta
@@ -1996,10 +2037,7 @@ class FakeArmd:
             if mode not in ("none", "wasm", "sim"):
                 return Response(400, json={"error": f"invalid mode {mode!r}"})
             scene_id = str(body["scene"]) if body.get("scene") is not None else self.sandbox_active_scene
-            if (
-                scene_id not in ("default", "coffee_kiosk", "pcb_suction")
-                and scene_id not in self.sandbox_scenes
-            ):
+            if scene_id not in ("default", "coffee_kiosk", "pcb_suction") and scene_id not in self.sandbox_scenes:
                 return Response(404, json={"error": f"Scene pack '{scene_id}' not found"})
             tool_id = str(body["tool"]) if body.get("tool") is not None else self.sandbox_active_tool
             if (

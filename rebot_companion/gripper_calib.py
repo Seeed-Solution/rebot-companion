@@ -290,8 +290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 offset_rad = res.offset_rad
                 is_pass = res.passed
                 print(
-                    f"Zero check result: stop_rad={stop_rad:.4f} rad, "
-                    f"offset_rad={offset_rad:.4f} rad, pass={is_pass}"
+                    f"Zero check result: stop_rad={stop_rad:.4f} rad, offset_rad={offset_rad:.4f} rad, pass={is_pass}"
                 )
 
                 if not is_pass:

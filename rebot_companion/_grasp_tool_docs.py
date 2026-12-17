@@ -19,7 +19,10 @@ GRASP_DRY_RUN_TOOL_DESC = (
     "expected_duration_s, selected_candidate, margins, search (with search.budget_ms), grasp_selection, "
     "legacy, and optional checked hint. "
     "Optional task (capability 'grasp_tasks') selects the stored grasp task (see capabilities.grasp_backends) "
-    "and returns TASK_UNSUPPORTED when the arm or loaded vision model cannot serve it."
+    "and returns TASK_UNSUPPORTED when the arm or loaded vision model cannot serve it. "
+    "Pass instance_id and frame_seq from the same detect result as box_norm: armd with camera orientation "
+    "support refuses a box without them (CAMERA_GENERATION_REQUIRED) and a box from an earlier camera "
+    "generation (CAMERA_GENERATION_CHANGED: detect again)."
 )
 
 

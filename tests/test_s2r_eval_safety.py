@@ -350,9 +350,7 @@ def test_ctrl_c_during_scan_setup_parks_and_writes_abort_report(
     assert json.loads(out.read_text(encoding="utf-8")) == report
 
 
-def test_ctrl_c_during_park_writes_abort_report(
-    armd: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ctrl_c_during_park_writes_abort_report(armd: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup_arm(armd)
     placements = _write_placements(tmp_path / "p.json", repeats=2)
     out = tmp_path / "ctrl_c_park.json"
@@ -488,7 +486,12 @@ def test_early_stop_trial_not_scored_and_counted_separately(armd: Any, tmp_path:
     assert report["completed"] is True
     assert report["aborted"] is False
     assert report["denominators"] == {
-        "planned": 1, "attempted": 1, "evaluated": 0, "early_stop": 1, "invalid": 0, "aborted": 0
+        "planned": 1,
+        "attempted": 1,
+        "evaluated": 0,
+        "early_stop": 1,
+        "invalid": 0,
+        "aborted": 0,
     }
     assert report["trials"][0]["status"] == "early_stop"
     assert report["trials"][0]["valid"] is False

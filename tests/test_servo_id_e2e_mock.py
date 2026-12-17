@@ -121,8 +121,7 @@ def test_e2e_mock_damiao_posvel(tmp_path: Path) -> None:
                 ]
             )
             assert rc == 0, (
-                f"rebot-servo-id failed (rc={rc}); armd log:\n"
-                f"{log_path.read_text(errors='replace')[-2000:]}"
+                f"rebot-servo-id failed (rc={rc}); armd log:\n{log_path.read_text(errors='replace')[-2000:]}"
             )
             assert out_json.is_file()
 

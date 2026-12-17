@@ -24,9 +24,19 @@ _Target = namedtuple("_Target", "r_np y_np r_t y_t steps")
 
 class _Sim:
     def __init__(
-        self, u_acc: np.ndarray, y_full: np.ndarray, fresh: np.ndarray, dt_step: np.ndarray,
-        causal: list[int | None], s0: int, s1: int, same_tick: bool,
-        t_rel: np.ndarray, t_rx: np.ndarray, eff_dt: float, use_rx: bool,
+        self,
+        u_acc: np.ndarray,
+        y_full: np.ndarray,
+        fresh: np.ndarray,
+        dt_step: np.ndarray,
+        causal: list[int | None],
+        s0: int,
+        s1: int,
+        same_tick: bool,
+        t_rel: np.ndarray,
+        t_rx: np.ndarray,
+        eff_dt: float,
+        use_rx: bool,
     ) -> None:
         self.u_acc, self.y_full, self.fresh, self.causal = u_acc, y_full, fresh, causal
         self.s0, self.s1, self.same_tick, self.t_rel, self.t_rx = s0, s1, same_tick, t_rel, t_rx
@@ -42,7 +52,8 @@ class _Sim:
             self.dts = np.diff(self.t_eval)
             d1 = self.dts[1:]
             self.udt: float | None = (
-                float(d1[0]) if d1.size and np.allclose(d1, d1[0], rtol=1e-6, atol=1e-9)
+                float(d1[0])
+                if d1.size and np.allclose(d1, d1[0], rtol=1e-6, atol=1e-9)
                 else (float(self.dts[0]) if self.dts.size == 1 else None)
             )
             self._unp, self._uend = [], []
@@ -54,7 +65,8 @@ class _Sim:
             self.t_eval = t_rel[s0:s1]
             self.dts = dt_step[s0 + 1 : s1].astype(np.float64, copy=True)
             self.udt = (
-                float(self.dts[0]) if self.dts.size and np.allclose(self.dts, self.dts[0], rtol=1e-9, atol=1e-12)
+                float(self.dts[0])
+                if self.dts.size and np.allclose(self.dts, self.dts[0], rtol=1e-9, atol=1e-12)
                 else None
             )
             base = np.arange(s0 + int(same_tick), s1 - int(not same_tick), dtype=np.int64)
@@ -71,8 +83,10 @@ class _Sim:
             if self.fresh[idx] and mask[idx]:
                 if self.use_rx:
                     tx = float(self.t_rx[idx])
-                    rel = 0 if tx <= float(self.t_eval[0]) + 1e-12 else min(
-                        int(np.searchsorted(self.t_eval, tx, side="left")), int(self.t_eval.shape[0]) - 1
+                    rel = (
+                        0
+                        if tx <= float(self.t_eval[0]) + 1e-12
+                        else min(int(np.searchsorted(self.t_eval, tx, side="left")), int(self.t_eval.shape[0]) - 1)
                     )
                 else:
                     c = self.causal[idx]
@@ -166,8 +180,12 @@ def estimate_encoder_quantum(y_full: np.ndarray, fresh: np.ndarray) -> float:
 
 
 def segment_recorded_trials(
-    u_accepted: np.ndarray, *, joint: int, expected_amplitude_rad: float,
-    expected_repeats: int, min_prehistory: int = T.MAX_FIT_DELAY_TICKS + 1,
+    u_accepted: np.ndarray,
+    *,
+    joint: int,
+    expected_amplitude_rad: float,
+    expected_repeats: int,
+    min_prehistory: int = T.MAX_FIT_DELAY_TICKS + 1,
 ) -> tuple[list[TrialSegment], str | None]:
     """Locate excitation legs purely from recorded accepted command transitions."""
     u = np.asarray(u_accepted, dtype=np.float64)
@@ -228,6 +246,7 @@ def _opt_tau(ctx: _Sim, tgt: _Target, d: int, db: float, st: float) -> tuple[flo
 
 def _fric_seeds(ctx: _Sim, segs: list[TrialSegment], d: int, q: float, span: float) -> tuple[float, float]:
     mt, dbs, sts = max(1.5 * q, 1.5e-4), [], []
+
     def _u_at(idx: int) -> float:
         if ctx.use_rx:
             return float(np.interp(float(ctx.t_rx[idx]) - d * ctx.eff_dt, ctx.t_rel, ctx.u_acc))
@@ -249,8 +268,10 @@ def _fric_seeds(ctx: _Sim, segs: list[TrialSegment], d: int, q: float, span: flo
         if len(ti) >= 4:
             ty = [float(ctx.y_full[i]) for i in ti]
             if max(ty) - min(ty) <= max(q, 1e-4):
-                u_end = _u_at(ti[0]) if ctx.use_rx else float(
-                    ctx.u_acc[ctx.causal[ti[0]] if ctx.causal[ti[0]] is not None else seg.end_idx - 1]
+                u_end = (
+                    _u_at(ti[0])
+                    if ctx.use_rx
+                    else float(ctx.u_acc[ctx.causal[ti[0]] if ctx.causal[ti[0]] is not None else seg.end_idx - 1])
                 )
                 r = abs(u_end - ty[0])
                 if math.isfinite(r) and r < 0.9 * span:
@@ -272,8 +293,10 @@ def _refine_fric(ctx: _Sim, tgt: _Target, d: int, init: tuple[float, float, floa
             for sg in (-1.0, 1.0):
                 nb2 = max(0.0, min(db + sg * dbs, mth))
                 for nt, nb, ns in (
-                    (max(0.0, min(tau + sg * dt, 4.0)), db, st), (tau, max(0.0, min(db + sg * dbs, st)), st),
-                    (tau, db, max(db, min(st + sg * ds, mth))), (tau, nb2, max(nb2, min(st + sg * dbs, mth))),
+                    (max(0.0, min(tau + sg * dt, 4.0)), db, st),
+                    (tau, max(0.0, min(db + sg * dbs, st)), st),
+                    (tau, db, max(db, min(st + sg * ds, mth))),
+                    (tau, nb2, max(nb2, min(st + sg * dbs, mth))),
                 ):
                     if (nt, nb, ns) != (tau, db, st) and (s := ctx.sse(tgt, _Plant(nt, d, nb, ns))[0]) + 1e-12 < bs:
                         tau, db, st, bs, imp = nt, nb, ns, s, True
@@ -289,8 +312,10 @@ def _fit_fric_d(
     dbs, sts = _fric_seeds(ctx, segs, d, q, span)
     bp, bs = fp, math.inf
     seeds = (
-        (max(tf, 0.04), dbs, sts), (0.12, dbs, sts),
-        (max(tf, 0.04), 0.15 * span, 0.30 * span), (0.12, 0.20 * span, 0.40 * span),
+        (max(tf, 0.04), dbs, sts),
+        (0.12, dbs, sts),
+        (max(tf, 0.04), 0.15 * span, 0.30 * span),
+        (0.12, 0.20 * span, 0.40 * span),
     )
     for seed in seeds:
         c, s = _refine_fric(ctx, tr, d, seed, 0.95 * span)
@@ -316,9 +341,16 @@ def _delay_stats(t_rel: np.ndarray, aidx: np.ndarray, d: int, eff_dt: float) -> 
 
 
 def fit_joint_episode(
-    ep: DecodedEpisode, *, joint_index: int, joint_name: str, expected_amplitude_rad: float,
-    expected_repeats: int, tick_period_s: float, served_period_s: float | None = None,
-    episode_id: str | None = None, same_tick_feedback: bool = False,
+    ep: DecodedEpisode,
+    *,
+    joint_index: int,
+    joint_name: str,
+    expected_amplitude_rad: float,
+    expected_repeats: int,
+    tick_period_s: float,
+    served_period_s: float | None = None,
+    episode_id: str | None = None,
+    same_tick_feedback: bool = False,
     max_rx_age_s: float = T.DEFAULT_MAX_RX_AGE_S,
 ) -> JointFitResult:
     """Audit, segment, and fit first-order + dead-time + stick-slip dynamics for one joint."""
@@ -337,9 +369,14 @@ def fit_joint_episode(
             cap_issues.append("timestamp gap or duplicate inside attributed trial span")
 
     res = JointFitResult(
-        joint_index, joint_name, "refused", audit.timing_evidence,
+        joint_index,
+        joint_name,
+        "refused",
+        audit.timing_evidence,
         [T.CODE_FEEDBACK_CAPTURE_INCOMPLETE] if not cap_ok else [],
-        capture_complete=cap_ok, capture_issues=cap_issues, episode_id=episode_id,
+        capture_complete=cap_ok,
+        capture_issues=cap_issues,
+        episode_id=episode_id,
         cmd_time_source=audit.cmd_time_source,
     )
     if seg_err or not segs:
@@ -350,7 +387,8 @@ def fit_joint_episode(
     max_span = max(float(np.max(np.abs(u_acc[s.start_idx : s.end_idx] - u_acc[s.start_idx]))) for s in segs)
     obs_m = [
         float(np.max(np.abs(y_full[s.start_idx : s.end_idx][fresh[s.start_idx : s.end_idx]] - y_full[s.start_idx])))
-        for s in segs if np.any(fresh[s.start_idx : s.end_idx])
+        for s in segs
+        if np.any(fresh[s.start_idx : s.end_idx])
     ]
     max_obs, quant = (max(obs_m) if obs_m else 0.0), estimate_encoder_quantum(y_full, fresh)
     if max_span < 1e-4 or max_obs < max(2.0 * quant, 0.003, 0.08 * max_span):
@@ -360,8 +398,18 @@ def fit_joint_episode(
     tr_s = [s for s in segs if s.repeat == 0] if expected_repeats >= 2 else segs[:2]
     ho_s = [s for s in segs if s.repeat >= 1] if expected_repeats >= 2 else segs[2:]
     ctx = _Sim(
-        u_acc, y_full, fresh, dt_step, causal, segs[0].start_idx, segs[-1].end_idx, same_tick_feedback,
-        t_rel, t_rx, eff_dt, audit.timing_evidence == "strong",
+        u_acc,
+        y_full,
+        fresh,
+        dt_step,
+        causal,
+        segs[0].start_idx,
+        segs[-1].end_idx,
+        same_tick_feedback,
+        t_rel,
+        t_rx,
+        eff_dt,
+        audit.timing_evidence == "strong",
     )
     tr_t, ho_t, all_t = ctx.target(_seg_mask(tr_s, n)), ctx.target(_seg_mask(ho_s, n)), ctx.target(_seg_mask(segs, n))
     if not tr_t.r_np.size or not ho_t.r_np.size:

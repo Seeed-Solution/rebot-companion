@@ -897,18 +897,21 @@ from rebot import Arm
 from rebot.teach import gripper_step, pose_step, wait_step
 
 with Arm() as arm:
-    arm.save_sequence("pick_demo", [
-        pose_step("scan", speed_scale=0.3),   # pose name -> pose_id when saved
-        gripper_step("open"),
-        wait_step(1.0),
-        pose_step("bin_a", speed_scale=0.3),
-    ])
-    arm.create_dataset("pick")                # recording needs an existing dataset (else DATASET_NOT_FOUND)
+    arm.save_sequence(
+        "pick_demo",
+        [
+            pose_step("scan", speed_scale=0.3),  # pose name -> pose_id when saved
+            gripper_step("open"),
+            wait_step(1.0),
+            pose_step("bin_a", speed_scale=0.3),
+        ],
+    )
+    arm.create_dataset("pick")  # recording needs an existing dataset (else DATASET_NOT_FOUND)
     res = arm.run_sequence("pick_demo", repeat=3, record={"dataset": "pick", "task": "pick the cup"})
-    print(res.steps)                          # [{repeat_index, step_index, step_type, phase, t_s}, ...]
-    print(res.episodes)                       # ids of the episodes recorded by the run
+    print(res.steps)  # [{repeat_index, step_index, step_type, phase, t_s}, ...]
+    print(res.episodes)  # ids of the episodes recorded by the run
 
-    with arm.record(dataset="pick", task="wave") as rec:   # saved on exit, discarded on an exception
+    with arm.record(dataset="pick", task="wave") as rec:  # saved on exit, discarded on an exception
         arm.move_to_pose("wave_1", speed_scale=0.3)
     print(rec.episode_id, len(arm.episodes(dataset="pick")))
 ```
@@ -1033,6 +1036,28 @@ lease/epoch/mode change, or vision hold/stop. PC differences vs onboard `armd`: 
 no detector `model_generation`, stop/lease events come from the SDK session, and PC loading does not
 enforce armd's onboard `4 MiB` / `8 MiB + 4 KiB` pack byte limits. Without `"chunking"`, single-step
 behaviour is unchanged.
+
+**Residual RL packages (`residual` in `policy.json`).** Joint-space residual bundles pair two `.rmlp`
+models (`action_space: "joint_positions"`, `chunk_size == 1`) under an optional top-level `"residual"`
+object: `model_file` (safe relative `.rmlp` path, distinct from the base model and `policy.json`),
+`scale` (finite `f32 >= 0`, scalar or `action_dim` array), `max_residual` (finite `f32 > 0`, scalar or
+`action_dim` array), `input_includes_base_action` (bool; residual input width is `base_in + action_dim`
+when true, else `base_in`), and optional output-only `normalization` (`action_mean`, `action_std`).
+Package a base + residual pair with:
+
+```bash
+rebot-scene export-rmlp <policy_dir> --residual <residual.onnx|residual.rmlp> \
+  --scale 0.5 --max-residual 0.1 [--input-includes-base-action]
+```
+
+Combined base + residual limits are 2M parameters / 4M MACs hard (`POLICY_TOO_LARGE`), with a warning
+above the 100k parameter / 100k MAC SG2002 launch ceiling. The release-gate digest hashes three entries
+in order `policy.json` -> base -> residual (non-residual 2-entry digests are unchanged). At runtime,
+`RmlpPolicy` / `rebot-policy` matches `armd`: base inference -> residual inference (even when
+`scale == 0`) -> independent denormalization -> `base + clamp(scale * residual, -max_residual, +max_residual)`
+in `f32`, checking finiteness before clamping and stopping with `NON_FINITE` on any bad value.
+`ActionStatus.policy_stats["residual_enabled"]` reports whether a policy run used a residual branch
+(default `False`).
 
 Timing: policy steps run at `--fps`; inference runs on a worker thread and the main loop waits for it
 at most until the deadline or `--stall-s`, then stops, parks and releases the lease (a call that never

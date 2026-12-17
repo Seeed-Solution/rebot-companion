@@ -209,9 +209,7 @@ def plan_search_views(
 ) -> List[_PlannedView]:
     """Build the ordered, deduplicated view list capped at ``max_poses``."""
     saved_names = [
-        p["name"]
-        for p in saved_poses
-        if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"]
+        p["name"] for p in saved_poses if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"]
     ]
     saved_set = set(saved_names)
 
@@ -492,9 +490,7 @@ def run_grasp_search(
 
         _feed(arm)
         view_pos = start_positions if view.is_current else _arm_positions(arm)
-        dets = _detect_fresh(
-            arm, clean_label, ms, fresh, deadline, ts, after_motion=moved, cancel_check=cancel_check
-        )
+        dets = _detect_fresh(arm, clean_label, ms, fresh, deadline, ts, after_motion=moved, cancel_check=cancel_check)
         rec, best_det, best_full = _visit_record(view.name, dets)
         visited.append(rec)
         if best_det is not None:
@@ -503,9 +499,7 @@ def run_grasp_search(
     _check_cancel(cancel_check)
     _check_deadline(deadline, ts)
     if not candidates:
-        return GraspSearchResult(
-            holding=False, visited=visited, winner=None, grasp=None, code="TARGET_NOT_FOUND"
-        )
+        return GraspSearchResult(holding=False, visited=visited, winner=None, grasp=None, code="TARGET_NOT_FOUND")
 
     _, winning_view, winning_det, _, winning_positions = max(
         candidates, key=lambda c: (1 if c[3] else 0, c[2].score, -c[0])
@@ -536,9 +530,7 @@ def run_grasp_search(
                 holding=False, visited=visited, winner=winner_name, grasp=None, code="TARGET_AMBIGUOUS"
             )
 
-        re_dets = _detect_fresh(
-            arm, clean_label, ms, fresh, deadline, ts, after_motion=True, cancel_check=cancel_check
-        )
+        re_dets = _detect_fresh(arm, clean_label, ms, fresh, deadline, ts, after_motion=True, cancel_check=cancel_check)
         iou_min = REACQUIRE_IOU_THRESHOLD - _IOU_EPS
         matched = [d for d in re_dets if box_iou(d.box_norm, winning_det.box_norm) >= iou_min]
         if len(matched) != 1:
@@ -573,9 +565,7 @@ def run_grasp_search_dry_run(
     max_poses: int = 4,
 ) -> GraspSearchDryRunResult:
     """Evaluate grasp search without moving: check current view via ``detect`` + ``grasp_dry_run``."""
-    clean_label, clean_poses, _, ms, mp, _ = _validate_args(
-        label, poses, speed_scale, min_score, max_poses, None
-    )
+    clean_label, clean_poses, _, ms, mp, _ = _validate_args(label, poses, speed_scale, min_score, max_poses, None)
     _check_capabilities(arm, task)
 
     status = arm.state()

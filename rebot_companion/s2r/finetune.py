@@ -47,22 +47,53 @@ except ImportError:  # pragma: no cover - allow importing without torch installe
     _SamplerBase = object  # type: ignore[assignment,misc]
 
 BUNDLE_OUTPUT_FILES = (
-    "model.rmlp", "vision_encoder.onnx", "browser_policy.onnx", "preprocess.json",
-    "policy.json", "export_report.json", "vision_encoder_cv181x_int8.cvimodel", "tpu_export.log",
+    "model.rmlp",
+    "vision_encoder.onnx",
+    "browser_policy.onnx",
+    "preprocess.json",
+    "policy.json",
+    "export_report.json",
+    "vision_encoder_cv181x_int8.cvimodel",
+    "tpu_export.log",
 )
 BUNDLE_OUTPUT_SUBDIRS = ("cali_images", "tpu_work")
 
 __all__ = [
-    "BUNDLE_OUTPUT_FILES", "BUNDLE_OUTPUT_SUBDIRS", "EXPECTED_IMAGE_HW", "EXPECTED_STATE_DIM",
-    "FinetuneRunConfig", "WeightedBatchSampler", "_B601_ARM_JOINT_ALIASES",
-    "_check_optional_meta_compatibility", "_check_output_collisions", "_commit_staged_dir",
-    "_is_same_or_within", "_load_and_validate_resume_checkpoint", "_parse_float_vector",
-    "_parse_joint_names", "_parse_non_negative_int", "_parse_positive_int", "_paths_same_file",
-    "_validate_b601_joint_order", "_validate_canonical_stats", "_validate_model_finite",
-    "_validate_output_dir", "_validate_stats_dict", "add_finetune_args", "build_checkpoint_meta",
-    "load_stats_from", "load_validated_episode_npz", "parse_data_specs", "prepare_finetune_run",
-    "resolve_dataset_stats", "resolve_export_stats", "save_calibration_images",
-    "save_checkpoint_atomic", "stage_bundle_dir", "validate_cross_root_infos", "validate_dataset_info",
+    "BUNDLE_OUTPUT_FILES",
+    "BUNDLE_OUTPUT_SUBDIRS",
+    "EXPECTED_IMAGE_HW",
+    "EXPECTED_STATE_DIM",
+    "FinetuneRunConfig",
+    "WeightedBatchSampler",
+    "_B601_ARM_JOINT_ALIASES",
+    "_check_optional_meta_compatibility",
+    "_check_output_collisions",
+    "_commit_staged_dir",
+    "_is_same_or_within",
+    "_load_and_validate_resume_checkpoint",
+    "_parse_float_vector",
+    "_parse_joint_names",
+    "_parse_non_negative_int",
+    "_parse_positive_int",
+    "_paths_same_file",
+    "_validate_b601_joint_order",
+    "_validate_canonical_stats",
+    "_validate_model_finite",
+    "_validate_output_dir",
+    "_validate_stats_dict",
+    "add_finetune_args",
+    "build_checkpoint_meta",
+    "load_stats_from",
+    "load_validated_episode_npz",
+    "parse_data_specs",
+    "prepare_finetune_run",
+    "resolve_dataset_stats",
+    "resolve_export_stats",
+    "save_calibration_images",
+    "save_checkpoint_atomic",
+    "stage_bundle_dir",
+    "validate_cross_root_infos",
+    "validate_dataset_info",
 ]
 
 
@@ -117,7 +148,8 @@ def _load_and_validate_resume_checkpoint(
         raise ValueError(f"Resume checkpoint {resume_path} must contain a 'meta' dictionary")
 
     for field, flag, expected in (
-        ("chunk_size", "--chunk-size", chunk_size), ("hidden_dim", "--hidden-dim", hidden_dim)
+        ("chunk_size", "--chunk-size", chunk_size),
+        ("hidden_dim", "--hidden-dim", hidden_dim),
     ):
         if meta.get(field) is None:
             raise ValueError(f"Resume checkpoint {resume_path} meta is missing required {field!r}")
@@ -130,15 +162,20 @@ def _load_and_validate_resume_checkpoint(
             meta["stats"], expected_dim=len(primary_info["joint_names"]), source_label=f"{resume_path} meta.stats"
         )
     _check_optional_meta_compatibility(
-        source_label=str(resume_path), unit_mode=meta.get("unit_mode"), joint_names=meta.get("joint_names"),
-        fps=meta.get("fps"), expected_joint_names=primary_info["joint_names"], expected_fps=primary_info["fps"],
+        source_label=str(resume_path),
+        unit_mode=meta.get("unit_mode"),
+        joint_names=meta.get("joint_names"),
+        fps=meta.get("fps"),
+        expected_joint_names=primary_info["joint_names"],
+        expected_fps=primary_info["fps"],
     )
     missing_legacy = [k for k in ("joint_names", "fps", "unit_mode") if meta.get(k) is None]
     if missing_legacy:
         warnings.warn(
             f"Resume checkpoint {resume_path} is missing legacy metadata fields {missing_legacy}; "
             "proceeding after chunk_size/hidden_dim validation.",
-            UserWarning, stacklevel=2,
+            UserWarning,
+            stacklevel=2,
         )
     return ckpt
 
@@ -201,8 +238,10 @@ def _check_output_collisions(
             cands.append(target.resolve())
         for cand in cands:
             if (
-                _is_same_or_within(resolved_ckpt, cand) or _is_same_or_within(resolved_ckpt_dir, cand)
-                or _paths_same_file(ckpt_path, target) or _paths_same_file(ckpt_path.parent, target)
+                _is_same_or_within(resolved_ckpt, cand)
+                or _is_same_or_within(resolved_ckpt_dir, cand)
+                or _paths_same_file(ckpt_path, target)
+                or _paths_same_file(ckpt_path.parent, target)
             ):
                 raise ValueError(
                     f"Output checkpoint {ckpt_path} collides with bundle output target {target}; "
@@ -492,12 +531,16 @@ class WeightedBatchSampler(_SamplerBase):
 def add_finetune_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Attach mixed-data fine-tuning CLI arguments to an ``ArgumentParser``."""
     parser.add_argument(
-        "--data", action="append", default=None,
+        "--data",
+        action="append",
+        default=None,
         help="Repeatable and/or comma-separated <path>[:<weight>] specs (e.g. sim:0.7,real:0.3)",
     )
     parser.add_argument("--resume", type=Path, default=None, help="Base checkpoint (.pt) to resume/fine-tune from")
     parser.add_argument(
-        "--stats-from", type=Path, default=None,
+        "--stats-from",
+        type=Path,
+        default=None,
         help="Normalization stats source (.pt, policy.json, stats.json, or directory); defaults to --resume when set",
     )
     parser.add_argument("--no-pretrained", action="store_true")
@@ -512,8 +555,10 @@ def prepare_finetune_run(
 ) -> FinetuneRunConfig:
     """Validate CLI args, output paths, dataset metadata, resume checkpoint, and frozen stats."""
     for raw_val, flag in (
-        (args.epochs, "--epochs"), (args.batch_size, "--batch-size"),
-        (args.chunk_size, "--chunk-size"), (args.hidden_dim, "--hidden-dim"),
+        (args.epochs, "--epochs"),
+        (args.batch_size, "--batch-size"),
+        (args.chunk_size, "--chunk-size"),
+        (args.hidden_dim, "--hidden-dim"),
     ):
         _parse_positive_int(raw_val, flag)
     _parse_non_negative_int(args.num_workers, "--num-workers")
@@ -529,22 +574,32 @@ def prepare_finetune_run(
 
     ckpt_path = args.ckpt_dir / ckpt_name
     stats_source = (
-        args.stats_from if args.stats_from is not None
+        args.stats_from
+        if args.stats_from is not None
         else (args.resume if args.resume is not None else primary_root / "meta" / "stats.json")
     )
     _check_output_collisions(
-        resume_path=args.resume, stats_source=stats_source, ckpt_path=ckpt_path,
-        bundle_dir=args.bundle_dir, dataset_dirs=dataset_dirs,
+        resume_path=args.resume,
+        stats_source=stats_source,
+        ckpt_path=ckpt_path,
+        bundle_dir=args.bundle_dir,
+        dataset_dirs=dataset_dirs,
     )
 
     strict_s2r = bool(args.data) or (args.resume is not None) or (args.stats_from is not None)
     primary_info = validate_cross_root_infos(
-        dataset_dirs, expected_dim=EXPECTED_STATE_DIM, check_b601_joint_order=strict_s2r, strict_s2r=strict_s2r,
+        dataset_dirs,
+        expected_dim=EXPECTED_STATE_DIM,
+        check_b601_joint_order=strict_s2r,
+        strict_s2r=strict_s2r,
     )[0]
 
     resume_ckpt = (
         _load_and_validate_resume_checkpoint(
-            args.resume, chunk_size=args.chunk_size, hidden_dim=args.hidden_dim, primary_info=primary_info,
+            args.resume,
+            chunk_size=args.chunk_size,
+            hidden_dim=args.hidden_dim,
+            primary_info=primary_info,
         )
         if args.resume is not None
         else None
@@ -559,8 +614,10 @@ def prepare_finetune_run(
         stats = copy.deepcopy(resume_stats)
     else:
         stats = load_stats_from(
-            stats_source, expected_dim=len(primary_info["joint_names"]),
-            expected_joint_names=primary_info["joint_names"], expected_fps=primary_info["fps"],
+            stats_source,
+            expected_dim=len(primary_info["joint_names"]),
+            expected_joint_names=primary_info["joint_names"],
+            expected_fps=primary_info["fps"],
         )
 
     if args.seed is not None:
@@ -572,10 +629,20 @@ def prepare_finetune_run(
             torch.cuda.manual_seed_all(args.seed)
 
     return FinetuneRunConfig(
-        data_specs=data_specs, dataset_dirs=dataset_dirs, weights=weights, primary_root=primary_root,
-        ckpt_path=ckpt_path, stats_source=stats_source, primary_info=primary_info, resume_ckpt=resume_ckpt,
-        stats=stats, pretrained_backbone=(args.resume is None) and (not args.no_pretrained),
-        lr_scale=float(args.lr_scale), num_workers=int(args.num_workers), seed=args.seed, resume_path=args.resume,
+        data_specs=data_specs,
+        dataset_dirs=dataset_dirs,
+        weights=weights,
+        primary_root=primary_root,
+        ckpt_path=ckpt_path,
+        stats_source=stats_source,
+        primary_info=primary_info,
+        resume_ckpt=resume_ckpt,
+        stats=stats,
+        pretrained_backbone=(args.resume is None) and (not args.no_pretrained),
+        lr_scale=float(args.lr_scale),
+        num_workers=int(args.num_workers),
+        seed=args.seed,
+        resume_path=args.resume,
     )
 
 

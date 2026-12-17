@@ -57,6 +57,7 @@ from . import _http, _ws
 from ._auth import TOKEN_ENV, OperatorAuth, auth_reply, insecure_from_env, is_loopback_url, is_operator_required
 from ._grasp_wire import _dry_run_tuple, rest_grasp_dry_run_detail, ws_grasp, ws_grasp_dry_run_detail
 from ._log import _log
+from ._timeouts import action_timeout_for, motion_timeout_for
 from .errors import (
     ActionFailed,
     ArmCommandRejected,
@@ -210,8 +211,7 @@ ACTION_TERMINAL_STATES = ("done", "failed", "cancelled")
 
 def _is_bool(val: Any) -> bool:
     return isinstance(val, bool) or (
-        type(val).__name__ in ("bool", "bool_")
-        and type(val).__module__.split(".")[0] == "numpy"
+        type(val).__name__ in ("bool", "bool_") and type(val).__module__.split(".")[0] == "numpy"
     )
 
 
@@ -297,9 +297,8 @@ def _opt_num_map(raw: Any, float_keys: tuple, int_keys: tuple = ()) -> dict | No
 
 
 def parse_policy_stats(raw: Any) -> dict | None:
-    """armd's ``policy_stats`` of a ``policy`` action: ``{steps, overruns, skipped, infer_us: {p50, p99, max},
-    period_us}`` with numbers checked (a missing or malformed value is None); None when absent (older armd).
-    ``overruns`` counts ticks whose inference took longer than ``period_us``."""
+    """armd's ``policy_stats``: ``{steps, overruns, skipped, infer_us: {p50, p99, max}, period_us, residual_enabled}``
+    (numbers checked, malformed -> None, ``residual_enabled`` defaults to False); None when absent."""
     if not isinstance(raw, dict):
         return None
     return {
@@ -308,6 +307,7 @@ def parse_policy_stats(raw: Any) -> dict | None:
         "skipped": _opt_int(raw.get("skipped")),
         "infer_us": _opt_num_map(raw.get("infer_us"), ("p50", "p99", "max")),
         "period_us": _opt_float(raw.get("period_us")),
+        "residual_enabled": raw.get("residual_enabled") is True,
     }
 
 
@@ -707,9 +707,7 @@ class ArmStatus:
             tcp=tcp,
             gripper=gripper,
             policy=dict(d["policy"]) if isinstance(d.get("policy"), dict) else None,
-            boot_id=(
-                d["boot_id"] if isinstance(d.get("boot_id"), str) and d["boot_id"] else None
-            ),
+            boot_id=(d["boot_id"] if isinstance(d.get("boot_id"), str) and d["boot_id"] else None),
         )
 
     @property
@@ -851,9 +849,7 @@ class ActiveTool:
 
         raw_kind = d.get("kind")
         if not isinstance(raw_kind, str) or raw_kind not in _ACTIVE_TOOL_KINDS:
-            raise ValueError(
-                f"active_tool.kind must be one of {sorted(_ACTIVE_TOOL_KINDS)}, got {raw_kind!r}"
-            )
+            raise ValueError(f"active_tool.kind must be one of {sorted(_ACTIVE_TOOL_KINDS)}, got {raw_kind!r}")
         kind = raw_kind
 
         raw_is_stock = d.get("is_stock")
@@ -863,9 +859,7 @@ class ActiveTool:
 
         raw_commissioning = d.get("commissioning_required")
         if not isinstance(raw_commissioning, bool):
-            raise ValueError(
-                f"active_tool.commissioning_required must be a bool, got {raw_commissioning!r}"
-            )
+            raise ValueError(f"active_tool.commissioning_required must be a bool, got {raw_commissioning!r}")
         commissioning_required = raw_commissioning
 
         raw_offset = d.get("tcp_offset_m")
@@ -878,20 +872,14 @@ class ActiveTool:
             parsed_offset.append(_req_float(comp, f"active_tool.tcp_offset_m[{idx}]"))
         tcp_offset_m = (parsed_offset[0], parsed_offset[1], parsed_offset[2])
         norm = math.sqrt(
-            tcp_offset_m[0] * tcp_offset_m[0]
-            + tcp_offset_m[1] * tcp_offset_m[1]
-            + tcp_offset_m[2] * tcp_offset_m[2]
+            tcp_offset_m[0] * tcp_offset_m[0] + tcp_offset_m[1] * tcp_offset_m[1] + tcp_offset_m[2] * tcp_offset_m[2]
         )
         if norm > _MAX_TCP_OFFSET_NORM_M:
-            raise ValueError(
-                f"|active_tool.tcp_offset_m|={norm:.4f} m exceeds maximum {_MAX_TCP_OFFSET_NORM_M:.2f} m"
-            )
+            raise ValueError(f"|active_tool.tcp_offset_m|={norm:.4f} m exceeds maximum {_MAX_TCP_OFFSET_NORM_M:.2f} m")
 
         raw_digest = d.get("config_digest")
         if not isinstance(raw_digest, str) or not _ACTIVE_TOOL_DIGEST_RE.fullmatch(raw_digest):
-            raise ValueError(
-                f"active_tool.config_digest must match ^v1:[0-9a-f]{{64}}$, got {raw_digest!r}"
-            )
+            raise ValueError(f"active_tool.config_digest must match ^v1:[0-9a-f]{{64}}$, got {raw_digest!r}")
         config_digest = raw_digest
 
         raw_pack_digest = d.get("pack_digest")
@@ -962,9 +950,7 @@ class ObservationSchema:
     def require_grasp_tasks(self) -> None:
         """Raise :class:`UnsupportedError` unless armd reports the top-level ``grasp_tasks: true``."""
         if self.capabilities.get("grasp_tasks") is not True:
-            raise UnsupportedError(
-                "Grasp tasks need an armd that reports capability 'grasp_tasks'. Update rebot-armd."
-            )
+            raise UnsupportedError("Grasp tasks need an armd that reports capability 'grasp_tasks'. Update rebot-armd.")
 
     def has(self, capability: str, min_version: int = CAPABILITIES_DEVPLAT) -> bool:
         """``capabilities[capability]`` is true and ``capabilities.version >= min_version``."""
@@ -1222,34 +1208,82 @@ class ArmdClient:
         return dict(self._get("/api/v1/gripper/calibration") or {})
 
     def grasp_dry_run_detail(
-        self, label: str | None = None, box_norm: Sequence[float] | None = None,
-        frame_id: int | None = None, ts_ms: float | None = None,
-        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
-        pose_preferences: dict | None = None, budget_ms: int | None = None,
+        self,
+        label: str | None = None,
+        box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        overrides: dict | None = None,
+        tag: str | None = None,
+        timeout: float | None = None,
+        task: str | None = None,
+        evidence: dict | None = None,
+        measurement_ref: str | None = None,
+        strategy: str | None = None,
+        pose_preferences: dict | None = None,
+        budget_ms: int | None = None,
         point_norm: Sequence[float] | None = None,
+        generation: dict | None = None,
     ) -> dict:
         """Check grasp reachability over REST (no lease required) and return the full reply dict."""
         return rest_grasp_dry_run_detail(
-            self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
-            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm, json_dict_fn=_json_dict,
+            self,
+            label,
+            box_norm,
+            frame_id=frame_id,
+            ts_ms=ts_ms,
+            generation=generation,
+            overrides=overrides,
+            tag=tag,
+            timeout=timeout,
+            task=task,
+            strategy=strategy,
+            evidence=evidence,
+            measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences,
+            budget_ms=budget_ms,
+            point_norm=point_norm,
+            json_dict_fn=_json_dict,
         )
 
     def grasp_dry_run(
-        self, label: str | None = None, box_norm: Sequence[float] | None = None,
-        frame_id: int | None = None, ts_ms: float | None = None,
-        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
-        pose_preferences: dict | None = None, budget_ms: int | None = None,
+        self,
+        label: str | None = None,
+        box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        overrides: dict | None = None,
+        tag: str | None = None,
+        timeout: float | None = None,
+        task: str | None = None,
+        evidence: dict | None = None,
+        measurement_ref: str | None = None,
+        strategy: str | None = None,
+        pose_preferences: dict | None = None,
+        budget_ms: int | None = None,
         point_norm: Sequence[float] | None = None,
+        generation: dict | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required)."""
-        return _dry_run_tuple(self.grasp_dry_run_detail(
-            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
-            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm,
-        ))
+        return _dry_run_tuple(
+            self.grasp_dry_run_detail(
+                label,
+                box_norm,
+                frame_id=frame_id,
+                ts_ms=ts_ms,
+                generation=generation,
+                overrides=overrides,
+                tag=tag,
+                timeout=timeout,
+                task=task,
+                strategy=strategy,
+                evidence=evidence,
+                measurement_ref=measurement_ref,
+                pose_preferences=pose_preferences,
+                budget_ms=budget_ms,
+                point_norm=point_norm,
+            )
+        )
 
     def measure(
         self,
@@ -1313,9 +1347,7 @@ class ArmdClient:
         """Raise :class:`UnsupportedError` unless armd reports ``capability``."""
         schema = schema or self.get_schema()
         if not schema.has(capability, min_version=min_version):
-            ver_hint = (
-                f"capabilities version >= {min_version}; " if min_version > 0 else ""
-            )
+            ver_hint = f"capabilities version >= {min_version}; " if min_version > 0 else ""
             raise UnsupportedError(
                 f"{what} needs an armd that reports capability '{capability}' ({ver_hint}"
                 f"this armd reports version {schema.capabilities_version}). "
@@ -1407,7 +1439,7 @@ class ArmdClient:
         body = bytearray()
         for field_name, filename, ctype, content in parts:
             body += (
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
                 f"Content-Type: {ctype}\r\n\r\n"
             ).encode("utf-8")
             body += content + b"\r\n"
@@ -1430,7 +1462,9 @@ class ArmdClient:
         return dict(self._get("/api/v1/poses") or {})
 
     def get_poses(self) -> PoseList:
-        """``GET /api/v1/poses`` (capability ``poses``): ``[{name, positions, tcp, saved_at_ms}]`` (with ``.revision``)."""
+        """``GET /api/v1/poses`` (capability ``poses``):
+        ``[{name, positions, tcp, saved_at_ms}]`` (with ``.revision``).
+        """
         data = self.get_poses_state()
         rev = data.get("revision")
         poses_rev = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
@@ -2130,6 +2164,7 @@ class ArmSession:
             if obs.e_stopped:
                 return SafeExitOutcome("estop", "EStop is latched; not cleared automatically, arm left holding")
             if obs.faulted:
+
                 def _is_rec(o: ArmStatus) -> bool:
                     if o.fault is not None:
                         return bool(o.recoverable)
@@ -2140,7 +2175,8 @@ class ArmSession:
                 if not _is_rec(obs):
                     return SafeExitOutcome(
                         "fault",
-                        f"Fault ({obs.fault_code or obs.fault_reason or obs.safety_state}) is not recoverable; not cleared automatically, arm left holding",
+                        f"Fault ({obs.fault_code or obs.fault_reason or obs.safety_state}) is not recoverable; "
+                        "not cleared automatically, arm left holding",
                     )
                 self.clear_fault(
                     obs,
@@ -2393,7 +2429,9 @@ class ArmSession:
                 raise LeaseError("armd answered with an older lease generation", reason="stale", raw=reply)
             if gen == self._last_generation and self._generation != gen:
                 # The reader installed this generation and a lease_lost for it arrived since: keep the loss.
-                raise LeaseError("Control lease was lost right after it was granted", reason="lost", raw=self._lease_lost or reply)
+                raise LeaseError(
+                    "Control lease was lost right after it was granted", reason="lost", raw=self._lease_lost or reply
+                )
             if gen > self._last_generation:  # not installed by the reader (older armd reply shape)
                 self._generation = self._last_generation = gen
                 self._lease_lost = None
@@ -2582,6 +2620,7 @@ class ArmSession:
         wait: bool = True,
         timeout: float | None = None,
         tolerance: float | Sequence[float | None] | None = None,
+        on_ack: Callable[[dict, float], Any] | None = None,
     ) -> ArmStatus | None:
         """Plan a quintic trajectory to joint targets (``/api/v1/motion/jog``) and wait for arrival.
 
@@ -2610,11 +2649,9 @@ class ArmSession:
         body: dict = {"target_positions": target}
         if duration is not None:
             body["duration_secs"] = _checked_finite_float(duration, "duration", positive=True)
-        watch = self._motion_watch("joint_move")
-        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/jog", body)))
-        if not wait:
-            return None
-        return self._wait_motion(frames_at_ack, target, self._timeout_for(duration, timeout), tolerance, watch)
+        return self._run_motion(
+            "joint_move", "/api/v1/motion/jog", body, duration, timeout, wait, target, tolerance, on_ack
+        )
 
     jog = move_to
 
@@ -2623,11 +2660,27 @@ class ArmSession:
         body = {}
         if duration is not None:
             body["duration_secs"] = _checked_finite_float(duration, "duration", positive=True)
-        watch = self._motion_watch("home")
-        frames_at_ack = self._frames_after(lambda: watch.ack(self.command("/api/v1/motion/home", body)))
-        if not wait:
-            return None
-        return self._wait_motion(frames_at_ack, None, self._timeout_for(duration, timeout), None, watch)
+        return self._run_motion("home", "/api/v1/motion/home", body, duration, timeout, wait)
+
+    def _run_motion(
+        self,
+        kind: str,
+        path: str,
+        body: dict,
+        duration: float | None,
+        timeout: float | None,
+        wait: bool,
+        target: list[float] | None = None,
+        tolerance: Any = None,
+        on_ack: Callable[[dict, float], Any] | None = None,
+    ) -> ArmStatus | None:
+        watch = self._motion_watch(kind)
+        ack: dict = {}
+        frames_at_ack = self._frames_after(lambda: ack.update(watch.ack(self.command(path, body))))
+        wait_timeout = self._timeout_for(duration, timeout, ack)
+        if on_ack is not None:
+            on_ack(dict(ack), float(wait_timeout))
+        return self._wait_motion(frames_at_ack, target, wait_timeout, tolerance, watch) if wait else None
 
     def unload(self, wait: bool = True, timeout: float = 30.0) -> ArmStatus | None:
         """Normal unload: return to the resting pose, settle, then cut torque (state ends ``Idle``).
@@ -2895,49 +2948,121 @@ class ArmSession:
             self._unload_pending = False
 
     def grasp(
-        self, label: str | None = None, box_norm: Sequence[float] | None = None,
-        frame_id: int | None = None, ts_ms: float | None = None,
-        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
-        pose_preferences: dict | None = None, budget_ms: int | None = None,
+        self,
+        label: str | None = None,
+        box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        overrides: dict | None = None,
+        tag: str | None = None,
+        timeout: float | None = None,
+        task: str | None = None,
+        evidence: dict | None = None,
+        measurement_ref: str | None = None,
+        strategy: str | None = None,
+        pose_preferences: dict | None = None,
+        budget_ms: int | None = None,
         point_norm: Sequence[float] | None = None,
+        generation: dict | None = None,
     ) -> ActionResult:
         """``/api/v1/action/grasp`` over WebSocket under the active control lease."""
         return ws_grasp(
-            self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
-            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm, vec_fn=_vec,
+            self,
+            label,
+            box_norm,
+            frame_id=frame_id,
+            ts_ms=ts_ms,
+            generation=generation,
+            overrides=overrides,
+            tag=tag,
+            timeout=timeout,
+            task=task,
+            strategy=strategy,
+            evidence=evidence,
+            measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences,
+            budget_ms=budget_ms,
+            point_norm=point_norm,
+            vec_fn=_vec,
         )
 
     def grasp_dry_run_detail(
-        self, label: str | None = None, box_norm: Sequence[float] | None = None,
-        frame_id: int | None = None, ts_ms: float | None = None,
-        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
-        pose_preferences: dict | None = None, budget_ms: int | None = None,
+        self,
+        label: str | None = None,
+        box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        overrides: dict | None = None,
+        tag: str | None = None,
+        timeout: float | None = None,
+        task: str | None = None,
+        evidence: dict | None = None,
+        measurement_ref: str | None = None,
+        strategy: str | None = None,
+        pose_preferences: dict | None = None,
+        budget_ms: int | None = None,
         point_norm: Sequence[float] | None = None,
+        generation: dict | None = None,
     ) -> dict:
         """Check grasp reachability over WebSocket and return the full ack dict."""
         return ws_grasp_dry_run_detail(
-            self, label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
-            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm, vec_fn=_vec,
+            self,
+            label,
+            box_norm,
+            frame_id=frame_id,
+            ts_ms=ts_ms,
+            generation=generation,
+            overrides=overrides,
+            tag=tag,
+            timeout=timeout,
+            task=task,
+            strategy=strategy,
+            evidence=evidence,
+            measurement_ref=measurement_ref,
+            pose_preferences=pose_preferences,
+            budget_ms=budget_ms,
+            point_norm=point_norm,
+            vec_fn=_vec,
         )
 
     def grasp_dry_run(
-        self, label: str | None = None, box_norm: Sequence[float] | None = None,
-        frame_id: int | None = None, ts_ms: float | None = None,
-        overrides: dict | None = None, tag: str | None = None, timeout: float | None = None, task: str | None = None,
-        evidence: dict | None = None, measurement_ref: str | None = None, strategy: str | None = None,
-        pose_preferences: dict | None = None, budget_ms: int | None = None,
+        self,
+        label: str | None = None,
+        box_norm: Sequence[float] | None = None,
+        frame_id: int | None = None,
+        ts_ms: float | None = None,
+        overrides: dict | None = None,
+        tag: str | None = None,
+        timeout: float | None = None,
+        task: str | None = None,
+        evidence: dict | None = None,
+        measurement_ref: str | None = None,
+        strategy: str | None = None,
+        pose_preferences: dict | None = None,
+        budget_ms: int | None = None,
         point_norm: Sequence[float] | None = None,
+        generation: dict | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message))."""
-        return _dry_run_tuple(self.grasp_dry_run_detail(
-            label, box_norm, frame_id=frame_id, ts_ms=ts_ms, overrides=overrides, tag=tag, timeout=timeout,
-            task=task, strategy=strategy, evidence=evidence, measurement_ref=measurement_ref,
-            pose_preferences=pose_preferences, budget_ms=budget_ms, point_norm=point_norm,
-        ))
+        return _dry_run_tuple(
+            self.grasp_dry_run_detail(
+                label,
+                box_norm,
+                frame_id=frame_id,
+                ts_ms=ts_ms,
+                generation=generation,
+                overrides=overrides,
+                tag=tag,
+                timeout=timeout,
+                task=task,
+                strategy=strategy,
+                evidence=evidence,
+                measurement_ref=measurement_ref,
+                pose_preferences=pose_preferences,
+                budget_ms=budget_ms,
+                point_norm=point_norm,
+            )
+        )
 
     def measure(
         self, label: str | None = None, min_score: float = 0.3, pipelines: Sequence[str] | None = None
@@ -3326,10 +3451,7 @@ class ArmSession:
 
         frames_at_ack = self._frames_after(send)
         action_id = ack.get("action_id")
-        expected = ack.get("expected_duration_s")
-        if timeout is None:
-            cap = math.inf if timeout_cap is None else timeout_cap
-            timeout = min(2.0 * float(expected) + 5.0, cap) if expected else ACTION_MAX_TIMEOUT_S
+        timeout = action_timeout_for(ack, timeout, timeout_cap, ACTION_MAX_TIMEOUT_S)
         if on_ack is not None:
             on_ack(dict(ack), float(timeout))
         if not isinstance(action_id, int):
@@ -3523,10 +3645,7 @@ class ArmSession:
             if handle is not None:
                 if handle._session is not None and handle._session is not self:
                     return False
-                if (
-                    self._active_policy_handle is not None
-                    and handle.action_id != self._active_policy_handle.action_id
-                ):
+                if self._active_policy_handle is not None and handle.action_id != self._active_policy_handle.action_id:
                     return False
             self._policy_stop_seq += 1
 
@@ -3804,11 +3923,7 @@ class ArmSession:
         with self._state:
             return self._frames
 
-    @staticmethod
-    def _timeout_for(duration: float | None, timeout: float | None) -> float:
-        if timeout is not None:
-            return timeout
-        return 30.0 if duration is None else 2.0 * float(duration) + 5.0
+    _timeout_for = staticmethod(motion_timeout_for)
 
     def _tolerances(self, target: Sequence[float], tolerance: Any) -> list[float | None]:
         if tolerance is None:

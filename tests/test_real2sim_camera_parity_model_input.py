@@ -117,9 +117,9 @@ def test_model_input_parity_nearest_and_native_av_video_frame():
     assert res_native.stats["max_abs_diff"] >= 150
 
     # Histogram stats must match direct numpy exact stats
-    abs_diff = np.abs(
-        res_native.bridge_rgb.astype(np.int16) - res_native.runner_rgb.astype(np.int16)
-    ).astype(np.float64)
+    abs_diff = np.abs(res_native.bridge_rgb.astype(np.int16) - res_native.runner_rgb.astype(np.int16)).astype(
+        np.float64
+    )
     assert res_native.stats["mean_abs_diff"] == pytest.approx(float(np.mean(abs_diff)), abs=1e-5)
     assert res_native.stats["p95_abs_diff"] == pytest.approx(float(np.percentile(abs_diff, 95)), abs=1e-5)
     assert res_native.stats["max_abs_diff"] == int(np.max(abs_diff))

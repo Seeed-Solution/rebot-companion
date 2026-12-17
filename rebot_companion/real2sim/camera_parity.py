@@ -231,9 +231,7 @@ def run_camera_parity(
         bundle = compare_bundle
         resolved_bundle_dir = pack if bundle_dir is None else Path(bundle_dir).expanduser().resolve()
     else:
-        raise CameraParityError(
-            f"compare_bundle must be a path or CaptureBundle, got {type(compare_bundle).__name__}"
-        )
+        raise CameraParityError(f"compare_bundle must be a path or CaptureBundle, got {type(compare_bundle).__name__}")
 
     resolved_table_z = float(bundle.table_z) if table_z is None else finite_number(table_z, "table_z")
     if abs(float(bundle.table_z) - resolved_table_z) > 1e-4:
@@ -260,9 +258,7 @@ def run_camera_parity(
     if not bundle.frames:
         raise CameraParityError("invalid pose: CaptureBundle contains zero frames")
     if len(bundle.frames) > MAX_COMPARE_FRAMES:
-        raise CameraParityError(
-            f"compare_bundle has {len(bundle.frames)} frames, exceeding limit {MAX_COMPARE_FRAMES}"
-        )
+        raise CameraParityError(f"compare_bundle has {len(bundle.frames)} frames, exceeding limit {MAX_COMPARE_FRAMES}")
     if len(bundle.frames) * target_w * target_h > MAX_TOTAL_DECODED_PIXELS:
         raise CameraParityError(
             f"total model-input pixels ({len(bundle.frames)} * {target_w}x{target_h}) "
@@ -475,6 +471,7 @@ def run_camera_parity(
     from .model_input_parity import compare_model_input_paths, summarize_model_input_parity
 
     try:
+
         def _get_renderer(w: int, h: int) -> Any:
             key = (w, h)
             if key not in renderers:

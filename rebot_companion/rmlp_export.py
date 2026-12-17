@@ -7,24 +7,13 @@ Converts pure-MLP ONNX models (``MatMul`` + optional ``Add``, or ``Gemm``, with 
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
 import json
 import math
-import os
-import stat
 import struct
-import tempfile
-import threading
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -32,19 +21,69 @@ import numpy as np
 
 from .onnx_policy import (
     EMBEDDING_V1_LAYOUT,
-    TOP1_BOX_NORM_V1_LAYOUT,
     VIDEO_EMBEDDING_SOURCE,
-    validate_chunking_spec,
+    OnnxPolicyManifest,
+    is_rmlp_path,
     validate_vision_spec,
 )
-from .release_gate import ReleaseGateError, _resolve_policy_dir_files, reject_external_onnx_data
-
-RMLP_MAGIC = b"RMLP\x01"
-MAX_LAYERS = 16
-MAX_DIM = 1024
-MAX_PARAMS = 2_000_000
-MAX_MACS = 4_000_000
-CONVERTER_VERSION = "rmlp-export/v1"
+from .onnx_residual import validate_lexical_relative_path
+from .release_gate import (
+    ReleaseGateError,
+    _resolve_policy_dir_files,
+    compute_residual_policy_bundle_digest_bytes,
+    reject_external_onnx_data,
+)
+from .rmlp_package import (
+    _ACTIVATION_TO_TAG as _ACTIVATION_TO_TAG,
+)
+from .rmlp_package import (
+    _EXPORT_DIR_LOCKS as _EXPORT_DIR_LOCKS,
+)
+from .rmlp_package import (
+    _EXPORT_DIR_LOCKS_GUARD as _EXPORT_DIR_LOCKS_GUARD,
+)
+from .rmlp_package import (
+    _OP_TO_ACTIVATION,
+    CONVERTER_VERSION,
+    MAX_DIM,
+    MAX_LAYERS,
+    MAX_MACS,
+    MAX_PARAMS,
+    RMLP_MAGIC,
+    SG2002_LAUNCH_MAX_MACS,
+    SG2002_LAUNCH_MAX_PARAMS,
+    RmlpActivation,
+    RmlpArtifact,
+    RmlpBudget,
+    RmlpExportError,
+    RmlpLayer,
+    _compute_file_sha256,
+    _export_dir_lock,
+    _manifest_dict,
+    _resolve_manifest_state_dim,
+    _validate_layer_sequence,
+    _write_bytes_atomic,
+    _write_paired_bytes_atomic,
+    _write_staged_files_atomic,
+    decode_rmlp_bytes,
+    encode_rmlp_bytes,
+    preflight_rmlp_budget,
+    preflight_rmlp_pair_budget,
+    validate_rmlp_against_manifest,
+    validate_rmlp_pair_against_manifest,
+)
+from .rmlp_package import (
+    _TAG_TO_ACTIVATION as _TAG_TO_ACTIVATION,
+)
+from .rmlp_package import (
+    _activation_tag as _activation_tag,
+)
+from .rmlp_package import (
+    _fsync_dir_best_effort as _fsync_dir_best_effort,
+)
+from .rmlp_package import (
+    _normalize_activation as _normalize_activation,
+)
 
 _ONNX_FLOAT = 1
 _MAX_PROTO_DEPTH = 32
@@ -58,151 +97,6 @@ _MIN_OPSET_BY_OP: dict[str, int] = {
     "Gemm": 7,
     "Gelu": 20,
 }
-
-
-class RmlpExportError(RuntimeError):
-    """Raised when an ONNX graph or RMLP artifact violates the whitelist or wire contract."""
-
-
-class RmlpActivation(str, Enum):
-    """Supported per-layer activations matching ``armd::policy_runtime::mlp::Activation``."""
-
-    NONE = "none"
-    RELU = "relu"
-    TANH = "tanh"
-    GELU = "gelu"
-
-
-_ACTIVATION_TO_TAG: dict[str, int] = {
-    "none": 0,
-    "identity": 0,
-    "linear": 0,
-    "relu": 1,
-    "tanh": 2,
-    "gelu": 3,
-}
-
-_TAG_TO_ACTIVATION: dict[int, RmlpActivation] = {
-    0: RmlpActivation.NONE,
-    1: RmlpActivation.RELU,
-    2: RmlpActivation.TANH,
-    3: RmlpActivation.GELU,
-}
-
-_OP_TO_ACTIVATION: dict[str, RmlpActivation] = {
-    "Relu": RmlpActivation.RELU,
-    "Tanh": RmlpActivation.TANH,
-    "Gelu": RmlpActivation.GELU,
-}
-
-
-def _normalize_activation(act: RmlpActivation | str | int) -> RmlpActivation:
-    if isinstance(act, RmlpActivation):
-        return act
-    if isinstance(act, int) and not isinstance(act, bool):
-        if act not in _TAG_TO_ACTIVATION:
-            raise RmlpExportError(f"Unknown RMLP activation tag {act}; expected 0..3")
-        return _TAG_TO_ACTIVATION[act]
-    if isinstance(act, str):
-        key = act.strip().lower()
-        if key in _ACTIVATION_TO_TAG:
-            return _TAG_TO_ACTIVATION[_ACTIVATION_TO_TAG[key]]
-    raise RmlpExportError(f"Unknown RMLP activation {act!r}; expected none, relu, tanh, or gelu")
-
-
-def _activation_tag(act: RmlpActivation | str | int) -> int:
-    return _ACTIVATION_TO_TAG[_normalize_activation(act).value]
-
-
-@dataclass(frozen=True)
-class RmlpLayer:
-    """Single dense layer in ``armd`` row-major ``[out_dim, in_dim]`` layout."""
-
-    in_dim: int
-    out_dim: int
-    activation: RmlpActivation
-    weights: np.ndarray
-    bias: np.ndarray
-
-    def __post_init__(self) -> None:
-        if isinstance(self.in_dim, bool) or not isinstance(self.in_dim, int) or self.in_dim <= 0:
-            raise RmlpExportError(f"Layer in_dim must be a positive int, got {self.in_dim!r}")
-        if isinstance(self.out_dim, bool) or not isinstance(self.out_dim, int) or self.out_dim <= 0:
-            raise RmlpExportError(f"Layer out_dim must be a positive int, got {self.out_dim!r}")
-
-        norm_act = _normalize_activation(self.activation)
-        object.__setattr__(self, "activation", norm_act)
-
-        w = np.array(self.weights, dtype=np.float32, copy=True, order="C")
-        if w.shape == (self.out_dim * self.in_dim,):
-            w = w.reshape((self.out_dim, self.in_dim))
-        if w.shape != (self.out_dim, self.in_dim):
-            raise RmlpExportError(
-                f"Layer weights shape {w.shape} does not match ({self.out_dim}, {self.in_dim})"
-            )
-        if not np.all(np.isfinite(w)):
-            raise RmlpExportError("Layer weights contain non-finite values")
-        w.setflags(write=False)
-
-        b = np.array(self.bias, dtype=np.float32, copy=True, order="C").reshape(-1)
-        if b.shape != (self.out_dim,):
-            raise RmlpExportError(f"Layer bias length {b.shape[0]} does not match out_dim {self.out_dim}")
-        if not np.all(np.isfinite(b)):
-            raise RmlpExportError("Layer bias contains non-finite values")
-        b.setflags(write=False)
-
-        object.__setattr__(self, "weights", w)
-        object.__setattr__(self, "bias", b)
-
-
-@dataclass(frozen=True)
-class RmlpArtifact:
-    """Validated MLP extracted from a whitelisted ONNX model."""
-
-    layers: tuple[RmlpLayer, ...]
-    input_name: str
-    output_name: str
-    input_dim: int
-    output_dim: int
-    total_params: int
-    total_macs: int
-    source_onnx_sha256: str
-
-    def to_rmlp_bytes(self) -> bytes:
-        """Encode extracted layers into ``RMLP\\x01`` binary wire bytes."""
-        return encode_rmlp_bytes(self.layers)
-
-
-def _validate_layer_sequence(layers_or_artifact: RmlpArtifact | Sequence[RmlpLayer]) -> tuple[RmlpLayer, ...]:
-    raw_layers = layers_or_artifact.layers if isinstance(layers_or_artifact, RmlpArtifact) else layers_or_artifact
-    if not isinstance(raw_layers, Sequence) or isinstance(raw_layers, (bytes, bytearray, str)):
-        raise RmlpExportError(f"Expected a sequence of RmlpLayer, got {type(layers_or_artifact).__name__}")
-    layers = tuple(raw_layers)
-    if not layers or len(layers) > MAX_LAYERS:
-        raise RmlpExportError(f"MLP layer count {len(layers)} must be in 1..=MAX_LAYERS ({MAX_LAYERS})")
-
-    total_params = 0
-    total_macs = 0
-    for idx, layer in enumerate(layers):
-        if not isinstance(layer, RmlpLayer):
-            raise RmlpExportError(f"Layer {idx} must be RmlpLayer, got {type(layer).__name__}")
-        if layer.in_dim <= 0 or layer.in_dim > MAX_DIM or layer.out_dim <= 0 or layer.out_dim > MAX_DIM:
-            raise RmlpExportError(
-                f"Layer {idx} dims ({layer.in_dim}, {layer.out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
-            )
-        if idx > 0 and layer.in_dim != layers[idx - 1].out_dim:
-            raise RmlpExportError(
-                f"Layer {idx} in_dim ({layer.in_dim}) does not match previous out_dim ({layers[idx - 1].out_dim})"
-            )
-        macs = layer.in_dim * layer.out_dim
-        total_macs += macs
-        total_params += macs + layer.out_dim
-        if total_params > MAX_PARAMS:
-            raise RmlpExportError(f"MLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})")
-        if total_macs > MAX_MACS:
-            raise RmlpExportError(f"MLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})")
-
-    return layers
 
 
 # ---------------------------------------------------------------------------
@@ -356,9 +250,7 @@ def _parse_tensor_proto(buf: memoryview) -> tuple[str, np.ndarray]:
     else:
         arr = np.concatenate(float_chunks).astype(np.float32, copy=False)
         if arr.size != expected_numel:
-            raise RmlpExportError(
-                f"ONNX initializer{label} float_data length {arr.size} != expected {expected_numel}"
-            )
+            raise RmlpExportError(f"ONNX initializer{label} float_data length {arr.size} != expected {expected_numel}")
 
     if not np.all(np.isfinite(arr)):
         raise RmlpExportError(f"ONNX initializer{label} contains non-finite (NaN/Inf) values")
@@ -412,9 +304,7 @@ def _parse_value_info(buf: memoryview, role: str) -> tuple[str, tuple[int, ...]]
             shape_buf = val
 
     if elem_type != _ONNX_FLOAT:
-        raise RmlpExportError(
-            f"ONNX graph {role} {name!r} has elem_type={elem_type}; only FLOAT (1) is supported"
-        )
+        raise RmlpExportError(f"ONNX graph {role} {name!r} has elem_type={elem_type}; only FLOAT (1) is supported")
     if shape_buf is None:
         raise RmlpExportError(f"ONNX graph {role} {name!r} is missing static TensorShapeProto")
 
@@ -424,9 +314,7 @@ def _parse_value_info(buf: memoryview, role: str) -> tuple[str, tuple[int, ...]]
             dims.append(_parse_dimension(val, f"{role} {name!r}"))
 
     if len(dims) != 2 or dims[0] != 1:
-        raise RmlpExportError(
-            f"ONNX graph {role} {name!r} must have static 2D shape [1, dim], got {dims}"
-        )
+        raise RmlpExportError(f"ONNX graph {role} {name!r} must have static 2D shape [1, dim], got {dims}")
     return name, (dims[0], dims[1])
 
 
@@ -501,8 +389,7 @@ def _parse_node_proto(buf: memoryview) -> _OnnxNode:
         raise RmlpExportError(f"ONNX NodeProto {name!r} is missing op_type")
     if op_type not in _WHITELISTED_OPS:
         raise RmlpExportError(
-            f"Unsupported ONNX op {op_type!r} (node {name!r}); "
-            f"only {sorted(_WHITELISTED_OPS)} are supported"
+            f"Unsupported ONNX op {op_type!r} (node {name!r}); only {sorted(_WHITELISTED_OPS)} are supported"
         )
     if len(outputs) != 1 or not outputs[0]:
         raise RmlpExportError(f"ONNX node {name or op_type!r} must have exactly 1 non-empty output, got {outputs!r}")
@@ -523,9 +410,7 @@ def _extract_bias_1d(arr: np.ndarray, out_dim: int, label: str) -> np.ndarray:
         return np.ascontiguousarray(arr.reshape((out_dim,)), dtype=np.float32)
     if arr.shape in ((), (1,), (1, 1)):
         return np.full((out_dim,), np.float32(arr.reshape(-1)[0]), dtype=np.float32)
-    raise RmlpExportError(
-        f"Bias tensor {label!r} shape {arr.shape} is incompatible with out_dim={out_dim}"
-    )
+    raise RmlpExportError(f"Bias tensor {label!r} shape {arr.shape} is incompatible with out_dim={out_dim}")
 
 
 def _parse_gemm_attrs(node: _OnnxNode) -> tuple[float, float, int]:
@@ -574,9 +459,7 @@ def _parse_activation_node(node: _OnnxNode, expected_input: str) -> RmlpActivati
                     f"Gelu node {node.name!r} uses unsupported approximate={attr.s!r}; only 'none' is supported"
                 )
     elif node.attrs:
-        raise RmlpExportError(
-            f"{node.op_type} node {node.name!r} has unsupported attributes {sorted(node.attrs)}"
-        )
+        raise RmlpExportError(f"{node.op_type} node {node.name!r} has unsupported attributes {sorted(node.attrs)}")
     return _OP_TO_ACTIVATION[node.op_type]
 
 
@@ -602,13 +485,9 @@ def _check_layer_budget(
 ) -> tuple[int, int, int]:
     new_layers = running_layers + 1
     if new_layers > MAX_LAYERS:
-        raise RmlpExportError(
-            f"MLP layer count {new_layers} must be in 1..=MAX_LAYERS ({MAX_LAYERS})"
-        )
+        raise RmlpExportError(f"MLP layer count {new_layers} must be in 1..=MAX_LAYERS ({MAX_LAYERS})")
     if in_dim <= 0 or in_dim > MAX_DIM or out_dim <= 0 or out_dim > MAX_DIM:
-        raise RmlpExportError(
-            f"Layer {layer_idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
-        )
+        raise RmlpExportError(f"Layer {layer_idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})")
     macs = in_dim * out_dim
     new_macs = running_macs + macs
     new_params = running_params + macs + out_dim
@@ -651,9 +530,7 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
                         f"ONNX ModelProto default-domain opset_import must have version >= 1, got {version!r}"
                     )
                 if default_opset is not None:
-                    raise RmlpExportError(
-                        "ONNX ModelProto contains duplicate default-domain opset_import entries"
-                    )
+                    raise RmlpExportError("ONNX ModelProto contains duplicate default-domain opset_import entries")
                 default_opset = version
     if graph_buf is None:
         raise RmlpExportError("ONNX ModelProto is missing top-level graph")
@@ -695,9 +572,7 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
             f"MLP ONNX graph must have exactly 1 runtime input, got {[n for n, _ in runtime_inputs]!r}"
         )
     if len(graph_outputs) != 1:
-        raise RmlpExportError(
-            f"MLP ONNX graph must have exactly 1 output, got {[n for n, _ in graph_outputs]!r}"
-        )
+        raise RmlpExportError(f"MLP ONNX graph must have exactly 1 output, got {[n for n, _ in graph_outputs]!r}")
     if not nodes:
         raise RmlpExportError("ONNX graph contains no compute nodes")
 
@@ -886,9 +761,7 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
         raise RmlpExportError(f"ONNX graph contains unused/disconnected nodes: {unused}")
 
     if current_dim != output_dim:
-        raise RmlpExportError(
-            f"Final layer output dim ({current_dim}) does not match graph output dim ({output_dim})"
-        )
+        raise RmlpExportError(f"Final layer output dim ({current_dim}) does not match graph output dim ({output_dim})")
 
     validated = _validate_layer_sequence(layers)
     total_macs = sum(layer.in_dim * layer.out_dim for layer in validated)
@@ -911,111 +784,12 @@ def extract_mlp_from_onnx_bytes(onnx_bytes: bytes) -> RmlpArtifact:
 # ---------------------------------------------------------------------------
 
 
-def encode_rmlp_bytes(layers: RmlpArtifact | Sequence[RmlpLayer]) -> bytes:
-    """Encode validated MLP layers into ``armd``'s exact ``RMLP\\x01`` binary format."""
-    validated = _validate_layer_sequence(layers)
-    chunks = [RMLP_MAGIC, struct.pack("<I", len(validated))]
-    for idx, layer in enumerate(validated):
-        w = np.ascontiguousarray(layer.weights, dtype="<f4")
-        if w.shape != (layer.out_dim, layer.in_dim):
-            raise RmlpExportError(
-                f"Layer {idx} weights shape {w.shape} does not match ({layer.out_dim}, {layer.in_dim})"
-            )
-        if not np.all(np.isfinite(w)):
-            raise RmlpExportError(f"Layer {idx} weights contain non-finite values")
-
-        b = np.ascontiguousarray(layer.bias, dtype="<f4")
-        if b.shape != (layer.out_dim,):
-            raise RmlpExportError(
-                f"Layer {idx} bias shape {b.shape} does not match ({layer.out_dim},)"
-            )
-        if not np.all(np.isfinite(b)):
-            raise RmlpExportError(f"Layer {idx} bias contains non-finite values")
-
-        chunks.append(struct.pack("<IIB", layer.in_dim, layer.out_dim, _activation_tag(layer.activation)))
-        chunks.append(w.tobytes(order="C"))
-        chunks.append(b.tobytes(order="C"))
-    return b"".join(chunks)
-
-
-def decode_rmlp_bytes(data: bytes | bytearray | memoryview) -> list[RmlpLayer]:
-    """Decode ``RMLP\\x01`` binary bytes into a list of :class:`RmlpLayer`, enforcing hard limits."""
-    buf = memoryview(data)
-    if len(buf) < 9 or bytes(buf[:5]) != RMLP_MAGIC:
-        raise RmlpExportError("Invalid RMLP header (expected magic RMLP\\x01)")
-
-    num_layers = struct.unpack_from("<I", buf, 5)[0]
-    if num_layers == 0 or num_layers > MAX_LAYERS:
-        raise RmlpExportError(f"RMLP num_layers {num_layers} must be in 1..=MAX_LAYERS ({MAX_LAYERS})")
-
-    pos = 9
-    total_params = 0
-    total_macs = 0
-    prev_out_dim: int | None = None
-    layers: list[RmlpLayer] = []
-
-    for idx in range(num_layers):
-        if pos + 9 > len(buf):
-            raise RmlpExportError(f"Truncated RMLP layer {idx} header")
-        in_dim, out_dim, act_tag = struct.unpack_from("<IIB", buf, pos)
-        pos += 9
-
-        if act_tag not in _TAG_TO_ACTIVATION:
-            raise RmlpExportError(f"Unknown RMLP activation tag {act_tag} at layer {idx}")
-        if in_dim == 0 or in_dim > MAX_DIM or out_dim == 0 or out_dim > MAX_DIM:
-            raise RmlpExportError(
-                f"RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..=MAX_DIM ({MAX_DIM})"
-            )
-        if prev_out_dim is not None and in_dim != prev_out_dim:
-            raise RmlpExportError(
-                f"RMLP layer {idx} in_dim ({in_dim}) != previous out_dim ({prev_out_dim})"
-            )
-        prev_out_dim = out_dim
-
-        w_count = in_dim * out_dim
-        total_macs += w_count
-        total_params += w_count + out_dim
-        if total_params > MAX_PARAMS:
-            raise RmlpExportError(f"RMLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})")
-        if total_macs > MAX_MACS:
-            raise RmlpExportError(f"RMLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})")
-
-        w_bytes = w_count * 4
-        b_bytes = out_dim * 4
-        if pos + w_bytes + b_bytes > len(buf):
-            raise RmlpExportError(f"Truncated RMLP layer {idx} payload")
-
-        weights = np.frombuffer(buf[pos : pos + w_bytes], dtype="<f4").astype(np.float32, copy=True).reshape(
-            (out_dim, in_dim)
-        )
-        pos += w_bytes
-        bias = np.frombuffer(buf[pos : pos + b_bytes], dtype="<f4").astype(np.float32, copy=True).reshape((out_dim,))
-        pos += b_bytes
-
-        layers.append(
-            RmlpLayer(
-                in_dim=in_dim,
-                out_dim=out_dim,
-                activation=_TAG_TO_ACTIVATION[act_tag],
-                weights=weights,
-                bias=bias,
-            )
-        )
-
-    if pos != len(buf):
-        raise RmlpExportError(f"RMLP payload has {len(buf) - pos} trailing bytes")
-
-    return layers
-
-
 def _erf_f64_abramowitz_stegun(x: np.ndarray) -> np.ndarray:
     """Match ``erf_f64`` in ``armd/src/policy_runtime/mlp.rs`` (Abramowitz & Stegun 7.1.26)."""
     sign = np.where(x < 0.0, -1.0, 1.0)
     ax = np.abs(x)
     t = 1.0 / (1.0 + 0.3275911 * ax)
-    poly = (
-        ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592
-    ) * t
+    poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
     return sign * (1.0 - poly * np.exp(-ax * ax))
 
 
@@ -1035,25 +809,26 @@ def eval_rmlp_numpy(layers: RmlpArtifact | Sequence[RmlpLayer], x: np.ndarray) -
 
     h = arr
     inv_sqrt2 = math.sqrt(0.5)
-    for layer in validated:
-        # Match armd::MlpBackend::infer float32 accumulation order:
-        # start from bias[o] and add w[o, i] * x[i] for i in 0..in_dim-1.
-        acc = np.broadcast_to(layer.bias, (h.shape[0], layer.out_dim)).astype(np.float32, copy=True)
-        for i in range(layer.in_dim):
-            prod = np.multiply(h[:, i : i + 1], layer.weights[:, i], dtype=np.float32)
-            np.add(acc, prod, out=acc, dtype=np.float32)
-        z = acc
-        if layer.activation is RmlpActivation.NONE:
-            h = z
-        elif layer.activation is RmlpActivation.RELU:
-            h = np.maximum(z, np.float32(0.0))
-        elif layer.activation is RmlpActivation.TANH:
-            h = np.tanh(z).astype(np.float32, copy=False)
-        elif layer.activation is RmlpActivation.GELU:
-            zd = z.astype(np.float64)
-            h = (0.5 * zd * (1.0 + _erf_f64_abramowitz_stegun(zd * inv_sqrt2))).astype(np.float32)
-        if not np.all(np.isfinite(h)):
-            raise RmlpExportError("eval_rmlp_numpy produced non-finite activations")
+    with np.errstate(over="ignore", invalid="ignore"):
+        for layer in validated:
+            # Match armd::MlpBackend::infer float32 accumulation order:
+            # start from bias[o] and add w[o, i] * x[i] for i in 0..in_dim-1.
+            acc = np.broadcast_to(layer.bias, (h.shape[0], layer.out_dim)).astype(np.float32, copy=True)
+            for i in range(layer.in_dim):
+                prod = np.multiply(h[:, i : i + 1], layer.weights[:, i], dtype=np.float32)
+                np.add(acc, prod, out=acc, dtype=np.float32)
+            z = acc
+            if layer.activation is RmlpActivation.NONE:
+                h = z
+            elif layer.activation is RmlpActivation.RELU:
+                h = np.maximum(z, np.float32(0.0))
+            elif layer.activation is RmlpActivation.TANH:
+                h = np.tanh(z).astype(np.float32, copy=False)
+            elif layer.activation is RmlpActivation.GELU:
+                zd = z.astype(np.float64)
+                h = (0.5 * zd * (1.0 + _erf_f64_abramowitz_stegun(zd * inv_sqrt2))).astype(np.float32)
+            if not np.all(np.isfinite(h)):
+                raise RmlpExportError("eval_rmlp_numpy produced non-finite activations")
 
     return h[0] if squeeze_1d else h
 
@@ -1084,9 +859,7 @@ def verify_onnx_rmlp_equivalence(
     try:
         import onnxruntime as ort
     except ImportError as exc:
-        raise RmlpExportError(
-            "onnxruntime is required for ONNX/RMLP numerical equivalence verification"
-        ) from exc
+        raise RmlpExportError("onnxruntime is required for ONNX/RMLP numerical equivalence verification") from exc
 
     layers = decode_rmlp_bytes(rmlp_bytes)
     in_dim = layers[0].in_dim
@@ -1199,236 +972,247 @@ def require_ort_for_verification() -> None:
         )
 
 
-def _manifest_dict(policy_json_bytes: bytes) -> dict[str, Any]:
-    try:
-        data = json.loads(policy_json_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _write_bytes_atomic(target: Path, payload: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _write_paired_bytes_atomic(
-    first_target: Path,
-    first_payload: bytes,
-    second_target: Path,
-    second_payload: bytes,
-) -> None:
-    """Atomically stage two files with fsync and replace ``first_target`` before ``second_target``.
-
-    Backs up an existing ``first_target`` (preserving mode and best-effort owner) and restores it
-    if replacing ``second_target`` fails, or removes newly created ``first_target``.
-    """
-    first_target.parent.mkdir(parents=True, exist_ok=True)
-    second_target.parent.mkdir(parents=True, exist_ok=True)
-    fd_1: int | None = None
-    fd_2: int | None = None
-    fd_bak: int | None = None
-    tmp_1: Path | None = None
-    tmp_2: Path | None = None
-    backup_1: Path | None = None
-    retain_backup = False
-    try:
-        had_existing_first = first_target.exists()
-        if had_existing_first:
-            orig_stat = first_target.stat()
-            orig_mode = stat.S_IMODE(orig_stat.st_mode)
-            orig_first_bytes = first_target.read_bytes()
-            fd_bak, backup_1_name = tempfile.mkstemp(
-                prefix=f".{first_target.name}.bak-",
-                dir=str(first_target.parent),
+def _convert_or_load_rmlp_source(
+    source_path: Path,
+    source_bytes: bytes,
+    *,
+    label: str,
+    verify_ort: bool,
+    extra_probe_samples: np.ndarray | None = None,
+) -> tuple[bytes, RmlpBudget, str | None, float | None]:
+    """Convert an ``.onnx`` artifact to ``RMLP\\x01`` or validate an existing ``.rmlp`` artifact."""
+    low = source_path.name.lower()
+    if low.endswith(".rmlp"):
+        budget = preflight_rmlp_budget(source_bytes)
+        decode_rmlp_bytes(source_bytes)
+        return bytes(source_bytes), budget, None, None
+    if low.endswith(".onnx"):
+        if verify_ort:
+            require_ort_for_verification()
+        artifact = extract_mlp_from_onnx_bytes(source_bytes)
+        rmlp_bytes = artifact.to_rmlp_bytes()
+        budget = preflight_rmlp_budget(rmlp_bytes)
+        decode_rmlp_bytes(rmlp_bytes)
+        max_abs_diff: float | None = None
+        if verify_ort:
+            max_abs_diff = verify_onnx_rmlp_equivalence(
+                source_bytes,
+                rmlp_bytes,
+                extra_samples=extra_probe_samples,
             )
-            backup_1 = Path(backup_1_name)
-            with os.fdopen(fd_bak, "wb") as fb:
-                fd_bak = None
-                fb.write(orig_first_bytes)
-                fb.flush()
-                bak_fd = fb.fileno()
-                if hasattr(os, "fchown"):
-                    try:
-                        os.fchown(bak_fd, orig_stat.st_uid, orig_stat.st_gid)
-                    except OSError:
-                        pass
-                elif hasattr(os, "chown"):
-                    try:
-                        os.chown(backup_1, orig_stat.st_uid, orig_stat.st_gid)
-                    except OSError:
-                        pass
-                if hasattr(os, "fchmod"):
-                    os.fchmod(bak_fd, orig_mode)
-                else:
-                    os.chmod(backup_1, orig_mode)
-                os.fsync(bak_fd)
-
-        fd_1, tmp_1_name = tempfile.mkstemp(prefix=f".{first_target.name}.tmp-", dir=str(first_target.parent))
-        tmp_1 = Path(tmp_1_name)
-        with os.fdopen(fd_1, "wb") as f1:
-            fd_1 = None
-            f1.write(first_payload)
-            f1.flush()
-            os.fsync(f1.fileno())
-        fd_2, tmp_2_name = tempfile.mkstemp(prefix=f".{second_target.name}.tmp-", dir=str(second_target.parent))
-        tmp_2 = Path(tmp_2_name)
-        with os.fdopen(fd_2, "wb") as f2:
-            fd_2 = None
-            f2.write(second_payload)
-            f2.flush()
-            os.fsync(f2.fileno())
-
-        os.replace(tmp_1, first_target)
-        tmp_1 = None
-        try:
-            os.replace(tmp_2, second_target)
-            tmp_2 = None
-        except BaseException as replace_exc:
-            if had_existing_first and backup_1 is not None:
-                try:
-                    os.replace(backup_1, first_target)
-                    backup_1 = None
-                except OSError as restore_exc:
-                    retain_backup = True
-                    raise RmlpExportError(
-                        f"{second_target.name} replace failed ({replace_exc}); failed to restore {first_target} "
-                        f"({restore_exc}); recovery copy retained at {backup_1}"
-                    ) from replace_exc
-            else:
-                try:
-                    first_target.unlink(missing_ok=True)
-                except OSError as unlink_exc:
-                    raise RmlpExportError(
-                        f"{second_target.name} replace failed ({replace_exc}); "
-                        f"failed to remove newly written {first_target} ({unlink_exc}); "
-                        f"inconsistent model retained at {first_target}"
-                    ) from replace_exc
-            raise
-
-        _fsync_dir_best_effort(first_target.parent)
-        if second_target.parent != first_target.parent:
-            _fsync_dir_best_effort(second_target.parent)
-    finally:
-        for fd in (fd_1, fd_2, fd_bak):
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        for leftover in (tmp_1, tmp_2, None if retain_backup else backup_1):
-            if leftover is not None:
-                leftover.unlink(missing_ok=True)
+        return rmlp_bytes, budget, artifact.source_onnx_sha256, max_abs_diff
+    raise RmlpExportError(f"UNSUPPORTED_BACKEND: {label} must be an .onnx or .rmlp file, got {source_path.name!r}")
 
 
-def _resolve_manifest_state_dim(manifest_dict: dict[str, Any], action_dim: int) -> int:
-    raw_inputs = manifest_dict.get("inputs")
-    if isinstance(raw_inputs, dict) and isinstance(raw_inputs.get("state"), dict):
-        shape = raw_inputs["state"].get("shape")
-        if (
-            isinstance(shape, (list, tuple))
-            and shape
-            and isinstance(shape[-1], int)
-            and not isinstance(shape[-1], bool)
-            and shape[-1] > 0
-        ):
-            return int(shape[-1])
-    return action_dim
+def export_residual_rmlp_for_policy_dir(
+    policy_dir: str | Path,
+    residual_path: str | Path,
+    *,
+    out_name: str | None = None,
+    residual_out_name: str = "residual.rmlp",
+    scale: float | Sequence[float] | None = None,
+    max_residual: float | Sequence[float] | None = None,
+    input_includes_base_action: bool = False,
+    residual_normalization: dict[str, Any] | None = None,
+    verify_ort: bool = True,
+    encoder_path: str | Path | None = None,
+    preprocess_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Package a base + residual ``RMLP\\x01`` pair inside ``policy_dir`` and update ``policy.json``.
 
+    Accepts ``.onnx`` or ``.rmlp`` for both the base model (referenced by ``policy.json``) and
+    ``residual_path``. Enforces the combined 2M param / 4M MAC hard ceiling (``POLICY_TOO_LARGE``),
+    emits warnings above the 100k param / 100k MAC SG2002 launch ceiling, validates the resulting
+    manifest + model widths, and writes binaries before replacing ``policy.json`` atomically.
+    """
+    if (encoder_path is not None) != (preprocess_path is not None):
+        raise RmlpExportError("Both encoder_path and preprocess_path must be provided together")
 
-def _compute_file_sha256(path: str | Path, label: str, *, require_json_dict: bool = False) -> str:
     try:
-        p = Path(path).expanduser().resolve()
+        res_src_path = Path(residual_path).expanduser().resolve()
     except OSError as exc:
-        raise RmlpExportError(f"Cannot resolve {label} path {path!r}: {exc}") from exc
-    if not p.is_file():
-        raise RmlpExportError(f"{label} file not found: {p}")
+        raise RmlpExportError(f"Cannot resolve residual_path {residual_path!r}: {exc}") from exc
+    if not res_src_path.is_file():
+        raise RmlpExportError(f"Residual model file not found: {res_src_path}")
     try:
-        data = p.read_bytes()
+        res_src_bytes = res_src_path.read_bytes()
     except OSError as exc:
-        raise RmlpExportError(f"Failed to read {label} file {p}: {exc}") from exc
-    if not data:
-        raise RmlpExportError(f"{label} file is empty: {p}")
-    if require_json_dict:
+        raise RmlpExportError(f"Failed to read residual model {res_src_path}: {exc}") from exc
+    if not res_src_bytes:
+        raise RmlpExportError(f"Residual model file is empty: {res_src_path}")
+
+    try:
+        lock_dir = Path(policy_dir).expanduser().resolve()
+    except OSError as exc:
+        raise RmlpExportError(f"Cannot resolve policy directory {policy_dir!r}: {exc}") from exc
+
+    with _export_dir_lock(lock_dir):
         try:
-            parsed = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RmlpExportError(f"{label} is not valid UTF-8 JSON ({p}): {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise RmlpExportError(f"{label} must contain a JSON object ({p})")
-    return hashlib.sha256(data).hexdigest()
+            dir_path, policy_json_path, pj_bytes, model_rel, model_path, base_src_bytes = _resolve_policy_dir_files(
+                policy_dir
+            )
+        except ReleaseGateError as exc:
+            raise RmlpExportError(str(exc)) from exc
 
+        eff_base_out = (
+            out_name.strip()
+            if isinstance(out_name, str) and out_name.strip()
+            else (model_rel if is_rmlp_path(model_rel) else "model.rmlp")
+        )
+        eff_res_out = residual_out_name.strip() if isinstance(residual_out_name, str) else ""
+        try:
+            validate_lexical_relative_path(eff_base_out, "out_name")
+            validate_lexical_relative_path(eff_res_out, "residual_out_name")
+        except ValueError as exc:
+            raise RmlpExportError(str(exc)) from exc
+        if not is_rmlp_path(eff_base_out):
+            raise RmlpExportError(f"UNSUPPORTED_BACKEND: out_name must end with .rmlp, got {eff_base_out!r}")
+        if not is_rmlp_path(eff_res_out):
+            raise RmlpExportError(f"UNSUPPORTED_BACKEND: residual_out_name must end with .rmlp, got {eff_res_out!r}")
 
-_EXPORT_DIR_LOCKS_GUARD = threading.Lock()
-_EXPORT_DIR_LOCKS: dict[Path, list[Any]] = {}
+        base_target = (dir_path / Path(eff_base_out)).resolve()
+        res_target = (dir_path / Path(eff_res_out)).resolve()
+        try:
+            base_rel_posix = base_target.relative_to(dir_path).as_posix()
+        except ValueError:
+            raise RmlpExportError(f"out_name {eff_base_out!r} escapes {dir_path}") from None
+        try:
+            res_rel_posix = res_target.relative_to(dir_path).as_posix()
+        except ValueError:
+            raise RmlpExportError(f"residual_out_name {eff_res_out!r} escapes {dir_path}") from None
+        if base_target == res_target or base_rel_posix == res_rel_posix:
+            raise RmlpExportError(
+                f"INVALID_POLICY: residual_out_name {res_rel_posix!r} must not alias base out_name {base_rel_posix!r}"
+            )
+        policy_json_canon = policy_json_path.resolve()
+        if base_target == policy_json_canon or res_target == policy_json_canon:
+            raise RmlpExportError("INVALID_POLICY: model output paths must not overwrite policy.json")
 
+        manifest_dict = copy.deepcopy(_manifest_dict(pj_bytes))
+        vision_cfg = manifest_dict.get("vision")
+        if encoder_path is not None and preprocess_path is not None:
+            if not isinstance(vision_cfg, dict) or (
+                vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != EMBEDDING_V1_LAYOUT
+            ):
+                raise RmlpExportError(
+                    "encoder_path and preprocess_path require vision.source='video_embedding' in policy.json"
+                )
+            enc_sha = _compute_file_sha256(encoder_path, "encoder_artifact")
+            prep_sha = _compute_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
+            for key, actual_sha, arg_label in (
+                ("encoder_artifact_sha256", enc_sha, "encoder_path"),
+                ("preprocess_config_sha256", prep_sha, "preprocess_path"),
+            ):
+                existing = vision_cfg.get(key)
+                if existing is not None and str(existing).strip().lower() != actual_sha:
+                    raise RmlpExportError(
+                        f"Existing policy.json vision.{key} ({existing}) does not match "
+                        f"supplied {arg_label} ({actual_sha})"
+                    )
+                if existing is None:
+                    vision_cfg[key] = actual_sha
+            manifest_dict["vision"] = vision_cfg
 
-@contextlib.contextmanager
-def _export_dir_lock(directory: Path) -> Iterator[None]:
-    resolved = directory.resolve()
-    with _EXPORT_DIR_LOCKS_GUARD:
-        entry = _EXPORT_DIR_LOCKS.get(resolved)
-        if entry is None:
-            entry = [threading.Lock(), 0]
-            _EXPORT_DIR_LOCKS[resolved] = entry
-        entry[1] += 1
-        thread_lock: threading.Lock = entry[0]
+        base_rmlp_bytes, base_budget, base_onnx_sha, base_max_abs_diff = _convert_or_load_rmlp_source(
+            model_path,
+            base_src_bytes,
+            label="base model",
+            verify_ort=verify_ort,
+            extra_probe_samples=(
+                boundary_probe_inputs(manifest_dict, extract_mlp_from_onnx_bytes(base_src_bytes).input_dim)
+                if model_path.name.lower().endswith(".onnx") and verify_ort
+                else None
+            ),
+        )
+        res_rmlp_bytes, res_budget, res_onnx_sha, res_max_abs_diff = _convert_or_load_rmlp_source(
+            res_src_path,
+            res_src_bytes,
+            label="residual model",
+            verify_ort=verify_ort,
+        )
 
-    try:
-        with thread_lock:
-            lock_fd: int | None = None
-            if fcntl is not None:
-                digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
-                lock_path = Path(tempfile.gettempdir()) / f"rebot-rmlp-export-{digest}.lock"
-                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                except BaseException:
-                    os.close(lock_fd)
-                    raise
-            try:
-                yield
-            finally:
-                if lock_fd is not None:
-                    try:
-                        if fcntl is not None:
-                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                    finally:
-                        os.close(lock_fd)
-    finally:
-        with _EXPORT_DIR_LOCKS_GUARD:
-            cur = _EXPORT_DIR_LOCKS.get(resolved)
-            if cur is entry:
-                entry[1] -= 1
-                if entry[1] <= 0:
-                    _EXPORT_DIR_LOCKS.pop(resolved, None)
+        existing_res = manifest_dict.get("residual") if isinstance(manifest_dict.get("residual"), dict) else {}
+        eff_scale = scale if scale is not None else existing_res.get("scale")
+        eff_max_res = max_residual if max_residual is not None else existing_res.get("max_residual")
+        if eff_scale is None:
+            raise RmlpExportError("INVALID_POLICY: residual scale is required (pass scale / --scale)")
+        if eff_max_res is None:
+            raise RmlpExportError(
+                "INVALID_POLICY: residual max_residual is required (pass max_residual / --max-residual)"
+            )
+        eff_scale_json = (
+            list(eff_scale) if isinstance(eff_scale, Sequence) and not isinstance(eff_scale, str) else eff_scale
+        )
+        eff_max_json = (
+            list(eff_max_res) if isinstance(eff_max_res, Sequence) and not isinstance(eff_max_res, str) else eff_max_res
+        )
 
+        residual_entry: dict[str, Any] = {
+            "model_file": res_rel_posix,
+            "scale": eff_scale_json,
+            "max_residual": eff_max_json,
+            "input_includes_base_action": bool(input_includes_base_action),
+        }
+        eff_norm = residual_normalization if residual_normalization is not None else existing_res.get("normalization")
+        if eff_norm is not None:
+            residual_entry["normalization"] = copy.deepcopy(eff_norm)
 
-def _fsync_dir_best_effort(directory: Path) -> None:
-    if os.name != "posix":
-        return
-    dir_fd: int | None = None
-    try:
-        dir_fd = os.open(str(directory), os.O_RDONLY)
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        if dir_fd is not None:
-            try:
-                os.close(dir_fd)
-            except OSError:
-                pass
+        manifest_dict["model_file"] = base_rel_posix
+        manifest_dict["residual"] = residual_entry
+
+        try:
+            OnnxPolicyManifest.from_dict(manifest_dict)
+            _, _, warnings = validate_rmlp_pair_against_manifest(base_rmlp_bytes, res_rmlp_bytes, manifest_dict)
+        except ValueError as exc:
+            raise RmlpExportError(str(exc)) from exc
+
+        manifest_bytes = (json.dumps(manifest_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        policy_sha256 = compute_residual_policy_bundle_digest_bytes(
+            manifest_bytes,
+            base_rmlp_bytes,
+            base_rel_posix,
+            res_rmlp_bytes,
+            res_rel_posix,
+        )
+
+        staged_entries: list[tuple[Path, bytes]] = []
+        if base_target != model_path.resolve() or base_rmlp_bytes != base_src_bytes:
+            staged_entries.append((base_target, base_rmlp_bytes))
+        if res_target != res_src_path or res_rmlp_bytes != res_src_bytes:
+            staged_entries.append((res_target, res_rmlp_bytes))
+        staged_entries.append((policy_json_canon, manifest_bytes))
+        _write_staged_files_atomic(staged_entries)
+
+    prov: dict[str, Any] = {
+        "rmlp_file": base_rel_posix,
+        "rmlp_sha256": hashlib.sha256(base_rmlp_bytes).hexdigest(),
+        "source_onnx_sha256": base_onnx_sha,
+        "converter_version": CONVERTER_VERSION,
+        "input_dim": base_budget.input_dim,
+        "output_dim": base_budget.output_dim,
+        "num_layers": base_budget.num_layers,
+        "max_abs_diff": base_max_abs_diff,
+        "residual_rmlp_file": res_rel_posix,
+        "residual_rmlp_sha256": hashlib.sha256(res_rmlp_bytes).hexdigest(),
+        "residual_source_onnx_sha256": res_onnx_sha,
+        "residual_input_dim": res_budget.input_dim,
+        "residual_output_dim": res_budget.output_dim,
+        "residual_num_layers": res_budget.num_layers,
+        "residual_max_abs_diff": res_max_abs_diff,
+        "base_params": base_budget.params,
+        "base_macs": base_budget.macs,
+        "residual_params": res_budget.params,
+        "residual_macs": res_budget.macs,
+        "combined_params": base_budget.params + res_budget.params,
+        "combined_macs": base_budget.macs + res_budget.macs,
+        "policy_sha256": policy_sha256,
+        "warnings": warnings,
+    }
+    vis = manifest_dict.get("vision")
+    if isinstance(vis, dict) and vis.get("source") == VIDEO_EMBEDDING_SOURCE:
+        prov["encoder_artifact_sha256"] = vis["encoder_artifact_sha256"]
+        prov["preprocess_config_sha256"] = vis["preprocess_config_sha256"]
+    return prov
 
 
 def export_rmlp_for_policy_dir(
@@ -1438,8 +1222,28 @@ def export_rmlp_for_policy_dir(
     verify_ort: bool = True,
     encoder_path: str | Path | None = None,
     preprocess_path: str | Path | None = None,
+    residual_path: str | Path | None = None,
+    residual_out_name: str = "residual.rmlp",
+    scale: float | Sequence[float] | None = None,
+    max_residual: float | Sequence[float] | None = None,
+    input_includes_base_action: bool = False,
+    residual_normalization: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert ``policy_dir``'s referenced ONNX model to ``RMLP\\x01`` and return provenance metadata."""
+    if residual_path is not None:
+        return export_residual_rmlp_for_policy_dir(
+            policy_dir,
+            residual_path,
+            out_name=out_name,
+            residual_out_name=residual_out_name,
+            scale=scale,
+            max_residual=max_residual,
+            input_includes_base_action=input_includes_base_action,
+            residual_normalization=residual_normalization,
+            verify_ort=verify_ort,
+            encoder_path=encoder_path,
+            preprocess_path=preprocess_path,
+        )
     if not isinstance(out_name, str) or not out_name.strip():
         raise RmlpExportError(f"out_name must be a non-empty relative path, got {out_name!r}")
     rel_out = Path(out_name.strip())
@@ -1559,56 +1363,6 @@ def export_rmlp_for_policy_dir(
     return prov
 
 
-def validate_rmlp_against_manifest(
-    rmlp_bytes: bytes | bytearray | memoryview,
-    manifest_dict: dict[str, Any],
-) -> list[RmlpLayer]:
-    """Decode ``rmlp_bytes`` and verify input/output dimensions and vision width budget against ``policy.json``."""
-    layers = decode_rmlp_bytes(rmlp_bytes)
-    if not isinstance(manifest_dict, dict):
-        raise ValueError(f"policy.json manifest must be a dict, got {type(manifest_dict).__name__}")
-    raw_action_dim = manifest_dict.get("action_dim")
-    if isinstance(raw_action_dim, bool) or not isinstance(raw_action_dim, int):
-        raise ValueError(f"policy.json action_dim must be an int, got {raw_action_dim!r}")
-    action_dim = int(raw_action_dim)
-    state_dim = _resolve_manifest_state_dim(manifest_dict, action_dim)
-
-    vision_cfg = manifest_dict.get("vision")
-    vision_dim = 0
-    if vision_cfg is not None:
-        validated_vision = validate_vision_spec(vision_cfg, state_dim=state_dim)
-        if validated_vision.get("source") == VIDEO_EMBEDDING_SOURCE:
-            vision_dim = int(validated_vision["embedding_dim"]) * int(validated_vision["history_len"])
-        elif validated_vision.get("layout") == TOP1_BOX_NORM_V1_LAYOUT:
-            vision_dim = 6
-
-    chunking_cfg = manifest_dict.get("chunking")
-    chunk_size = 1
-    if chunking_cfg is not None:
-        validated_chunking = validate_chunking_spec(chunking_cfg, action_dim=action_dim)
-        chunk_size = int(validated_chunking["chunk_size"])
-
-    expected_in = state_dim + vision_dim
-    expected_out = action_dim * chunk_size
-    actual_in = layers[0].in_dim
-    actual_out = layers[-1].out_dim
-    if actual_in != expected_in:
-        raise ValueError(
-            f"RMLP input_dim ({actual_in}) does not match policy.json expected input dim "
-            f"({expected_in} = state_dim {state_dim} + vision_dim {vision_dim})"
-        )
-    if actual_out != expected_out:
-        if chunk_size > 1:
-            raise ValueError(
-                f"RMLP output_dim ({actual_out}) does not match policy.json "
-                f"chunk_size * action_dim ({chunk_size} * {action_dim} = {expected_out})"
-            )
-        raise ValueError(
-            f"RMLP output_dim ({actual_out}) does not match policy.json action_dim ({action_dim})"
-        )
-    return layers
-
-
 __all__ = [
     "CONVERTER_VERSION",
     "MAX_DIM",
@@ -1616,17 +1370,24 @@ __all__ = [
     "MAX_MACS",
     "MAX_PARAMS",
     "RMLP_MAGIC",
+    "SG2002_LAUNCH_MAX_MACS",
+    "SG2002_LAUNCH_MAX_PARAMS",
     "RmlpActivation",
     "RmlpArtifact",
+    "RmlpBudget",
     "RmlpExportError",
     "RmlpLayer",
     "boundary_probe_inputs",
     "decode_rmlp_bytes",
     "encode_rmlp_bytes",
     "eval_rmlp_numpy",
+    "export_residual_rmlp_for_policy_dir",
     "export_rmlp_for_policy_dir",
     "extract_mlp_from_onnx_bytes",
+    "preflight_rmlp_budget",
+    "preflight_rmlp_pair_budget",
     "require_ort_for_verification",
     "validate_rmlp_against_manifest",
+    "validate_rmlp_pair_against_manifest",
     "verify_onnx_rmlp_equivalence",
 ]

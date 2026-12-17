@@ -21,7 +21,6 @@ def _elapsed_period(now_s: float, origin_s: float, period_s: float) -> int:
     return elapsed_ns // period_ns
 
 
-
 DETECTOR_TARGET_SAME_IOU_MIN: float = 0.5
 
 
@@ -144,14 +143,12 @@ class ChunkEmbeddingProvenance:
             return False
         now_ms = live.now_ms if live.now_ms is not None else fallback_now_ms
         if now_ms is not None:
-            if (
-                self.window_newest_deadline_ms is not None
-                and now_ms > self.window_newest_deadline_ms + float(horizon_ms)
+            if self.window_newest_deadline_ms is not None and now_ms > self.window_newest_deadline_ms + float(
+                horizon_ms
             ):
                 return False
-            if (
-                self.window_oldest_deadline_ms is not None
-                and now_ms > self.window_oldest_deadline_ms + float(horizon_ms)
+            if self.window_oldest_deadline_ms is not None and now_ms > self.window_oldest_deadline_ms + float(
+                horizon_ms
             ):
                 return False
         return True
@@ -541,11 +538,7 @@ class _ActionChunker:
             commit_period = _elapsed_period(now_s, interval_origin_s, period_s)
 
             if self.chunk_size <= 1:
-                if (
-                    not self._staged_ready
-                    or self._single_step_source is None
-                    or self._staged_target_norm is None
-                ):
+                if not self._staged_ready or self._single_step_source is None or self._staged_target_norm is None:
                     self._staged_ready = False
                     return CommitGateDecision(submit=False, commit_period=commit_period)
                 src = self._single_step_source
@@ -687,4 +680,3 @@ class _ActionChunker:
             # popping matches armd's step_infer_with_source and keeps chunk_buffer_len() accurate!
             self._discard_front(1)
             return step_norm
-

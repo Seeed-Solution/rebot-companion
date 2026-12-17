@@ -201,12 +201,8 @@ def _draw_bev_overlays(
             if bundle.robot_mount.kind == "linear_rail":
                 t0 = bundle.robot_mount.base_to_world_matrix(bundle.robot_mount.range_m[0])
                 t1 = bundle.robot_mount.base_to_world_matrix(bundle.robot_mount.range_m[1])
-                u0, v0 = _world_to_bev_uv(
-                    float(t0[0, 3]), float(t0[1, 3]), x_min=x_min, y_max=y_max, px_per_m=px_per_m
-                )
-                u1, v1 = _world_to_bev_uv(
-                    float(t1[0, 3]), float(t1[1, 3]), x_min=x_min, y_max=y_max, px_per_m=px_per_m
-                )
+                u0, v0 = _world_to_bev_uv(float(t0[0, 3]), float(t0[1, 3]), x_min=x_min, y_max=y_max, px_per_m=px_per_m)
+                u1, v1 = _world_to_bev_uv(float(t1[0, 3]), float(t1[1, 3]), x_min=x_min, y_max=y_max, px_per_m=px_per_m)
                 draw.line([(u0, v0), (u1, v1)], fill=(0, 210, 255, 210), width=3)
                 draw.ellipse([u0 - 4, v0 - 4, u0 + 4, v0 + 4], fill=(0, 210, 255, 220))
                 draw.ellipse([u1 - 4, v1 - 4, u1 + 4, v1 + 4], fill=(0, 210, 255, 220))
@@ -277,9 +273,7 @@ def build_metric_bev(
     px_per_m_f = _positive_finite_float(px_per_m, "px_per_m")
     grid_step_f = _positive_finite_float(grid_step_m, "grid_step_m")
     if grid_step_f * px_per_m_f < 4.0:
-        raise ValueError(
-            f"Grid density too high: grid_step_m * px_per_m = {grid_step_f * px_per_m_f:.3g} px < 4.0 px"
-        )
+        raise ValueError(f"Grid density too high: grid_step_m * px_per_m = {grid_step_f * px_per_m_f:.3g} px < 4.0 px")
     max_canvas_i = _positive_int(max_canvas_px, "max_canvas_px")
     max_frames_i = _positive_int(max_frames, "max_frames")
 
@@ -469,9 +463,7 @@ def build_metric_bev(
     if width_px <= 0 or height_px <= 0:
         raise ValueError(f"Invalid canvas size {(width_px, height_px)} for bounds {[x_min, x_max, y_min, y_max]}")
     if width_px > max_canvas_i or height_px > max_canvas_i:
-        raise ValueError(
-            f"BEV canvas {(width_px, height_px)} exceeds max_canvas_px={max_canvas_i}"
-        )
+        raise ValueError(f"BEV canvas {(width_px, height_px)} exceeds max_canvas_px={max_canvas_i}")
 
     us = np.arange(width_px, dtype=np.float64)[None, :]
     vs = np.arange(height_px, dtype=np.float64)[:, None]

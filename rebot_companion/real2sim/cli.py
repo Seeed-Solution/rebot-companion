@@ -152,16 +152,13 @@ def summarize_capture_bundle(
             "rail_pos_m": bundle.rail_pos_m,
             "frame_count": len(bundle.frames),
             "valid_frame_count": sum(
-                1
-                for f in bundle.frames
-                if f.pose_valid and bool(f.image_path) and f.t_cam_to_world is not None
+                1 for f in bundle.frames if f.pose_valid and bool(f.image_path) and f.t_cam_to_world is not None
             ),
             "object_count": len(bundle.objects),
             "objects": [o.to_dict() for o in bundle.objects],
             "failed_targets": [dict(ft) for ft in bundle.failed_targets],
             "has_intrinsics": (
-                bundle.camera_intrinsics is not None
-                or any(f.intrinsics is not None for f in bundle.frames)
+                bundle.camera_intrinsics is not None or any(f.intrinsics is not None for f in bundle.frames)
             ),
         }
     )

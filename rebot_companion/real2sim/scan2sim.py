@@ -430,9 +430,7 @@ def scan_to_sim_asset(
                     hull_meshes.append(trimesh.Trimesh(vertices=vs, faces=fs, process=False))
             if len(hull_meshes) > effective_max_hulls:
                 if collision_method == "coacd":
-                    raise ValueError(
-                        f"coacd returned {len(hull_meshes)} hulls exceeding limit {effective_max_hulls}"
-                    )
+                    raise ValueError(f"coacd returned {len(hull_meshes)} hulls exceeding limit {effective_max_hulls}")
                 warnings.warn(
                     f"coacd returned {len(hull_meshes)} hulls (> {effective_max_hulls}); "
                     f"falling back to single convex_hull",

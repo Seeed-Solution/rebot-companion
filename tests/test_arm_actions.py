@@ -259,13 +259,15 @@ def test_action_status_and_errors_preserve_structured_violation_details():
     from rebot.client import ActionStatus, ServoRejected
 
     # Legacy payload omits violation fields -> all default to None, phase preserved
-    legacy = ActionStatus.from_dict({
-        "id": 2,
-        "kind": "grasp",
-        "state": "failed",
-        "code": "NOT_HOLDING",
-        "phase": "lift",
-    })
+    legacy = ActionStatus.from_dict(
+        {
+            "id": 2,
+            "kind": "grasp",
+            "state": "failed",
+            "code": "NOT_HOLDING",
+            "phase": "lift",
+        }
+    )
     assert legacy.phase == "lift"
     assert legacy.constraint_id is None
     assert legacy.geometry_id is None
@@ -277,18 +279,20 @@ def test_action_status_and_errors_preserve_structured_violation_details():
     assert str(legacy_af) == "NOT_HOLDING: missed"
 
     # Structured WORKSPACE_VIOLATION payload preserves violation_phase independently from grasp phase
-    structured = ActionStatus.from_dict({
-        "id": 9,
-        "kind": "move_to",
-        "state": "failed",
-        "code": "WORKSPACE_VIOLATION",
-        "message": "target violates floor",
-        "phase": "approach",
-        "constraint_id": "floor_z",
-        "geometry_id": "end_origin",
-        "violation_phase": "sweep",
-        "reason": "end_origin z=-0.02 < 0.0",
-    })
+    structured = ActionStatus.from_dict(
+        {
+            "id": 9,
+            "kind": "move_to",
+            "state": "failed",
+            "code": "WORKSPACE_VIOLATION",
+            "message": "target violates floor",
+            "phase": "approach",
+            "constraint_id": "floor_z",
+            "geometry_id": "end_origin",
+            "violation_phase": "sweep",
+            "reason": "end_origin z=-0.02 < 0.0",
+        }
+    )
     assert structured.phase == "approach"
     assert structured.constraint_id == "floor_z"
     assert structured.geometry_id == "end_origin"
@@ -312,15 +316,17 @@ def test_action_status_and_errors_preserve_structured_violation_details():
     assert "reason=end_origin z=-0.02 < 0.0" in str(af)
 
     # ArmCommandRejected & ServoRejected expose structured violation details
-    rej = ArmCommandRejected({
-        "type": "command_reject",
-        "code": "WORKSPACE_VIOLATION",
-        "message": "planned trajectory hits keepout",
-        "constraint_id": "keepout:bin_wall",
-        "geometry_id": "capsule:elbow",
-        "violation_phase": "plan",
-        "reason": "elbow capsule intersects bin_wall",
-    })
+    rej = ArmCommandRejected(
+        {
+            "type": "command_reject",
+            "code": "WORKSPACE_VIOLATION",
+            "message": "planned trajectory hits keepout",
+            "constraint_id": "keepout:bin_wall",
+            "geometry_id": "capsule:elbow",
+            "violation_phase": "plan",
+            "reason": "elbow capsule intersects bin_wall",
+        }
+    )
     assert rej.constraint_id == "keepout:bin_wall"
     assert rej.geometry_id == "capsule:elbow"
     assert rej.violation_phase == "plan"
@@ -333,15 +339,17 @@ def test_action_status_and_errors_preserve_structured_violation_details():
     }
     assert "constraint_id=keepout:bin_wall" in str(rej)
 
-    servo_rej = ServoRejected({
-        "type": "servo_reject",
-        "code": "WORKSPACE_VIOLATION",
-        "message": "servo step rejected",
-        "constraint_id": "max_reach",
-        "geometry_id": "end_point:0",
-        "violation_phase": "servo_step",
-        "reason": "reach exceeded 0.55m",
-    })
+    servo_rej = ServoRejected(
+        {
+            "type": "servo_reject",
+            "code": "WORKSPACE_VIOLATION",
+            "message": "servo step rejected",
+            "constraint_id": "max_reach",
+            "geometry_id": "end_point:0",
+            "violation_phase": "servo_step",
+            "reason": "reach exceeded 0.55m",
+        }
+    )
     assert servo_rej.violation_details() == {
         "constraint_id": "max_reach",
         "geometry_id": "end_point:0",

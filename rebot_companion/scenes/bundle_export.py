@@ -42,6 +42,7 @@ def _armd_dir() -> Path | None:
     raw = os.environ.get(ARMD_DIR_ENV)
     return Path(raw).expanduser() if raw else None
 
+
 NODE_WASM_RUNNER = r"""
 const fs = require('fs');
 const wasmPath = process.argv[1];
@@ -119,10 +120,10 @@ def resolve_armd_wasm(explicit_path: str | Path | None = None) -> Path | None:
 def _parse_mjcf_vec3(raw: str, attr: str) -> list[float]:
     parts = raw.split()
     if len(parts) != 3:
-        raise ValueError(f"base MJCF <site name=\"tcp\"> {attr} must have 3 floats, got {raw!r}")
+        raise ValueError(f'base MJCF <site name="tcp"> {attr} must have 3 floats, got {raw!r}')
     vals = [float(p) for p in parts]
     if not all(math.isfinite(v) for v in vals):
-        raise ValueError(f"base MJCF <site name=\"tcp\"> {attr} contains non-finite float: {raw!r}")
+        raise ValueError(f'base MJCF <site name="tcp"> {attr} contains non-finite float: {raw!r}')
     return vals
 
 
@@ -240,9 +241,7 @@ def _resolve_site_effective_attribs(
         if cls_name not in chains:
             if cls_name == "main":
                 return dict(site_elem.attrib)
-            raise ValueError(
-                f"base MJCF <site name=\"tcp\"> references unknown <default class={cls_name!r}>"
-            )
+            raise ValueError(f'base MJCF <site name="tcp"> references unknown <default class={cls_name!r}>')
         default_chain: list[ET.Element] = chains[cls_name]
     else:
         default_chain = chains.get("main", [])
@@ -273,13 +272,13 @@ def _parse_mjcf_site_rotation_attrs(attrs: dict[str, str], *, root: ET.Element |
     if q_raw is not None:
         parts = q_raw.split()
         if len(parts) != 4:
-            raise ValueError("base MJCF <site name=\"tcp\"> quat must have 4 finite numbers")
+            raise ValueError('base MJCF <site name="tcp"> quat must have 4 finite numbers')
         vals = [float(p) for p in parts]
         if not all(math.isfinite(v) for v in vals):
-            raise ValueError("base MJCF <site name=\"tcp\"> quat must have 4 finite numbers")
+            raise ValueError('base MJCF <site name="tcp"> quat must have 4 finite numbers')
         norm = math.sqrt(vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2] + vals[3] * vals[3])
         if norm <= 1e-12:
-            raise ValueError("base MJCF <site name=\"tcp\"> quat has zero norm")
+            raise ValueError('base MJCF <site name="tcp"> quat has zero norm')
         w, x, y, z = vals[0] / norm, vals[1] / norm, vals[2] / norm, vals[3] / norm
         return [
             [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
@@ -302,9 +301,7 @@ def _parse_mjcf_site_rotation_attrs(attrs: dict[str, str], *, root: ET.Element |
         return r_mat
     for unsupported in ("axisangle", "xyaxes", "zaxis"):
         if attrs.get(unsupported) is not None:
-            raise ValueError(
-                f"base MJCF <site name=\"tcp\"> uses unsupported orientation attribute {unsupported!r}"
-            )
+            raise ValueError(f'base MJCF <site name="tcp"> uses unsupported orientation attribute {unsupported!r}')
     return [
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -353,7 +350,8 @@ def _resolve_attach_body_name(
             bname = (cur.get("name") or "").strip()
             if not bname:
                 raise ValueError(
-                    'base MJCF <site name="tcp"> is directly inside an unnamed <body>; give its host <body> a non-empty name'
+                    'base MJCF <site name="tcp"> is directly inside an unnamed <body>; '
+                    "give its host <body> a non-empty name"
                 )
             return bname
         if any(elem.get("name") == "end_link" for elem in root.iter("body")):
@@ -445,9 +443,7 @@ def _compose_tool_xml(
                 )
                 r_site = _parse_mjcf_site_rotation_attrs(site_attrs, root=root)
                 has_pos = any(abs(v) > 1e-12 for v in base_pos)
-                has_rot = any(
-                    abs(r_site[r][c] - (1.0 if r == c else 0.0)) > 1e-9 for r in range(3) for c in range(3)
-                )
+                has_rot = any(abs(r_site[r][c] - (1.0 if r == c else 0.0)) > 1e-9 for r in range(3) for c in range(3))
                 if has_pos or has_rot:
                     q = _mat3_to_quat_wxyz(r_site)
                     existing_body_names = {
@@ -518,10 +514,10 @@ def _finalize_tcp_site(
         parent_map[new_site] = attach_node
         new_site_attrs = _resolve_site_effective_attribs(new_site, root=root, parent_map=parent_map)
         if "fromto" in new_site_attrs:
-            raise ValueError('base MJCF <site name="tcp"> inherits unsupported \'fromto\' attribute')
+            raise ValueError("base MJCF <site name=\"tcp\"> inherits unsupported 'fromto' attribute")
     else:
         raise ValueError(
-            f"Base MJCF is missing <site name=\"tcp\"> under <body name={attach_body_name!r}> "
+            f'Base MJCF is missing <site name="tcp"> under <body name={attach_body_name!r}> '
             f"required to apply tcp_offset for tool '{tool_id}'"
         )
 
@@ -554,16 +550,14 @@ def compose_mjcf_fallback(
             None,
         )
         if attach_node is None:
-            raise ValueError(
-                f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'"
-            )
+            raise ValueError(f"Base MJCF is missing <body name={attach_body_name!r}> required for tool '{tool_id}'")
         for site_elem in root.iter("site"):
             if site_elem.get("name") != "tcp":
                 continue
             _ensure_tcp_site_not_in_frame(site_elem, base_parent_map)
             site_attrs = _resolve_site_effective_attribs(site_elem, root=root, parent_map=base_parent_map)
             if "fromto" in site_attrs:
-                raise ValueError('base MJCF <site name="tcp"> uses unsupported \'fromto\' attribute')
+                raise ValueError("base MJCF <site name=\"tcp\"> uses unsupported 'fromto' attribute")
 
     # 1. Remove cube if scene is active and merge scene worldbody/asset
     if scene_world_xml and scene_world_xml.strip():

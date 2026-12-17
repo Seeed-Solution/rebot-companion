@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .onnx_policy import OnnxPolicyManifest, canonical_robot_id, load_onnx_manifest
+from .onnx_residual import parse_residual_model_file, same_file_identity, validate_lexical_relative_path
 
 RELEASE_GATE_SCHEMA_VERSION = "rebot-release-gate/v1"
 SHADOW_EVIDENCE_SCHEMA_VERSION = "rebot-shadow-evidence/v1"
@@ -153,13 +154,10 @@ def _check_tensor_proto(buf: memoryview) -> None:
     label = f" {tensor_name!r}" if tensor_name else ""
     if data_location is not None and data_location != 0:
         raise ReleaseGateError(
-            f"ONNX tensor{label} declares data_location={data_location} (EXTERNAL); "
-            "external tensor data is forbidden"
+            f"ONNX tensor{label} declares data_location={data_location} (EXTERNAL); external tensor data is forbidden"
         )
     if has_external_data:
-        raise ReleaseGateError(
-            f"ONNX tensor{label} declares external_data; external tensor data is forbidden"
-        )
+        raise ReleaseGateError(f"ONNX tensor{label} declares external_data; external tensor data is forbidden")
 
 
 def _check_sparse_tensor_proto(buf: memoryview) -> None:
@@ -278,20 +276,83 @@ def _resolve_policy_dir_files(policy_dir: str | Path) -> tuple[Path, Path, bytes
     return dir_path, policy_json_path, policy_json_bytes, model_rel_posix, model_path, model_bytes
 
 
+@dataclass(frozen=True)
+class PolicyBundleSnapshot:
+    """Immutable in-memory snapshot of a single-model or residual policy directory."""
+
+    dir_path: Path
+    policy_json_path: Path
+    policy_json_bytes: bytes
+    model_rel_posix: str
+    model_path: Path
+    model_bytes: bytes
+    residual_rel_posix: str | None
+    residual_path: Path | None
+    residual_bytes: bytes | None
+    digest: str
+
+
+def compute_residual_policy_bundle_digest_bytes(
+    policy_json_bytes: bytes,
+    model_bytes: bytes,
+    model_rel_posix: str,
+    residual_bytes: bytes,
+    residual_rel_posix: str,
+) -> str:
+    """Compute the deterministic 3-entry SHA-256 digest matching ``armd``'s ``compute_residual_release_digest``.
+
+    Hashes entries in order: ``policy.json``, base model, residual model using
+    ``path || NUL || decimal_byte_length || NUL || bytes``.
+    """
+    if not isinstance(policy_json_bytes, (bytes, bytearray)) or not policy_json_bytes:
+        raise ReleaseGateError("policy.json bytes must be non-empty")
+    if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
+        raise ReleaseGateError("model bytes must be non-empty")
+    if not isinstance(residual_bytes, (bytes, bytearray)) or not residual_bytes:
+        raise ReleaseGateError("residual model bytes must be non-empty")
+    base_rel = _require_non_empty_str(model_rel_posix, "model_rel_posix")
+    res_rel = _require_non_empty_str(residual_rel_posix, "residual_rel_posix")
+
+    h = hashlib.sha256()
+    for rel_name, content in (
+        ("policy.json", bytes(policy_json_bytes)),
+        (base_rel, bytes(model_bytes)),
+        (res_rel, bytes(residual_bytes)),
+    ):
+        h.update(rel_name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(len(content)).encode("ascii"))
+        h.update(b"\x00")
+        h.update(content)
+    return h.hexdigest()
+
+
 def compute_policy_bundle_digest_bytes(
     policy_json_bytes: bytes,
     model_bytes: bytes,
     model_rel_posix: str = "model.onnx",
     *,
     reject_external_onnx: bool | None = None,
+    residual_bytes: bytes | None = None,
+    residual_rel_posix: str | None = None,
 ) -> str:
     """Compute a deterministic NUL-separated SHA-256 digest over ``policy.json`` and model bytes.
 
-    Matches ``armd``'s ``manifest.rs`` policy bundle digest for ``.onnx``, ``.rmlp``, and
+    Matches ``armd``'s ``manifest/snapshot.rs`` policy bundle digest for ``.onnx``, ``.rmlp``, and
     ``.mlp.json`` artifacts without forcing ONNX protobuf scanning on non-ONNX artifacts.
-    When ``reject_external_onnx`` is ``None`` (the default), external ONNX tensor data is
-    rejected automatically for ``.onnx`` files while ``.rmlp`` and ``.mlp.json`` remain exempt.
+    When ``residual_bytes`` and ``residual_rel_posix`` are both supplied, hashes the 3-entry order
+    ``policy.json`` -> base -> residual; when both are omitted, the 2-entry digest is unchanged.
     """
+    if (residual_bytes is None) != (residual_rel_posix is None):
+        raise ReleaseGateError("residual_bytes and residual_rel_posix must be provided together")
+    if residual_bytes is not None and residual_rel_posix is not None:
+        return compute_residual_policy_bundle_digest_bytes(
+            policy_json_bytes,
+            model_bytes,
+            model_rel_posix,
+            residual_bytes,
+            residual_rel_posix,
+        )
     if not isinstance(policy_json_bytes, (bytes, bytearray)) or not policy_json_bytes:
         raise ReleaseGateError("policy.json bytes must be non-empty")
     if not isinstance(model_bytes, (bytes, bytearray)) or not model_bytes:
@@ -309,6 +370,93 @@ def compute_policy_bundle_digest_bytes(
         h.update(b"\x00")
         h.update(content)
     return h.hexdigest()
+
+
+def _resolve_policy_dir_bundle(
+    policy_dir: str | Path,
+    *,
+    reject_external_onnx: bool | None = None,
+) -> PolicyBundleSnapshot:
+    """Read ``policy.json``, base model, and optional residual model once and compute the bundle digest."""
+    dir_path, policy_json_path, policy_json_bytes, model_rel_posix, model_path, model_bytes = _resolve_policy_dir_files(
+        policy_dir
+    )
+    raw_manifest = json.loads(policy_json_bytes.decode("utf-8"))
+    raw_residual = raw_manifest.get("residual")
+    if raw_residual is None:
+        digest = compute_policy_bundle_digest_bytes(
+            policy_json_bytes,
+            model_bytes,
+            model_rel_posix,
+            reject_external_onnx=reject_external_onnx,
+        )
+        return PolicyBundleSnapshot(
+            dir_path=dir_path,
+            policy_json_path=policy_json_path,
+            policy_json_bytes=policy_json_bytes,
+            model_rel_posix=model_rel_posix,
+            model_path=model_path,
+            model_bytes=model_bytes,
+            residual_rel_posix=None,
+            residual_path=None,
+            residual_bytes=None,
+            digest=digest,
+        )
+
+    if not isinstance(raw_residual, dict):
+        raise ReleaseGateError("policy.json residual must be a JSON object")
+    try:
+        validate_lexical_relative_path(str(raw_manifest.get("model_file", "model.onnx")), "model_file")
+        res_model_file = parse_residual_model_file(raw_residual)
+    except ValueError as exc:
+        raise ReleaseGateError(str(exc)) from exc
+
+    res_path = (dir_path / Path(res_model_file)).resolve()
+    try:
+        res_rel_posix = res_path.relative_to(dir_path).as_posix()
+    except ValueError:
+        raise ReleaseGateError(f"policy.json residual.model_file {res_model_file!r} escapes {dir_path}") from None
+    if not res_rel_posix or res_rel_posix == ".":
+        raise ReleaseGateError(f"policy.json residual.model_file {res_model_file!r} is not a file inside {dir_path}")
+    if res_path == model_path or res_rel_posix == model_rel_posix or same_file_identity(model_path, res_path):
+        raise ReleaseGateError(
+            f"policy.json residual.model_file {res_model_file!r} must not alias base model_file {model_rel_posix!r}"
+        )
+    policy_json_canon = policy_json_path.resolve()
+    if (
+        res_path == policy_json_canon
+        or res_rel_posix == "policy.json"
+        or same_file_identity(policy_json_canon, res_path)
+    ):
+        raise ReleaseGateError("policy.json residual.model_file must not alias policy.json")
+    if not res_path.is_file():
+        raise ReleaseGateError(f"Residual model file not found: {res_path}")
+    try:
+        res_bytes = res_path.read_bytes()
+    except OSError as exc:
+        raise ReleaseGateError(f"Failed to read {res_path}: {exc}") from exc
+    if not res_bytes:
+        raise ReleaseGateError(f"Residual model file is empty: {res_path}")
+
+    digest = compute_residual_policy_bundle_digest_bytes(
+        policy_json_bytes,
+        model_bytes,
+        model_rel_posix,
+        res_bytes,
+        res_rel_posix,
+    )
+    return PolicyBundleSnapshot(
+        dir_path=dir_path,
+        policy_json_path=policy_json_path,
+        policy_json_bytes=policy_json_bytes,
+        model_rel_posix=model_rel_posix,
+        model_path=model_path,
+        model_bytes=model_bytes,
+        residual_rel_posix=res_rel_posix,
+        residual_path=res_path,
+        residual_bytes=res_bytes,
+        digest=digest,
+    )
 
 
 def compute_policy_digest_from_bytes(
@@ -331,9 +479,8 @@ def load_immutable_onnx_snapshot(policy_dir: str | Path) -> tuple[Path, bytes, s
 
 
 def compute_policy_digest(policy_dir: str | Path) -> str:
-    """Compute a deterministic SHA-256 digest over ``policy.json`` and ``model.onnx``."""
-    _, _, _, _, digest = load_immutable_onnx_snapshot(policy_dir)
-    return digest
+    """Compute a deterministic SHA-256 digest over ``policy.json`` and its declared model file(s)."""
+    return _resolve_policy_dir_bundle(policy_dir).digest
 
 
 def compute_calibration_digest(calib_path: str | Path | None = None) -> str:
@@ -432,8 +579,7 @@ class ReleaseGate:
         schema_version = _require_non_empty_str(raw.get("schema_version"), "schema_version")
         if schema_version != RELEASE_GATE_SCHEMA_VERSION:
             raise ReleaseGateError(
-                f"Unsupported release gate schema_version {schema_version!r}; "
-                f"expected {RELEASE_GATE_SCHEMA_VERSION!r}"
+                f"Unsupported release gate schema_version {schema_version!r}; expected {RELEASE_GATE_SCHEMA_VERSION!r}"
             )
 
         authorization_tier = _require_non_empty_str(raw.get("authorization_tier"), "authorization_tier")
@@ -587,9 +733,7 @@ def _verify_shadow_evidence_file(
     if expected_ev_sha is not None:
         actual_ev_sha = hashlib.sha256(ev_bytes).hexdigest()
         if actual_ev_sha != expected_ev_sha:
-            raise ReleaseGateError(
-                f"Shadow evidence SHA-256 mismatch: expected {expected_ev_sha}, got {actual_ev_sha}"
-            )
+            raise ReleaseGateError(f"Shadow evidence SHA-256 mismatch: expected {expected_ev_sha}, got {actual_ev_sha}")
 
     try:
         ev_data = json.loads(ev_bytes.decode("utf-8"))
@@ -599,9 +743,7 @@ def _verify_shadow_evidence_file(
 
     ev_schema = _require_non_empty_str(ev_dict.get("schema_version"), "shadow_evidence.schema_version")
     if ev_schema != SHADOW_EVIDENCE_SCHEMA_VERSION:
-        raise ReleaseGateError(
-            f"Shadow evidence schema_version {ev_schema!r} != {SHADOW_EVIDENCE_SCHEMA_VERSION!r}"
-        )
+        raise ReleaseGateError(f"Shadow evidence schema_version {ev_schema!r} != {SHADOW_EVIDENCE_SCHEMA_VERSION!r}")
     if _require_bool(ev_dict.get("dry_run"), "shadow_evidence.dry_run") is not True:
         raise ReleaseGateError("Shadow evidence dry_run must be True")
     if _require_bool(ev_dict.get("shadow_run_passed"), "shadow_evidence.shadow_run_passed") is not True:
@@ -637,9 +779,7 @@ def _verify_shadow_evidence_file(
         if ev_violations != 0:
             raise ReleaseGateError(f"Shadow evidence violations must be 0, got {ev_violations}")
     else:
-        raise ReleaseGateError(
-            f"Shadow evidence violations must be an empty list or 0, got {ev_violations!r}"
-        )
+        raise ReleaseGateError(f"Shadow evidence violations must be an empty list or 0, got {ev_violations!r}")
 
 
 def record_video_embedding_digests(
@@ -740,18 +880,15 @@ def verify_release_gate(
     else:
         if policy_dir is None:
             raise ReleaseGateError("Either (policy_sha256, manifest) or policy_dir is required")
-        _, _, policy_json_bytes, model_rel_posix, _, model_bytes = _resolve_policy_dir_files(policy_dir)
-        snap_digest = compute_policy_bundle_digest_bytes(policy_json_bytes, model_bytes, model_rel_posix)
+        snap = _resolve_policy_dir_bundle(policy_dir)
         actual_digest = (
-            _require_sha256_hex(policy_sha256, "runtime policy_sha256")
-            if policy_sha256 is not None
-            else snap_digest
+            _require_sha256_hex(policy_sha256, "runtime policy_sha256") if policy_sha256 is not None else snap.digest
         )
         if manifest is not None:
             resolved_manifest = manifest
         else:
             try:
-                raw_m = json.loads(policy_json_bytes.decode("utf-8"))
+                raw_m = json.loads(snap.policy_json_bytes.decode("utf-8"))
                 resolved_manifest = OnnxPolicyManifest.from_dict(raw_m)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 raise ReleaseGateError(f"Failed to parse ONNX policy manifest in {policy_dir}: {exc}") from exc
@@ -870,8 +1007,7 @@ def verify_release_gate(
         )
     if resolved_manifest.fps is not None and int(resolved_manifest.fps) != rc["fps"]:
         raise ReleaseGateError(
-            f"ONNX manifest fps ({resolved_manifest.fps}) does not match "
-            f"release gate runner_config.fps ({rc['fps']})"
+            f"ONNX manifest fps ({resolved_manifest.fps}) does not match release gate runner_config.fps ({rc['fps']})"
         )
 
     # 4. Mandatory scene_id, tool_id, and calibration_digest bindings
@@ -883,27 +1019,20 @@ def verify_release_gate(
 
     runtime_tool_id = _require_non_empty_str(tool_id, "runtime tool_id")
     if runtime_tool_id != validated.tool_id:
-        raise ReleaseGateError(
-            f"Runtime tool_id {runtime_tool_id!r} does not match release gate {validated.tool_id!r}"
-        )
+        raise ReleaseGateError(f"Runtime tool_id {runtime_tool_id!r} does not match release gate {validated.tool_id!r}")
 
     runtime_calib = _require_non_empty_str(calibration_digest, "runtime calibration_digest")
     if runtime_calib != validated.calibration_digest:
         raise ReleaseGateError(
-            f"Runtime calibration_digest {runtime_calib!r} does not match "
-            f"release gate {validated.calibration_digest!r}"
+            f"Runtime calibration_digest {runtime_calib!r} does not match release gate {validated.calibration_digest!r}"
         )
 
     # 5. Verify simulation evaluation gate
     sim = validated.sim_eval
     if sim["seeds_total"] < MIN_SIM_EVAL_SEEDS:
-        raise ReleaseGateError(
-            f"sim_eval.seeds_total ({sim['seeds_total']}) must be >= {MIN_SIM_EVAL_SEEDS}"
-        )
+        raise ReleaseGateError(f"sim_eval.seeds_total ({sim['seeds_total']}) must be >= {MIN_SIM_EVAL_SEEDS}")
     if sim["seeds_passed"] < 0 or sim["seeds_passed"] > sim["seeds_total"]:
-        raise ReleaseGateError(
-            f"sim_eval.seeds_passed ({sim['seeds_passed']}) out of range [0, {sim['seeds_total']}]"
-        )
+        raise ReleaseGateError(f"sim_eval.seeds_passed ({sim['seeds_passed']}) out of range [0, {sim['seeds_total']}]")
     success_rate = sim["seeds_passed"] / sim["seeds_total"]
     if success_rate + 1e-12 < sim["min_success_rate"]:
         raise ReleaseGateError(

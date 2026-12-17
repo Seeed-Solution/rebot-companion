@@ -461,9 +461,7 @@ def test_tool_manifest_armd_roundtrip_and_rejections(tmp_path: Path):
     validate_armd_overlay({"grasp": {"edge_to_low_m": 0.05}})
 
     with pytest.raises(ValueError, match="gripper_policy"):
-        ToolManifest.from_dict(
-            {"id": "bad_suction", "kind": "suction", "armd": {"grasp": {"max_grasp_width_m": 0.05}}}
-        )
+        ToolManifest.from_dict({"id": "bad_suction", "kind": "suction", "armd": {"grasp": {"max_grasp_width_m": 0.05}}})
 
     # M13: overlay still rejects holding_mode and max_lead_rad
     for forbidden in ({"holding_mode": "position_gap"}, {"max_lead_rad": 0.2}):
@@ -576,7 +574,7 @@ def test_builtin_tool_packs_drift_aligned_and_bundle_export(tmp_path: Path):
         '<body name="finger_left"/><body name="finger_right"/>'
         "</body>"
         '<body name="cube" pos="0.25 0 0.02"><freejoint/><geom type="box" size="0.02 0.02 0.02"/></body>'
-        "</worldbody><equality><joint name=\"jaw_coupling\"/></equality>"
+        '</worldbody><equality><joint name="jaw_coupling"/></equality>'
         '<actuator><velocity name="m7" joint="finger_left"/></actuator></mujoco>'
     )
     composed = compose_mjcf_fallback(base_xml, tool_manifest=finray_m, tool_xml=finray_xml)
@@ -669,7 +667,9 @@ def test_observation_schema_parses_active_tool_and_legacy():
     for ok_id in ("my.tool", "_tool", "-tool", "-leading-dash", "v1.2.3"):
         parsed_id = ActiveTool.from_dict({**valid_base, "id": ok_id})
         assert parsed_id.id == ok_id
-        sch_ok = ObservationSchema.from_dict({"dof": 7, "profile_id": "b601dm", "limits": [], "active_tool": {**valid_base, "id": ok_id}})
+        sch_ok = ObservationSchema.from_dict(
+            {"dof": 7, "profile_id": "b601dm", "limits": [], "active_tool": {**valid_base, "id": ok_id}}
+        )
         assert sch_ok.active_tool is not None and sch_ok.active_tool.id == ok_id
 
     bad_cases = [
@@ -852,16 +852,18 @@ def test_non_stock_explicit_tcp_offset_required_and_armd_parity(tmp_path: Path, 
     xml_dir = tmp_path / "omit_tcp_tool"
     xml_dir.mkdir()
     (xml_dir / "tool.json").write_text(json.dumps({"id": "xml_tool", "kind": "gripper", "tcp_site": "my_tcp"}))
-    (xml_dir / "tool.xml").write_text(
-        '<mujoco><worldbody><site name="my_tcp" pos="0.02 0 0"/></worldbody></mujoco>'
-    )
+    (xml_dir / "tool.xml").write_text('<mujoco><worldbody><site name="my_tcp" pos="0.02 0 0"/></worldbody></mujoco>')
     with pytest.raises(ValueError, match=expected_msg):
         validate_tool_dir(xml_dir)
 
     no_xml_manifest = ToolManifest.from_dict({"id": "no_xml_tool", "kind": "gripper"})
-    with pytest.raises(ValueError, match="non-stock tool 'no_xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"):
+    with pytest.raises(
+        ValueError, match="non-stock tool 'no_xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"
+    ):
         resolve_effective_tcp_offset(no_xml_manifest)
-    with pytest.raises(ValueError, match="non-stock tool 'no_xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"):
+    with pytest.raises(
+        ValueError, match="non-stock tool 'no_xml_tool' must declare explicit tcp_offset: \\[x, y, z\\]"
+    ):
         compute_tool_config_digest(no_xml_manifest, "b601dm")
 
     # Pure-Python fallback also rejects omitted tcp_offset on non-stock tools (never clobbers ARMD_BIN)
@@ -1132,9 +1134,7 @@ def test_mcp_public_get_state_swap_cooldown_and_unidentified_host_fk(monkeypatch
     rs_sess.lease_lost = None
     rs_sess.closed_reason = None
     rs_sess.latest_observation.return_value = obs_nonzero
-    rs_sess.move_pose.return_value = MagicMock(
-        action=None, status=obs_nonzero, duration_s=0.1
-    )
+    rs_sess.move_pose.return_value = MagicMock(action=None, status=obs_nonzero, duration_s=0.1)
     ctrl_restart.session = rs_sess
     ctrl_restart.move_to(0.25, 0.0, 0.25, None, 30.0, None, None, 0.05, None)
     sent_rpy = rs_sess.move_pose.call_args[1]["rpy"]
@@ -1237,7 +1237,7 @@ def test_r3_regressions_roundtrip_and_joint_map_conflict(tmp_path: Path):
         '<body name="finger_left"/><body name="finger_right"/>'
         "</body>"
         '<body name="cube" pos="0.25 0 0.02"><freejoint/><geom type="box" size="0.02 0.02 0.02"/></body>'
-        "</worldbody><equality><joint name=\"jaw_coupling\"/></equality>"
+        '</worldbody><equality><joint name="jaw_coupling"/></equality>'
         '<actuator><velocity name="m7" joint="finger_left"/></actuator></mujoco>'
     )
     bundle_dir = export_static_bundle(
@@ -1565,7 +1565,9 @@ def test_m2_calibration_handles_missing_model_joint_map_without_attribute_error(
         res.cam_to_base(joints, joint_map=jm)
 
     with pytest.raises(CalibrationError, match="joint_map"):
-        CalibrationSample.from_dict({"joints": joints, "p_base": [0.2, 0.0, 0.1], "p_cam": [0.0, 0.0, 0.3]}, joint_map=jm)
+        CalibrationSample.from_dict(
+            {"joints": joints, "p_base": [0.2, 0.0, 0.1], "p_cam": [0.0, 0.0, 0.3]}, joint_map=jm
+        )
 
     samples_file = tmp_path / "web_samples.json"
     samples_file.write_text(
@@ -1576,9 +1578,7 @@ def test_m2_calibration_handles_missing_model_joint_map_without_attribute_error(
         HandEyeCalibration.load_samples(samples_file, joint_map=jm)
 
 
-def test_m4_m5_m6_m7_m1_m3_tool_digest_fallback_and_authority(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_m4_m5_m6_m7_m1_m3_tool_digest_fallback_and_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import tempfile
 
     from rebot_companion.tool_digest import _find_armd_bin
@@ -1788,7 +1788,9 @@ def test_r2_final_6_majors_and_1_minor(tmp_path: Path, monkeypatch: pytest.Monke
     str_offset_map = [{"sign": 1, "offset_rad": "0.0"}] * 6
     for bad_str_map in (str_map, str_offset_map):
         assert kinematics.JointMap.from_schema({"model_joint_map": bad_str_map}) is None
-        sch = ObservationSchema.from_dict({"dof": 7, "profile_id": "b601dm", "limits": [], "model_joint_map": bad_str_map})
+        sch = ObservationSchema.from_dict(
+            {"dof": 7, "profile_id": "b601dm", "limits": [], "model_joint_map": bad_str_map}
+        )
         assert sch.model_joint_map == []
         assert sch._has_model_joint_map is True
         assert kinematics.JointMap.from_schema(sch) is None
@@ -1821,9 +1823,7 @@ def test_r2_final_6_majors_and_1_minor(tmp_path: Path, monkeypatch: pytest.Monke
     # Legacy B601-DM without model_joint_map key -> succeeds with fallback
     arm_legacy = MagicMock()
     arm_legacy.get_observation.return_value = obs
-    arm_legacy.get_schema.return_value = ObservationSchema.from_dict(
-        {"dof": 7, "profile_id": "b601dm", "limits": []}
-    )
+    arm_legacy.get_schema.return_value = ObservationSchema.from_dict({"dof": 7, "profile_id": "b601dm", "limits": []})
     calib_ok = HandEyeCalibration()
     msg_ok = ex_mod.capture(args, arm_legacy, cam, calib_ok, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
     assert msg_ok.startswith("captured #1")
@@ -1900,7 +1900,8 @@ def test_r2_final_6_majors_and_1_minor(tmp_path: Path, monkeypatch: pytest.Monke
             tool_manifest={"id": "offset_only_tool", "kind": "gripper", "tcp_offset": [0.03, 0.0, 0.0]},
         )
 
-    # Major 6: tool_xml with <site name="tcp"> inside child body when base has no tcp site -> moved directly under end_link
+    # Major 6: tool_xml with <site name="tcp"> inside child body when base has no tcp site ->
+    # moved directly under end_link
     tool_nested_tcp = (
         '<mujoco model="nested_tcp_tool"><worldbody>'
         '<body name="sub_body" pos="0.10 0 0"><site name="tcp" pos="0.99 0 0"/></body>'
@@ -2000,7 +2001,9 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
     )
     cam = MagicMock()
     cam.trigger.return_value = [marker]
-    args = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=Path("/tmp/unused_r3_samples.json"))
+    args = MagicMock(
+        vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=Path("/tmp/unused_r3_samples.json")
+    )
 
     id_map = [{"sign": 1.0, "offset_rad": 0.0} for _ in range(6)]
     for bad_sch in (
@@ -2064,7 +2067,9 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
     # M5: ToolManifest.from_dict rejects whitespace/empty attach_body
     for bad_attach in ("   ", ""):
         with pytest.raises(ValueError, match="attach_body"):
-            ToolManifest.from_dict({"id": "ws_attach", "kind": "gripper", "attach_body": bad_attach, "tcp_offset": [0.01, 0.0, 0.0]})
+            ToolManifest.from_dict(
+                {"id": "ws_attach", "kind": "gripper", "attach_body": bad_attach, "tcp_offset": [0.01, 0.0, 0.0]}
+            )
 
     # M6: compose_mjcf_fallback requires attach_body, cleans misplaced tcp sites, accumulates base tcp pos+rot
     base_no_end_link = '<mujoco model="bad"><worldbody><body name="link5"/></worldbody></mujoco>'
@@ -2192,7 +2197,9 @@ def test_r3_review_fixes_and_settle_ms_sync(monkeypatch: pytest.MonkeyPatch):
     with monkeypatch.context() as mp:
         mp.setenv("ARMD_BIN", "")
         gp_base = _b601dm_baseline_gripper_policy()
-        d300 = compute_tool_config_digest({"id": "default", "kind": "gripper"}, "b601dm", resolved_gripper_policy=gp_base)
+        d300 = compute_tool_config_digest(
+            {"id": "default", "kind": "gripper"}, "b601dm", resolved_gripper_policy=gp_base
+        )
         d600 = compute_tool_config_digest(
             {"id": "default", "kind": "gripper"},
             "b601dm",
@@ -2364,7 +2371,8 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         with pytest.raises(ValueError, match="arm_dof"):
             ObservationSchema.from_dict({"dof": 7, "arm_dof": bad_arm_dof, "limits": []})
 
-    # M2 + m1: examples/02_hand_eye_calib.py pre-checks schema before camera trigger and requires >=6 joints on both reads
+    # M2 + m1: examples/02_hand_eye_calib.py pre-checks schema before camera trigger and
+    # requires >=6 joints on both reads
     ex_path = Path(__file__).resolve().parents[1] / "examples" / "02_hand_eye_calib.py"
     spec = importlib.util.spec_from_file_location("ex_hand_eye_calib_r4", ex_path)
     assert spec is not None and spec.loader is not None
@@ -2375,7 +2383,9 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cam_pre = MagicMock()
     arm_pre = MagicMock()
     arm_pre.get_schema.return_value = {"dof": 7, "profile_id": "so-arm101", "limits": []}
-    msg_pre = ex_mod.capture(args, arm_pre, cam_pre, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    msg_pre = ex_mod.capture(
+        args, arm_pre, cam_pre, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET
+    )
     assert msg_pre.startswith("rejected:")
     arm_pre.get_observation.assert_not_called()
     cam_pre.trigger.assert_not_called()
@@ -2405,7 +2415,9 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cam_second4 = MagicMock()
     cam_second4.trigger.return_value = [marker]
     calib_s4 = HandEyeCalibration()
-    msg_s4 = ex_mod.capture(args, arm_second4, cam_second4, calib_s4, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    msg_s4 = ex_mod.capture(
+        args, arm_second4, cam_second4, calib_s4, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET
+    )
     assert msg_s4.startswith("rejected:") and "< 6" in msg_s4
     assert len(calib_s4.samples) == 0
 
@@ -2418,7 +2430,9 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         '<body name="end_link"><site name="tcp" pos="0 0 0" euler="0 0 90"/></body>'
         "</worldbody></mujoco>"
     )
-    comp_deg = compose_mjcf_fallback(base_deg, tool_manifest={"id": "rot_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]})
+    comp_deg = compose_mjcf_fallback(
+        base_deg, tool_manifest={"id": "rot_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]}
+    )
     site_deg = next(s for s in ET.fromstring(comp_deg).iter("site") if s.get("name") == "tcp")
     assert np.allclose([float(v) for v in site_deg.get("pos", "").split()], [0.0, 0.1, 0.0], atol=1e-9)
 
@@ -2428,13 +2442,18 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "</worldbody></mujoco>"
     )
     with pytest.raises(ValueError, match="eulerseq"):
-        compose_mjcf_fallback(base_bad_seq, tool_manifest={"id": "rot_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]})
+        compose_mjcf_fallback(
+            base_bad_seq, tool_manifest={"id": "rot_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]}
+        )
 
     # M6: compose_mjcf_fallback re-validates directly constructed ToolManifest objects
     bad_tm = ToolManifest(id="direct_bad", name="Bad", attach_body="link5", tcp_offset=[0.01, 0.0, 0.0])
     with pytest.raises(ValueError, match="attach_body"):
         compose_mjcf_fallback(
-            '<mujoco model="b"><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>',
+            (
+                '<mujoco model="b"><worldbody><body name="end_link">'
+                '<site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>'
+            ),
             tool_manifest=bad_tm,
         )
 
@@ -2442,15 +2461,23 @@ def test_r4_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError, match="end_link"):
         compose_mjcf_fallback(
             '<mujoco model="no_end"><worldbody><body name="link5"/></worldbody></mujoco>',
-            scene_world_xml='<mujoco><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>',
+            scene_world_xml=(
+                '<mujoco><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>'
+            ),
             tool_manifest={"id": "spoof_test", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]},
         )
 
     # M8: custom tcp_site declared in manifest is stripped from tool XML alongside tcp
     comp_tip = compose_mjcf_fallback(
-        '<mujoco model="base"><worldbody><body name="end_link"><site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>',
+        (
+            '<mujoco model="base"><worldbody><body name="end_link">'
+            '<site name="tcp" pos="0 0 0"/></body></worldbody></mujoco>'
+        ),
         tool_manifest={"id": "tip_tool", "kind": "suction", "tcp_site": "tip", "tcp_offset": [0.02, 0.0, 0.0]},
-        tool_xml='<mujoco model="t"><worldbody><site name="tip" pos="0.02 0 0"/><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
+        tool_xml=(
+            '<mujoco model="t"><worldbody><site name="tip" pos="0.02 0 0"/>'
+            '<geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>'
+        ),
     )
     tip_sites = [s for s in ET.fromstring(comp_tip).iter("site") if s.get("name") == "tip"]
     assert tip_sites == []
@@ -2538,7 +2565,9 @@ def test_r5_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         '<worldbody><body name="end_link"><site name="tcp" class="tcp_cls"/></body></worldbody>'
         "</mujoco>"
     )
-    comp_cls = compose_mjcf_fallback(base_cls, tool_manifest={"id": "cls_tip", "kind": "suction", "tcp_offset": [0.05, 0.0, 0.0]})
+    comp_cls = compose_mjcf_fallback(
+        base_cls, tool_manifest={"id": "cls_tip", "kind": "suction", "tcp_offset": [0.05, 0.0, 0.0]}
+    )
     cls_site = next(s for s in ET.fromstring(comp_cls).iter("site") if s.get("name") == "tcp")
     assert np.allclose([float(v) for v in cls_site.get("pos", "").split()], [0.1, 0.05, 0.0], atol=1e-9)
 
@@ -2548,7 +2577,9 @@ def test_r5_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "</worldbody></mujoco>"
     )
     with pytest.raises(ValueError, match="missing_cls"):
-        compose_mjcf_fallback(base_unknown_cls, tool_manifest={"id": "ucls_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]})
+        compose_mjcf_fallback(
+            base_unknown_cls, tool_manifest={"id": "ucls_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]}
+        )
 
     # Mixed-case eulerseq="xYz" (extrinsic Y by 90 deg rotates [0.1, 0, 0] -> [0, 0, -0.1])
     base_mixed_seq = (
@@ -2556,7 +2587,9 @@ def test_r5_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         '<body name="end_link"><site name="tcp" pos="0 0 0" euler="0 90 0"/></body>'
         "</worldbody></mujoco>"
     )
-    comp_mixed = compose_mjcf_fallback(base_mixed_seq, tool_manifest={"id": "mix_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]})
+    comp_mixed = compose_mjcf_fallback(
+        base_mixed_seq, tool_manifest={"id": "mix_tip", "kind": "suction", "tcp_offset": [0.1, 0.0, 0.0]}
+    )
     mixed_site = next(s for s in ET.fromstring(comp_mixed).iter("site") if s.get("name") == "tcp")
     assert np.allclose([float(v) for v in mixed_site.get("pos", "").split()], [0.0, 0.0, -0.1], atol=1e-9)
 
@@ -2601,7 +2634,8 @@ def test_r5_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     r_x_col = [1.0 - 2.0 * (cy * cy + cz * cz), 2.0 * (cx * cy + cz * cw), 2.0 * (cx * cz - cy * cw)]
     assert np.allclose(r_x_col, [np.sqrt(0.5), np.sqrt(0.5), 0.0], atol=1e-9)
 
-    # M8 + m3: scaffold_pack pre-checks directory collisions, rolls back on write failure, and avoids stripping explicit pack_id
+    # M8 + m3: scaffold_pack pre-checks directory collisions, rolls back on write failure,
+    # and avoids stripping explicit pack_id
     dir_col = tmp_path / "dir_collision"
     dir_col.mkdir()
     (dir_col / "tool.json").write_text('{"preserved": true}', encoding="utf-8")
@@ -2881,7 +2915,12 @@ def test_r7_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError, match="frame"):
         compose_mjcf_fallback(
             base_del_frame,
-            tool_manifest={"id": "df_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0], "replace_bodies": ["finger_left"]},
+            tool_manifest={
+                "id": "df_tip",
+                "kind": "suction",
+                "tcp_offset": [0.01, 0.0, 0.0],
+                "replace_bodies": ["finger_left"],
+            },
             tool_xml='<mujoco><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
         )
 
@@ -2894,7 +2933,12 @@ def test_r7_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError, match="fromto"):
         compose_mjcf_fallback(
             base_del_fromto,
-            tool_manifest={"id": "dft_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0], "replace_bodies": ["finger_left"]},
+            tool_manifest={
+                "id": "dft_tip",
+                "kind": "suction",
+                "tcp_offset": [0.01, 0.0, 0.0],
+                "replace_bodies": ["finger_left"],
+            },
             tool_xml='<mujoco><worldbody><geom name="g" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>',
         )
 
@@ -3051,7 +3095,8 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             tool_manifest={"id": "d2ft_tip", "kind": "suction", "tcp_offset": [0.01, 0.0, 0.0]},
         )
 
-    # M2: ObservationSchema preserves _active_tool_invalid so capture() rejects invalid active_tool (e.g. schema_version=2)
+    # M2: ObservationSchema preserves _active_tool_invalid so capture() rejects
+    # invalid active_tool (e.g. schema_version=2)
     bad_sch = ObservationSchema.from_dict(
         {
             "dof": 7,
@@ -3083,7 +3128,9 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     arm_bad_tool = MagicMock()
     arm_bad_tool.get_schema.return_value = bad_sch
     cam_bad_tool = MagicMock()
-    msg_bad = ex_mod.capture(args, arm_bad_tool, cam_bad_tool, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    msg_bad = ex_mod.capture(
+        args, arm_bad_tool, cam_bad_tool, HandEyeCalibration(), kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET
+    )
     assert msg_bad.startswith("rejected:") and "active_tool" in msg_bad
     cam_bad_tool.trigger.assert_not_called()
 
@@ -3108,7 +3155,9 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     q = [0.1, 0.2, -0.3, 0.4, 0.15, float(np.pi / 2), 0.0]
     g_schema = calibration.gripper_pose(q, schema=ext_schema)
-    g_explicit = calibration.gripper_pose(q, schema={**ext_schema.__dict__, "active_tool": None} if False else None, tcp_offset=(0.05, 0.0, 0.0))
+    g_explicit = calibration.gripper_pose(
+        q, schema={**ext_schema.__dict__, "active_tool": None} if False else None, tcp_offset=(0.05, 0.0, 0.0)
+    )
     assert np.allclose(g_schema.matrix, g_explicit.matrix, atol=1e-12)
     X_eih = Transform.from_rot_trans(np.eye(3), np.array([0.02, -0.01, 0.03]))
     he_eih = HandEyeResult(setup="eye_in_hand", transform=X_eih, tcp_offset_m=(0.05, 0.0, 0.0))
@@ -3133,7 +3182,10 @@ def test_r8_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         d_none = compute_tool_config_digest(so101_empty_gp_tool, "so101", resolved_gripper_policy=None)
         d_empty = compute_tool_config_digest(so101_empty_gp_tool, "so101", resolved_gripper_policy={})
     assert d_none == d_empty
-    assert json.loads(canonical_tool_config_json(so101_empty_gp_tool, "so101"))["gripper_policy"]["jaw_opening_nominal"] is None
+    assert (
+        json.loads(canonical_tool_config_json(so101_empty_gp_tool, "so101"))["gripper_policy"]["jaw_opening_nominal"]
+        is None
+    )
 
     # M4: non-stock so100/so101 gripper without jaw_opening_nominal fails reachable width check against default 0.065 m
     so101_missing_jaw = {
@@ -3340,10 +3392,13 @@ def test_r9_review_fixes(tmp_path: Path, monkeypatch) -> None:
     q_query = [0.25, 0.35, -0.25, 0.15, 0.3, float(np.pi / 2) - 0.1, 0.0]
     expected_cam_in_base = calibration.gripper_pose(q_query, schema=schema_50mm) @ true_cam_in_tcp50
     # After swapping to 120mm tool or passing schema=None, cam_to_base still recovers exact camera pose
-    assert np.allclose(loaded_res.cam_to_base(q_query, schema=schema_120mm).matrix, expected_cam_in_base.matrix, atol=1e-10)
+    assert np.allclose(
+        loaded_res.cam_to_base(q_query, schema=schema_120mm).matrix, expected_cam_in_base.matrix, atol=1e-10
+    )
     assert np.allclose(loaded_res.cam_to_base(q_query).matrix, expected_cam_in_base.matrix, atol=1e-10)
 
-    # M4: _resolve_tcp_offset / gripper_pose still reject invalid schema.active_tool when explicit tcp_offset=(0,0,0) is passed
+    # M4: _resolve_tcp_offset / gripper_pose still reject invalid schema.active_tool
+    # when explicit tcp_offset=(0,0,0) is passed
     bad_sch_obj = ObservationSchema.from_dict(
         {
             "dof": 7,
@@ -3876,13 +3931,34 @@ def test_r11_review_fixes(tmp_path: Path, monkeypatch) -> None:
     jmap_7a = _b601dm_joint_map() + [{"sign": 1.0, "offset_rad": 0.0}]
     jmap_7b = _b601dm_joint_map() + [{"sign": -1.0, "offset_rad": 0.25}]
     sch_7a = ObservationSchema.from_dict(
-        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "model_joint_map": jmap_7a, "limits": [], "active_tool": tool_p1}
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": jmap_7a,
+            "limits": [],
+            "active_tool": tool_p1,
+        }
     )
     sch_7b_slot7 = ObservationSchema.from_dict(
-        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "model_joint_map": jmap_7b, "limits": [], "active_tool": tool_p1}
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": jmap_7b,
+            "limits": [],
+            "active_tool": tool_p1,
+        }
     )
     sch_7b_pack = ObservationSchema.from_dict(
-        {"dof": 7, "arm_dof": 6, "profile_id": "b601dm", "model_joint_map": jmap_7a, "limits": [], "active_tool": tool_p2}
+        {
+            "dof": 7,
+            "arm_dof": 6,
+            "profile_id": "b601dm",
+            "model_joint_map": jmap_7a,
+            "limits": [],
+            "active_tool": tool_p2,
+        }
     )
 
     q7 = [0.1, 0.2, -0.3, 0.4, 0.15, float(np.pi / 2), 0.0]
@@ -3910,7 +3986,9 @@ def test_r11_review_fixes(tmp_path: Path, monkeypatch) -> None:
     cam_nomk = MagicMock()
     cam_nomk.trigger.return_value = []
     args_nomk = MagicMock(vel_threshold=0.02, trigger_wait_ms=100, marker_id=None, samples=tmp_path / "r11_nomk.json")
-    msg_nomk = ex_mod.capture(args_nomk, arm_nomk, cam_nomk, calib_nomk, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET)
+    msg_nomk = ex_mod.capture(
+        args_nomk, arm_nomk, cam_nomk, calib_nomk, kinematics.DEFAULT_SIGN, kinematics.DEFAULT_OFFSET
+    )
     assert msg_nomk.startswith("rejected:")
     assert calib_nomk.tcp_offset_m == (0.0, 0.0, 0.0)
 
@@ -4021,7 +4099,9 @@ def test_r12_review_fixes(tmp_path: Path, monkeypatch) -> None:
             "tcp_offset": [0.01, 0.0, 0.0],
         }
     )
-    v1_xml = '<mujoco model="v1_tool"><worldbody><geom name="g1" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>'
+    v1_xml = (
+        '<mujoco model="v1_tool"><worldbody><geom name="g1" type="box" size="0.01 0.01 0.01"/></worldbody></mujoco>'
+    )
     v2_json = v1_json.replace("v1_tool", "v2_tool")
     v2_xml = v1_xml.replace("v1_tool", "v2_tool")
     tp1.write_text(v1_json, encoding="utf-8")
@@ -4067,7 +4147,11 @@ def test_r12_review_fixes(tmp_path: Path, monkeypatch) -> None:
         '<site name="tcp" pos="0 0 -0.10" euler="0 90 0"/>'
         "</body></worldbody></mujoco>"
     )
-    tool_geom_xml = '<mujoco model="t"><worldbody><geom name="custom_pad" type="box" pos="0.02 0 0" size="0.01 0.01 0.01"/></worldbody></mujoco>'
+    tool_geom_xml = (
+        '<mujoco model="t"><worldbody>'
+        '<geom name="custom_pad" type="box" pos="0.02 0 0" size="0.01 0.01 0.01"/>'
+        "</worldbody></mujoco>"
+    )
     composed_m3 = compose_mjcf_fallback(
         rot_base_xml,
         tool_manifest={"id": "ext_rot", "kind": "suction", "tcp_offset": [0.05, 0.0, 0.0]},
@@ -4377,8 +4461,8 @@ def test_r13_review_fixes(tmp_path: Path, monkeypatch) -> None:
 
     def _interrupt_second_plan_uuid():
         uuid_calls["n"] += 1
-        # First 2 uuid4 calls come from _stage_temp_bytes (if no mode), actually mode!=None calls uuid4 once per file (2),
-        # then plan construction calls uuid4 once per file -> interrupt on the 4th call (midway through plan!).
+        # First 2 uuid4 calls come from _stage_temp_bytes (if no mode), actually mode!=None calls uuid4 once per file
+        # (2), then plan construction calls uuid4 once per file -> interrupt on the 4th call (midway through plan!).
         if uuid_calls["n"] == 4:
             raise KeyboardInterrupt("mid-plan interrupt")
         return real_uuid4()
@@ -4398,7 +4482,10 @@ def test_r13_review_fixes(tmp_path: Path, monkeypatch) -> None:
     assert mp2.read_text(encoding="utf-8") == '<mujoco model="orig_2"/>'
 
     # m2: colliding __tool_mount_frame in tool_xml gets unique mount body name (__tool_mount_frame_1)
-    base_offset = '<mujoco model="off"><worldbody><body name="end_link"><site name="tcp" pos="0 0 0.05"/></body></worldbody></mujoco>'
+    base_offset = (
+        '<mujoco model="off"><worldbody><body name="end_link">'
+        '<site name="tcp" pos="0 0 0.05"/></body></worldbody></mujoco>'
+    )
     colliding_tool_xml = (
         '<mujoco model="coll"><worldbody>'
         '<body name="__tool_mount_frame"><geom name="inner_g" type="box" size="0.01 0.01 0.01"/></body>'

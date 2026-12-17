@@ -222,12 +222,16 @@ def _normalize_xy_entry(
         if meas is None:
             return None, None, "final_xy_err_mm"
         val_mm = round(compute_xy_error_mm(meas, cfg_target), 1)
-        return val_mm, {
-            "value_mm": val_mm,
-            "source": default_source,
-            "measured_xy_m": [round(meas[0], 6), round(meas[1], 6)],
-            "target_xy_m": cfg_target_list,
-        }, None
+        return (
+            val_mm,
+            {
+                "value_mm": val_mm,
+                "source": default_source,
+                "measured_xy_m": [round(meas[0], 6), round(meas[1], 6)],
+                "target_xy_m": cfg_target_list,
+            },
+            None,
+        )
 
     if raw is None:
         return None, None, "final_xy_err_mm"
@@ -615,9 +619,7 @@ def load_placements(path: str | Path) -> PlacementsConfig:
     scan_pose = _req_str(data.get("scan_pose"), "placements.scan_pose")
     scene = _req_str(data.get("scene", DEFAULT_SCENE), "placements.scene")
     raw_target = data.get("target_xy_m")
-    target_vec = (
-        list(DEFAULT_TARGET_XY_M) if raw_target is None else _req_vec(raw_target, 2, "placements.target_xy_m")
-    )
+    target_vec = list(DEFAULT_TARGET_XY_M) if raw_target is None else _req_vec(raw_target, 2, "placements.target_xy_m")
 
     raw_fixtures = data.get("fixtures")
     if not isinstance(raw_fixtures, list) or not raw_fixtures:
@@ -694,7 +696,7 @@ def load_rubric_file(path: str | Path) -> list[dict[str, Any]]:
         raise S2REvalError(f"failed to parse rubric file {file_path}: {exc}") from exc
     items = raw["trials"] if isinstance(raw, dict) and isinstance(raw.get("trials"), list) else raw
     if not isinstance(items, list) or not items or any(not isinstance(e, dict) for e in items):
-        raise S2REvalError(f"rubric file {file_path} must be a non-empty JSON list or {{\"trials\": [...]}}")
+        raise S2REvalError(f'rubric file {file_path} must be a non-empty JSON list or {{"trials": [...]}}')
     out: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for idx, entry in enumerate(items):

@@ -38,9 +38,7 @@ def _resolve_unit_bounds(
             c_limits, closed_rad, open_rad = units.load_lerobot_norm_bounds(calib_json)
         except ValueError as exc:
             raise S2RBridgeError(f"failed to load calibration JSON {calib_json}: {exc}") from exc
-        limits = _align_limits_to_names(
-            c_limits, PROFILES["so-arm101"], target_names, f"calibration JSON {calib_json}"
-        )
+        limits = _align_limits_to_names(c_limits, PROFILES["so-arm101"], target_names, f"calibration JSON {calib_json}")
     elif isinstance(info.get("normalization_bounds"), dict):
         nb = info["normalization_bounds"]
         if nb.get("limits") is not None:
@@ -126,9 +124,7 @@ def _resample_episode(
 
     n_in = len(data_rel_ts)
     expected_grid = np.arange(n_in, dtype=np.float64) / float(target_fps)
-    is_passthrough = n_in == 1 or bool(
-        np.allclose(data_rel_ts, expected_grid, atol=_PASSTHROUGH_TS_ATOL_S, rtol=0.0)
-    )
+    is_passthrough = n_in == 1 or bool(np.allclose(data_rel_ts, expected_grid, atol=_PASSTHROUGH_TS_ATOL_S, rtol=0.0))
     with np.errstate(over="ignore", invalid="ignore"):
         if is_passthrough:
             grid = expected_grid
@@ -150,9 +146,7 @@ def _resample_episode(
 
     hi = np.searchsorted(video_rel_ts, grid, side="left")
     hi_c, lo_c = np.clip(hi, 0, n_in - 1), np.clip(hi - 1, 0, n_in - 1)
-    frame_indices = np.where(
-        np.abs(grid - video_rel_ts[lo_c]) <= np.abs(video_rel_ts[hi_c] - grid) + 1e-12, lo_c, hi_c
-    )
+    frame_indices = np.where(np.abs(grid - video_rel_ts[lo_c]) <= np.abs(video_rel_ts[hi_c] - grid) + 1e-12, lo_c, hi_c)
 
     cache: dict[int, np.ndarray] = {}
     resized_frames: list[np.ndarray] = []

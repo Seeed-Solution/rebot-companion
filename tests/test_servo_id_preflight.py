@@ -57,8 +57,15 @@ class _Resp:
 
 class _Schema:
     def __init__(
-        self, *, profile_id: str = "rebot_b601dm", dof: int = 7, gripper_joint: int | None = 6,
-        teach_episodes: bool = True, collision_guard_cap: bool = True, damiao: bool = True, feetech: bool = False,
+        self,
+        *,
+        profile_id: str = "rebot_b601dm",
+        dof: int = 7,
+        gripper_joint: int | None = 6,
+        teach_episodes: bool = True,
+        collision_guard_cap: bool = True,
+        damiao: bool = True,
+        feetech: bool = False,
     ) -> None:
         self.profile_id, self.dof, self.gripper_joint = profile_id, dof, gripper_joint
         self.joint_names = [f"joint_{i + 1}" for i in range(dof)]
@@ -145,9 +152,16 @@ class _FakeClient:
 
 class _FakeArm:
     def __init__(
-        self, *, follower: str = "mock", physical_estop: bool = False, gripper_pos: float = 0.8,
-        guard_enabled: bool = True, kin_status: int = 200, auth_enforced: bool = False,
-        auth_role: str = "viewer", teach_episodes: bool = True,
+        self,
+        *,
+        follower: str = "mock",
+        physical_estop: bool = False,
+        gripper_pos: float = 0.8,
+        guard_enabled: bool = True,
+        kin_status: int = 200,
+        auth_enforced: bool = False,
+        auth_role: str = "viewer",
+        teach_episodes: bool = True,
     ) -> None:
         self.schema = _Schema(teach_episodes=teach_episodes)
         self.client = _FakeClient(self)
@@ -184,12 +198,20 @@ class _FakeArm:
         self.kin_payload: Any = {
             "model_rev": "rev-1",
             "snapshot": {
-                "arm_dof": 6, "servo_max_lead_rad": 0.35, "served_period_s": 0.02,
+                "arm_dof": 6,
+                "servo_max_lead_rad": 0.35,
+                "served_period_s": 0.02,
                 "jog_lag": {"tau_s": tau, "dead_band_rad": [0.0] * 6, "feedback_age_s": 0.05},
             },
         }
         self.episode_bytes = simulate_episode(
-            tau_s=0.70, delay_ticks=0, dt=0.02, amp=0.02, repeats=2, same_tick_feedback=True, include_v2a=True,
+            tau_s=0.70,
+            delay_ticks=0,
+            dt=0.02,
+            amp=0.02,
+            repeats=2,
+            same_tick_feedback=True,
+            include_v2a=True,
         )
 
     def __enter__(self) -> _FakeArm:
@@ -359,8 +381,12 @@ def test_m1_stop_before_recorder_cleanup_and_post_state_guards() -> None:
     # Fault in post-run arm.state() -> no proposal.
     arm_flt = _FakeArm()
     arm_flt.post_state = _Obs(
-        positions=list(arm_flt.obs.positions), velocities=[0.0] * 7, commanded_positions=list(arm_flt.obs.positions),
-        is_stopped=True, safety_state="Fault", fault={"code": "OVERCURRENT"},
+        positions=list(arm_flt.obs.positions),
+        velocities=[0.0] * 7,
+        commanded_positions=list(arm_flt.obs.positions),
+        is_stopped=True,
+        safety_state="Fault",
+        fault={"code": "OVERCURRENT"},
     )
     rep_flt = run_servo_id(cfg, arm_factory=lambda _c: arm_flt)  # type: ignore[arg-type,return-value]
     assert rep_flt.complete is True and rep_flt.proposal is None and rep_flt.lag_validation_error is not None
@@ -368,7 +394,9 @@ def test_m1_stop_before_recorder_cleanup_and_post_state_guards() -> None:
     # Active collision in post-run arm.state() -> no proposal.
     arm_col = _FakeArm()
     arm_col.post_state = _Obs(
-        positions=list(arm_col.obs.positions), velocities=[0.0] * 7, commanded_positions=list(arm_col.obs.positions),
+        positions=list(arm_col.obs.positions),
+        velocities=[0.0] * 7,
+        commanded_positions=list(arm_col.obs.positions),
         collision={"active": True},
     )
     rep_col = run_servo_id(cfg, arm_factory=lambda _c: arm_col)  # type: ignore[arg-type,return-value]
@@ -377,9 +405,11 @@ def test_m1_stop_before_recorder_cleanup_and_post_state_guards() -> None:
     # Lost lease before proposal -> no proposal.
     arm_ls = _FakeArm()
     orig_get = arm_ls.client.get_episode_data
+
     def _drop_lease(eid: str, schema: Any = None) -> bytes:
         arm_ls.session.has_lease = False
         return orig_get(eid, schema=schema)
+
     arm_ls.client.get_episode_data = _drop_lease  # type: ignore[method-assign]
     rep_ls = run_servo_id(cfg, arm_factory=lambda _c: arm_ls)  # type: ignore[arg-type,return-value]
     assert rep_ls.proposal is None and "lease" in (rep_ls.lag_validation_error or "").lower()
@@ -394,10 +424,12 @@ def test_m3_unavailable_authoritative_baseline_writes_report_with_null_proposal(
     out_path = tmp_path / "m3_report.json"
     orig_run = run_servo_id
     monkeypatch.setattr(
-        cli_mod, "run_servo_id",
+        cli_mod,
+        "run_servo_id",
         lambda c, **kw: orig_run(
             ServoIdConfig(axes=[1], repeats=2, settle_s=0.2, pre_roll_s=0.0, post_roll_s=0.0),
-            arm_factory=lambda _c: arm_404, **kw,  # type: ignore[arg-type,return-value]
+            arm_factory=lambda _c: arm_404,
+            **kw,  # type: ignore[arg-type,return-value]
         ),
     )
     rc = cli_main(["--out", str(out_path)])

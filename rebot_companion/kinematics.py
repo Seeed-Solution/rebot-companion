@@ -68,6 +68,7 @@ def validate_tcp_offset(raw: Any, label: str = "tcp_offset") -> tuple[float, flo
         raise ValueError(f"|{label}|={norm:.4f} m exceeds maximum {MAX_TCP_OFFSET_NORM_M:.2f} m")
     return (coords[0], coords[1], coords[2])
 
+
 # Geometry, (r, z) in the arm plane -- identical to the Web constants.
 S0 = (0.0200, 0.1402)  # J2 axis (r, z) at J1 = 0
 A = (-0.264, 0.0)  # J2 -> J3 at q = 0, (x, z)
@@ -170,8 +171,14 @@ class JointMap:
                     if (
                         isinstance(raw_s, bool)
                         or isinstance(raw_o, bool)
-                        or (type(raw_s).__name__ in ("bool", "bool_") and type(raw_s).__module__.split(".")[0] == "numpy")
-                        or (type(raw_o).__name__ in ("bool", "bool_") and type(raw_o).__module__.split(".")[0] == "numpy")
+                        or (
+                            type(raw_s).__name__ in ("bool", "bool_")
+                            and type(raw_s).__module__.split(".")[0] == "numpy"
+                        )
+                        or (
+                            type(raw_o).__name__ in ("bool", "bool_")
+                            and type(raw_o).__module__.split(".")[0] == "numpy"
+                        )
                         or not isinstance(raw_s, numbers.Real)
                         or not isinstance(raw_o, numbers.Real)
                     ):

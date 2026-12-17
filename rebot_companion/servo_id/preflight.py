@@ -84,8 +84,12 @@ def _pose_ok(
 
 
 def _check_limits(
-    pos: Sequence[float], axes: Sequence[int], amp: float, bounds: Sequence[Sequence[float | None]],
-    names: Sequence[str], err_cls: type[PreflightError] | type[AbortError],
+    pos: Sequence[float],
+    axes: Sequence[int],
+    amp: float,
+    bounds: Sequence[Sequence[float | None]],
+    names: Sequence[str],
+    err_cls: type[PreflightError] | type[AbortError],
 ) -> None:
     for j in axes:
         hl, hh, pl, ph = bounds[j]
@@ -148,19 +152,23 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
             raise PreflightError("PROFILE_INVALID", f"cannot load profile: {exc}") from exc
         pid_p = profile.get("profile_id", profile.get("id")) if isinstance(profile, dict) else None
         jn_p = profile.get("joint_names") if isinstance(profile, dict) else None
-        if not isinstance(profile, dict) or (pid_p is not None and pid_p != schema.profile_id) or (
-            "dof" in profile and profile["dof"] != schema.dof
-        ) or (isinstance(jn_p, list) and [str(n) for n in jn_p] != list(schema.joint_names)) or (
-            "gripper_joint" in profile and profile["gripper_joint"] != schema.gripper_joint
+        if (
+            not isinstance(profile, dict)
+            or (pid_p is not None and pid_p != schema.profile_id)
+            or ("dof" in profile and profile["dof"] != schema.dof)
+            or (isinstance(jn_p, list) and [str(n) for n in jn_p] != list(schema.joint_names))
+            or ("gripper_joint" in profile and profile["gripper_joint"] != schema.gripper_joint)
         ):
             raise PreflightError("PROFILE_MISMATCH", "profile metadata mismatch")
 
     follower = str((safety.get("device") or {}).get("follower") or "unknown")
     if follower not in ("mock", "sim") and not config.i_am_at_the_arm:
         raise PreflightError("OPERATOR_CONFIRMATION_REQUIRED", "real arm requires --i-am-at-the-arm")
-    warnings = [] if (safety.get("hardware") or {}).get("physical_estop") is True else [
-        "Arm has no physical E-stop (software stops only); keep power cut-off handy."
-    ]
+    warnings = (
+        []
+        if (safety.get("hardware") or {}).get("physical_estop") is True
+        else ["Arm has no physical E-stop (software stops only); keep power cut-off handy."]
+    )
 
     caps, pid = schema.capabilities or {}, schema.profile_id
     is_dm = bool(caps.get("damiao_ranges") or (pid and "b601" in pid.lower()))
@@ -173,8 +181,10 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
 
     timing = safety.get("timing") if isinstance(safety.get("timing"), dict) else {}
     hz = (
-        _pos_int(timing.get("control_hz")) or _pos_int(timing.get("tick_hz"))
-        or _pos_int(raw_schema.get("control_hz")) or 100
+        _pos_int(timing.get("control_hz"))
+        or _pos_int(timing.get("tick_hz"))
+        or _pos_int(raw_schema.get("control_hz"))
+        or 100
     )
     tick_s = 1.0 / float(hz)
     served_s = max(tick_s, T.FEETECH_SERVED_PERIOD_S) if is_ft else tick_s
@@ -246,9 +256,15 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
         span, sgn = abs(o_r - c_r), (1.0 if o_r >= c_r else -1.0)
         min_o = max(span - max(_num(gp.get("holding_gap_rad")) or 0.0, 0.0), 0.5 * span)  # type: ignore[union-attr]
         # empty = fully open, or closed onto its own stop (an object between the jaws keeps it from closing)
-        closed_empty = all(abs(float(v) - c_r) <= _GRIPPER_CLOSED_EMPTY_RAD for v in (obs.positions[gripper], cmd[gripper]))
-        if not closed_empty and any((float(v) - c_r) * sgn < min_o - _EPS for v in (obs.positions[gripper], cmd[gripper])):
-            raise PreflightError("GRIPPER_NOT_EMPTY", "gripper must be fully open or fully closed on nothing before starting")
+        closed_empty = all(
+            abs(float(v) - c_r) <= _GRIPPER_CLOSED_EMPTY_RAD for v in (obs.positions[gripper], cmd[gripper])
+        )
+        if not closed_empty and any(
+            (float(v) - c_r) * sgn < min_o - _EPS for v in (obs.positions[gripper], cmd[gripper])
+        ):
+            raise PreflightError(
+                "GRIPPER_NOT_EMPTY", "gripper must be fully open or fully closed on nothing before starting"
+            )
 
     tol = _num(sid.get("rest_pose_tolerance_rad")) or _num(raw_schema.get("rest_pose_tolerance_rad")) or 0.12
     rest_t = _pose_vec(rp.get("positions"), dof, arm_j) or _pose_vec(raw_schema.get("home_positions"), dof, arm_j)
@@ -282,8 +298,12 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
     for i, e in entries:
         if 0 <= i < dof and isinstance(e, dict):
             for key, slot, fn in (
-                ("min_position", 0, max), ("min", 0, max), ("max_position", 1, min),
-                ("max", 1, min), ("planning_min", 2, max), ("planning_max", 3, min),
+                ("min_position", 0, max),
+                ("min", 0, max),
+                ("max_position", 1, min),
+                ("max", 1, min),
+                ("planning_min", 2, max),
+                ("planning_max", 3, min),
             ):
                 if (v := _num(e.get(key))) is not None:
                     cur = bounds[i][slot]
@@ -305,13 +325,38 @@ def run_preflight(arm: Arm, config: ServoIdConfig) -> PreflightPlan:
     except RebotError as exc:
         raise PreflightError(exc.code or "KINEMATICS_ERROR", str(exc)) from exc
     base = resolve_baseline_from_kinematics(kin, arm_dof=arm_dof) if (kst == "ok" and kin is not None) else None
-    base_reason = None if base is not None else (
-        f"authoritative armd jog_lag baseline unavailable (/api/v1/kinematics/model {kst})"
+    base_reason = (
+        None
+        if base is not None
+        else (f"authoritative armd jog_lag baseline unavailable (/api/v1/kinematics/model {kst})")
     )
     return PreflightPlan(
-        pid, follower, dof, arm_dof, arm_j, gripper, names, axes, amp, config.repeats, config.repeats == 1,
-        spd, settle, float(config.pre_roll_s), float(config.post_roll_s), tick_s,
-        base.served_period_s if base is not None else served_s, fe_max, 0.05, base, base_reason,
-        start_pose, start_target, start_tols, start_mt, [tuple(b) for b in bounds], warnings,
+        pid,
+        follower,
+        dof,
+        arm_dof,
+        arm_j,
+        gripper,
+        names,
+        axes,
+        amp,
+        config.repeats,
+        config.repeats == 1,
+        spd,
+        settle,
+        float(config.pre_roll_s),
+        float(config.post_roll_s),
+        tick_s,
+        base.served_period_s if base is not None else served_s,
+        fe_max,
+        0.05,
+        base,
+        base_reason,
+        start_pose,
+        start_target,
+        start_tols,
+        start_mt,
+        [tuple(b) for b in bounds],
+        warnings,
         float(max_age) / 1000.0,
     )

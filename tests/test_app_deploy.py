@@ -209,8 +209,7 @@ def test_push_atomic_upload_and_exact_commands(tmp_path: Path) -> None:
     assert calls[2][0][:5] == ["ssh", "-p", "2222", "-o", "ConnectTimeout=10"]
     assert calls[2][0][5] == "root@192.168.42.1"
     assert (
-        calls[2][0][6]
-        == f"mv /userdata/rebot-apps/demo_app/.main.py.tmp.{pid} /userdata/rebot-apps/demo_app/main.py"
+        calls[2][0][6] == f"mv /userdata/rebot-apps/demo_app/.main.py.tmp.{pid} /userdata/rebot-apps/demo_app/main.py"
     )
 
 
@@ -227,16 +226,18 @@ def test_push_copy_sdk_and_start(tmp_path: Path, capsys: pytest.CaptureFixture[s
 
     pid = os.getpid()
     with patch.object(app_deploy.subprocess, "run", side_effect=fake_run):
-        rc = main([
-            "push",
-            str(script),
-            "--name",
-            "sorter",
-            "--host",
-            "192.168.42.1",
-            "--copy-sdk",
-            "--start",
-        ])
+        rc = main(
+            [
+                "push",
+                str(script),
+                "--name",
+                "sorter",
+                "--host",
+                "192.168.42.1",
+                "--copy-sdk",
+                "--start",
+            ]
+        )
 
     assert rc == 0
     assert len(calls) == 6
@@ -256,17 +257,19 @@ def test_push_dry_run_does_not_invoke_subprocess(tmp_path: Path, capsys: pytest.
     script.write_text("from rebot import Arm\n", encoding="utf-8")
 
     with patch.object(app_deploy.subprocess, "run") as mock_run:
-        rc = main([
-            "push",
-            str(script),
-            "--name",
-            "wave",
-            "--host",
-            "192.168.42.1",
-            "--copy-sdk",
-            "--start",
-            "--dry-run",
-        ])
+        rc = main(
+            [
+                "push",
+                str(script),
+                "--name",
+                "wave",
+                "--host",
+                "192.168.42.1",
+                "--copy-sdk",
+                "--start",
+                "--dry-run",
+            ]
+        )
 
     assert rc == 0
     mock_run.assert_not_called()

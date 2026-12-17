@@ -248,8 +248,7 @@ def test_standalone_lifecycle_trace_normal_run_with_camera_and_io(armd, monkeypa
     idx_released = trace.index(("ws", "release_lease", expected_client_id))
     assert len(aux["heartbeats"]) >= 1
     assert all(
-        isinstance(gen, int) and gen >= 1 and idx_granted < pos <= idx_released
-        for gen, pos in aux["heartbeats"]
+        isinstance(gen, int) and gen >= 1 and idx_granted < pos <= idx_released for gen, pos in aux["heartbeats"]
     )
 
 
@@ -323,6 +322,5 @@ def test_standalone_lifecycle_trace_pre_stream_exception_parks_and_reraises(armd
     idx_granted = trace.index(("ws_in", "lease_granted"))
     idx_released = trace.index(("ws", "release_lease", "trace-prestream-client"))
     assert all(
-        isinstance(gen, int) and gen >= 1 and idx_granted < pos <= idx_released
-        for gen, pos in aux["heartbeats"]
+        isinstance(gen, int) and gen >= 1 and idx_granted < pos <= idx_released for gen, pos in aux["heartbeats"]
     )

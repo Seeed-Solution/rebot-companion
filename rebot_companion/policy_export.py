@@ -272,8 +272,7 @@ def parse_lerobot_metadata_dicts(
     state_dim = len(joint_names)
     if state_shape_dim is not None and state_shape_dim != state_dim:
         raise ValueError(
-            f"features['observation.state'] shape [{state_shape_dim}] does not match "
-            f"joint_names length ({state_dim})"
+            f"features['observation.state'] shape [{state_shape_dim}] does not match joint_names length ({state_dim})"
         )
 
     action_feat = features.get("action")
@@ -637,8 +636,7 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
         import onnxruntime as ort
     except ImportError as exc:
         raise RuntimeError(
-            "onnxruntime is required to validate exported ONNX policy packages; "
-            "install the 'onnx' extra"
+            "onnxruntime is required to validate exported ONNX policy packages; install the 'onnx' extra"
         ) from exc
 
     session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
@@ -664,15 +662,13 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
     undeclared = sorted(name for name in in_map if name not in declared_inputs)
     if undeclared:
         raise ValueError(
-            f"ONNX model requires undeclared input(s) {undeclared}; "
-            f"manifest only declares {sorted(declared_inputs)}"
+            f"ONNX model requires undeclared input(s) {undeclared}; manifest only declares {sorted(declared_inputs)}"
         )
 
     for inp in sess_inputs:
         if inp.type != "tensor(float)":
             raise ValueError(
-                f"ONNX input {inp.name!r} has unsupported element type {inp.type!r}; "
-                "expected 'tensor(float)' (float32)"
+                f"ONNX input {inp.name!r} has unsupported element type {inp.type!r}; expected 'tensor(float)' (float32)"
             )
 
     state_inp = in_map.get(state_name)
@@ -703,8 +699,7 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
         img_shape = img_inp.shape
         if len(img_shape) != 4 or not _is_valid_batch_dim(img_shape[0]):
             raise ValueError(
-                f"ONNX image input {img_name!r} shape {img_shape} "
-                f"is incompatible with runner feed {expected_img_shape}"
+                f"ONNX image input {img_name!r} shape {img_shape} is incompatible with runner feed {expected_img_shape}"
             )
         for idx in (1, 2, 3):
             if isinstance(img_shape[idx], int) and img_shape[idx] != expected_img_shape[idx]:
@@ -754,9 +749,7 @@ def _validate_onnx_runtime_contract(model_path: Path, manifest: OnnxPolicyManife
             f"export flattened [1, {expected_flat}] (chunk_size * action_dim)"
         )
     if not is_compatible_onnx_action_shape(action_shape, action_dim, chunk_size):
-        raise ValueError(
-            f"ONNX action output {action_name!r} shape {action_shape} is incompatible with {shape_desc}"
-        )
+        raise ValueError(f"ONNX action output {action_name!r} shape {action_shape} is incompatible with {shape_desc}")
 
     # Single-sample batch=1 smoke inference matching OnnxPolicy.select() feed shape
     outs = session.run([action_name], smoke_feed)
@@ -810,9 +803,7 @@ def _verify_onnx_against_reference(
 
     has_sep_embedding = "embedding" in manifest.inputs
     combined_dim = (
-        state_dim + manifest.vision_dim
-        if (manifest.is_video_embedding and not has_sep_embedding)
-        else state_dim
+        state_dim + manifest.vision_dim if (manifest.is_video_embedding and not has_sep_embedding) else state_dim
     )
 
     states_arr = np.asarray(sample_states, dtype=np.float32)
@@ -840,9 +831,7 @@ def _verify_onnx_against_reference(
             )
     else:
         if states_arr.shape[1] != state_dim:
-            raise ValueError(
-                f"sample_states must have shape (N, {state_dim}) with N >= 1, got {states_arr.shape}"
-            )
+            raise ValueError(f"sample_states must have shape (N, {state_dim}) with N >= 1, got {states_arr.shape}")
         if has_sep_embedding:
             if sample_embeddings is None:
                 raise ValueError("sample_embeddings must be provided to verify a two-input embedding ONNX policy")
@@ -965,9 +954,7 @@ def export_onnx_policy_package(
         if canon_robot not in SUPPORTED_ROBOTS:
             raise ValueError(f"Unsupported robot {robot!r}; expected one of {SUPPORTED_ROBOTS}")
         if meta.robot is not None and meta.robot in SUPPORTED_ROBOTS and canon_robot != meta.robot:
-            raise ValueError(
-                f"Requested robot {robot!r} ({canon_robot}) conflicts with dataset robot {meta.robot!r}"
-            )
+            raise ValueError(f"Requested robot {robot!r} ({canon_robot}) conflicts with dataset robot {meta.robot!r}")
     else:
         if meta.robot is None or meta.robot not in SUPPORTED_ROBOTS:
             raise ValueError(
@@ -998,9 +985,7 @@ def export_onnx_policy_package(
         vision_cfg = copy.deepcopy(vision)
         if encoder_path is not None and preprocess_path is not None:
             if vision_cfg.get("source") != VIDEO_EMBEDDING_SOURCE and vision_cfg.get("layout") != "embedding_v1":
-                raise ValueError(
-                    "encoder_path and preprocess_path require vision.source='video_embedding'"
-                )
+                raise ValueError("encoder_path and preprocess_path require vision.source='video_embedding'")
             enc_sha = _compute_export_file_sha256(encoder_path, "encoder_artifact")
             prep_sha = _compute_export_file_sha256(preprocess_path, "preprocess_config", require_json_dict=True)
             for key, actual_sha, src_path in (
@@ -1022,9 +1007,7 @@ def export_onnx_policy_package(
         if not isinstance(embedding_input_name, str) or not embedding_input_name.strip():
             raise ValueError("embedding_input_name must be a non-empty string when provided")
         if embedding_input_name.strip() == state_input_name.strip():
-            raise ValueError(
-                f"embedding_input_name {embedding_input_name!r} must differ from state_input_name"
-            )
+            raise ValueError(f"embedding_input_name {embedding_input_name!r} must differ from state_input_name")
         if validated_vision is None or validated_vision.get("source") != VIDEO_EMBEDDING_SOURCE:
             raise ValueError("embedding_input_name requires vision.source='video_embedding'")
 
