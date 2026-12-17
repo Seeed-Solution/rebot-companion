@@ -81,9 +81,10 @@ def test_plugin_requires_advertised_available_backend(armd, backends):
 
     armd.grasp_backends_cap = [{"name": "top_down", "available": False, "reason": "table unset"}]
     with open_arm(armd) as arm:
-        with pytest.raises(UnsupportedError, match="table unset"):
-            arm.grasp("cup", box=CLICK_BOX, strategy="legacy")
-    assert not armd.action_bodies
+        for fn in (arm.grasp, arm.session.grasp, armd.client.grasp_dry_run):
+            with pytest.raises(UnsupportedError, match="table unset"):
+                fn("cup", CLICK_BOX, strategy="legacy")
+    assert not armd.action_bodies and not armd.rest_grasp_bodies
 
 
 @pytest.mark.parametrize("strategy", ["auto", "Adaptive", "", 123, True, "unknown_plugin"])
@@ -327,6 +328,16 @@ async def test_mcp_plugin_forwards_generation_and_fails_closed(armd):
             )
             assert not reply.is_error, reply.content
             assert "generation" not in armd.rest_grasp_bodies[-1]
+
+            # Malformed complete provenance (empty instance_id or bool frame_seq) fails closed before REST dispatch.
+            before = len(armd.rest_grasp_bodies)
+            for bad_args in (
+                {"strategy": "ibvs_mask", "point_norm": list(POINT), "instance_id": "", "frame_seq": 7},
+                {"strategy": "ibvs_mask", "point_norm": list(POINT), "instance_id": "vis-42", "frame_seq": True},
+            ):
+                reply = await client.call_tool("grasp_dry_run", bad_args)
+                assert reply.is_error
+            assert len(armd.rest_grasp_bodies) == before
 
             # Default armd without ibvs_mask advertised rejects ibvs_mask fail-closed before REST dispatch.
             armd.grasp_backends_cap = [

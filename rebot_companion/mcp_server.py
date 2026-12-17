@@ -1684,7 +1684,15 @@ class Controller:
         ):
             raise ToolFail("INVALID_ARGUMENT", "box_norm must be 4 finite numbers [x0, y0, x1, y1]")
         # ArmdClient validates the strategy against the schema used for this REST request.
-        gen = make_generation(instance_id, frame_seq)
+        if instance_id is not None and frame_seq is not None:
+            gen = make_generation(instance_id, frame_seq)
+            if gen is None:
+                raise ToolFail(
+                    "INVALID_ARGUMENT",
+                    "instance_id must be a non-empty string and frame_seq must be an int",
+                )
+        else:
+            gen = None
         kw = adaptive_grasp_kw(strategy, evidence, pose_preferences, budget_ms)
         if point_norm is not None:
             kw["point_norm"] = point_norm
@@ -3048,7 +3056,7 @@ def build_server(
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
         instance_id: str | None = None,
-        frame_seq: int | None = None,
+        frame_seq: StrictInt | None = None,
         point_norm: Annotated[list[StrictFloat], Field(min_length=2, max_length=2)] | None = None,
     ) -> dict:
         return await run(

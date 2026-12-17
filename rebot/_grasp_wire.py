@@ -479,7 +479,7 @@ def _prepare_grasp_body(
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     has_select_controls = prefs is not None or budget is not None
-    if task is not None or strat not in (None, "legacy") or measurement_ref is not None or has_select_controls:
+    if task is not None or strat is not None or measurement_ref is not None or has_select_controls:
         if schema is None:
             schema = get_schema()
         if task is not None:
