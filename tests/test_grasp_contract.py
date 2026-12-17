@@ -278,9 +278,7 @@ async def test_mcp_unlabelled_box_with_point_defaults_label_to_object(armd):
         ([{"name": "ibvs_mask", "available": False, "reason": "FastSAM offline"}], "FastSAM offline"),
     ],
 )
-def test_point_only_explicit_ibvs_unsupported_preserves_contract_and_reason(
-    armd, strategy, backends, reason_fragment
-):
+def test_point_only_explicit_ibvs_unsupported_preserves_contract_and_reason(armd, strategy, backends, reason_fragment):
     armd.grasp_backends_cap = backends
     schema = SimpleNamespace(capabilities={"grasp_backends": backends})
 
