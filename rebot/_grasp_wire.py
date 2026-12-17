@@ -512,8 +512,8 @@ def _prepare_grasp_body(
             raise ValueError(
                 f"point_norm without box_norm/detection requires strategy 'ibvs_mask' (or None), got {strategy!r}"
             )
-        strat = strategy
         schema = get_schema()
+        strat = _resolve_point_only_strategy(strategy, schema)
     else:
         schema = None
         if isinstance(strategy, str) and strategy and strategy not in _GRASP_STRATEGIES:

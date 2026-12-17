@@ -603,3 +603,32 @@ async def test_mcp_grasp_dry_run_wire_strategy_mapping(armd):
             assert len(armd.rest_grasp_bodies) == before
     finally:
         ctrl.shutdown()
+
+
+def test_point_only_ibvs_error_precedes_secondary_capability_checks(armd):
+    armd.grasp_backends_cap = [{"name": "ibvs_mask", "available": False, "reason": "FastSAM offline"}]
+    armd.grasp_select_cap = False
+    armd.grasp_select_exec_cap = False
+
+    with pytest.raises(UnsupportedError) as exc_info:
+        armd.client.grasp_dry_run(point_norm=POINT, strategy="ibvs", budget_ms=500)
+    assert EXACT_POINT_ONLY_UNSUPPORTED_MSG in exc_info.value.message
+    assert "FastSAM offline" in exc_info.value.message
+
+    with pytest.raises(UnsupportedError) as exc_info:
+        armd.client.grasp_dry_run(point_norm=POINT, task="pick")
+    assert EXACT_POINT_ONLY_UNSUPPORTED_MSG in exc_info.value.message
+
+    with open_arm(armd) as arm:
+        with pytest.raises(UnsupportedError) as exc_info:
+            arm.grasp(point_norm=POINT, strategy="ibvs", budget_ms=500)
+        assert EXACT_POINT_ONLY_UNSUPPORTED_MSG in exc_info.value.message
+        assert "FastSAM offline" in exc_info.value.message
+
+        with pytest.raises(UnsupportedError) as exc_info:
+            arm.session.grasp_dry_run(point_norm=POINT, strategy="ibvs", budget_ms=500)
+        assert EXACT_POINT_ONLY_UNSUPPORTED_MSG in exc_info.value.message
+        assert "FastSAM offline" in exc_info.value.message
+
+    assert not armd.rest_grasp_bodies
+    assert not armd.action_bodies

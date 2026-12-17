@@ -59,8 +59,8 @@ def maybe_grasp_rest_reply(armd: Any, method: str, path: str, content: bytes) ->
         return 200, reply
     if method == "POST" and path == "/api/v1/action/grasp":
         body = json.loads(content or b"{}")
+        armd.rest_grasp_bodies.append(body)
         if body.get("dry_run") is True:
-            armd.rest_grasp_bodies.append(body)
             if not grasp_body_ok(body):
                 return 400, {"code": "INVALID_COMMAND", "message": "invalid grasp request"}
             if body.get("task") in armd.unsupported_tasks:
