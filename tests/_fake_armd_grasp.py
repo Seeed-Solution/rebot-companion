@@ -29,6 +29,18 @@ def apply_grasp_caps(caps: dict[str, Any], armd: Any) -> None:
         caps["grasp_select_exec"] = True
 
 
+def grasp_body_ok(body: dict[str, Any]) -> bool:
+    """Validate REST/WS ``/api/v1/action/grasp`` body (labelled box or point-only click)."""
+    label = body.get("label")
+    if label is not None and not isinstance(label, str):
+        return False
+    box = body.get("box_norm")
+    if box is not None:
+        return isinstance(label, str) and isinstance(box, list) and len(box) == 4
+    point = body.get("point_norm")
+    return isinstance(point, list) and len(point) == 2
+
+
 def maybe_grasp_rest_reply(armd: Any, method: str, path: str, content: bytes) -> tuple[int, dict[str, Any]] | None:
     """Handle lease-free REST grasp routes (``/api/v1/grasp/measure`` and ``dry_run`` grasp)."""
     if method == "POST" and path == "/api/v1/grasp/measure" and armd.measure_route:
@@ -49,7 +61,7 @@ def maybe_grasp_rest_reply(armd: Any, method: str, path: str, content: bytes) ->
         body = json.loads(content or b"{}")
         if body.get("dry_run") is True:
             armd.rest_grasp_bodies.append(body)
-            if not isinstance(body.get("label"), str) or len(body.get("box_norm") or []) != 4:
+            if not grasp_body_ok(body):
                 return 400, {"code": "INVALID_COMMAND", "message": "invalid grasp request"}
             if body.get("task") in armd.unsupported_tasks:
                 return 422, {"code": "TASK_UNSUPPORTED", "message": "TASK_UNSUPPORTED"}

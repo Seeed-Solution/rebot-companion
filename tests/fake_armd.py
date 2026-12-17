@@ -75,7 +75,7 @@ import threading
 import time
 
 import pytest
-from _fake_armd_grasp import apply_grasp_caps, init_grasp_state, maybe_grasp_rest_reply
+from _fake_armd_grasp import apply_grasp_caps, grasp_body_ok, init_grasp_state, maybe_grasp_rest_reply
 from http_mock import MockTransport, Request, Response
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import serve
@@ -738,7 +738,7 @@ class FakeArmd:
                 return 400, "INVALID_COMMAND"
             return self.start_sequence(body)
         elif kind == "grasp":
-            if not isinstance(body.get("label"), str) or len(body.get("box_norm") or []) != 4:
+            if not grasp_body_ok(body):
                 return 400, "INVALID_COMMAND"
             if body.get("task") in self.unsupported_tasks:
                 return 422, "TASK_UNSUPPORTED"

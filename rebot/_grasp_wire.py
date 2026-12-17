@@ -16,6 +16,11 @@ MAX_BUDGET_MS = 10000
 _GRASP_STRATEGIES = ("legacy", "adaptive", "ibvs_mask", "ibvs")
 _APPROACH_SIDES = ("any", "outward", "inward", "lateral")
 _PREF_KEYS = frozenset({"vertical_weight", "approach_side", "preferred_max_tilt_deg", "hard"})
+_IBVS_STRATEGIES = ("ibvs_mask", "ibvs")
+_POINT_ONLY_UNSUPPORTED_MSG = (
+    "point_norm needs the ibvs_mask grasp backend, which this armd does not advertise as available; "
+    "pass box=... or a detection"
+)
 
 
 def _grasp_backends(schema: Any) -> list:
@@ -62,6 +67,22 @@ def require_grasp_backend(schema: Any, strategy: str) -> None:
         raise UnsupportedError(entry.get("reason") or f"grasp strategy '{strategy}' is unavailable")
 
 
+def _resolve_point_only_strategy(strat: str | None, schema: Any) -> str:
+    """Validate and resolve the strategy for point-only grasps (no box_norm/detection)."""
+    if strat is not None and strat not in _IBVS_STRATEGIES:
+        raise ValueError(
+            f"point_norm without box_norm/detection requires strategy 'ibvs_mask' (or None), got {strat!r}"
+        )
+    if strat is None:
+        try:
+            require_grasp_backend(schema, "ibvs_mask")
+        except UnsupportedError as exc:
+            raise UnsupportedError(_POINT_ONLY_UNSUPPORTED_MSG) from exc
+    else:
+        require_grasp_backend(schema, strat)
+    return "ibvs_mask"
+
+
 def validate_generation(generation: Any) -> dict[str, Any] | None:
     """Validate optional ``generation`` (``{"instance_id": str, "frame_seq": int}``)."""
     if generation is None:
@@ -95,18 +116,15 @@ def _grasp_target(
     box: Sequence[float] | None,
     point: list[float] | None,
     method_name: str = "grasp",
-) -> tuple[str, Sequence[float]]:
+) -> tuple[str | None, Sequence[float] | None]:
     if box is None:
         if point is None:
             raise ValueError(
                 f"{method_name}(label) needs box=(x0, y0, x1, y1), point_norm=(u, v), or a detection from arm.detect()"
             )
-        u, v = point
-        box = (max(0.0, u - 0.03), max(0.0, v - 0.03), min(1.0, u + 0.03), min(1.0, v + 0.03))
+        return (None if label is None else str(label)), None
     if label is None:
-        if point is None:
-            raise ValueError(f"{method_name} needs a label when only a box is supplied")
-        label = "object"
+        raise ValueError(f"{method_name} needs a label when only a box is supplied")
     return str(label), box
 
 
@@ -261,19 +279,23 @@ def unpack_grasp_call(
     require_exec: bool = False,
     generation: dict | None = None,
     point_norm: Sequence[float] | None = None,
-) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
+) -> tuple[str | None, tuple[float, ...] | None, int | None, float | None, dict[str, Any]]:
     """Unpack ``Arm.grasp*`` arguments, validate adaptive args, check capabilities, and merge evidence."""
     strat = validate_grasp_strategy(strategy, schema=schema)
-    if strat is not None:
-        require_grasp_backend(schema, strat)
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     point = validate_point_norm(point_norm)
+    point_only = not isinstance(target, Detection) and box is None and point is not None
+    if point_only:
+        strat = _resolve_point_only_strategy(strat, schema)
+    elif strat is not None:
+        require_grasp_backend(schema, strat)
     if isinstance(target, Detection):
         label, box_norm, frame_id, ts_ms = target.label, target.box_norm, target.frame_id, target.ts_ms
     else:
-        label, box = _grasp_target(target, box, point, method_name)
-        box_norm, frame_id, ts_ms = tuple(box), None, None
+        label, raw_box = _grasp_target(target, box, point, method_name)
+        box_norm = tuple(raw_box) if raw_box is not None else None
+        frame_id, ts_ms = None, None
     caps = getattr(schema, "capabilities", None)
     if check_grasp_capability and caps and caps.get("grasp") is False:
         raise UnsupportedError(
@@ -345,17 +367,21 @@ def build_grasp_body(
 ) -> dict:
     """Build the ``/api/v1/action/grasp`` JSON payload for REST and WS calls."""
     strat = validate_grasp_strategy(strategy, schema=schema)
-    if strat is not None:
-        require_grasp_backend(schema, strat)
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     point = validate_point_norm(point_norm)
     gen = validate_generation(generation)
+    point_only = box_norm is None and point is not None
+    if point_only:
+        strat = _resolve_point_only_strategy(strat, schema)
+    elif strat is not None:
+        require_grasp_backend(schema, strat)
     label, box_norm = _grasp_target(label, box_norm, point)
-    body: dict = {
-        "label": label,
-        "box_norm": vec_fn(box_norm, 4, "box_norm") if vec_fn is not None else [float(v) for v in box_norm],
-    }
+    body: dict = {}
+    if label is not None:
+        body["label"] = label
+    if box_norm is not None:
+        body["box_norm"] = vec_fn(box_norm, 4, "box_norm") if vec_fn is not None else [float(v) for v in box_norm]
     if point is not None:
         body["point_norm"] = point
     if dry_run:
@@ -469,14 +495,20 @@ def _prepare_grasp_body(
 ) -> dict:
     # Only an unfamiliar name needs discovery before local argument validation.
     gen = validate_generation(generation)
+    point = validate_point_norm(point_norm)
     schema = None
     if isinstance(strategy, str) and strategy and strategy not in _GRASP_STRATEGIES:
         schema = get_schema()
     strat = validate_grasp_strategy(strategy, schema=schema)
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
+    point_only = box_norm is None and point is not None
+    if point_only and strat is not None and strat not in _IBVS_STRATEGIES:
+        raise ValueError(
+            f"point_norm without box_norm/detection requires strategy 'ibvs_mask' (or None), got {strat!r}"
+        )
     has_select_controls = prefs is not None or budget is not None
-    if task is not None or strat is not None or measurement_ref is not None or has_select_controls:
+    if task is not None or strat is not None or point_only or measurement_ref is not None or has_select_controls:
         if schema is None:
             schema = get_schema()
         if task is not None:
@@ -501,7 +533,7 @@ def _prepare_grasp_body(
         measurement_ref=measurement_ref,
         pose_preferences=prefs,
         budget_ms=budget,
-        point_norm=point_norm,
+        point_norm=point,
         schema=schema,
         dry_run=dry_run,
         include_empty_overrides=include_empty_overrides,
