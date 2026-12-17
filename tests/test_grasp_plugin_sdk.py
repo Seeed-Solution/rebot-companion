@@ -58,7 +58,7 @@ def test_plugin_through_sdk(armd, strategy):
         dry, live = [body for _, body in armd.action_bodies[-2:]]
         assert dry["dry_run"] and "dry_run" not in live
         for body in (dry, live):
-            assert body["label"] == "cup" and body["strategy"] == strategy
+            assert body["label"] == "cup" and body["strategy"] == "ibvs_mask"
             assert body["box_norm"] == pytest.approx([0.3, 0.4, 0.6, 0.7])
             assert "point_norm" not in body
 

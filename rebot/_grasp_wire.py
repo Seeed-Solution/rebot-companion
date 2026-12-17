@@ -34,6 +34,11 @@ def _find_grasp_backend(backends: list, strategy: str) -> dict | None:
     return next((entry for entry in backends if isinstance(entry, dict) and entry.get("name") == name), None)
 
 
+def _wire_grasp_strategy(strategy: str) -> str:
+    """Map advertised backend names/aliases to the wire strategy spelling armd accepts."""
+    return {"top_down": "legacy", "ibvs": "ibvs_mask"}.get(strategy, strategy)
+
+
 def validate_grasp_strategy(strategy: Any, schema: Any = None) -> str | None:
     """Accept built-in strategies and exact backend names advertised by armd."""
     if strategy is None:
@@ -336,7 +341,7 @@ def unpack_grasp_call(
     if merged:
         extra["evidence"] = merged
     if strat is not None:
-        extra["strategy"] = strat
+        extra["strategy"] = _wire_grasp_strategy(strat)
     if prefs is not None:
         extra["pose_preferences"] = prefs
     if budget is not None:
@@ -399,7 +404,7 @@ def build_grasp_body(
     if task is not None:
         body["task"] = str(task)
     if strat is not None:
-        body["strategy"] = strat
+        body["strategy"] = _wire_grasp_strategy(strat)
     if evidence:
         body["evidence"] = dict(evidence)
     if measurement_ref is not None:

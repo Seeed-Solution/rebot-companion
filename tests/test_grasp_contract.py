@@ -235,3 +235,212 @@ async def test_mcp_point_only_contract(armd):
             }
     finally:
         ctrl.shutdown()
+
+
+# --------------------------------------------------------------------------- Fix 2: canonical wire strategy mapping
+
+
+@pytest.mark.parametrize(("strategy", "wire_strategy"), [("top_down", "legacy"), ("legacy", "legacy")])
+def test_top_down_and_legacy_serialize_to_legacy_across_all_surfaces(armd, strategy, wire_strategy):
+    armd.grasp_backends_cap = [{"name": "top_down", "available": True}]
+    armd.detections = [{"label": "cup", "score": 0.9, "format": "xyxy", "x0": 0.2, "y0": 0.1, "x1": 0.7, "y1": 0.9}]
+    schema = SimpleNamespace(capabilities={"grasp_backends": armd.grasp_backends_cap})
+
+    body = build_grasp_body("cup", BOX, strategy=strategy, schema=schema)
+    assert body["strategy"] == wire_strategy
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        rest_fn("cup", BOX, strategy=strategy)
+        assert armd.rest_grasp_bodies[-1] == {
+            "label": "cup",
+            "box_norm": list(BOX),
+            "strategy": wire_strategy,
+            "dry_run": True,
+        }
+    assert armd.acquires == []
+
+    with open_arm(armd) as arm:
+        for ws_fn, is_dry in (
+            (arm.grasp, False),
+            (arm.grasp_dry_run, True),
+            (arm.grasp_dry_run_detail, True),
+            (arm.session.grasp, False),
+        ):
+            ws_fn("cup", BOX, strategy=strategy)
+            expected = {"label": "cup", "box_norm": list(BOX), "strategy": wire_strategy}
+            if is_dry:
+                expected["dry_run"] = True
+            assert armd.action_bodies[-1][1] == expected
+
+        assert arm.grasp_any("cup", strategy=strategy).holding
+        dry, live = [b for _, b in armd.action_bodies[-2:]]
+        assert dry["dry_run"] and "dry_run" not in live
+        assert dry["strategy"] == wire_strategy
+        assert live["strategy"] == wire_strategy
+
+
+def test_top_down_unavailable_raises_unsupported_without_dispatch(armd):
+    armd.grasp_backends_cap = [{"name": "top_down", "available": False, "reason": "table unset"}]
+    schema = SimpleNamespace(capabilities={"grasp_backends": armd.grasp_backends_cap})
+
+    with pytest.raises(UnsupportedError, match="table unset"):
+        build_grasp_body("cup", BOX, strategy="top_down", schema=schema)
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        with pytest.raises(UnsupportedError, match="table unset"):
+            rest_fn("cup", BOX, strategy="top_down")
+    assert not armd.rest_grasp_bodies
+
+    with open_arm(armd) as arm:
+        for ws_fn in (arm.grasp, arm.grasp_dry_run, arm.grasp_dry_run_detail, arm.session.grasp):
+            with pytest.raises(UnsupportedError, match="table unset"):
+                ws_fn("cup", BOX, strategy="top_down")
+        with pytest.raises(UnsupportedError, match="table unset"):
+            arm.grasp_any("cup", strategy="top_down")
+    assert not armd.rest_grasp_bodies
+    assert not armd.action_bodies
+
+
+def test_top_down_unadvertised_raises_value_error_without_dispatch(armd):
+    armd.grasp_backends_cap = [{"name": "adaptive", "available": True}]
+    schema = SimpleNamespace(capabilities={"grasp_backends": armd.grasp_backends_cap})
+
+    with pytest.raises(ValueError, match="strategy"):
+        build_grasp_body("cup", BOX, strategy="top_down", schema=schema)
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        with pytest.raises(ValueError, match="strategy"):
+            rest_fn("cup", BOX, strategy="top_down")
+    assert not armd.rest_grasp_bodies
+
+    with open_arm(armd) as arm:
+        for ws_fn in (arm.grasp, arm.grasp_dry_run, arm.grasp_dry_run_detail, arm.session.grasp):
+            with pytest.raises(ValueError, match="strategy"):
+                ws_fn("cup", BOX, strategy="top_down")
+        with pytest.raises(ValueError, match="strategy"):
+            arm.grasp_any("cup", strategy="top_down")
+    assert not armd.rest_grasp_bodies
+    assert not armd.action_bodies
+
+
+def test_adaptive_strategy_serializes_as_adaptive(armd):
+    armd.grasp_select_cap = True
+    armd.grasp_select_exec_cap = True
+    armd.grasp_backends_cap = [{"name": "adaptive", "available": True}]
+    armd.detections = [{"label": "cup", "score": 0.9, "format": "xyxy", "x0": 0.2, "y0": 0.1, "x1": 0.7, "y1": 0.9}]
+    schema = SimpleNamespace(
+        capabilities={"grasp_select": True, "grasp_select_exec": True, "grasp_backends": armd.grasp_backends_cap}
+    )
+
+    assert build_grasp_body("cup", BOX, strategy="adaptive", schema=schema)["strategy"] == "adaptive"
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        rest_fn("cup", BOX, strategy="adaptive")
+        assert armd.rest_grasp_bodies[-1]["strategy"] == "adaptive"
+
+    with open_arm(armd) as arm:
+        for ws_fn in (arm.grasp, arm.grasp_dry_run, arm.grasp_dry_run_detail, arm.session.grasp):
+            ws_fn("cup", BOX, strategy="adaptive")
+            assert armd.action_bodies[-1][1]["strategy"] == "adaptive"
+        assert arm.grasp_any("cup", strategy="adaptive").holding
+        dry, live = [b for _, b in armd.action_bodies[-2:]]
+        assert dry["strategy"] == "adaptive" and live["strategy"] == "adaptive"
+
+
+def test_ibvs_alias_with_box_looks_up_ibvs_mask_and_serializes_as_ibvs_mask(armd):
+    armd.grasp_backends_cap = [{"name": "ibvs_mask", "available": True}]
+    armd.detections = [{"label": "cup", "score": 0.9, "format": "xyxy", "x0": 0.2, "y0": 0.1, "x1": 0.7, "y1": 0.9}]
+    schema = SimpleNamespace(capabilities={"grasp_backends": armd.grasp_backends_cap})
+
+    body = build_grasp_body("cup", BOX, strategy="ibvs", schema=schema)
+    assert body == {"label": "cup", "box_norm": list(BOX), "strategy": "ibvs_mask"}
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        rest_fn("cup", BOX, strategy="ibvs")
+        assert armd.rest_grasp_bodies[-1] == {
+            "label": "cup",
+            "box_norm": list(BOX),
+            "strategy": "ibvs_mask",
+            "dry_run": True,
+        }
+
+    with open_arm(armd) as arm:
+        for ws_fn, is_dry in (
+            (arm.grasp, False),
+            (arm.grasp_dry_run, True),
+            (arm.grasp_dry_run_detail, True),
+            (arm.session.grasp, False),
+        ):
+            ws_fn("cup", BOX, strategy="ibvs")
+            expected = {"label": "cup", "box_norm": list(BOX), "strategy": "ibvs_mask"}
+            if is_dry:
+                expected["dry_run"] = True
+            assert armd.action_bodies[-1][1] == expected
+
+        assert arm.grasp_any("cup", strategy="ibvs").holding
+        dry, live = [b for _, b in armd.action_bodies[-2:]]
+        assert dry["strategy"] == "ibvs_mask" and live["strategy"] == "ibvs_mask"
+
+    # Looking up "ibvs_mask" fails closed when absent or unavailable.
+    armd.grasp_backends_cap = [{"name": "top_down", "available": True}]
+    with pytest.raises(UnsupportedError, match="not advertised"):
+        armd.client.grasp_dry_run("cup", BOX, strategy="ibvs")
+    armd.grasp_backends_cap = [{"name": "ibvs_mask", "available": False, "reason": "mask model missing"}]
+    with pytest.raises(UnsupportedError, match="mask model missing"):
+        armd.client.grasp_dry_run("cup", BOX, strategy="ibvs")
+
+
+@pytest.mark.asyncio
+async def test_mcp_grasp_dry_run_wire_strategy_mapping(armd):
+    pytest.importorskip("mcp")
+    from mcp import Client
+
+    from rebot_companion.mcp_server import Controller, build_server
+
+    armd.grasp_select_cap = True
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+        {"name": "ibvs_mask", "available": True},
+    ]
+    ctrl = Controller(armd.client, grabber=MagicMock(), detector=MagicMock(), read_only=True)
+    try:
+        async with Client(build_server(ctrl)) as client:
+            for strategy, expected_wire in (
+                ("top_down", "legacy"),
+                ("legacy", "legacy"),
+                ("adaptive", "adaptive"),
+                ("ibvs", "ibvs_mask"),
+            ):
+                reply = await client.call_tool(
+                    "grasp_dry_run",
+                    {"strategy": strategy, "label": "cup", "box_norm": list(BOX)},
+                )
+                assert not reply.is_error, reply.content
+                assert armd.rest_grasp_bodies[-1] == {
+                    "label": "cup",
+                    "box_norm": list(BOX),
+                    "strategy": expected_wire,
+                    "dry_run": True,
+                }
+
+            before = len(armd.rest_grasp_bodies)
+            armd.grasp_backends_cap = [{"name": "top_down", "available": False, "reason": "table unset"}]
+            reply = await client.call_tool(
+                "grasp_dry_run",
+                {"strategy": "top_down", "label": "cup", "box_norm": list(BOX)},
+            )
+            assert reply.is_error
+            err = json.loads(reply.content[-1].text)
+            assert err["code"] == "UNSUPPORTED" and "table unset" in err["message"]
+            assert len(armd.rest_grasp_bodies) == before
+
+            armd.grasp_backends_cap = [{"name": "adaptive", "available": True}]
+            reply = await client.call_tool(
+                "grasp_dry_run",
+                {"strategy": "top_down", "label": "cup", "box_norm": list(BOX)},
+            )
+            assert reply.is_error
+            assert len(armd.rest_grasp_bodies) == before
+    finally:
+        ctrl.shutdown()
