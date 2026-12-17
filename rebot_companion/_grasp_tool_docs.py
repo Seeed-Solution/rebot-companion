@@ -5,10 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 GRASP_DRY_RUN_TOOL_DESC = (
-    "Check grasp reachability for a detected box [x0, y0, x1, y1] (normalised 0..1) without moving "
+    "Check grasp reachability for a labelled box [x0, y0, x1, y1] or a point_norm [u, v] "
+    "(normalised 0..1) without moving "
     "or acquiring a control lease (REST POST /api/v1/action/grasp with dry_run=true). "
     "When strategy is omitted, armd uses the stored task's explicit planner if present (else 'top_down'); "
     "when both task and strategy are explicit, armd accepts agreement and returns INVALID_COMMAND on conflict. "
+    "Use 'ibvs_mask' (alias 'ibvs') for a FastSAM point pick, or select an available plugin by name "
+    "from capabilities.grasp_backends. With a point alone, the label defaults to 'object'. "
     "Legacy/top_down replies return {reachable, code, message}. strategy='adaptive' (needs capability "
     "'grasp_select') accepts optional evidence ({contour, obb_corners_norm, angle_deg, angle_conf, "
     "height_m, payload_kg}), pose_preferences ({vertical_weight, approach_side, preferred_max_tilt_deg, "
