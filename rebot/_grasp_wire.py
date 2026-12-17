@@ -45,17 +45,38 @@ def validate_grasp_strategy(strategy: Any, schema: Any = None) -> str | None:
 
 
 def require_grasp_backend(schema: Any, strategy: str) -> None:
-    """Check plugin availability when armd publishes its backend list."""
-    if strategy in ("legacy", "adaptive"):
-        return  # These strategies retain their existing capability checks.
+    """Check backend availability in ``capabilities.grasp_backends``."""
     backends = _grasp_backends(schema)
-    if not backends:
+    if strategy in ("legacy", "adaptive"):
+        if not backends:
+            return  # Older armd without grasp_backends retains its existing capability checks.
+        entry = _find_grasp_backend(backends, strategy)
+        if entry is not None and entry.get("available") is not True:
+            raise UnsupportedError(entry.get("reason") or f"grasp strategy '{strategy}' is unavailable")
         return
+    if not backends:
+        raise UnsupportedError(
+            f"grasp strategy '{strategy}' requires armd capabilities.grasp_backends to advertise it as available"
+        )
     entry = _find_grasp_backend(backends, strategy)
     if entry is None:
         raise UnsupportedError(f"grasp strategy '{strategy}' is not advertised in armd capabilities.grasp_backends")
-    if entry.get("available") is False:
+    if entry.get("available") is not True:
         raise UnsupportedError(entry.get("reason") or f"grasp strategy '{strategy}' is unavailable")
+
+
+def validate_generation(generation: Any) -> dict[str, Any] | None:
+    """Validate optional ``generation`` (``{"instance_id": str, "frame_seq": int}``)."""
+    if generation is None:
+        return None
+    gen = (
+        make_generation(generation.get("instance_id"), generation.get("frame_seq"))
+        if isinstance(generation, dict)
+        else None
+    )
+    if gen is None:
+        raise ValueError('generation must be {"instance_id": str, "frame_seq": int} (from arm.detect())')
+    return gen
 
 
 def validate_point_norm(point_norm: Any) -> list[float] | None:
@@ -241,8 +262,8 @@ def unpack_grasp_call(
     pose_preferences: dict | None = None,
     budget_ms: int | None = None,
     require_exec: bool = False,
-    point_norm: Sequence[float] | None = None,
     generation: dict | None = None,
+    point_norm: Sequence[float] | None = None,
 ) -> tuple[str, tuple[float, ...], int | None, float | None, dict[str, Any]]:
     """Unpack ``Arm.grasp*`` arguments, validate adaptive args, check capabilities, and merge evidence."""
     strat = validate_grasp_strategy(strategy, schema=schema)
@@ -274,13 +295,7 @@ def unpack_grasp_call(
         require_grasp_multiview_evidence(schema)
         extra["measurement_ref"] = resolve_measure_ref(measure)
     if generation is not None:
-        gen = (
-            make_generation(generation.get("instance_id"), generation.get("frame_seq"))
-            if isinstance(generation, dict)
-            else None
-        )
-        if gen is None:
-            raise ValueError('generation must be {"instance_id": str, "frame_seq": int} (from arm.detect())')
+        gen = validate_generation(generation)
         own = detection_generation(target) if isinstance(target, Detection) else None
         if own is not None and own != gen:
             raise ValueError(
@@ -338,6 +353,7 @@ def build_grasp_body(
     prefs = validate_pose_preferences(pose_preferences)
     budget = validate_budget_ms(budget_ms)
     point = validate_point_norm(point_norm)
+    gen = validate_generation(generation)
     label, box_norm = _grasp_target(label, box_norm, point)
     body: dict = {
         "label": label,
@@ -351,8 +367,8 @@ def build_grasp_body(
         body["frame_id"] = int(frame_id)
     if ts_ms is not None:
         body["ts_ms"] = float(ts_ms)
-    if generation is not None:
-        body["generation"] = dict(generation)
+    if gen is not None:
+        body["generation"] = gen
     if overrides is not None if include_empty_overrides else bool(overrides):
         body["overrides"] = dict(overrides)  # type: ignore[arg-type]
     if tag is not None:
@@ -455,6 +471,7 @@ def _prepare_grasp_body(
     vec_fn: Callable[[Sequence[float], int, str], list[float]] | None = None,
 ) -> dict:
     # Only an unfamiliar name needs discovery before local argument validation.
+    gen = validate_generation(generation)
     schema = None
     if isinstance(strategy, str) and strategy and strategy not in _GRASP_STRATEGIES:
         schema = get_schema()
@@ -478,7 +495,7 @@ def _prepare_grasp_body(
         box_norm,
         frame_id=frame_id,
         ts_ms=ts_ms,
-        generation=generation,
+        generation=gen,
         overrides=overrides,
         tag=tag,
         task=task,

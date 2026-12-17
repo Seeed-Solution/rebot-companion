@@ -1222,8 +1222,8 @@ class ArmdClient:
         strategy: str | None = None,
         pose_preferences: dict | None = None,
         budget_ms: int | None = None,
-        point_norm: Sequence[float] | None = None,
         generation: dict | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> dict:
         """Check grasp reachability over REST (no lease required) and return the full reply dict."""
         return rest_grasp_dry_run_detail(
@@ -1261,8 +1261,8 @@ class ArmdClient:
         strategy: str | None = None,
         pose_preferences: dict | None = None,
         budget_ms: int | None = None,
-        point_norm: Sequence[float] | None = None,
         generation: dict | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over REST (no lease required)."""
         return _dry_run_tuple(
@@ -2962,8 +2962,8 @@ class ArmSession:
         strategy: str | None = None,
         pose_preferences: dict | None = None,
         budget_ms: int | None = None,
-        point_norm: Sequence[float] | None = None,
         generation: dict | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> ActionResult:
         """``/api/v1/action/grasp`` over WebSocket under the active control lease."""
         return ws_grasp(
@@ -3001,8 +3001,8 @@ class ArmSession:
         strategy: str | None = None,
         pose_preferences: dict | None = None,
         budget_ms: int | None = None,
-        point_norm: Sequence[float] | None = None,
         generation: dict | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> dict:
         """Check grasp reachability over WebSocket and return the full ack dict."""
         return ws_grasp_dry_run_detail(
@@ -3040,8 +3040,8 @@ class ArmSession:
         strategy: str | None = None,
         pose_preferences: dict | None = None,
         budget_ms: int | None = None,
-        point_norm: Sequence[float] | None = None,
         generation: dict | None = None,
+        point_norm: Sequence[float] | None = None,
     ) -> tuple[bool, str | None, str | None]:
         """Check grasp reachability over WebSocket (returns (reachable, code, message))."""
         return _dry_run_tuple(

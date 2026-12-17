@@ -1666,9 +1666,9 @@ class Controller:
         evidence: dict[str, Any] | None = None,
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: int | None = None,
-        point_norm: list[float] | None = None,
         instance_id: str | None = None,
         frame_seq: int | None = None,
+        point_norm: list[float] | None = None,
     ) -> dict[str, Any]:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
         if label is None and point_norm is not None:
@@ -3047,9 +3047,9 @@ def build_server(
         evidence: dict[str, Any] | None = None,
         pose_preferences: dict[str, Any] | None = None,
         budget_ms: Annotated[int | None, Field(ge=1, le=10000)] = None,
-        point_norm: Annotated[list[StrictFloat], Field(min_length=2, max_length=2)] | None = None,
         instance_id: str | None = None,
         frame_seq: int | None = None,
+        point_norm: Annotated[list[StrictFloat], Field(min_length=2, max_length=2)] | None = None,
     ) -> dict:
         return await run(
             ctrl.grasp_dry_run,
@@ -3063,9 +3063,9 @@ def build_server(
             evidence,
             pose_preferences,
             budget_ms,
-            point_norm,
             instance_id,
             frame_seq,
+            point_norm,
         )
 
     @tool(

@@ -63,14 +63,27 @@ def test_unavailable_plugin_fails_before_detection_or_dispatch(armd, strategy, b
         assert not armd.trigger_bodies and not armd.rest_grasp_bodies and not armd.action_bodies
 
 
-@pytest.mark.parametrize("backends", [None, []])
-def test_builtin_plugin_without_backend_list(armd, backends):
+@pytest.mark.parametrize(
+    "backends",
+    [
+        None,
+        [],
+        [{"name": "ibvs_mask"}],
+        [{"name": "ibvs_mask", "available": "yes"}],
+        [{"name": "top_down", "available": True}],
+    ],
+)
+def test_plugin_requires_advertised_available_backend(armd, backends):
     armd.grasp_backends_cap = backends
-    assert armd.client.grasp_dry_run(point_norm=POINT, strategy="ibvs") == (True, None, None)
-    armd.grasp_backends_cap = [{"name": "top_down", "available": True}]
-    with pytest.raises(UnsupportedError, match="not advertised"):
+    with pytest.raises(UnsupportedError, match="grasp_backends|unavailable"):
         armd.client.grasp_dry_run(point_norm=POINT, strategy="ibvs")
-    assert len(armd.rest_grasp_bodies) == 1
+    assert not armd.rest_grasp_bodies
+
+    armd.grasp_backends_cap = [{"name": "top_down", "available": False, "reason": "table unset"}]
+    with open_arm(armd) as arm:
+        with pytest.raises(UnsupportedError, match="table unset"):
+            arm.grasp("cup", box=CLICK_BOX, strategy="legacy")
+    assert not armd.action_bodies
 
 
 @pytest.mark.parametrize("strategy", ["auto", "Adaptive", "", 123, True, "unknown_plugin"])
@@ -225,10 +238,41 @@ def test_plugin_generation_conflict_and_invalid_generation_fail_closed(armd):
                 call(det, point_norm=POINT, strategy="ibvs_mask", generation=other)
         with pytest.raises(ValueError, match="generation"):
             arm.grasp(point_norm=POINT, strategy="ibvs_mask", generation={"instance_id": "vis-42"})
+        # Invalid generation also fails closed on direct REST/WS client and session calls before dispatch.
+        for bad_gen in (
+            {"instance_id": "vis-42", "frame_seq": None},
+            {"instance_id": "vis-42"},
+            {"instance_id": "vis-42", "frame_seq": True},
+        ):
+            for fn in (
+                armd.client.grasp_dry_run,
+                armd.client.grasp_dry_run_detail,
+                arm.session.grasp,
+                arm.session.grasp_dry_run,
+                arm.session.grasp_dry_run_detail,
+            ):
+                with pytest.raises(ValueError, match="generation"):
+                    fn("object", CLICK_BOX, point_norm=POINT, strategy="ibvs_mask", generation=bad_gen)
+        assert not armd.action_bodies and not armd.rest_grasp_bodies
         # Equal explicit generation is accepted.
         arm.grasp_dry_run(det, point_norm=POINT, strategy="ibvs_mask", generation=gen)
         assert len(armd.action_bodies) == 1
         assert armd.action_bodies[-1][1]["generation"] == gen
+
+
+def test_positional_generation_bindings_preserved(armd):
+    gen = {"instance_id": "vis-42", "frame_seq": 1234}
+    with open_arm(armd) as arm:
+        arm.grasp("cup", CLICK_BOX, None, None, None, None, None, None, None, None, gen)
+        assert armd.action_bodies[-1][1]["generation"] == gen
+        arm.grasp_dry_run("cup", CLICK_BOX, None, None, None, None, None, None, None, gen)
+        assert armd.action_bodies[-1][1]["generation"] == gen
+        arm.grasp_dry_run_detail("cup", CLICK_BOX, None, None, None, None, None, None, None, gen)
+        assert armd.action_bodies[-1][1]["generation"] == gen
+        arm.session.grasp("cup", CLICK_BOX, None, None, None, None, None, None, None, None, None, None, None, gen)
+        assert armd.action_bodies[-1][1]["generation"] == gen
+    armd.client.grasp_dry_run("cup", CLICK_BOX, None, None, None, None, None, None, None, None, None, None, None, gen)
+    assert armd.rest_grasp_bodies[-1]["generation"] == gen
 
     # Default armd without ibvs-mask feature only advertises top_down and adaptive.
     armd.grasp_backends_cap = [

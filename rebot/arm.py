@@ -635,8 +635,8 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
-        point_norm: Optional[Sequence[float]] = None,
         generation: Optional[dict] = None,
+        point_norm: Optional[Sequence[float]] = None,
     ) -> ActionResult:
         """Pick up an object using a detection, a label and box, or a normalized image point.
 
@@ -685,8 +685,8 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
-        point_norm: Optional[Sequence[float]] = None,
         generation: Optional[dict] = None,
+        point_norm: Optional[Sequence[float]] = None,
     ) -> dict:
         """Check reachability without moving and return the full server reply dict."""
         label, box_norm, frame_id, ts_ms, extra = unpack_grasp_call(
@@ -720,8 +720,8 @@ class Arm:
         evidence: Optional[dict] = None,
         pose_preferences: Optional[dict] = None,
         budget_ms: Optional[int] = None,
-        point_norm: Optional[Sequence[float]] = None,
         generation: Optional[dict] = None,
+        point_norm: Optional[Sequence[float]] = None,
     ) -> Tuple[bool, Optional[str], Optional[str]]:
         """Check reachability of a detection without moving the arm; returns ``(reachable, code, message)``.
 
