@@ -1673,9 +1673,9 @@ class Controller:
         """Check grasp reachability over lease-free REST (POST /api/v1/action/grasp dry_run=true)."""
         if box_norm is None and point_norm is None:
             raise ToolFail("INVALID_ARGUMENT", "a grasp needs box_norm or point_norm")
-        if (label is None and box_norm is not None) or (
-            label is not None and (not isinstance(label, str) or not label.strip())
-        ):
+        if label is None and box_norm is not None and point_norm is not None:
+            label = "object"
+        if (label is not None or box_norm is not None) and (not isinstance(label, str) or not label.strip()):
             raise ToolFail("INVALID_ARGUMENT", "label must be a non-empty string")
         if box_norm is not None and (
             not isinstance(box_norm, list)

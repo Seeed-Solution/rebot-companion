@@ -1,4 +1,4 @@
-"""Fix 1 contract tests: point-only grasp safety & click-selection payload."""
+"""Fix 1 & Fix 2 contract tests: point-only grasp safety, click selection, and wire strategy mapping."""
 
 from __future__ import annotations
 
@@ -201,6 +201,165 @@ def test_box_or_detection_with_point_unchanged_without_ibvs_mask(armd):
             "point_norm": list(POINT),
             "dry_run": True,
         }
+
+
+def test_unlabelled_box_with_point_defaults_label_to_object_without_ibvs_mask(armd):
+    armd.grasp_backends_cap = [{"name": "top_down", "available": True}]
+    schema = SimpleNamespace(capabilities={"grasp_backends": armd.grasp_backends_cap})
+
+    assert build_grasp_body(None, BOX, point_norm=POINT, schema=schema) == {
+        "label": "object",
+        "box_norm": list(BOX),
+        "point_norm": list(POINT),
+    }
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        rest_fn(box_norm=BOX, point_norm=POINT)
+        assert armd.rest_grasp_bodies[-1] == {
+            "label": "object",
+            "box_norm": list(BOX),
+            "point_norm": list(POINT),
+            "dry_run": True,
+        }
+
+    with open_arm(armd) as arm:
+        arm.grasp(box=BOX, point_norm=POINT)
+        assert armd.action_bodies[-1][1] == {
+            "label": "object",
+            "box_norm": list(BOX),
+            "point_norm": list(POINT),
+        }
+        arm.grasp_dry_run(box=BOX, point_norm=POINT)
+        assert armd.action_bodies[-1][1] == {
+            "label": "object",
+            "box_norm": list(BOX),
+            "point_norm": list(POINT),
+            "dry_run": True,
+        }
+        arm.session.grasp(None, BOX, point_norm=POINT)
+        assert armd.action_bodies[-1][1] == {
+            "label": "object",
+            "box_norm": list(BOX),
+            "point_norm": list(POINT),
+        }
+
+
+@pytest.mark.asyncio
+async def test_mcp_unlabelled_box_with_point_defaults_label_to_object(armd):
+    pytest.importorskip("mcp")
+    from mcp import Client
+
+    from rebot_companion.mcp_server import Controller, build_server
+
+    armd.grasp_backends_cap = [{"name": "top_down", "available": True}]
+    ctrl = Controller(armd.client, grabber=MagicMock(), detector=MagicMock(), read_only=True)
+    try:
+        async with Client(build_server(ctrl)) as client:
+            reply = await client.call_tool(
+                "grasp_dry_run",
+                {"box_norm": list(BOX), "point_norm": list(POINT)},
+            )
+            assert not reply.is_error, reply.content
+            assert armd.rest_grasp_bodies[-1] == {
+                "label": "object",
+                "box_norm": list(BOX),
+                "point_norm": list(POINT),
+                "dry_run": True,
+            }
+    finally:
+        ctrl.shutdown()
+
+
+@pytest.mark.parametrize("strategy", ["ibvs", "ibvs_mask"])
+@pytest.mark.parametrize(
+    ("backends", "reason_fragment"),
+    [
+        ([{"name": "top_down", "available": True}], "not advertised"),
+        ([{"name": "ibvs_mask", "available": False, "reason": "FastSAM offline"}], "FastSAM offline"),
+    ],
+)
+def test_point_only_explicit_ibvs_unsupported_preserves_contract_and_reason(
+    armd, strategy, backends, reason_fragment
+):
+    armd.grasp_backends_cap = backends
+    schema = SimpleNamespace(capabilities={"grasp_backends": backends})
+
+    def _assert_msg(exc: UnsupportedError) -> None:
+        assert EXACT_POINT_ONLY_UNSUPPORTED_MSG in exc.message
+        assert reason_fragment in exc.message
+
+    with pytest.raises(UnsupportedError) as exc_info:
+        build_grasp_body(point_norm=POINT, strategy=strategy, schema=schema)
+    _assert_msg(exc_info.value)
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        with pytest.raises(UnsupportedError) as exc_info:
+            rest_fn(point_norm=POINT, strategy=strategy)
+        _assert_msg(exc_info.value)
+    assert not armd.rest_grasp_bodies
+
+    with open_arm(armd) as arm:
+        for ws_fn in (
+            arm.grasp,
+            arm.grasp_dry_run,
+            arm.grasp_dry_run_detail,
+            arm.session.grasp,
+            arm.session.grasp_dry_run,
+        ):
+            with pytest.raises(UnsupportedError) as exc_info:
+                ws_fn(point_norm=POINT, strategy=strategy)
+            _assert_msg(exc_info.value)
+    assert not armd.rest_grasp_bodies
+    assert not armd.action_bodies
+
+
+@pytest.mark.parametrize("strategy", ["top_down", "unknown_plugin"])
+def test_point_only_unadvertised_incompatible_strategy_raises_value_error_without_dispatch(armd, strategy):
+    from rebot._grasp_wire import _prepare_grasp_body
+
+    armd.grasp_backends_cap = [{"name": "adaptive", "available": True}]
+    schema = SimpleNamespace(capabilities={"grasp_backends": armd.grasp_backends_cap})
+
+    with pytest.raises(ValueError, match="point_norm.*ibvs_mask"):
+        build_grasp_body(point_norm=POINT, strategy=strategy, schema=schema)
+
+    schema_calls = 0
+
+    def _fail_if_called():
+        nonlocal schema_calls
+        schema_calls += 1
+        return schema
+
+    with pytest.raises(ValueError, match="point_norm.*ibvs_mask"):
+        _prepare_grasp_body(_fail_if_called, None, None, dry_run=True, point_norm=POINT, strategy=strategy)
+    assert schema_calls == 0
+
+    for rest_fn in (armd.client.grasp_dry_run, armd.client.grasp_dry_run_detail):
+        with pytest.raises(ValueError, match="point_norm.*ibvs_mask"):
+            rest_fn(point_norm=POINT, strategy=strategy)
+    assert not armd.rest_grasp_bodies
+
+    with open_arm(armd) as arm:
+        for ws_fn in (
+            arm.grasp,
+            arm.grasp_dry_run,
+            arm.grasp_dry_run_detail,
+            arm.session.grasp,
+            arm.session.grasp_dry_run,
+        ):
+            with pytest.raises(ValueError, match="point_norm.*ibvs_mask"):
+                ws_fn(point_norm=POINT, strategy=strategy)
+    assert not armd.rest_grasp_bodies
+    assert not armd.action_bodies
+
+
+def test_fake_armd_grasp_body_ok_rejects_point_only_without_ibvs_strategy():
+    from _fake_armd_grasp import grasp_body_ok
+
+    assert not grasp_body_ok({"point_norm": list(POINT)})
+    assert not grasp_body_ok({"point_norm": list(POINT), "strategy": "legacy"})
+    assert grasp_body_ok({"point_norm": list(POINT), "strategy": "ibvs_mask"})
+    assert grasp_body_ok({"point_norm": list(POINT), "strategy": "ibvs"})
 
 
 @pytest.mark.asyncio

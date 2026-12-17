@@ -38,7 +38,7 @@ def grasp_body_ok(body: dict[str, Any]) -> bool:
     if box is not None:
         return isinstance(label, str) and isinstance(box, list) and len(box) == 4
     point = body.get("point_norm")
-    return isinstance(point, list) and len(point) == 2
+    return isinstance(point, list) and len(point) == 2 and body.get("strategy") in ("ibvs_mask", "ibvs")
 
 
 def maybe_grasp_rest_reply(armd: Any, method: str, path: str, content: bytes) -> tuple[int, dict[str, Any]] | None:
