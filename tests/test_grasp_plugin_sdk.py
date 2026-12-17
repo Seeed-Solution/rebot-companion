@@ -84,6 +84,16 @@ def test_plugin_requires_advertised_available_backend(armd, backends):
         for fn in (arm.grasp, arm.session.grasp, armd.client.grasp_dry_run):
             with pytest.raises(UnsupportedError, match="table unset"):
                 fn("cup", CLICK_BOX, strategy="legacy")
+    # Explicit grasp_backends list omitting top_down or adaptive also fails closed.
+    armd.grasp_backends_cap = [{"name": "adaptive", "available": True}]
+    with open_arm(armd) as arm:
+        for fn in (arm.grasp, armd.client.grasp_dry_run):
+            with pytest.raises(UnsupportedError, match="not advertised"):
+                fn("cup", CLICK_BOX, strategy="legacy")
+    armd.grasp_select_cap = True
+    armd.grasp_backends_cap = [{"name": "top_down", "available": True}]
+    with pytest.raises(UnsupportedError, match="not advertised"):
+        armd.client.grasp_dry_run("cup", CLICK_BOX, strategy="adaptive")
     assert not armd.action_bodies and not armd.rest_grasp_bodies
 
 

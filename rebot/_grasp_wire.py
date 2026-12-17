@@ -46,14 +46,11 @@ def validate_grasp_strategy(strategy: Any, schema: Any = None) -> str | None:
 
 def require_grasp_backend(schema: Any, strategy: str) -> None:
     """Check backend availability in ``capabilities.grasp_backends``."""
+    caps = getattr(schema, "capabilities", None)
+    has_backends_cap = isinstance(caps, dict) and "grasp_backends" in caps
+    if strategy in ("legacy", "adaptive") and not has_backends_cap:
+        return  # Older armd without grasp_backends retains its existing capability checks.
     backends = _grasp_backends(schema)
-    if strategy in ("legacy", "adaptive"):
-        if not backends:
-            return  # Older armd without grasp_backends retains its existing capability checks.
-        entry = _find_grasp_backend(backends, strategy)
-        if entry is not None and entry.get("available") is not True:
-            raise UnsupportedError(entry.get("reason") or f"grasp strategy '{strategy}' is unavailable")
-        return
     if not backends:
         raise UnsupportedError(
             f"grasp strategy '{strategy}' requires armd capabilities.grasp_backends to advertise it as available"
