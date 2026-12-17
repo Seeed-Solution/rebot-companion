@@ -155,3 +155,148 @@ async def test_mcp_point_and_plugin_discovery(armd):
         assert armd.acquires == []
     finally:
         ctrl.shutdown()
+
+
+def test_plugin_with_camera_generation_and_provenance(armd):
+    gen = {"instance_id": "vis-42", "frame_seq": 1234}
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+        {"name": "ibvs_mask", "available": True},
+    ]
+    armd.detections = [{"label": "cup", "score": 0.9, "format": "xyxy", "x0": 0.3, "y0": 0.4, "x1": 0.6, "y1": 0.7}]
+    armd.camera_generation = dict(gen)
+
+    with open_arm(armd) as arm:
+        (det,) = arm.detect()
+        assert (det.instance_id, det.frame_seq) == ("vis-42", 1234)
+        for call in (arm.grasp, arm.grasp_dry_run, arm.grasp_dry_run_detail):
+            call(det, point_norm=POINT, strategy="ibvs_mask")
+            body = armd.action_bodies[-1][1]
+            assert body["strategy"] == "ibvs_mask"
+            assert body["point_norm"] == list(POINT)
+            assert body["generation"] == gen
+            assert "instance_id" not in body and "frame_seq" not in body
+
+        arm.grasp(point_norm=POINT, strategy="ibvs_mask", generation=gen)
+        assert armd.action_bodies[-1][1]["generation"] == gen
+        assert armd.client.grasp_dry_run("object", point_norm=POINT, strategy="ibvs_mask", generation=gen) == (
+            True,
+            None,
+            None,
+        )
+        assert armd.rest_grasp_bodies[-1]["generation"] == gen
+        assert armd.client.grasp_dry_run_detail("object", point_norm=POINT, strategy="ibvs_mask", generation=gen)
+        assert armd.rest_grasp_bodies[-1]["generation"] == gen
+
+        assert arm.grasp_any("cup", strategy="ibvs_mask").holding
+        dry, live = [body for _, body in armd.action_bodies[-2:]]
+        assert dry["generation"] == gen and live["generation"] == gen
+        assert dry["strategy"] == "ibvs_mask" and live["strategy"] == "ibvs_mask"
+
+    armd.camera_generation = None
+    with open_arm(armd) as arm:
+        (det_old,) = arm.detect()
+        assert (det_old.instance_id, det_old.frame_seq) == (None, None)
+        arm.grasp(det_old, point_norm=POINT, strategy="ibvs_mask")
+        assert "generation" not in armd.action_bodies[-1][1]
+
+
+def test_plugin_generation_conflict_and_invalid_generation_fail_closed(armd):
+    gen = {"instance_id": "vis-42", "frame_seq": 1234}
+    other = {"instance_id": "vis-99", "frame_seq": 1234}
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+        {"name": "ibvs_mask", "available": True},
+    ]
+    det = Detection(
+        label="cup",
+        score=0.9,
+        box_norm=(0.3, 0.4, 0.6, 0.7),
+        frame_id=7,
+        ts_ms=1000.0,
+        instance_id="vis-42",
+        frame_seq=1234,
+    )
+    with open_arm(armd) as arm:
+        for call in (arm.grasp, arm.grasp_dry_run, arm.grasp_dry_run_detail):
+            with pytest.raises(ValueError, match="conflicts"):
+                call(det, point_norm=POINT, strategy="ibvs_mask", generation=other)
+        with pytest.raises(ValueError, match="generation"):
+            arm.grasp(point_norm=POINT, strategy="ibvs_mask", generation={"instance_id": "vis-42"})
+        # Equal explicit generation is accepted.
+        arm.grasp_dry_run(det, point_norm=POINT, strategy="ibvs_mask", generation=gen)
+        assert len(armd.action_bodies) == 1
+        assert armd.action_bodies[-1][1]["generation"] == gen
+
+    # Default armd without ibvs-mask feature only advertises top_down and adaptive.
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+    ]
+    armd.rest_grasp_bodies.clear()
+    armd.action_bodies.clear()
+    with open_arm(armd) as arm:
+        for strat in ("ibvs_mask", "ibvs"):
+            with pytest.raises(UnsupportedError, match="not advertised"):
+                arm.grasp(point_norm=POINT, strategy=strat, generation=gen)
+            with pytest.raises(UnsupportedError, match="not advertised"):
+                armd.client.grasp_dry_run("object", point_norm=POINT, strategy=strat, generation=gen)
+    assert not armd.action_bodies and not armd.rest_grasp_bodies
+
+
+@pytest.mark.asyncio
+async def test_mcp_plugin_forwards_generation_and_fails_closed(armd):
+    pytest.importorskip("mcp")
+    from mcp import Client
+
+    from rebot_companion.mcp_server import Controller, build_server
+
+    gen = {"instance_id": "vis-42", "frame_seq": 1234}
+    armd.grasp_backends_cap = [
+        {"name": "top_down", "available": True},
+        {"name": "adaptive", "available": True},
+        {"name": "ibvs_mask", "available": True},
+    ]
+    ctrl = Controller(armd.client, grabber=MagicMock(), detector=MagicMock(), read_only=True)
+    try:
+        async with Client(build_server(ctrl)) as client:
+            reply = await client.call_tool(
+                "grasp_dry_run",
+                {"strategy": "ibvs_mask", "point_norm": list(POINT), **gen},
+            )
+            assert not reply.is_error, reply.content
+            assert armd.rest_grasp_bodies[-1] == {
+                "label": "object",
+                "box_norm": pytest.approx(CLICK_BOX),
+                "point_norm": list(POINT),
+                "strategy": "ibvs_mask",
+                "generation": gen,
+                "dry_run": True,
+            }
+
+            # Partial provenance (instance_id without frame_seq) must not emit null generation keys.
+            reply = await client.call_tool(
+                "grasp_dry_run",
+                {"strategy": "ibvs_mask", "point_norm": list(POINT), "instance_id": "vis-42"},
+            )
+            assert not reply.is_error, reply.content
+            assert "generation" not in armd.rest_grasp_bodies[-1]
+
+            # Default armd without ibvs_mask advertised rejects ibvs_mask fail-closed before REST dispatch.
+            armd.grasp_backends_cap = [
+                {"name": "top_down", "available": True},
+                {"name": "adaptive", "available": True},
+            ]
+            before = len(armd.rest_grasp_bodies)
+            reply = await client.call_tool(
+                "grasp_dry_run",
+                {"strategy": "ibvs_mask", "point_norm": list(POINT), **gen},
+            )
+            assert reply.is_error
+            error = json.loads(reply.content[-1].text)
+            assert error["code"] == "UNSUPPORTED"
+            assert len(armd.rest_grasp_bodies) == before
+    finally:
+        ctrl.shutdown()
