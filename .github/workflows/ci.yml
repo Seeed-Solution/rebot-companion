@@ -54,3 +54,4 @@ jobs:
           python -m pytest -q -p no:cacheprovider
           tests/test_ws.py tests/test_arm_facade.py tests/test_arm_client.py tests/test_arm_actions.py
           tests/test_operator_auth.py tests/test_config_revision.py tests/test_yaw_outward.py tests/test_move_path_joint.py tests/test_measure.py
+          tests/test_docs_sync.py tests/test_templates_contract.py
